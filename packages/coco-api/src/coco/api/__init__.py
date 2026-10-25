@@ -1,0 +1,67 @@
+"""The coco contract surface — the only coco module plugins may import.
+
+``coco.api`` depends on no other coco layer; import-linter enforces it. It ships
+as its own distribution, ``coco-api``, which is the only coco distribution a
+plugin depends on.
+
+Localized user-facing text is not here: it belongs to a plugin providing an I18n
+capability, so a deployment that needs no translation carries none.
+"""
+
+from coco.api.config import AppConfig, CoreConfig
+from coco.api.context import Context, EventHandler, ShutdownCallback, Subscription
+from coco.api.errors import (
+    BusClosed,
+    BusOverflow,
+    CapabilityNotFound,
+    CocoError,
+    ConfigError,
+    ContractViolation,
+    DependencyCycle,
+    DependencyMissing,
+    DiscoveryError,
+    PluginSetupError,
+)
+from coco.api.hooks import PLUGGY_PROJECT, hookimpl, hookspec
+from coco.api.models import (
+    Event,
+    EventKind,
+    Message,
+    Priority,
+    Provenance,
+    Role,
+    Session,
+    ToolCall,
+)
+from coco.api.plugin import Plugin
+
+__all__ = [
+    "PLUGGY_PROJECT",
+    "AppConfig",
+    "BusClosed",
+    "BusOverflow",
+    "CapabilityNotFound",
+    "CocoError",
+    "ConfigError",
+    "Context",
+    "ContractViolation",
+    "CoreConfig",
+    "DependencyCycle",
+    "DependencyMissing",
+    "DiscoveryError",
+    "Event",
+    "EventHandler",
+    "EventKind",
+    "Message",
+    "Plugin",
+    "PluginSetupError",
+    "Priority",
+    "Provenance",
+    "Role",
+    "Session",
+    "ShutdownCallback",
+    "Subscription",
+    "ToolCall",
+    "hookimpl",
+    "hookspec",
+]

@@ -1,0 +1,134 @@
+"""Contract data models.
+
+Anything crossing a plugin boundary lives here, so plugins never import
+``coco.core``. Every struct forbids unknown fields: msgspec accepts them by
+default, which would let typos pass silently.
+
+Types nothing produces yet are absent on purpose: ``Usage``, ``ToolResult`` and
+``SourceRef`` all describe a feature that does not exist, and a contract field no
+code fills in is a field plugins may start depending on for free.
+"""
+
+from enum import IntEnum, StrEnum
+from typing import Annotated, Literal
+
+import msgspec
+from msgspec import Meta
+
+NonEmptyStr = Annotated[str, Meta(min_length=1)]
+
+
+class Provenance(StrEnum):
+    """Where content came from.
+
+    An unlabelled message degrades to TOOL, so a missing label denies rather
+    than grants. Nothing in the core reads this yet; it is the field an audit or
+    authorization plugin is meant to consult.
+    """
+
+    HUMAN = "human"
+    AGENT = "agent"
+    TOOL = "tool"
+
+
+#: The wire role of a message. ``provenance`` is the coarse-grained companion:
+#: one role may come from several sources.
+Role = Literal["user", "assistant", "tool"]
+
+
+class ToolCall(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """A model's request to run a tool.
+
+    ``arguments`` is the JSON text the model produced, not a parsed mapping: a
+    tool decides how to decode it. ``id`` is what the resulting ``Message.tool``
+    carries back as ``tool_call_id``.
+    """
+
+    id: NonEmptyStr
+    name: NonEmptyStr
+    arguments: str = "{}"
+
+
+class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
+    """One message.
+
+    Build via the classmethods: the field default is ``Provenance.TOOL`` (the
+    deny-by-default value for an unlabelled message), so constructing a user
+    message directly would mislabel it.
+    """
+
+    role: Role
+    provenance: Provenance = Provenance.TOOL
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_call_id: str | None = None
+
+    @classmethod
+    def human(cls, content: str) -> Message:
+        return cls(role="user", content=content, provenance=Provenance.HUMAN)
+
+    @classmethod
+    def agent(cls, content: str = "", tool_calls: tuple[ToolCall, ...] = ()) -> Message:
+        return cls(role="assistant", content=content, tool_calls=tuple(tool_calls),
+                   provenance=Provenance.AGENT)
+
+    @classmethod
+    def tool(cls, tool_call_id: str, content: str) -> Message:
+        return cls(role="tool", content=content, tool_call_id=tool_call_id)
+
+
+class Session(msgspec.Struct, forbid_unknown_fields=True):
+    """Mutable state of one conversation.
+
+    ``id`` is opaque to the core: whoever creates the session chooses it.
+    Messages are in conversation order; the session is not synchronized, so one
+    driver owns it at a time.
+    """
+
+    id: NonEmptyStr
+    messages: list[Message] = []
+
+    def append(self, message: Message) -> None:
+        """Append. Returns nothing: every call site already holds the message."""
+        self.messages.append(message)
+
+
+class EventKind(StrEnum):
+    """Closed set of events. Members arrive with their first producer."""
+
+    TURN_STARTED = "turn.started"
+    TURN_FINISHED = "turn.finished"
+
+
+class Priority(IntEnum):
+    """Delivery order. Higher wins.
+
+    Priority orders *within* the bus: the dispatcher takes the highest-priority
+    event first, and a mailbox hands its backlog out in priority order. A
+    high-priority event can therefore overtake events already waiting, in the
+    intake and in every mailbox. That is the point, and the cost: a steady
+    stream of HIGH events can starve LOW ones.
+    """
+
+    LOW = 0
+    NORMAL = 10
+    HIGH = 20
+
+
+class Event(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """One thing that happened.
+
+    ``seq`` is assigned by the bus at emit time and makes delivery order
+    checkable -- without it, an ordering bug is indistinguishable from a slow
+    subscriber.
+
+    ``trace_id`` names the causal chain. Emitted inside a handler it inherits the
+    chain being handled, so a request crossing several plugins stays one trace;
+    emitted at top level it keeps the id you set, or the bus names a new chain.
+    Set it to join a chain you already hold (a resumed session, another process).
+    """
+
+    kind: EventKind
+    priority: Priority = Priority.NORMAL
+    seq: int = 0
+    trace_id: str = ""

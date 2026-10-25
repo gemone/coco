@@ -1,0 +1,24 @@
+# The contract distribution. It contains api/ and nothing else, holds no
+# reference to the core, and is what third-party plugins declare a dependency on.
+# Keeping it separate is what turns the layering rule from a convention into a
+# property of the install graph.
+
+[project]
+name = "coco-api"
+version = "0.1.0"
+description = "The coco contract surface: the only coco module plugins may import."
+requires-python = ">=3.14"
+dependencies = [
+    "msgspec>=0.22.0",
+    "pluggy>=1.6.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# A dotted module name means "a subtree of the shared namespace": this wheel
+# ships coco/api/ and deliberately does not create coco/__init__.py, so the
+# application distribution can contribute sibling subtrees of its own.
+module-name = "coco.api"

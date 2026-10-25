@@ -1,0 +1,177 @@
+"""The Context protocol: everything a plugin can see of the core.
+
+The protocol is contract; the implementation is the core's ``RealContext``,
+which owns the capability table, the hook registry and the ownership ledger.
+Runtime owns the task group and the setup / teardown sequence around it.
+"""
+
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from typing import Any, Protocol, TypeVar
+
+import pluggy
+from coco.api.models import Event, EventKind
+
+T = TypeVar("T")
+ShutdownCallback = Callable[[], Awaitable[None] | None]
+EventHandler = Callable[[Event], Awaitable[None]]
+
+
+class Subscription(Protocol):
+    """One subscriber's stream.
+
+    ``stream`` names it, scoped to the plugin that created it, so a log line
+    can be attributed to a stream even when several plugins handle the same
+    causal chain. ``cancelled`` turns true once :meth:`cancel` ran (or the
+    plugin was disposed).
+    """
+
+    stream: str
+    #: True after :meth:`cancel`; delivery stops, the backlog is dropped.
+    cancelled: bool
+
+    def cancel(self) -> None:
+        """Stop delivery, discarding whatever is still queued for this stream.
+
+        The event being handled, if any, finishes first. A cancelled stream is
+        gone: re-subscribe to receive again. Disposal does this automatically.
+        """
+        ...
+
+
+class Context(Protocol):
+    """The only surface between a plugin and the core.
+
+    Synchronous methods touch registries only. Work that must wait goes through
+    ``task()`` or finishes inside the plugin's own ``setup``.
+    """
+
+    @property
+    def plugin(self) -> str:
+        """This plugin's entry-point key -- the same name the profile lists.
+
+        It answers while this plugin's setup is in progress; outside setup the
+        value is empty.
+        """
+        ...
+    #: Hook call relay. Call a hook as ``ctx.hook.<spec_name>()``; pluggy gathers
+    #: every registered implementation and returns the results per its spec. A
+    #: hook name nobody declared is not present: ``getattr(ctx.hook, name, None)``
+    #: before calling.
+    hook: pluggy.HookRelay
+
+    def provide(self, cap: type[T], name: str, obj: T) -> None:
+        """Register an implementation declared in the plugin's ``provides``.
+
+        Registered during setup, dropped again when the plugin is disposed.
+        """
+        ...
+
+    def select(self, cap: type[T], name: str | None = None) -> T:
+        """Resolve an implementation.
+
+        ``None`` honours the operator's ``[select]``; an explicit ``name``
+        bypasses it, which is a plugin overriding a deployment decision.
+        """
+        ...
+
+    def try_select(self, cap: type[T], name: str | None = None) -> T | None:
+        """``select`` for soft dependencies.
+
+        Returns ``None`` whenever nothing usable is registered -- no provider at
+        all, or none under that name. It cannot distinguish "this capability does
+        not exist" from "its plugin has not been set up yet": ask during or after
+        that plugin's setup, not before.
+        """
+        ...
+
+    def register_hookspecs(self, spec: type) -> None:
+        """Declare an extension point. Lives for the process: pluggy cannot remove specs.
+
+        Call this before registering any implementation of it. The core refuses
+        an implementation whose spec was never declared -- pluggy itself would
+        record it silently and never fire it.
+        """
+        ...
+
+    def register_hooks(self, obj: object) -> None:
+        """Contribute extension-point implementations. Charged to the plugin being set up."""
+        ...
+
+    def emit(self, event: Event) -> None:
+        """Emit an event. Synchronous; delivery is the runtime's business.
+
+        Delivery is never inline: the call returns before any handler runs, so
+        a handler that emits cannot recurse. The trace is inherited when called
+        inside a handler, so a cascade across plugins stays one chain.
+
+        Delivery ends per subscription, not per call: disposal cancels a
+        plugin's subscriptions before its shutdown callbacks run, so an event
+        emitted from your own callback will not reach you. Do work that must be
+        observed before ``teardown`` returns.
+        """
+        ...
+
+    def subscribe(
+        self,
+        handler: EventHandler,
+        *,
+        kinds: Iterable[EventKind] | None = None,
+        capacity: int | None = None,
+        name: str = "",
+    ) -> Subscription:
+        """Attach a handler. Charged to the plugin being set up and cancelled on disposal.
+
+        Delivery contract:
+
+        - Events of one trace reach this handler one at a time, in priority
+          order then arrival order. Different traces may be handled concurrently.
+        - ``kinds`` filters before delivery; ``capacity`` bounds the backlog per
+          trace, and a full backlog is reported rather than silently dropped.
+        - A handler must be ``async def``. An exception it raises stops
+          delivery to nothing else -- the bus reports it and the next event is
+          handled normally. A ``BusOverflow`` is the one exception that means
+          more: a bus bound was hit, the bus stays poisoned, and every later
+          ``emit`` raises it again.
+
+        The subscription's ``stream`` is ``plugin:name``, naming the stream, not
+        the causal chain; read the chain with ``coco.api.tracing.current()``.
+        """
+        ...
+
+    def task(self, coro: Awaitable[None]) -> None:
+        """Register a long-lived task, cancelled when the plugin is disposed.
+
+        There is no handle: a plugin cannot cancel or await one task, only all of
+        them together at disposal. An unhandled exception is not routed to the
+        bus's error sink; it reaches the driver's task group. Catch inside the
+        task if it can fail.
+        """
+        ...
+
+    def on_shutdown(self, cb: ShutdownCallback) -> None:
+        """Register a shutdown callback, run in reverse order.
+
+        Each callback is bounded by a timeout when the plugin is disposed; one
+        that never returns is abandoned and reported, not waited on.
+        """
+        ...
+
+    def config(self) -> Mapping[str, Any]:
+        """This plugin's own ``[<plugin>]`` table, empty when it has none.
+
+        Sections are namespaced by plugin key, so one plugin never sees another's
+        options. Read it during ``setup``: outside setup there is no plugin the
+        question could be about, and asking raises. The mapping is the merged
+        snapshot and must not be mutated.
+        """
+        ...
+
+    def secret(self, name: str) -> str | None:
+        """Read a secret; plugins do not touch credential files or ``os.environ``.
+
+        ``None`` means "not configured", covering both a missing file and a
+        missing key. Every value is coerced to ``str``. A malformed credentials
+        file raises ``ConfigError``; a file that exists but cannot be read
+        raises the OS error -- coco cannot name that problem for you.
+        """
+        ...

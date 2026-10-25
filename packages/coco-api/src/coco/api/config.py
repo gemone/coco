@@ -1,0 +1,37 @@
+"""Configuration model.
+
+Layered config, low to high: built-in defaults, the user's file, then the
+project's. Sections merge field by field — a key present in a higher layer wins,
+and keys the higher layer omits survive. The result is frozen as one snapshot,
+though the mapping fields in it are ordinary dicts.
+
+A profile contributes only the plugin list; it is not a config layer.
+"""
+
+from typing import Any
+
+import msgspec
+
+#: The config is a read-only snapshot once merged, and freezing is also what
+#: lets nested structs be used as defaults without a default_factory.
+_STRUCT: dict[str, bool] = {"forbid_unknown_fields": True, "kw_only": True, "frozen": True}
+
+
+class CoreConfig(msgspec.Struct, **_STRUCT):
+    profile: str = "default"
+
+
+class AppConfig(msgspec.Struct, **_STRUCT):
+    core: CoreConfig = CoreConfig()
+    #: Capability name -> implementation name. The capability name is the
+    #: protocol's class name, as declared by whatever layer defines that
+    #: protocol. The core does not know which names exist until it has seen
+    #: which plugins provide them.
+    select: dict[str, str] = {}
+    #: Sections the core does not recognize, kept verbatim for plugins to read.
+    #: Unknown keys inside a *known* section are still a hard error; unknown
+    #: top-level sections are how a plugin gets its own configuration without
+    #: the core knowing anything about it. A misspelled capability name in
+    #: ``select`` is valid here -- the config layer cannot know which
+    #: capabilities exist -- and fails at resolution instead.
+    plugin_config: dict[str, dict[str, Any]] = {}
