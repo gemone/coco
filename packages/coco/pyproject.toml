@@ -1,0 +1,36 @@
+# The application distribution: the core, its runtime host, the inspection CLI,
+# and the bundled profiles. It depends on coco-api and never the other way round.
+#
+# No built-in plugins. The core ships the mechanism; implementations arrive as
+# separately installed distributions that register in `coco.plugins`.
+
+[project]
+name = "coco"
+version = "0.1.0"
+description = "A coding agent named coco."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+    "msgspec[toml]>=0.22.0",
+    "anyio[trio]>=4.15.1",
+    "platformdirs>=4.13",
+    "typer>=0.27.0",
+]
+
+[project.scripts]
+coco = "coco.cli:main"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# The counterpart to coco-api: this wheel owns the rest of the coco/ namespace.
+# `namespace = true` is what tells the backend not to emit coco/__init__.py.
+module-name = "coco"
+namespace = true
+

@@ -1,0 +1,3 @@
+# The bundled profile. Empty on purpose: the core ships no plugins, so an empty
+# assembly is the normal case -- a success, not an error.
+plugins = []

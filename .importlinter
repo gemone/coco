@@ -1,0 +1,37 @@
+; The layering rule, checked rather than asserted. Two distributions already make
+; the split physical, but nothing stops an import from crossing the line — this
+; is what turns the boundary into a failing build.
+;
+; Three layers, one direction: coco.api (the contract) <- coco.core (the
+; mechanism) <- coco.runtime (the lifecycle) <- coco.cli (the surface). The tree
+; ships no plugins; third-party ones sit outside it and depend only on coco-api.
+
+[importlinter]
+root_package = coco
+
+[importlinter:contract:api-is-independent]
+name = coco.api depends on no other coco layer
+type = forbidden
+source_modules =
+    coco.api
+forbidden_modules =
+    coco.core
+    coco.runtime
+    coco.cli
+
+[importlinter:contract:core-does-not-reach-up]
+name = core never imports the layers above it
+type = forbidden
+source_modules =
+    coco.core
+forbidden_modules =
+    coco.runtime
+    coco.cli
+
+[importlinter:contract:runtime-does-not-reach-the-surface]
+name = runtime does not import the CLI
+type = forbidden
+source_modules =
+    coco.runtime
+forbidden_modules =
+    coco.cli

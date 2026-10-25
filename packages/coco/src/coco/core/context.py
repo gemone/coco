@@ -1,0 +1,293 @@
+"""Context implementation: capability table, hook registry, ownership accounting.
+
+Ownership accounting is the part the core cannot delegate, and the reason
+"plugin" is a mechanism rather than a label: every registration is tagged with
+the plugin that made it, so disposal undoes exactly that plugin's work and leaves
+everyone else alone. The plugin's profile key and its owner in this ledger are
+the same string, seen from the profile's side and the ledger's side.
+
+Disposal order is fixed: cancel the plugin's scope, its subscriptions, its hooks,
+then run its shutdown callbacks in reverse, and finally drop the capability names
+it provided.
+"""
+
+import inspect
+from collections import defaultdict
+from collections.abc import Awaitable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any, TypeVar, cast
+
+import anyio
+import pluggy
+from coco.api.config import AppConfig
+from coco.api.context import Context, EventHandler, ShutdownCallback, Subscription
+from coco.api.errors import CapabilityNotFound, ContractViolation
+from coco.api.hooks import PLUGGY_PROJECT
+from coco.api.models import Event, EventKind
+from coco.core import paths
+from coco.core.constants import SHUTDOWN_TIMEOUT
+from coco.core.resolve import Plan, names
+from coco.core.toml import read_toml
+
+T = TypeVar("T")
+
+
+class RealContext(Context):
+    def __init__(
+        self,
+        *,
+        plan: Plan,
+        config: AppConfig,
+        bus: Any = None,
+        task_group: anyio.abc.TaskGroup | None = None,
+    ) -> None:
+        self._tg = task_group
+        self._plan = plan
+        self._app_config = config
+        self._bus = bus
+
+        self._pm = pluggy.PluginManager(PLUGGY_PROJECT)
+        self.hook = self._pm.hook
+
+        #: (capability, implementation name) -> (owner, object). The canonical
+        #: map: the owner can never disagree with the capability it was
+        #: registered with, and ``_caps_of`` indexes it by owner, written only
+        #: beside it.
+        self._caps: dict[tuple[type, str], tuple[str, object]] = {}
+        self._caps_of: dict[str, list[tuple[type, str]]] = defaultdict(list)
+        self._declared = {e.key: set(e.cls.provides) for e in plan.order}
+        self._hooks: dict[str, list[object]] = defaultdict(list)
+        self._shutdown: dict[str, list[ShutdownCallback]] = defaultdict(list)
+        self._subs: dict[str, list[Subscription]] = defaultdict(list)
+        #: The cancel scope of every task a plugin started, so disposal can stop
+        #: them all. One scope per task: a scope may only be entered once.
+        self._tasks: dict[str, list[anyio.CancelScope]] = defaultdict(list)
+        self._current: str | None = None
+        #: Decoded lazily on first `secret()` call; None means "not read yet".
+        self._secrets: dict[str, str] | None = None
+
+    # --- setup time: everything registered here is charged to the installing owner
+
+    @contextmanager
+    def installing(self, key: str) -> Iterator[None]:
+        if self._current is not None:
+            raise RuntimeError(f"setup is not reentrant: {self._current!r} still open")
+        self._current = key
+        try:
+            yield
+        finally:
+            self._current = None
+
+    @property
+    def plugin(self) -> str:
+        """This plugin's entry-point key while its setup is in progress; empty
+        outside it, so a stale plugin's name can never be mistaken for one's own."""
+        return self._current or ""
+
+    def config(self) -> Mapping[str, Any]:
+        """This plugin's own configuration table; empty when it has none.
+
+        Setup-time, like every other door here: outside setup there is no
+        plugin whose configuration could be meant, so asking is a violation
+        rather than a silently wrong answer.
+        """
+        if self._current is None:
+            raise ContractViolation("configuration is only available during plugin setup")
+        return self._app_config.plugin_config.get(self._current, {})
+
+    def _owner_required(self) -> str:
+        if self._current is None:
+            raise ContractViolation("registration is only allowed during plugin setup")
+        return self._current
+
+    def provide(self, cap: type[T], name: str, obj: T) -> None:
+        owner = self._owner_required()
+        if (cap, name) not in self._declared.get(owner, set()):
+            raise ContractViolation(
+                f"plugin {owner!r} did not declare {cap.__name__} implementation {name!r}; "
+                f"declare it in `provides` instead of registering ad hoc"
+            )
+        if (cap, name) in self._caps:
+            raise ContractViolation(
+                f"{cap.__name__} {name!r} already provided by {self._caps[(cap, name)][0]!r}"
+            )
+        self._caps[(cap, name)] = (owner, obj)
+        self._caps_of[owner].append((cap, name))
+
+    def register_hookspecs(self, spec: type) -> None:
+        """Declare an extension point. Process-lifetime: pluggy has no un-register.
+
+        Ownership-accounted the same way as every other registration, so this
+        cannot happen outside setup. It is deliberately not undone on dispose:
+        a hookspec is a contract, and other plugins may still implement it.
+        """
+        self._owner_required()
+        self._pm.add_hookspecs(spec)
+
+    def register_hooks(self, obj: object) -> None:
+        """Register extension-point implementations.
+
+        pluggy does not police this: an implementation whose spec is unknown is
+        recorded anyway and never fires. A typo or a setup-order mistake would
+        then look like a contribution that silently does nothing, so it is
+        refused here instead: the spec has to be registered first.
+        """
+        owner = self._owner_required()
+        missing, async_hooks = self._inspect_hooks(obj)
+        if missing:
+            raise ContractViolation(
+                f"plugin {owner!r} implements undeclared hook(s) "
+                f"{names(missing)}; declare the spec with "
+                f"`register_hookspecs` first"
+            )
+        if async_hooks:
+            raise ContractViolation(
+                f"plugin {owner!r} implements async hook(s) "
+                f"{names(async_hooks)}; hooks are synchronous, and an "
+                f"awaitable would never be awaited"
+            )
+        self._pm.register(obj)
+        self._hooks[owner].append(obj)
+
+    def _inspect_hooks(self, obj: object) -> tuple[list[str], list[str]]:
+        """Hook names this object implements that are undeclared or async."""
+        missing: list[str] = []
+        async_hooks: list[str] = []
+        for attr in dir(obj):
+            opts = self._pm.parse_hookimpl_opts(obj, attr)
+            if opts is None:
+                continue
+            specname = opts.get("specname") or attr
+            hook = getattr(self._pm.hook, specname, None)
+            if hook is None or not hook.has_spec():
+                missing.append(specname)
+            elif inspect.iscoroutinefunction(getattr(obj, attr)):
+                async_hooks.append(specname)
+        return missing, async_hooks
+
+    def task(self, coro: Awaitable[None]) -> None:
+        """Start a task that runs until it finishes or the plugin is disposed.
+
+        Each task gets its own supervisor: a task started on the caller's stack
+        would be cancelled when ``setup`` returns, and the driver's task group
+        cannot cancel one task alone. The supervisor opens a one-task group and
+        hands back its cancel scope, which disposal keeps.
+
+        A fresh scope per task, not one per plugin: a cancel scope may be entered
+        once, so a shared one would fail on the plugin's second task.
+        """
+        own_tg = self._tg
+        if own_tg is None:
+            raise ContractViolation("no task group: core does not own one, a driver must supply it")
+        owner = self._owner_required()
+        scope = anyio.CancelScope()
+        self._tasks[owner].append(scope)
+
+        async def supervise() -> None:
+            with scope:
+                await coro
+
+        own_tg.start_soon(supervise)
+
+    def on_shutdown(self, cb: ShutdownCallback) -> None:
+        self._shutdown[self._owner_required()].append(cb)
+
+    def subscribe(
+        self,
+        handler: EventHandler,
+        *,
+        kinds: Iterable[EventKind] | None = None,
+        capacity: int | None = None,
+        name: str = "",
+    ) -> Subscription:
+        """Subscribe through the bus, stamped with this plugin's stream id.
+
+        The bus is the only delivery mechanism the core has, so a plugin gets at
+        it here rather than by holding a bus reference. Disposal cancels the
+        subscription: a disposed plugin must not keep receiving events.
+        """
+        bus = self._bus_required()
+        owner = self._owner_required()
+        sub = bus.subscribe(
+            handler, kinds=kinds, capacity=capacity, name=name, namespace=owner
+        )
+        self._subs[owner].append(sub)
+        return sub
+
+    # --- runtime ------------------------------------------------------------
+
+    def select(self, cap: type[T], name: str | None = None) -> T:
+        impl = name if name is not None else self._plan.selected.get(cap)
+        found = self._caps.get((cap, impl)) if impl is not None else None
+        if found is None:
+            if impl is not None:
+                registered = names(key[1] for key in self._caps if key[0] is cap)
+                raise CapabilityNotFound(
+                    f"no implementation {impl!r} of {cap.__name__}; registered: {registered}"
+                )
+            raise CapabilityNotFound(f"nothing registered for {cap.__name__} in this profile")
+        return cast(T, found[1])
+
+    def try_select(self, cap: type[T], name: str | None = None) -> T | None:
+        try:
+            return self.select(cap, name)
+        except CapabilityNotFound:
+            return None
+
+    def emit(self, event: Event) -> None:
+        """Emit through the bus. A context without one is a driver mistake."""
+        self._bus_required().emit(event)
+
+    def _bus_required(self) -> Any:
+        """The event bus, or a contract violation naming the driver's mistake."""
+        if self._bus is None:
+            raise ContractViolation("no event bus: core does not own one, a driver must supply it")
+        return self._bus
+
+    def secret(self, name: str) -> str | None:
+        """Read a secret, decoding the credential file once.
+
+        The file is read lazily on first use and kept: a transport reading a token
+        per request would otherwise pay a stat, a read and a full TOML parse on
+        every model call.
+        """
+        if self._secrets is None:
+            raw = read_toml(paths.credentials_file(), what="credentials")
+            self._secrets = {str(k): str(v) for k, v in raw.items()}
+        return self._secrets.get(name)
+
+    # --- disposal -----------------------------------------------------------
+
+    async def dispose(self, key: str) -> list[str]:
+        """Undo one plugin's registrations; return problem descriptions.
+
+        Each step is tried independently so one broken cleanup cannot abort
+        another plugin's. Errors are collected and reported together.
+        """
+        problems: list[str] = []
+        for scope in self._tasks.pop(key, []):
+            scope.cancel()
+
+        for sub in self._subs.pop(key, []):
+            sub.cancel()
+
+        for obj in reversed(self._hooks.pop(key, [])):
+            try:
+                self._pm.unregister(obj)
+            except Exception as exc:
+                problems.append(f"{key}: hook unregister failed: {exc!r}")
+
+        for cb in reversed(self._shutdown.pop(key, [])):
+            try:
+                with anyio.move_on_after(SHUTDOWN_TIMEOUT) as guard:
+                    result = cb()
+                    if isinstance(result, Awaitable):
+                        await result
+                if guard.cancelled_caught:
+                    problems.append(f"{key}: shutdown callback timed out")
+            except Exception as exc:
+                problems.append(f"{key}: shutdown callback failed: {exc!r}")
+
+        for cap_key in self._caps_of.pop(key, []):
+            self._caps.pop(cap_key, None)
+        return problems
