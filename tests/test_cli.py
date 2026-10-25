@@ -1,0 +1,173 @@
+"""The CLI and the run path, end to end.
+
+The other test modules exercise the core and the runtime directly. These drive
+the commands a user types, because the acceptance claim -- "an empty profile
+starts and exits 0" -- is only true if the command does that.
+"""
+
+import pytest
+from coco.api.errors import DiscoveryError
+from coco.api.plugin import Plugin
+from coco.cli import app
+from coco.core import discovery
+from conftest import entry
+from typer.testing import CliRunner
+
+runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(coco_home):
+    """No host config, profiles or credentials leaking into a CLI test."""
+
+
+def test_ls_says_so_when_nothing_is_discovered(monkeypatch):
+    monkeypatch.setattr(discovery, "plugins", dict)
+
+    result = runner.invoke(app, ["ls"])
+
+    assert result.exit_code == 0
+    assert "no plugins discovered" in result.output
+
+
+def test_ls_lists_every_discovered_plugin(monkeypatch):
+    """The listing is not the empty-profile shortcut: each key, its distribution
+    and its version must appear."""
+    monkeypatch.setattr(
+        discovery,
+        "plugins",
+        lambda: {
+            "a.plugin": entry("a.plugin", Plugin, "dista", "1.0"),
+            "b.plugin": entry("b.plugin", Plugin, "distb", "2.0"),
+        },
+    )
+
+    result = runner.invoke(app, ["ls"])
+
+    assert result.exit_code == 0
+    assert "a.plugin" in result.output and "dista 1.0" in result.output
+    assert "b.plugin" in result.output and "distb 2.0" in result.output
+
+
+def test_doctor_solves_the_bundled_profile():
+    """The one acceptance row everything else leans on: an empty assembly is a
+    success, not an error."""
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "default: ok (0 plugin(s))" in result.output
+
+
+def test_doctor_exits_nonzero_when_a_profile_fails(coco_home):
+    """A profile naming a plugin nobody provides must fail the sweep loudly."""
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "broken.toml").write_text('plugins = ["ghost"]\n')
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert "broken: FAIL" in result.output
+    assert "ghost" in result.output
+
+
+def test_explain_reports_an_empty_plan():
+    result = runner.invoke(app, ["explain", "-p", "default"])
+
+    assert result.exit_code == 0
+    assert "profile: default" in result.output
+    assert "order: 0 plugin(s)" in result.output
+
+
+def test_a_bad_profile_is_reported_not_raised():
+    """`explain` answers "what would run"; a broken name belongs in its output
+    with a nonzero exit, not as a traceback."""
+    result = runner.invoke(app, ["explain", "-p", "does-not-exist"])
+
+    assert result.exit_code == 2
+    assert "does-not-exist" in result.output
+
+
+def test_explain_without_p_flag_uses_the_default_profile():
+    """The profile default lives on the config, not on the flag: a bare
+    `explain` falls back to the bundled empty profile."""
+    result = runner.invoke(app, ["explain"])
+
+    assert result.exit_code == 0, result.output
+    assert "profile: default" in result.output
+
+
+def test_explain_prints_the_selected_capabilities(monkeypatch, coco_home):
+    """`explain` answers "which implementation was picked": with two providers
+    of one capability and a `[select]`, the chosen one is in the output."""
+    (coco_home / "config.toml").write_text('[select]\nSomeCap = "impl-a"\n')
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "default.toml").write_text('plugins = ["p", "q"]\n')
+
+    class SomeCap:
+        pass
+
+    class P1(Plugin):
+        provides = ((SomeCap, "impl-a"),)
+
+    class P2(Plugin):
+        provides = ((SomeCap, "impl-b"),)
+
+    monkeypatch.setattr(
+        discovery,
+        "plugins",
+        lambda: {"p": entry("p", P1), "q": entry("q", P2)},
+    )
+
+    result = runner.invoke(app, ["explain"])
+
+    assert result.exit_code == 0, result.output
+    assert "SomeCap -> impl-a" in result.output
+
+
+def test_run_assembles_an_empty_profile_and_exits_cleanly():
+    result = runner.invoke(app, ["run", "-p", "default"])
+
+    assert result.exit_code == 0, result.output
+
+
+# --- the CocoError guard: a startup failure is a report, not a traceback ------
+
+
+def test_ls_reports_a_discovery_failure_and_exits_two(monkeypatch):
+    """A CocoError out of discovery reaches the guard: the message is printed
+    and the command exits 2, instead of dying with a traceback."""
+
+    def broken() -> dict:
+        raise DiscoveryError("discovery went boom")
+
+    monkeypatch.setattr(discovery, "plugins", broken)
+
+    result = runner.invoke(app, ["ls"])
+
+    assert result.exit_code == 2
+    assert "discovery went boom" in result.output
+    assert isinstance(result.exception, SystemExit), (
+        "the command must exit, not crash with the error uncaught"
+    )
+
+
+def test_doctor_reports_an_unreadable_config_and_exits_two(coco_home):
+    """`doctor` sweeps profiles, but the config layers are read first: a file
+    that is not valid TOML is a startup failure, reported like one."""
+    (coco_home / "config.toml").write_text("not valid toml ][")
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 2
+    assert "not valid TOML" in result.output
+
+
+def test_run_reports_an_unreadable_config_and_exits_two(coco_home):
+    """`run` fails before any loop starts or plugin code executes: the bad
+    config is a CocoError out of `load`, not a crash inside the runtime."""
+    (coco_home / "config.toml").write_text("not valid toml ][")
+
+    result = runner.invoke(app, ["run"])
+
+    assert result.exit_code == 2
+    assert "not valid TOML" in result.output

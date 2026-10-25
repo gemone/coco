@@ -1,0 +1,593 @@
+"""Core mechanism: resolution, ownership, configuration.
+
+Everything here runs without instantiating a runtime — the core's whole claim is
+that these answers are computable and checkable on their own.
+"""
+
+import inspect
+
+import anyio
+import anyio.lowlevel
+import pytest
+from coco.api import errors
+from coco.api.config import AppConfig
+from coco.api.errors import (
+    CapabilityNotFound,
+    CocoError,
+    ConfigError,
+    ContractViolation,
+    DependencyCycle,
+    DependencyMissing,
+    DiscoveryError,
+)
+from coco.api.plugin import Plugin
+from coco.core import discovery
+from coco.core.config import load
+from coco.core.context import RealContext
+from coco.core.registry import plugin_names
+from coco.core.resolve import solve
+from conftest import (
+    ChatTransport,
+    Loop,
+    NeedsTransport,
+    Transport,
+    discovered,
+    plan_from,
+    real_ctx,
+)
+
+pytestmark = pytest.mark.anyio
+
+# --- resolution: the static half --------------------------------------------
+
+
+def test_empty_assembly_is_a_success():
+    """A profile with no plugins resolves to an empty plan, not an error."""
+    plan = plan_from({}, profile="empty")
+    assert plan.order == () and plan.selected == {}
+
+
+def test_missing_requirement_names_the_capability():
+    with pytest.raises(DependencyMissing) as exc:
+        plan_from(discovered(loops=NeedsTransport))
+    assert "ChatTransport" in str(exc.value)
+
+
+def test_cycle_is_rejected():
+    """Two plugins requiring each other have no setup order; resolution says so
+    instead of looping."""
+    class P1(Plugin):
+        provides = ((ChatTransport, "a"),)
+        requires = (Loop,)
+
+    class P2(Plugin):
+        provides = ((Loop, "b"),)
+        requires = (ChatTransport,)
+
+    with pytest.raises(DependencyCycle):
+        plan_from(discovered(p1=P1, p2=P2))
+
+
+def test_provider_is_ordered_before_consumer():
+    plan = plan_from(discovered(c=NeedsTransport, p=Transport))
+    assert [e.key for e in plan.order] == ["p", "c"]
+
+
+def test_two_plugins_claiming_one_implementation_name_is_rejected():
+    """Implementation names are unique per capability: with two claimants,
+    `[select]` could not say which one it meant."""
+
+    class One(Plugin):
+        provides = ((Loop, "l"),)
+
+    class Two(Plugin):
+        provides = ((Loop, "l"),)
+
+    with pytest.raises(ContractViolation) as exc:
+        plan_from(discovered(one=One, two=Two), select={"Loop": "l"})
+    assert "claimed by both" in str(exc.value)
+
+
+def test_select_naming_an_unknown_implementation_is_rejected():
+    with pytest.raises(CapabilityNotFound) as exc:
+        plan_from(discovered(a=NeedsTransport, b=Transport), select={"Loop": "nope"})
+    assert "has no provider" in str(exc.value)
+    assert "l" in str(exc.value), "the error must name what is available"
+
+
+def test_select_for_a_capability_this_profile_does_not_use_is_ignored():
+    """`[select]` is global. A key for a capability another profile uses must not
+    fail this one -- only a key that no discovered plugin mentions is a typo."""
+    found = discovered(a=NeedsTransport, b=Transport)
+    plan = solve(["b"], found, AppConfig(select={"Loop": "l"}), "p")
+
+    assert plan.selected == {ChatTransport: "t"}
+
+
+def test_two_implementations_without_a_select_is_ambiguous():
+    class Alt(Plugin):
+        provides = ((Loop, "other"),)
+
+    with pytest.raises(CapabilityNotFound) as exc:
+        plan_from(discovered(a=NeedsTransport, b=Transport, c=Alt))
+    assert "must name Loop" in str(exc.value)
+    assert "other" in str(exc.value), "the error must list the candidates"
+
+
+def test_two_capabilities_with_the_same_name_are_rejected():
+    """`[select]` addresses a capability by its class name, so two different
+    protocols sharing one name could not be told apart."""
+    SameName = type("ChatTransport", (), {})
+
+    class A(Plugin):
+        provides = ((ChatTransport, "a"),)
+
+    class B(Plugin):
+        provides = ((SameName, "b"),)
+
+    with pytest.raises(ContractViolation) as exc:
+        plan_from(discovered(a=A, b=B))
+    assert "both named" in str(exc.value)
+
+
+def test_setup_order_ties_break_on_profile_order():
+    """The ready queue is kept in profile order: ``n`` becomes ready while ``t``
+    is still pending, yet ``c`` -- earlier in the profile -- is set up first once
+    ``t`` unblocks it. Setup order of independent plugins is observable, so the
+    answer must not depend on queue arrival."""
+    class L(Plugin):
+        provides = ((Loop, "l"),)
+
+    class C(Plugin):
+        requires = (Loop, ChatTransport)
+
+    class N(Plugin):
+        requires = (Loop,)
+
+    plan = plan_from(discovered(l=L, t=Transport, c=C, n=N))
+
+    assert [e.key for e in plan.order] == ["l", "t", "c", "n"]
+
+
+def test_a_plugin_declaring_one_implementation_twice_is_rejected():
+    """A declaration typo -- one plugin listing the same capability and name
+    twice in ``provides`` -- is refused, not silently accepted and auto-selected."""
+    class Dup(Plugin):
+        provides = ((Loop, "l"), (Loop, "l"))
+
+    with pytest.raises(ContractViolation) as exc:
+        plan_from(discovered(d=Dup))
+
+    assert "more than once" in str(exc.value)
+
+
+def test_a_select_key_nobody_mentions_is_rejected():
+    """A `[select]` key no discovered plugin mentions is a typo and fails, even
+    though the profile itself never uses that capability. (A key another profile
+    does use is ignored -- pinned by
+    `test_select_for_a_capability_this_profile_does_not_use_is_ignored`.)"""
+    with pytest.raises(CapabilityNotFound) as exc:
+        plan_from(discovered(p=Transport), select={"Ghost": "x"})
+
+    assert "names no capability" in str(exc.value)
+
+
+# --- capability lookup -------------------------------------------------------
+
+
+def test_an_explicit_name_bypasses_the_operator_select():
+    """`select(cap, name)` with an explicit name ignores the operator's
+    `[select]`: the plugin asked for exactly that implementation. The operator's
+    choice still answers the nameless form."""
+
+    class A(Plugin):
+        provides = ((Loop, "a"),)
+
+    class B(Plugin):
+        provides = ((Loop, "b"),)
+
+    from_a, from_b = object(), object()
+    ctx = RealContext(
+        plan=plan_from(discovered(a=A, b=B), select={"Loop": "a"}), config=AppConfig()
+    )
+    with ctx.installing("a"):
+        ctx.provide(Loop, "a", from_a)
+    with ctx.installing("b"):
+        ctx.provide(Loop, "b", from_b)
+
+    assert ctx.select(Loop, "b") is from_b, "the explicit name won over [select]"
+    assert ctx.select(Loop) is from_a, "the operator's selection answers the default"
+
+
+def test_try_select_returns_none_before_the_provider_is_set_up():
+    """`try_select` cannot tell "this capability does not exist" from "its
+    plugin has not been set up yet": before any setup, both are None, not an
+    error."""
+    ctx = real_ctx(Transport)
+
+    assert ctx.try_select(ChatTransport) is None
+    assert ctx.try_select(ChatTransport, "t") is None
+
+
+# --- ownership: the part core cannot delegate -------------------------------
+
+
+def test_undeclared_provide_is_rejected():
+    """`provides` is what makes `[select]` checkable before setup, so registering
+    a name that was never declared has to fail loudly."""
+    ctx = real_ctx()
+    with ctx.installing("sneaky"), pytest.raises(ContractViolation):
+        ctx.provide(ChatTransport, "x", object())
+
+
+def test_double_provide_is_rejected():
+    """One (capability, name) slot is one registration: a second provide of the
+    same slot is refused instead of silently replacing the first owner's object."""
+    ctx = real_ctx(Transport)
+    first, second = object(), object()
+
+    with ctx.installing("Transport"):
+        ctx.provide(ChatTransport, "t", first)
+        with pytest.raises(ContractViolation) as exc:
+            ctx.provide(ChatTransport, "t", second)
+
+    assert "already provided" in str(exc.value)
+    assert ctx.select(ChatTransport, "t") is first, "the first registration survived"
+
+
+def test_nested_installing_is_rejected():
+    """`installing` names the owner every registration is charged to; nesting it
+    would attribute the inner block's work to the wrong plugin, so the inner
+    entry raises."""
+    ctx = real_ctx()
+
+    with ctx.installing("a"), pytest.raises(RuntimeError) as exc, ctx.installing("b"):
+        pass
+
+    assert "reentrant" in str(exc.value)
+
+
+async def test_disposal_undoes_only_the_named_plugin():
+    ctx = real_ctx(Transport, NeedsTransport)
+    calls = []
+
+    with ctx.installing("Transport"):
+        ctx.provide(ChatTransport, "t", object())
+        ctx.on_shutdown(lambda: calls.append("Transport"))
+    with ctx.installing("NeedsTransport"):
+        ctx.provide(Loop, "l", object())
+        ctx.on_shutdown(lambda: calls.append("NeedsTransport"))
+
+    problems = await ctx.dispose("Transport")
+
+    assert problems == []
+    assert calls == ["Transport"], "the named plugin's shutdown callback did not run"
+    assert ctx.try_select(ChatTransport, "t") is None, "capability survived disposal"
+    assert ctx.try_select(Loop, "l") is not None, "disposal reached a plugin it was not asked about"
+
+
+async def test_a_failing_cleanup_does_not_abort_the_others():
+    ctx = real_ctx()
+    order = []
+
+    def boom():
+        raise RuntimeError("boom")
+
+    with ctx.installing("p"):
+        ctx.on_shutdown(lambda: order.append("first"))
+        ctx.on_shutdown(boom)
+        ctx.on_shutdown(lambda: order.append("last"))
+
+    problems = await ctx.dispose("p")
+
+    assert order == ["last", "first"], "callbacks run LIFO and all of them run"
+    assert len(problems) == 1 and "boom" in problems[0]
+
+
+async def test_an_async_shutdown_callback_is_awaited():
+    """``on_shutdown`` accepts a coroutine function: dispose waits for it to
+    finish before moving on."""
+    done = anyio.Event()
+
+    async def cleanup() -> None:
+        await anyio.lowlevel.checkpoint()
+        done.set()
+
+    ctx = real_ctx()
+    with ctx.installing("p"):
+        ctx.on_shutdown(cleanup)
+
+    problems = await ctx.dispose("p")
+
+    assert problems == [], "the async callback ran to completion"
+    assert done.is_set()
+
+
+# --- configuration ----------------------------------------------------------
+
+
+def test_plugin_sections_pass_through_and_typos_do_not(coco_home):
+    """Unknown top-level sections are a plugin's own namespace. The config root
+    is the relocated one -- the same lever a container would use. That a typo
+    inside a known section fails is pinned by
+    `test_an_unknown_key_inside_a_known_section_is_rejected`."""
+    (coco_home / "config.toml").write_text("[myplugin]\noption = 1\n")
+    assert load().plugin_config == {"myplugin": {"option": 1}}
+
+
+def test_a_user_profile_shadows_the_bundled_one(coco_home):
+    # Through the environment, not a patched constant: that is how a real
+    # relocation happens, so the test also covers the resolution itself.
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "default.toml").write_text('plugins = ["x", "y"]\n')
+
+    assert plugin_names("default") == ["x", "y"]
+
+
+def test_a_plugin_list_that_is_not_a_list_is_rejected(coco_home):
+    """`plugins = "xy"` is a string, and `list("xy")` would silently mangle it
+    into two plugin names: the profile is rejected instead."""
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "that.toml").write_text('plugins = "xy"\n')
+
+    with pytest.raises(ConfigError) as exc:
+        plugin_names("that")
+
+    assert "list of strings" in str(exc.value)
+
+    (coco_home / "profiles" / "that.toml").write_text('plugins = ["a", 2]\n')
+    with pytest.raises(ConfigError) as exc:
+        plugin_names("that")
+
+    assert "list of strings" in str(exc.value), "a non-string entry is the same mistake"
+
+
+# --- layering ---------------------------------------------------------------
+
+
+def test_a_project_layer_overrides_the_global_one(tmp_path, coco_home, monkeypatch):
+    """Low to high: the user's config, then the project's. A later layer replaces
+    the entry of the same name and merges at the section level."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (coco_home / "config.toml").write_text('[core]\nprofile = "from-user"\n[myplugin]\na = 1\n')
+    (project / ".coco").mkdir()
+    (project / ".coco" / "config.toml").write_text('[core]\nprofile = "from-project"\n')
+    monkeypatch.chdir(project)
+
+    config = load()
+
+    assert config.core.profile == "from-project"
+    assert config.plugin_config == {"myplugin": {"a": 1}}, "sections do not shadow each other"
+
+
+def test_a_higher_layer_omitting_a_key_leaves_the_lower_layers_value(tmp_path, coco_home, monkeypatch):
+    """Sections merge field by field: a key the higher layer does not mention
+    survives, so a project override cannot erase the rest of the user's table.
+    Pinned on `[select]` -- a novel key in `[core]` would be a typo, which the
+    unknown-key test rejects."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (coco_home / "config.toml").write_text('[select]\nChat = "a"\n[myplugin]\na = 1\n')
+    (project / ".coco").mkdir()
+    (project / ".coco" / "config.toml").write_text('[select]\nLoop = "x"\n')
+    monkeypatch.chdir(project)
+
+    config = load()
+
+    assert config.select == {"Chat": "a", "Loop": "x"}, (
+        "the project's key arrived, and the user's key survived the project layer omitting it"
+    )
+    assert config.plugin_config == {"myplugin": {"a": 1}}
+
+
+def test_a_plugin_sees_only_its_own_config():
+    """Config sections are namespaced by plugin key: one plugin must never read
+    another's options, and a plugin with no section gets an empty mapping."""
+    seen: dict[str, object] = {}
+
+    class Reader(Plugin):
+        async def setup(self, ctx):
+            seen["plugin"] = ctx.plugin
+            seen["config"] = dict(ctx.config())
+
+    config = AppConfig(plugin_config={"Reader": {"opt": 1}, "other": {"secret": 2}})
+    ctx = real_ctx(Reader, config=config)
+
+    anyio.run(_setup_once, ctx, Reader)
+    assert seen == {"plugin": "Reader", "config": {"opt": 1}}
+
+
+async def _setup_once(ctx, cls):
+    with ctx.installing("Reader"):
+        await cls().setup(ctx)
+
+
+def test_config_outside_setup_raises():
+    """`config()` is a setup-time door: outside setup there is no plugin the
+    question could be about, so asking is a ContractViolation, not a silently
+    wrong answer."""
+    with pytest.raises(ContractViolation):
+        real_ctx().config()
+
+
+def test_plugin_name_is_empty_outside_setup():
+    """`plugin` answers the installing key while setup runs and is empty
+    otherwise, so a stale name can never be mistaken for one's own."""
+    assert real_ctx().plugin == ""
+
+
+def test_a_bad_value_names_the_field(coco_home):
+    """Validation runs once, after merging, so the message carries the field path."""
+    (coco_home / "config.toml").write_text('[select]\nchat = 1\n')
+
+    with pytest.raises(ConfigError) as exc:
+        load()
+    assert "select" in str(exc.value)
+
+
+def test_an_unknown_key_inside_a_known_section_is_rejected(coco_home):
+    """Unknown top-level sections are plugin namespace, but a typo inside a
+    section the core owns is a hard error naming the misspelled field."""
+    (coco_home / "config.toml").write_text('[core]\nprofil = "x"\n')
+
+    with pytest.raises(ConfigError) as exc:
+        load()
+    assert "profil" in str(exc.value)
+
+
+# --- the plugin contract -----------------------------------------------------
+
+
+def test_wants_is_soft_and_does_not_change_the_order():
+    """``wants`` declares an interest, not a requirement: resolution must not
+    order anything by it, so a missing wanted capability is the plugin's own
+    problem to handle with ``try_select``."""
+
+    class Soft(Plugin):
+        wants = (ChatTransport,)
+
+    plan = plan_from(discovered(s=Soft, c=NeedsTransport, p=Transport))
+
+    assert [e.key for e in plan.order] == ["s", "p", "c"], (
+        "the provider still precedes the hard consumer; the soft want changes nothing"
+    )
+
+
+# --- secrets -----------------------------------------------------------------
+
+
+def _ctx_with_credentials(coco_home, content: str) -> RealContext:
+    (coco_home / "credentials.toml").write_text(content)
+    return real_ctx()
+
+
+def test_secret_reads_the_credentials_file(coco_home):
+    ctx = _ctx_with_credentials(coco_home, 'api_key = "sk-123"\nretries = 3\n')
+
+    assert ctx.secret("api_key") == "sk-123"
+    assert ctx.secret("retries") == "3", "values are coerced to strings"
+
+
+def test_secret_returns_none_for_missing_file_and_missing_key(coco_home):
+    ctx = real_ctx()
+
+    assert ctx.secret("anything") is None, "no credentials file at all"
+
+    (coco_home / "credentials.toml").write_text('other = "x"\n')
+    ctx2 = real_ctx()
+    assert ctx2.secret("anything") is None, "file exists, key does not"
+
+
+def test_secret_decodes_once_per_context(coco_home):
+    """The file is read on first use and kept: a second call must not re-read, so
+    a later edit to the file cannot split a session's view of its own secrets."""
+    ctx = _ctx_with_credentials(coco_home, 'key = "first"\n')
+
+    assert ctx.secret("key") == "first"
+
+    (coco_home / "credentials.toml").write_text('key = "second"\n')
+    assert ctx.secret("key") == "first", "the decoded snapshot is per context"
+
+
+def test_a_malformed_credentials_file_raises(coco_home):
+    ctx = _ctx_with_credentials(coco_home, "not valid toml ][")
+
+    with pytest.raises(ConfigError):
+        ctx.secret("key")
+
+
+# --- discovery ---------------------------------------------------------------
+
+
+class _BrokenEntryPoint:
+    """A stand-in entry point whose module fails at import."""
+
+    def __init__(self, name: str, error: Exception) -> None:
+        self.name = name
+        self._error = error
+
+    def load(self):
+        raise self._error
+
+
+class _PlainEntryPoint:
+    """A stand-in entry point that resolves to a class, with no distribution."""
+
+    def __init__(self, name: str, cls: type) -> None:
+        self.name = name
+        self._cls = cls
+        self.dist = None
+
+    def load(self):
+        return self._cls
+
+
+def test_a_failed_entry_point_load_is_a_discovery_error(monkeypatch):
+    """An import-time failure inside a plugin module names the entry point,
+    rather than vanishing into a stack trace inside importlib."""
+    monkeypatch.setattr(
+        discovery,
+        "entry_points",
+        lambda group: [_BrokenEntryPoint("ghost", RuntimeError("module exploded"))],
+    )
+
+    with pytest.raises(DiscoveryError) as exc:
+        discovery.plugins()
+
+    assert "ghost" in str(exc.value)
+
+
+def test_two_distributions_claiming_one_plugin_name_is_a_discovery_error(monkeypatch):
+    """The plugin key doubles as identity: profiles and the ownership ledger
+    both key on it, so two distributions claiming one name stop discovery."""
+    monkeypatch.setattr(
+        discovery,
+        "entry_points",
+        lambda group: [_PlainEntryPoint("p", Transport), _PlainEntryPoint("p", Transport)],
+    )
+
+    with pytest.raises(DiscoveryError) as exc:
+        discovery.plugins()
+
+    assert "p" in str(exc.value)
+
+
+def test_an_entry_point_loading_a_non_plugin_is_rejected(monkeypatch):
+    """An entry point resolving to a plain class is a discovery error naming the
+    entry point, not an opaque TypeError later at instantiation."""
+    class NotAPlugin:
+        pass
+
+    def not_even_a_type() -> None:
+        pass
+
+    monkeypatch.setattr(
+        discovery,
+        "entry_points",
+        lambda group: [
+            _PlainEntryPoint("bad", NotAPlugin),
+            # not a type at all -- the non-type conjunct is the test
+            _PlainEntryPoint("worse", not_even_a_type),  # pyright: ignore[reportArgumentType]
+        ],
+    )
+
+    with pytest.raises(DiscoveryError) as exc:
+        discovery.plugins()
+
+    assert "bad" in str(exc.value)
+    assert "not a Plugin" in str(exc.value)
+
+
+# --- the error hierarchy -----------------------------------------------------
+
+
+def test_every_coco_error_descends_from_cocoerror():
+    """A driver reports every startup failure in one `except CocoError` -- the
+    CLI leans on this at every command -- so no error class may sit outside the
+    hierarchy."""
+    classes = [obj for obj in vars(errors).values() if inspect.isclass(obj)]
+
+    assert classes, "the scan found no classes; has the errors module moved?"
+    for cls in classes:
+        assert issubclass(cls, CocoError), cls

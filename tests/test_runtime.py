@@ -1,0 +1,492 @@
+"""Runtime: the assembly sequence, rollback and shutdown.
+
+These test the things core cannot: what order plugins are set up in, and what
+happens when one of them fails partway. Core has no opinion about any of that.
+The plugins here are invented by the tests; the tree ships none.
+"""
+
+import anyio
+import pytest
+from coco.api.config import AppConfig
+from coco.api.errors import ContractViolation, PluginSetupError
+from coco.api.hooks import hookimpl, hookspec
+from coco.api.models import Event, EventKind
+from coco.api.plugin import Plugin
+from coco.core.bus import EventBus
+from coco.core.resolve import solve
+from coco.runtime import assembly as assembly_module
+from conftest import (
+    ChatTransport,
+    Loop,
+    NeedsTransport,
+    assembly,
+    entry,
+    plan_of,
+)
+from conftest import (
+    Transport as BaseTransport,
+)
+
+pytestmark = pytest.mark.anyio
+
+TRACE: list[str] = []
+
+
+class Transport(BaseTransport):
+    """The conftest declaration, made live: a setup and teardown TRACE can watch."""
+
+    async def setup(self, ctx):
+        TRACE.append("setup:transport")
+        ctx.provide(ChatTransport, "t", object())
+
+    async def teardown(self):
+        TRACE.append("teardown:transport")
+
+
+class LoopP(NeedsTransport):
+    """Same deal for the declared consumer of the transport."""
+
+    async def setup(self, ctx):
+        TRACE.append("setup:loop")
+        ctx.provide(Loop, "l", object())
+
+    async def teardown(self):
+        TRACE.append("teardown:loop")
+
+
+class Explodes(Plugin):
+    async def setup(self, ctx):
+        TRACE.append("setup:boom")
+        raise RuntimeError("nope")
+
+
+#: Set by the background task's `finally`: the only observable proof that
+#: disposal actually cancelled it, rather than merely dropping the bookkeeping.
+TASK_STOPPED = anyio.Event()
+
+
+class Supervised(Plugin):
+    """A plugin with a background task and a shutdown callback."""
+
+    async def setup(self, ctx):
+        ctx.task(self._forever())
+        ctx.on_shutdown(lambda: TRACE.append("callback"))
+
+    async def _forever(self):
+        try:
+            await anyio.sleep_forever()
+        finally:
+            TASK_STOPPED.set()
+
+
+@pytest.fixture(autouse=True)
+def _clean_trace():
+    TRACE.clear()
+    yield
+    TRACE.clear()
+
+
+# --- the assembly sequence ---------------------------------------------------
+
+
+async def test_setup_follows_the_resolved_order():
+    """Providers come up before the plugins that require them -- that is the
+    whole point of resolving the order before running anything."""
+    plan = plan_of(LoopP, Transport)
+    async with assembly(plan) as (_, asm):
+        await asm.setup_all()
+
+        assert TRACE == ["setup:transport", "setup:loop"]
+
+
+async def test_a_failing_setup_rolls_back_what_already_came_up():
+    plan = plan_of(Transport, Explodes)
+    async with assembly(plan) as (ctx, asm):
+        with pytest.raises(PluginSetupError) as exc:
+            await asm.setup_all()
+
+        assert "Explodes" in str(exc.value), "the error must name the plugin that broke"
+        assert TRACE == ["setup:transport", "setup:boom", "teardown:transport"], (
+            "the plugin that did come up must have been torn down again"
+        )
+        assert ctx.try_select(ChatTransport, "t") is None
+
+
+async def test_shutdown_tears_down_in_reverse_order():
+    plan = plan_of(Transport, LoopP)
+    async with assembly(plan) as (_, asm):
+        await asm.setup_all()
+        TRACE.clear()
+        problems = await asm.rollback()
+
+        assert problems == []
+        assert TRACE == ["teardown:loop", "teardown:transport"]
+
+
+async def test_shutdown_cancels_a_plugins_background_task():
+    """The scope belongs to the plugin, so its tasks go when it does -- the
+    plugin never has to manage that itself. Asserted on the task's own exit, not
+    on the context's bookkeeping: dropping the bookkeeping would also drop the
+    assert, but the task would keep running."""
+    plan = plan_of(Supervised)
+    async with assembly(plan) as (_, asm):
+        await asm.setup_all()
+        await asm.rollback()
+        with anyio.fail_after(1):
+            await TASK_STOPPED.wait()
+        assert "callback" in TRACE
+
+
+async def test_a_plugin_may_start_more_than_one_background_task():
+    """Each task needs its own cancel scope: a scope may be entered once, so a
+    shared one fails on the second task -- setup_all itself would be the crash."""
+
+    class Chatty(Plugin):
+        async def setup(self, ctx):
+            ctx.task(self._forever())
+            ctx.task(self._forever())
+
+        async def _forever(self):
+            await anyio.sleep_forever()
+
+    plan = plan_of(Chatty)
+    async with assembly(plan) as (_, asm):
+        await asm.setup_all()
+        assert await asm.rollback() == []
+
+
+async def test_a_failing_background_task_reaches_the_task_group_not_the_sink():
+    """`task()` failures are not bus errors: the bus's error sink is for
+    handler exceptions. The crash surfaces through the driver's task group as
+    the driver closes it, which is why a task that can fail must catch."""
+    reported = []
+
+    class Bad(Plugin):
+        async def setup(self, ctx):
+            async def boom() -> None:
+                raise RuntimeError("task died")
+
+            ctx.task(boom())
+
+    bus = EventBus(on_error=lambda event, exc: reported.append(exc))
+    with pytest.raises(ExceptionGroup) as group:
+        async with assembly(plan_of(Bad), bus=bus) as (_, asm):
+            await asm.setup_all()
+
+    causes = group.value.exceptions
+    assert any(isinstance(exc, RuntimeError) and "task died" in str(exc) for exc in causes)
+    assert reported == [], "the crash must not be routed to the bus's error sink"
+
+
+async def test_rollback_is_idempotent():
+    plan = plan_of(Transport)
+    async with assembly(plan) as (_, asm):
+        await asm.setup_all()
+        first = await asm.rollback()
+        TRACE.clear()
+        second = await asm.rollback()
+
+        assert first == [] and second == []
+    assert TRACE == [], "a second rollback must not tear anything down again"
+
+
+# --- extension points: the core ships the mechanism, not any hook -------------
+
+
+class GreetingSpec:
+    """A hook spec invented by "the upper layer" -- here, the tests."""
+
+    @hookspec
+    def greeting(self) -> str: ...
+
+
+class Greeter:
+    @hookimpl
+    def greeting(self) -> str:
+        return "hello"
+
+
+def extension_plugin(*, with_spec: bool) -> type[Plugin]:
+    """An "upper layer" plugin that declares a hook spec and implements it.
+
+    ``with_spec=False`` skips the declaration to show what the core does about an
+    implementation nobody declared.
+    """
+
+    class P(Plugin):
+        async def setup(self, ctx):
+            if with_spec:
+                ctx.register_hookspecs(GreetingSpec)
+            ctx.register_hooks(Greeter())
+
+    return P
+
+
+async def test_a_layer_can_declare_its_own_extension_point():
+    """The core knows nothing about tools or any other hook: a layer registers a
+    spec, contributors register implementations, and pluggy gathers them."""
+    plan = plan_of(extension_plugin(with_spec=True))
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+
+        assert ctx.hook.greeting() == ["hello"]
+
+
+async def test_an_implementation_without_its_spec_is_refused():
+    """pluggy would record the contribution against a spec-less caller and it
+    would never fire. A setup-order mistake has to be loud instead."""
+    plan = plan_of(extension_plugin(with_spec=False))
+    async with assembly(plan) as (_, asm):
+        with pytest.raises(PluginSetupError) as exc:
+            await asm.setup_all()
+        assert "undeclared hook" in str(exc.value)
+        assert "greeting" in str(exc.value)
+
+
+async def test_an_async_hook_implementation_is_refused():
+    """Hooks are synchronous by contract: an async implementation would hand the
+    caller a coroutine nobody awaits, so it is rejected at registration."""
+
+    class AsyncGreeter:
+        @hookimpl
+        async def greeting(self) -> str:
+            return "hello"  # pragma: no cover - never called
+
+    class P(Plugin):
+        async def setup(self, ctx):
+            ctx.register_hookspecs(GreetingSpec)
+            ctx.register_hooks(AsyncGreeter())
+
+    plan = plan_of(P)
+    async with assembly(plan) as (_, asm):
+        with pytest.raises(PluginSetupError) as exc:
+            await asm.setup_all()
+        assert "async hook" in str(exc.value)
+        assert "greeting" in str(exc.value)
+
+
+async def test_disposal_unregisters_its_hooks_but_keeps_the_spec():
+    """A disposed plugin must stop contributing; the spec it declared stays,
+    because it is a contract other plugins may still implement."""
+    plan = plan_of(extension_plugin(with_spec=True))
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+        assert ctx.hook.greeting() == ["hello"]
+
+        assert await asm.rollback() == []
+
+        assert ctx.hook.greeting() == [], "a disposed hookimpl must not fire"
+        assert ctx.hook.greeting.has_spec(), "the spec survives its declaring plugin"
+
+
+async def test_empty_profile_still_assembles():
+    """An assembly with no plugins is a valid one: the core needs no content of
+    its own to start and stop."""
+    plan = plan_of()
+    async with assembly(plan) as (_, asm):
+        await asm.setup_all()
+
+        assert await asm.rollback() == []
+
+
+# --- bounds that must not be defeatable --------------------------------------
+
+
+async def test_a_blocking_teardown_still_hits_the_shutdown_budget(monkeypatch):
+    """The shield exists to stop an *outer* cancellation truncating cleanup. It
+    must not also stop our own deadline: with the nesting the other way round,
+    this test hangs instead of failing, which is how the bug hid the first time.
+    """
+
+    class Stuck(Plugin):
+        async def teardown(self):
+            await anyio.sleep_forever()
+
+    plan = plan_of(Stuck)
+    async with assembly(plan) as (_, asm):
+        await asm.setup_all()
+
+        # Shrink the budget instead of waiting it out: what is under test is that
+        # the deadline fires at all, not that it is ten seconds long. At the real
+        # value this single test was most of the suite's wall time.
+        with monkeypatch.context() as m:
+            m.setattr(assembly_module, "SHUTDOWN_GRACE", 0.05)
+            with anyio.fail_after(5):
+                problems = await asm.rollback()
+
+        assert any("exceeded its budget" in p for p in problems), problems
+
+
+async def test_rollback_problems_are_reported_not_discarded():
+    """A failed setup whose cleanup also fails is a different situation from a
+    clean failure, and the report has to say so."""
+
+    class BadTeardown(Plugin):
+        provides = ((ChatTransport, "t"),)
+
+        async def setup(self, ctx):
+            ctx.provide(ChatTransport, "t", object())
+
+        async def teardown(self):
+            raise RuntimeError("cleanup exploded")
+
+    class Boom(Plugin):
+        async def setup(self, ctx):
+            raise RuntimeError("nope")
+
+    plan = plan_of(BadTeardown, Boom)
+    async with assembly(plan) as (_, asm):
+        with pytest.raises(PluginSetupError) as exc:
+            await asm.setup_all()
+
+        message = str(exc.value)
+        assert "failed during setup" in message
+        assert "cleanup exploded" in message, "the cleanup failure was dropped"
+
+
+def test_listing_the_same_plugin_twice_says_so():
+    """The duplicate-implementation error must not fire here: the mistake is the
+    profile listing a plugin twice, and "claimed by both 'a' and 'a'" is nonsense."""
+    found = {"a": entry("a", Transport)}
+    with pytest.raises(ContractViolation) as exc:
+        solve(["a", "a"], found, AppConfig(), "p")
+    assert "listed more than once" in str(exc.value)
+
+
+# --- subscriptions: plugin-scoped streams -----------------------------------
+
+
+def subscriber_plugin() -> tuple[type[Plugin], list[Event], list]:
+    """A plugin class that subscribes one stream during setup.
+
+    Returns the class, its mailbox, and a list that receives the subscription --
+    the instances are created by the assembler, so the test needs the handles
+    the setup produces.
+    """
+    seen: list[Event] = []
+    subs: list = []
+
+    class Subscriber(Plugin):
+        async def setup(self, ctx):
+            async def handler(event):
+                seen.append(event)
+
+            subs.append(ctx.subscribe(handler, name="audit"))
+
+    return Subscriber, seen, subs
+
+
+async def test_a_plugin_subscription_carries_its_plugin_trace():
+    """The stream id names both the plugin and the subscriber, so a log line can
+    be attributed without extra plumbing."""
+    Subscriber, seen, subs = subscriber_plugin()
+    bus = EventBus()
+    async with assembly(plan_of(Subscriber), bus=bus) as (ctx, asm):
+        await asm.setup_all()
+        assert subs[0].stream == "Subscriber:audit"
+
+        ctx.emit(Event(kind=EventKind.TURN_STARTED))
+        await bus.drain()
+
+    assert len(seen) == 1
+
+
+async def test_disposal_cancels_a_plugins_subscriptions():
+    """A disposed plugin must stop receiving events; the subscription is part of
+    what it registered."""
+    Subscriber, _, subs = subscriber_plugin()
+    async with assembly(plan_of(Subscriber), bus=EventBus()) as (_, asm):
+        await asm.setup_all()
+        assert await asm.rollback() == []
+
+        assert subs[0].cancelled, "disposal must cancel the plugin's subscription"
+
+
+async def test_a_failed_setup_leaks_no_working_subscription():
+    """A plugin that subscribes and then fails setup leaves nothing that can
+    receive: its disposal happens as part of the failure report."""
+    received = []
+
+    class Leaky(Plugin):
+        provides = ((ChatTransport, "t"),)
+
+        async def setup(self, ctx):
+            async def handler(event):
+                received.append(event)
+
+            ctx.subscribe(handler, name="leak")
+            raise RuntimeError("boom")
+
+    bus = EventBus()
+    async with assembly(plan_of(Leaky), bus=bus) as (ctx, asm):
+        with pytest.raises(PluginSetupError):
+            await asm.setup_all()
+
+        ctx.emit(Event(kind=EventKind.TURN_STARTED))
+        await bus.drain()
+
+    assert received == [], "a failed plugin must not keep a live subscription"
+
+
+async def test_an_emit_from_a_shutdown_callback_reaches_no_one():
+    """Disposal cancels a plugin's subscriptions before its shutdown callbacks
+    run, so an event emitted from your own callback reaches no one -- work that
+    must be observed belongs before teardown returns."""
+    seen: list[Event] = []
+
+    class LastWords(Plugin):
+        async def setup(self, ctx):
+            async def handler(event: Event) -> None:
+                seen.append(event)
+
+            ctx.subscribe(handler, name="last")
+
+            def during_shutdown() -> None:
+                ctx.emit(Event(kind=EventKind.TURN_STARTED))
+
+            ctx.on_shutdown(during_shutdown)
+
+    bus = EventBus()
+    async with assembly(plan_of(LastWords), bus=bus) as (_, asm):
+        await asm.setup_all()
+        problems = await asm.rollback()
+        await bus.drain()
+
+    assert problems == [], "nothing went wrong: the event simply had no audience"
+    assert seen == [], "the subscription was already cancelled when the callback ran"
+
+
+async def test_teardown_runs_before_that_plugins_shutdown_callbacks():
+    """One plugin, one sequence: teardown first, then its own shutdown
+    callbacks, so cleanup code can rely on the teardown having finished."""
+    order: list[str] = []
+
+    class Both(Plugin):
+        async def setup(self, ctx):
+            ctx.on_shutdown(lambda: order.append("callback"))
+
+        async def teardown(self) -> None:
+            order.append("teardown")
+
+    async with assembly(plan_of(Both)) as (_, asm):
+        await asm.setup_all()
+        assert await asm.rollback() == []
+
+    assert order == ["teardown", "callback"]
+
+
+async def test_plugin_setup_error_chains_the_cause():
+    """The docstring promises ``__cause__``: the original exception is where to
+    look when PluginSetupError itself does not distinguish the failure."""
+
+    class Boom(Plugin):
+        async def setup(self, ctx):
+            raise ValueError("the cause")
+
+    plan = plan_of(Boom)
+    async with assembly(plan) as (_, asm):
+        with pytest.raises(PluginSetupError) as exc:
+            await asm.setup_all()
+
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert "the cause" in str(exc.value.__cause__)
