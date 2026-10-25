@@ -33,3 +33,9 @@ htmlcov/
 .vscode/
 *.swp
 .DS_Store
+
+# Session artifacts and tool caches
+.playwright-mcp/
+.omc/
+.claude/
+.import_linter_cache/

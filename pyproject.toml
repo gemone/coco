@@ -1,17 +1,77 @@
+# Workspace root. It is virtual: it is never built and publishes nothing. Its
+# only jobs are to name the members, hold the shared dev tooling, and give the
+# tools one place to find their configuration.
+
 [project]
-name = "coco"
-version = "0.1.0"
-description = "A Coding Agent named coco."
-readme = "README.md"
-authors = [
-    { name = "gemo", email = "git@gemo.one" }
-]
+name = "coco-workspace"
+version = "0.0.0"
 requires-python = ">=3.14"
-dependencies = []
+# uv sync installs the root project's dependencies, not every workspace member.
+# Naming the members here is what makes a plain `uv sync` provision the whole
+# workspace instead of requiring `--all-packages` from everyone who clones it.
+dependencies = ["coco", "coco-api"]
 
-[project.scripts]
-coco = "coco:main"
+[tool.uv]
+package = false
 
-[build-system]
-requires = ["uv_build>=0.12.3,<0.13.0"]
-build-backend = "uv_build"
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+coco = { workspace = true }
+coco-api = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "import-linter>=2.15",
+    "pyright>=1.1.414",
+    "pytest>=9.1.1",
+    "ruff>=0.17.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 110
+
+# Rule groups the tree passes with zero violations; the point is to keep them
+# passing. Groups still outside this list were measured and rejected: TC (38
+# hits, fixes are unsafe because msgspec resolves annotations at runtime),
+# ARG (9 hits, all interface-mandated callback parameters), T20 (5 hits, the
+# bench and CLI print on purpose).
+[tool.ruff.lint]
+select = [
+    "B",     # bugbear
+    "C4",    # flake8-comprehensions
+    "DTZ",   # flake8-datetimez (no datetime use today; keeps it that way)
+    "FLY",   # flyint (join over f-string concatenation)
+    "FURB",  # refurb
+    "ICN",   # flake8-import-conventions
+    "PERF",  # perflint
+    "PIE",   # flake8-pie
+    "PTH",   # flake8-use-pathlib
+    "RET",   # flake8-return
+    "RUF",   # ruff-specific
+    "SIM",   # flake8-simplify
+    "UP",    # pyupgrade
+]
+
+[tool.pyright]
+include = ["packages", "tests"]
+pythonVersion = "3.14"
+# The editor LSP otherwise runs on the system interpreter, where every
+# third-party import reads as unresolved.
+venvPath = "."
+venv = ".venv"
+# Diagnostics beyond standard mode that the tree passes cleanly; each is a
+# pure "this is wrong" check with no authoring ceremony attached.
+reportUnnecessaryComparison = "error"
+reportUnnecessaryContains = "error"
+reportUnnecessaryIsInstance = "error"
+reportMatchNotExhaustive = "error"
+reportOverlappingOverload = "error"
+reportIncompatibleMethodOverride = "error"
+reportInconsistentOverload = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
