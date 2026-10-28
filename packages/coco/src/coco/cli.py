@@ -139,6 +139,7 @@ def secret_set(
 @secret_app.command("list")
 def secret_list() -> None:
     """List credential names and whether each value is encrypted."""
+    from coco.core.crypto import is_encrypted
     from coco.core.paths import credentials_file
     from coco.core.toml import read_toml
 
@@ -147,7 +148,7 @@ def secret_list() -> None:
         typer.echo("(no credentials)")
         return
     for name in sorted(table):
-        state = "enc" if str(table[name]).startswith("enc:v1:") else "plaintext"
+        state = "enc" if is_encrypted(str(table[name])) else "plaintext"
         typer.echo(f"{name:<28} {state}")
 
 

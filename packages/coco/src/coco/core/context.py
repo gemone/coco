@@ -26,7 +26,7 @@ from coco.api.hooks import PLUGGY_PROJECT
 from coco.api.models import Event, EventKind
 from coco.core import paths
 from coco.core.constants import SHUTDOWN_TIMEOUT
-from coco.core.crypto import decrypt, load_or_create_keyfile
+from coco.core.crypto import decrypt, is_encrypted, load_or_create_keyfile
 from coco.core.resolve import Plan, names
 from coco.core.toml import read_toml
 
@@ -257,7 +257,7 @@ class RealContext(Context):
             raw = read_toml(paths.credentials_file(), what="credentials")
             self._secrets = {str(k): str(v) for k, v in raw.items()}
         value = self._secrets.get(name)
-        if value is not None and value.startswith("enc:v1:"):
+        if value is not None and is_encrypted(value):
             return decrypt(value, load_or_create_keyfile(paths.keyfile()))
         return value
 

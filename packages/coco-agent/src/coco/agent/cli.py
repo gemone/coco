@@ -62,8 +62,7 @@ async def _run(profile: str | None) -> None:
             except ProviderError as exc:
                 typer.echo(f"({exc})")
                 continue
-            reply = next((m for m in reversed(session.messages) if m.role == "assistant"), None)
-            typer.echo(reply.content if reply is not None else "(no reply)")
+            typer.echo(session.messages[-1].content)
 
     await run_session(config, profile=profile, drive=drive)
 

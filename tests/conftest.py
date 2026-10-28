@@ -7,13 +7,15 @@ fixture, not seventeen copies: a change to RealContext's signature should be one
 edit, not seventeen.
 """
 
+import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from typing import Protocol
+from typing import Any, Protocol
 
 import anyio
 import pytest
 from coco.api.config import AppConfig
+from coco.api.models import Message
 from coco.api.plugin import Plugin
 from coco.core.context import RealContext
 from coco.core.discovery import Discovered
@@ -110,3 +112,33 @@ async def assembly(plan, *, bus=None):
                     yield ctx, asm
         finally:
             tg.cancel_scope.cancel()
+
+
+def capture_post(monkeypatch, module) -> dict[str, Any]:
+    """Replace the module's ``post_json`` with a capture; the fake returns a
+    canned response that both the openai and anthropic mappers accept.
+
+    The captured dict carries ``url``, ``provider``, lowercase-keyed
+    ``headers`` and the decoded ``body`` of the last call.
+    """
+    captured: dict[str, Any] = {}
+
+    def fake_post_json(url, body, headers, *, provider, timeout=120):
+        captured["url"] = url
+        captured["provider"] = provider
+        captured["headers"] = {k.lower(): v for k, v in headers.items()}
+        captured["body"] = json.loads(body)
+        return {
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "content": [{"type": "text", "text": "ok"}],
+        }
+
+    monkeypatch.setattr(module, "post_json", fake_post_json)
+    return captured
+
+
+def write_credentials(coco_home, **pairs: str) -> None:
+    """Write credentials.toml with the given name/value pairs."""
+    (coco_home / "credentials.toml").write_text(
+        "\n".join(f'{k} = "{v}"' for k, v in pairs.items()) + "\n"
+    )

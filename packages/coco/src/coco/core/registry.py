@@ -38,37 +38,41 @@ def _bundled_roots() -> list[Traversable]:
 
     A profile package that cannot be loaded is a discovery error naming the
     entry point -- the same standard a broken plugin entry point is held to.
-    Roots are ordered by entry-point name so two bundles that ship the same
-    profile name are rejected deterministically instead of racing.
+    Two roots shipping the same profile name is a discovery error whichever
+    two roots they are; entry-point roots are visited by name so the rejection
+    is deterministic.
     """
     roots: list[Traversable] = []
-    try:
-        root = files(BUNDLED_PACKAGE)
-    except (ModuleNotFoundError, TypeError):
-        pass
-    else:
-        if root.is_dir():
-            roots.append(root)
-
-    declared = sorted(entry_points(group=PROFILE_PACKAGE_GROUP), key=lambda ep: ep.name)
     shipped: dict[str, str] = {}
-    for ep in declared:
-        try:
-            root = files(ep.load())
-        except Exception as exc:
-            raise DiscoveryError(f"profile package {ep.name!r} failed to load: {exc!r}") from exc
-        if not root.is_dir():
-            continue
+
+    def take(label: str, root: Traversable) -> None:
         for item in root.iterdir():
             if item.name.endswith(".toml"):
                 profile = item.name.removesuffix(".toml")
                 if profile in shipped:
                     raise DiscoveryError(
                         f"profile {profile!r} ships from two packages: "
-                        f"{shipped[profile]!r} and {ep.name!r}"
+                        f"{shipped[profile]!r} and {label!r}"
                     )
-                shipped[profile] = ep.name
+                shipped[profile] = label
         roots.append(root)
+
+    try:
+        root = files(BUNDLED_PACKAGE)
+    except (ModuleNotFoundError, TypeError):
+        pass
+    else:
+        if root.is_dir():
+            take(BUNDLED_PACKAGE, root)
+
+    declared = sorted(entry_points(group=PROFILE_PACKAGE_GROUP), key=lambda ep: ep.name)
+    for ep in declared:
+        try:
+            root = files(ep.load())
+        except Exception as exc:
+            raise DiscoveryError(f"profile package {ep.name!r} failed to load: {exc!r}") from exc
+        if root.is_dir():
+            take(ep.name, root)
     return roots
 
 

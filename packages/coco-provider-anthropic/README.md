@@ -35,4 +35,4 @@ Setup:
 
 Limitation of this first version: only plain user/assistant turns are mapped;
 a `tool` message in the conversation raises `ProviderError`. Errors raise
-`coco.api.provider.ProviderError`, naming the provider and the HTTP status.
+`coco.api.errors.ProviderError`, naming the provider and the HTTP status.

@@ -38,5 +38,5 @@ Setup:
 
    Inside a session, `/model <name>` switches to a named config.
 
-Errors raise `coco.api.provider.ProviderError`, naming the provider and the
+Errors raise `coco.api.errors.ProviderError`, naming the provider and the
 HTTP status.

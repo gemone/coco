@@ -24,6 +24,11 @@ TAG_BYTES = 32
 KEY_BYTES = 32
 
 
+def is_encrypted(value: str) -> bool:
+    """Whether a credentials value is an ``enc:`` ciphertext."""
+    return value.startswith(PREFIX)
+
+
 def load_or_create_keyfile(path: Path) -> bytes:
     """The machine-local key, generated on first use with 0600 permissions."""
     if path.exists():

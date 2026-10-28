@@ -69,19 +69,12 @@ async def run_session(
     except BaseExceptionGroup as group:
         # The nursery wraps everything; a CocoError from inside is the session
         # reporting its own failure, and the driver's except CocoError only
-        # catches it bare. Unwrap the first and let the rest propagate.
-        coco = _first_coco_error(group)
-        if coco is not None:
+        # catches it bare. split() finds the matches through nested groups;
+        # the first leaf is what surfaces.
+        matches, _ = group.split(CocoError)
+        if matches is not None:
+            coco = matches.exceptions[0]
+            while isinstance(coco, BaseExceptionGroup):
+                coco = coco.exceptions[0]
             raise coco from group
         raise
-
-
-def _first_coco_error(group: BaseExceptionGroup) -> CocoError | None:
-    for exc in group.exceptions:
-        if isinstance(exc, CocoError):
-            return exc
-        if isinstance(exc, BaseExceptionGroup):
-            found = _first_coco_error(exc)
-            if found is not None:
-                return found
-    return None
