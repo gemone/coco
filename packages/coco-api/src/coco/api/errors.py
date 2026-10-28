@@ -68,3 +68,9 @@ class BusClosed(CocoError):
     def __init__(self, msg: str = "the bus is not running; use `async with EventBus()`") -> None:
         super().__init__(msg)
 
+
+class ProviderError(CocoError):
+    """A provider call failed: missing credentials, an HTTP error, or a
+    response that does not match the contract. Names the provider -- the
+    message starts with the implementation name."""
+

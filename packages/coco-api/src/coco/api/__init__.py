@@ -21,6 +21,7 @@ from coco.api.errors import (
     DependencyMissing,
     DiscoveryError,
     PluginSetupError,
+    ProviderError,
 )
 from coco.api.hooks import PLUGGY_PROJECT, hookimpl, hookspec
 from coco.api.models import (
@@ -59,6 +60,7 @@ __all__ = [
     "PluginSetupError",
     "Priority",
     "Provenance",
+    "ProviderError",
     "Role",
     "Session",
     "ShutdownCallback",
