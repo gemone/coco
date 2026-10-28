@@ -1,0 +1,1 @@
+plugins = ["agent-loop", "agent-echo"]

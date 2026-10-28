@@ -16,6 +16,8 @@ which case the registry simply has nothing bundled to offer.
 """
 
 from collections.abc import Mapping
+from importlib.metadata import entry_points
+from importlib.resources.abc import Traversable
 from importlib.resources import files
 from typing import Any
 
@@ -26,26 +28,59 @@ from coco.core.toml import read_toml
 
 BUNDLED_PACKAGE = "coco.profiles"
 
+#: Entry points in this group name packages that ship bundled profiles, the way
+#: ``coco.plugins`` names plugins.
+PROFILE_PACKAGE_GROUP = "coco.profile_packages"
 
-def _bundled_root():
-    """The bundled profiles directory, or None when nothing is shipped."""
+
+def _bundled_roots() -> list[Traversable]:
+    """Every bundled profile root: the core's own, then entry-point packages.
+
+    A profile package that cannot be loaded is a discovery error naming the
+    entry point -- the same standard a broken plugin entry point is held to.
+    Roots are ordered by entry-point name so two bundles that ship the same
+    profile name are rejected deterministically instead of racing.
+    """
+    roots: list[Traversable] = []
     try:
         root = files(BUNDLED_PACKAGE)
     except (ModuleNotFoundError, TypeError):
-        return None
-    return root if root.is_dir() else None
+        pass
+    else:
+        if root.is_dir():
+            roots.append(root)
+
+    declared = sorted(entry_points(group=PROFILE_PACKAGE_GROUP), key=lambda ep: ep.name)
+    shipped: dict[str, str] = {}
+    for ep in declared:
+        try:
+            root = files(ep.load())
+        except Exception as exc:
+            raise DiscoveryError(f"profile package {ep.name!r} failed to load: {exc!r}") from exc
+        if not root.is_dir():
+            continue
+        for item in root.iterdir():
+            if item.name.endswith(".toml"):
+                profile = item.name.removesuffix(".toml")
+                if profile in shipped:
+                    raise DiscoveryError(
+                        f"profile {profile!r} ships from two packages: "
+                        f"{shipped[profile]!r} and {ep.name!r}"
+                    )
+                shipped[profile] = ep.name
+        roots.append(root)
+    return roots
 
 
 def profile_files() -> dict[str, Any]:
     """Where each visible profile lives, by name. User shadows bundled.
 
-    The two sources are read differently -- a user profile is a ``Path``, a
-    bundled one is an importlib ``Traversable`` -- and that difference is confined
-    to this function so nothing else has to know about it.
+    The sources are read differently -- a user profile is a ``Path``, a bundled
+    one is an importlib ``Traversable`` -- and that difference is confined to
+    this function so nothing else has to know about it.
     """
     found: dict[str, Any] = {}
-    root = _bundled_root()
-    if root is not None:
+    for root in _bundled_roots():
         # `.name` and removesuffix, not `.stem`: a Traversable is not a Path.
         for item in root.iterdir():
             if item.name.endswith(".toml"):

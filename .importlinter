@@ -18,6 +18,7 @@ forbidden_modules =
     coco.core
     coco.runtime
     coco.cli
+    coco.agent
 
 [importlinter:contract:core-does-not-reach-up]
 name = core never imports the layers above it
@@ -27,11 +28,13 @@ source_modules =
 forbidden_modules =
     coco.runtime
     coco.cli
+    coco.agent
 
 [importlinter:contract:runtime-does-not-reach-the-surface]
-name = runtime does not import the CLI
+name = runtime does not import the application surface
 type = forbidden
 source_modules =
     coco.runtime
 forbidden_modules =
     coco.cli
+    coco.agent

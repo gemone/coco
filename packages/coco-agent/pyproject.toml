@@ -1,0 +1,37 @@
+# The agent application distribution: the loop, the provider facade with its
+# echo reference implementation, and the chat CLI. It sits at the driver layer:
+# it imports the core's runtime and CLI, and the core knows nothing about it.
+
+[project]
+name = "coco-agent"
+version = "0.1.0"
+description = "A simple agent loop and chat facade over the coco core."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco",
+    "coco-api",
+]
+
+[project.scripts]
+coco-agent = "coco.agent.cli:main"
+
+[project.entry-points."coco.plugins"]
+agent-loop = "coco.agent.loop:AgentLoop"
+agent-echo = "coco.agent.provider:EchoModel"
+
+[project.entry-points."coco.profile_packages"]
+agent = "coco.agent.profiles"
+
+[tool.uv.sources]
+coco = { workspace = true }
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# The third distribution under the shared coco/ namespace.
+module-name = "coco"
+namespace = true

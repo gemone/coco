@@ -11,6 +11,7 @@ plugins.
 """
 
 import anyio
+from collections.abc import Awaitable, Callable
 from coco.api.config import AppConfig
 from coco.core.bus import EventBus
 from coco.core.context import RealContext
@@ -22,8 +23,15 @@ async def run_session(
     config: AppConfig,
     *,
     profile: str | None = None,
+    drive: Callable[[RealContext], Awaitable[None]] | None = None,
 ) -> None:
     """Assemble a profile, host the bus until it settles, then tear down.
+
+    ``drive`` is the driver's collaboration point: awaited with the assembled
+    context between setup and the final drain. A chat loop runs here -- it can
+    emit, select and subscribe like any setup-time code, and its events still
+    settle before teardown. Without it the session hosts an idle bus until
+    interrupted, which is what ``coco run`` does.
 
     Two task groups are in play and they are not the same thing: the bus owns the
     one running its dispatcher and the actor tasks it starts on demand, and this
@@ -45,6 +53,8 @@ async def run_session(
             # does, so it is printed from the finally rather than after it.
             try:
                 await assembler.setup_all()
+                if drive is not None:
+                    await drive(ctx)
                 await bus.drain()
             finally:
                 for problem in await assembler.rollback():

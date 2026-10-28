@@ -1,6 +1,6 @@
 Title: coco 最小核心
 Author(s): gemo
-Last updated: 2026-10-25
+Last updated: 2026-10-28
 Status: 已实现
 
 本文描述**当前代码**。
@@ -73,12 +73,13 @@ flowchart TD
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` | 全部 |
+| `coco.agent` | 应用层：agent 循环、provider 门面（`Model`）、chat 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
 
-- `coco.api` 不 import `coco.core` / `coco.runtime` / `coco.cli`；
-- `coco.core` 不 import `coco.runtime` / `coco.cli`；
-- `coco.runtime` 不 import `coco.cli`。
+- `coco.api` 不 import `coco.core` / `coco.runtime` / `coco.cli` / `coco.agent`；
+- `coco.core` 不 import `coco.runtime` / `coco.cli` / `coco.agent`；
+- `coco.runtime` 不 import `coco.cli` / `coco.agent`。
 
 `coco.api` 是独立发行版 `coco-api`，`coco` 依赖它、反向不成立。两个发行版共用顶层目录 `coco/`，按 PEP 420 隐式命名空间包组织——谁都不提供 `coco/__init__.py`，各自贡献自己的子树。
 
@@ -119,10 +120,17 @@ packages/
         toml.py             # 一处 TOML 读取
         paths.py            # 一处目录解析（XDG / 平台目录）
       runtime/              # 生命周期，核心之外
-        app.py              # 启动与关闭序列
+        app.py              # 启动与关闭序列（drive 是驱动者的协作点）
         assembly.py         # setup / 回滚 / 关闭
       profiles/
         default.toml        # plugins = []，空装配
+  coco-agent/               # 发行版 coco-agent：应用层，全部以扩展接入
+    src/coco/agent/
+      capabilities.py       # Model（provider 门面）与 Loop（一轮）协议
+      loop.py               # agent-loop：一轮 = 事件 + 模型调用 + 消息落账
+      provider.py           # agent-echo：EchoModel 参考实现
+      cli.py                # coco-agent chat：stdin 每行一轮
+      profiles/agent.toml   # plugins = [agent-loop, agent-echo]
 ```
 
 ## 事件总线的内循环
