@@ -26,6 +26,7 @@ from coco.api.hooks import PLUGGY_PROJECT
 from coco.api.models import Event, EventKind
 from coco.core import paths
 from coco.core.constants import SHUTDOWN_TIMEOUT
+from coco.core.crypto import decrypt, load_or_create_keyfile
 from coco.core.resolve import Plan, names
 from coco.core.toml import read_toml
 
@@ -249,12 +250,16 @@ class RealContext(Context):
 
         The file is read lazily on first use and kept: a transport reading a token
         per request would otherwise pay a stat, a read and a full TOML parse on
-        every model call.
+        every model call. A value stored as ``enc:v1:`` decrypts transparently
+        against the machine keyfile.
         """
         if self._secrets is None:
             raw = read_toml(paths.credentials_file(), what="credentials")
             self._secrets = {str(k): str(v) for k, v in raw.items()}
-        return self._secrets.get(name)
+        value = self._secrets.get(name)
+        if value is not None and value.startswith("enc:v1:"):
+            return decrypt(value, load_or_create_keyfile(paths.keyfile()))
+        return value
 
     # --- disposal -----------------------------------------------------------
 

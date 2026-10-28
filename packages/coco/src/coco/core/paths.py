@@ -70,6 +70,11 @@ def credentials_file() -> Path:
     return config_home() / "credentials.toml"
 
 
+def keyfile() -> Path:
+    """The machine-local key that decrypts ``enc:`` credential values."""
+    return config_home() / ".keyfile"
+
+
 def project_config_file() -> Path:
     """Project config is relative to the working tree, not to the user's home:
     it travels with the repository."""

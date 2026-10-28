@@ -77,20 +77,30 @@ class OpenAIModel(FacadePlugin, Model):
     provides = ((Model, "openai"),)
 
     def __init__(self) -> None:
-        self._key = ""
+        self._secret: Any = None
+        self._secret_name = DEFAULT_SECRET
         self._pool: dict[str, dict[str, Any]] = {}
         self._default = "default"
 
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
-        secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
-        key = ctx.secret(secret_name)
-        if key is None:
+        self._secret = ctx.secret
+        self._secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
+        if self._secret(self._secret_name) is None:
             raise ProviderError(
-                f"openai: no API key; set {secret_name} in credentials.toml"
+                f"openai: no API key; set {self._secret_name} in credentials.toml"
             )
-        self._key = key
         self._pool, self._default = _pool_from_config(ctx.config())
+
+    def _key_for(self, entry: Mapping[str, Any]) -> str:
+        """The key for one named config: its own ``api_key_secret`` if it
+        names one, else the section default. Entry-specific keys are read
+        lazily -- only the config that uses them is charged for them."""
+        key = self._secret(str(entry.get("api_key_secret", self._secret_name)))
+        if key is None:
+            name = entry.get("api_key_secret", self._secret_name)
+            raise ProviderError(f"openai: no API key; set {name} in credentials.toml")
+        return key
 
     async def complete(
         self, messages: list[Message], *, model: str | None = None
@@ -108,7 +118,7 @@ class OpenAIModel(FacadePlugin, Model):
             data=_payload(messages, entry),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._key}",
+                "Authorization": f"Bearer {self._key_for(entry)}",
             },
             method="POST",
         )

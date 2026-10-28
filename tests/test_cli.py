@@ -171,3 +171,35 @@ def test_run_reports_an_unreadable_config_and_exits_two(coco_home):
 
     assert result.exit_code == 2
     assert "not valid TOML" in result.output
+
+
+# --- the secret facade: values never sit on disk in plaintext -----------------
+
+
+def test_secret_set_stores_encrypted_and_list_reports_it(coco_home):
+    from coco.cli import secret_app
+
+    result = CliRunner().invoke(secret_app, ["set", "openai_api_key", "--stdin"], input="sk-test\n")
+    assert result.exit_code == 0, result.output
+    assert "openai_api_key stored (encrypted)" in result.output
+
+    raw = (coco_home / "credentials.toml").read_text()
+    assert "sk-test" not in raw, "the value must not sit on disk in plaintext"
+    assert "enc:v1:" in raw
+
+    listed = CliRunner().invoke(secret_app, ["list"])
+    assert listed.exit_code == 0, listed.output
+    assert "openai_api_key" in listed.output
+    assert "enc" in listed.output
+
+
+def test_secret_set_keeps_other_entries(coco_home):
+    from coco.cli import secret_app
+
+    (coco_home / "credentials.toml").write_text('other = "plain-value"\n')
+    result = CliRunner().invoke(secret_app, ["set", "openai_api_key", "--stdin"], input="sk\n")
+    assert result.exit_code == 0, result.output
+
+    raw = (coco_home / "credentials.toml").read_text()
+    assert 'other = "plain-value"' in raw, "unrelated entries survive the rewrite"
+    assert "enc:v1:" in raw

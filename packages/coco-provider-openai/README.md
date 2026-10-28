@@ -6,36 +6,37 @@ thread; the HTTP call itself is the stdlib client, so there is no SDK to pin.
 
 Setup:
 
-1. Put the key in `~/.config/coco/credentials.toml`:
+1. Store the key encrypted -- the value never sits on disk in plaintext:
 
-   ```toml
-   openai_api_key = "sk-..."
+   ```bash
+   coco secret set openai_api_key
    ```
 
 2. Optional per-deployment settings under the plugin's own section of
-   `config.toml` -- `base_url` makes any OpenAI-compatible endpoint work
-   (vLLM, gateways):
+   `config.toml`. Named configs are the switchable instances; `base_url`
+   makes any OpenAI-compatible endpoint work (vLLM, gateways); an entry may
+   point at its own secret with `api_key_secret`:
 
    ```toml
    [openai]
+   default = "fast"
+
+   [openai.models.fast]
    model = "gpt-4o-mini"
-   base_url = "https://api.openai.com/v1"
+
+   [openai.models.deep]
+   model = "o3"
+   base_url = "https://gateway/v1"
+   api_key_secret = "openai_gateway_key"
    ```
 
-3. The bundled `openai` profile carries two instances of one path --
-   `openai-fast` and `openai-deep` (both section names above). Which one is
-   the default is a config decision:
-
-   ```toml
-   [select]
-   Model = "openai-deep"
-   ```
+3. The bundled `openai` profile pairs the agent loop with this provider:
 
    ```bash
    coco-agent chat -p openai
    ```
 
-   Inside a session, `/model openai-fast` switches instances.
+   Inside a session, `/model <name>` switches to a named config.
 
 Errors raise `coco.api.provider.ProviderError`, naming the provider and the
 HTTP status.

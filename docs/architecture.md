@@ -72,7 +72,7 @@ flowchart TD
 | `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
-| `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` | 全部 |
+| `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list` | 全部 |
 | `coco.agent` | 应用层：agent 循环、provider 门面（`Model`）、chat 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
@@ -136,9 +136,9 @@ packages/
   coco-provider-anthropic/  # 发行版：Anthropic Messages API（stdlib HTTP，无 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
     # 实例是配置不是代码：各自配置节里的命名配置池（[openai.models.fast] 等，
-    # default 指名默认），complete(model=名字) 即调用时切换；密钥走
-    # credentials.toml（openai_api_key / anthropic_api_key，名字可由
-    # api_key_secret 改指）。
+    # default 指名默认），complete(model=名字) 即调用时切换，条目可自带
+    # base_url 与 api_key_secret。密钥经 coco secret set 写入
+    # credentials.toml，自动加密为 enc:v1 值，ctx.secret 透明解密。
 ```
 
 真实的模型 provider 是各自的发行版：只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层，provider 包不依赖应用。

@@ -9,12 +9,13 @@ question "is the assembly what I think it is" without executing a single line of
 plugin code.
 """
 
+import sys
 from functools import partial
 from typing import NoReturn
 
 import anyio
 import typer
-from coco.api.errors import CocoError
+from coco.api.errors import ConfigError, CocoError
 from coco.core import discovery, registry
 from coco.core.config import load
 from coco.core.plan import plan_for
@@ -105,6 +106,49 @@ def run(profile: str | None = PROFILE) -> None:
         anyio.run(partial(run_session, config, profile=profile), backend="trio")
     except CocoError as exc:
         _fail(exc)
+
+
+secret_app = typer.Typer(help="Manage credentials.toml entries.")
+app.add_typer(secret_app, name="secret")
+
+
+@secret_app.command("set")
+def secret_set(
+    name: str = typer.Argument(..., help="The credential name, e.g. openai_api_key."),
+    stdin: bool = typer.Option(False, "--stdin", help="Read the value from stdin, not a prompt."),
+) -> None:
+    """Store a value encrypted in credentials.toml. Other entries are kept."""
+    import getpass
+
+    from coco.core.crypto import encrypt, load_or_create_keyfile
+    from coco.core.paths import credentials_file, keyfile
+    from coco.core.toml import dump_strings, read_toml
+
+    value = sys.stdin.read().rstrip("\r\n") if stdin else getpass.getpass(f"value for {name}: ")
+    if not value:
+        _fail(ConfigError("no value given"))
+    table = {str(k): str(v) for k, v in read_toml(credentials_file(), what="credentials").items()}
+    key = load_or_create_keyfile(keyfile())
+    table[name] = encrypt(value, key)
+    path = credentials_file()
+    path.write_text(dump_strings(table))
+    path.chmod(0o600)
+    typer.echo(f"{name} stored (encrypted)")
+
+
+@secret_app.command("list")
+def secret_list() -> None:
+    """List credential names and whether each value is encrypted."""
+    from coco.core.paths import credentials_file
+    from coco.core.toml import read_toml
+
+    table = read_toml(credentials_file(), what="credentials")
+    if not table:
+        typer.echo("(no credentials)")
+        return
+    for name in sorted(table):
+        state = "enc" if str(table[name]).startswith("enc:v1:") else "plaintext"
+        typer.echo(f"{name:<28} {state}")
 
 
 def main() -> None:

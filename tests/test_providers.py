@@ -18,7 +18,7 @@ from coco.api.provider import Model
 from coco.core.config import load
 from coco.core.context import RealContext
 from coco.core.discovery import Discovered
-from coco.core.plan import plan_for
+from coco.core.plan import Plan, plan_for
 from coco.core.resolve import solve
 from coco.provider_anthropic.provider import (
     AnthropicModel,
@@ -36,6 +36,19 @@ from coco.provider_openai.provider import (
 from coco.runtime.assembly import Assembler
 
 pytestmark = pytest.mark.anyio
+
+
+def openai_plan(section: dict[str, Any]) -> Plan:
+    """The bundled pairing: the openai provider plus the agent loop."""
+    found = {
+        "openai": Discovered(key="openai", cls=OpenAIModel),
+        "agent-loop": Discovered(key="agent-loop", cls=AgentLoop),
+    }
+    return solve(list(found), found, AppConfig(), "p")
+
+
+def openai_ctx(section: dict[str, Any]) -> RealContext:
+    return RealContext(plan=openai_plan(section), config=AppConfig(plugin_config={"openai": section}))
 
 
 # --- the config pool ----------------------------------------------------------
@@ -238,3 +251,105 @@ def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
         plan = plan_for(load(), profile=profile)
         assert [e.key for e in plan.order] == [key, "agent-loop"]
         assert plan.selected == {Model: key, Loop: "simple"}
+
+
+# --- encrypted credentials and per-entry keys ---------------------------------
+
+
+async def test_an_encrypted_credential_decrypts_on_the_path(coco_home, monkeypatch):
+    """An enc:v1 value in credentials.toml reaches the header decrypted."""
+    from coco.core.crypto import encrypt, load_or_create_keyfile
+    from coco.core.paths import keyfile
+
+    key = load_or_create_keyfile(keyfile())
+    enc = encrypt("sk-test", key)
+    (coco_home / "credentials.toml").write_text(f'openai_api_key = "{enc}"\n')
+    section = {"model": "gpt-4o-mini"}
+    ctx = openai_ctx(section)
+
+    captured: dict[str, Any] = {}
+
+    def fake_post(self, request):
+        captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+        return Message.agent("ok")
+
+    monkeypatch.setattr(OpenAIModel, "_post", fake_post)
+    await Assembler(ctx, openai_plan(section)).setup_all()
+
+    await ctx.select(Model).complete([Message.human("hi")])
+    assert captured["headers"]["authorization"] == "Bearer sk-test"
+
+
+async def test_an_entry_can_name_its_own_api_key(coco_home, monkeypatch):
+    """One path, two accounts: each named config may point at its own secret,
+    and the default entries keep the section default's key."""
+    section = {
+        "default": "fast",
+        "models": {
+            "fast": {"model": "m1"},
+            "pro": {"model": "m2", "api_key_secret": "pro_key"},
+        },
+    }
+    (coco_home / "credentials.toml").write_text(
+        'openai_api_key = "sk-section"\npro_key = "sk-pro"\n'
+    )
+    ctx = openai_ctx(section)
+
+    captured: dict[str, Any] = {}
+
+    def fake_post(self, request):
+        captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+        return Message.agent("ok")
+
+    monkeypatch.setattr(OpenAIModel, "_post", fake_post)
+    await Assembler(ctx, openai_plan(section)).setup_all()
+    model = ctx.select(Model)
+
+    await model.complete([Message.human("hi")])
+    assert captured["headers"]["authorization"] == "Bearer sk-section"
+
+    await model.complete([Message.human("hi")], model="pro")
+    assert captured["headers"]["authorization"] == "Bearer sk-pro"
+
+
+async def test_an_entry_without_its_key_falls_back_to_the_section_key(coco_home, monkeypatch):
+    section = {"models": {"only": {"model": "m"}}}
+    (coco_home / "credentials.toml").write_text('openai_api_key = "sk-section"\n')
+    ctx = openai_ctx(section)
+
+    captured: dict[str, Any] = {}
+
+    def fake_post(self, request):
+        captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+        return Message.agent("ok")
+
+    monkeypatch.setattr(OpenAIModel, "_post", fake_post)
+    await Assembler(ctx, openai_plan(section)).setup_all()
+
+    await ctx.select(Model).complete([Message.human("hi")])
+    assert captured["headers"]["authorization"] == "Bearer sk-section"
+
+
+async def test_anthropic_base_url_can_be_overridden_per_entry(coco_home, monkeypatch):
+    """A named config's base_url moves the endpoint; the path gains /messages."""
+    section = {
+        "default": "deep",
+        "models": {"deep": {"model": "claude", "base_url": "https://gw.internal/v1"}},
+    }
+    (coco_home / "credentials.toml").write_text('anthropic_api_key = "sk-ant"\n')
+    ctx = RealContext(
+        plan=plan_for(load(), profile="anthropic"),
+        config=AppConfig(plugin_config={"anthropic": section}),
+    )
+
+    captured: dict[str, Any] = {}
+
+    def fake_post(self, request):
+        captured["url"] = request.full_url
+        return Message.agent("ok")
+
+    monkeypatch.setattr(AnthropicModel, "_post", fake_post)
+    await Assembler(ctx, plan_for(load(), profile="anthropic")).setup_all()
+
+    await ctx.select(Model).complete([Message.human("hi")])
+    assert captured["url"] == "https://gw.internal/v1/messages"

@@ -591,3 +591,30 @@ def test_every_coco_error_descends_from_cocoerror():
     assert classes, "the scan found no classes; has the errors module moved?"
     for cls in classes:
         assert issubclass(cls, CocoError), cls
+
+
+def test_secret_decrypts_enc_values(coco_home):
+    """An enc:v1 value decrypts transparently against the machine keyfile."""
+    from coco.core.crypto import encrypt, load_or_create_keyfile
+    from coco.core.paths import keyfile
+
+    key = load_or_create_keyfile(keyfile())
+    (coco_home / "credentials.toml").write_text(
+        f'api_key = "{encrypt("sk-enc", key)}"\n'
+    )
+    ctx = real_ctx()
+
+    assert ctx.secret("api_key") == "sk-enc"
+
+
+def test_a_tampered_enc_value_is_a_config_error(coco_home):
+    from coco.core.crypto import encrypt, load_or_create_keyfile
+    from coco.core.paths import keyfile
+
+    key = load_or_create_keyfile(keyfile())
+    value = encrypt("sk-enc", key)
+    (coco_home / "credentials.toml").write_text(f'api_key = "{value[:-4]}AAAA"\n')
+    ctx = real_ctx()
+
+    with pytest.raises(ConfigError):
+        ctx.secret("api_key")
