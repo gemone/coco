@@ -15,9 +15,12 @@ from coco.api.models import Session
 class Loop(Protocol):
     """One turn of the agent loop.
 
-    The turn emits its events on one causal chain, calls the selected ``Model``
-    and appends the reply to the session. I/O -- reading the user, printing --
-    belongs to the driver, not here.
+    The turn emits its events on one causal chain, calls a ``Model`` and
+    appends the reply to the session. ``model`` names one of the provider's
+    configurations for this turn; ``None`` uses the provider's default. I/O
+    -- reading the user, printing -- belongs to the driver, not here.
     """
 
-    async def run_turn(self, ctx: Context, session: Session) -> None: ...
+    async def run_turn(
+        self, ctx: Context, session: Session, *, model: str | None = None
+    ) -> None: ...

@@ -134,9 +134,11 @@ packages/
       profiles/agent.toml   # plugins = [agent-loop, agent-echo]
   coco-provider-openai/     # 发行版：OpenAI Chat Completions（stdlib HTTP，无 SDK）
   coco-provider-anthropic/  # 发行版：Anthropic Messages API（stdlib HTTP，无 SDK）
-    # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile，
-    # 密钥走 credentials.toml（openai_api_key / anthropic_api_key），
-    # 模型与端点在各自配置节（[openai] / [anthropic]）。
+    # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
+    # 实例是配置不是代码：各自配置节里的命名配置池（[openai.models.fast] 等，
+    # default 指名默认），complete(model=名字) 即调用时切换；密钥走
+    # credentials.toml（openai_api_key / anthropic_api_key，名字可由
+    # api_key_secret 改指）。
 ```
 
 真实的模型 provider 是各自的发行版：只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层，provider 包不依赖应用。

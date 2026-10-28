@@ -1,73 +1,111 @@
 """The OpenAI Chat Completions adapter.
 
 The HTTP call is the stdlib client on a worker thread -- the loop never
-blocks, and the package carries no SDK dependency. Payload and response
-mapping are module functions so tests can pin them without network.
+blocks, and the package carries no SDK dependency. Config parsing, payload
+building and response mapping are module functions so tests can pin them
+without network.
+
+Instances are configuration: the plugin's own section may declare any number
+of named model configs under ``models``, plus which one is the default.
 """
 
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from typing import Any
 
 import anyio
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.plugin import Plugin
-from coco.api.provider import Model
+from coco.api.provider import FacadePlugin, Model
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_SECRET = "openai_api_key"
 TIMEOUT_SECONDS = 120
 
 
-def _to_openai_messages(messages: list[Message]) -> list[dict[str, str]]:
-    """Wire mapping: coco's roles are already OpenAI's roles."""
-    return [{"role": m.role, "content": m.content} for m in messages]
+def _pool_from_config(section: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], str]:
+    """Parse the plugin's section into ``(pool, default)``.
+
+    A ``models`` table holds the named configs and ``default`` names the
+    default; without it, the section's own ``model``/``base_url`` keys form an
+    implicit single config named ``"default"``. Errors name what is missing
+    and what is available.
+    """
+    models = section.get("models")
+    if not isinstance(models, Mapping) or not models:
+        entry = {k: v for k, v in section.items() if k != "api_key_secret"}
+        if "model" not in entry:
+            raise ProviderError(
+                "openai: no model configured; set model in the openai section "
+                "or declare openai.models entries"
+            )
+        return {"default": entry}, "default"
+
+    default = section.get("default")
+    if default is None:
+        if len(models) == 1:
+            default = next(iter(models))
+        else:
+            raise ProviderError(
+                f"openai: several model configs exist ({', '.join(sorted(models))}); "
+                f"set default in the openai section"
+            )
+    if default not in models:
+        raise ProviderError(
+            f"openai: default {default!r} names no model config; "
+            f"known: {', '.join(sorted(models))}"
+        )
+    for name, entry in models.items():
+        if not isinstance(entry, Mapping) or "model" not in entry:
+            raise ProviderError(f"openai: model config {name!r} has no model")
+    return dict(models), str(default)
 
 
-def _from_openai(response: dict[str, Any]) -> Message:
-    try:
-        content = response["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise ProviderError(f"openai: unexpected response shape: {response!r}") from exc
-    return Message.agent(content or "")
+class OpenAIModel(FacadePlugin, Model):
+    """Provides ``Model`` as ``"openai"``: the Chat Completions API.
 
-
-class OpenAIModel(Plugin, Model):
-    """Provides ``Model`` as ``"openai"``.
-
-    Credentials and tuning come from the deployment, not the code: the key is
-    the ``openai_api_key`` secret, ``model`` and ``base_url`` are this
-    plugin's own config section. Missing credentials fail the assembly at
-    setup, loudly.
+    Everything is deployment configuration, not code: the key is the secret
+    named by ``api_key_secret``, and the section's named model configs are the
+    switchable instances. Missing credentials fail the assembly at setup,
+    loudly.
     """
 
     provides = ((Model, "openai"),)
 
     def __init__(self) -> None:
         self._key = ""
-        self._model = DEFAULT_MODEL
-        self._base_url = DEFAULT_BASE_URL
+        self._pool: dict[str, dict[str, Any]] = {}
+        self._default = "default"
 
     async def setup(self, ctx: Context) -> None:
-        ctx.provide(Model, "openai", self)
-        key = ctx.secret("openai_api_key")
+        await super().setup(ctx)
+        secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
+        key = ctx.secret(secret_name)
         if key is None:
-            raise ProviderError("openai: no API key; set openai_api_key in credentials.toml")
+            raise ProviderError(
+                f"openai: no API key; set {secret_name} in credentials.toml"
+            )
         self._key = key
-        section = ctx.config()
-        self._model = str(section.get("model", DEFAULT_MODEL))
-        self._base_url = str(section.get("base_url", DEFAULT_BASE_URL)).rstrip("/")
+        self._pool, self._default = _pool_from_config(ctx.config())
 
-    async def complete(self, messages: list[Message]) -> Message:
-        body = json.dumps(
-            {"model": self._model, "messages": _to_openai_messages(messages)}
-        ).encode()
+    async def complete(
+        self, messages: list[Message], *, model: str | None = None
+    ) -> Message:
+        name = model or self._default
+        entry = self._pool.get(name)
+        if entry is None:
+            raise ProviderError(
+                f"openai: unknown model config {name!r}; "
+                f"known: {', '.join(sorted(self._pool))}"
+            )
+        base_url = str(entry.get("base_url", DEFAULT_BASE_URL)).rstrip("/")
         request = urllib.request.Request(
-            f"{self._base_url}/chat/completions",
-            data=body,
+            f"{base_url}/chat/completions",
+            data=_payload(messages, entry),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self._key}",
@@ -86,3 +124,22 @@ class OpenAIModel(Plugin, Model):
         except urllib.error.URLError as exc:
             raise ProviderError(f"openai: {exc.reason}") from exc
         return _from_openai(payload)
+
+
+def _payload(messages: list[Message], entry: Mapping[str, Any]) -> bytes:
+    return json.dumps(
+        {"model": entry["model"], "messages": _to_openai_messages(messages)}
+    ).encode()
+
+
+def _to_openai_messages(messages: list[Message]) -> list[dict[str, str]]:
+    """Wire mapping: coco's roles are already OpenAI's roles."""
+    return [{"role": m.role, "content": m.content} for m in messages]
+
+
+def _from_openai(response: dict[str, Any]) -> Message:
+    try:
+        content = response["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ProviderError(f"openai: unexpected response shape: {response!r}") from exc
+    return Message.agent(content or "")

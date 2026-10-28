@@ -1,27 +1,80 @@
 """The Anthropic Messages API adapter.
 
 The HTTP call is the stdlib client on a worker thread -- the loop never
-blocks, and the package carries no SDK dependency. Payload and response
-mapping are module functions so tests can pin them without network.
+blocks, and the package carries no SDK dependency. Config parsing, payload
+building and response mapping are module functions so tests can pin them
+without network.
+
+Instances are configuration: the plugin's own section may declare any number
+of named model configs under ``models``, plus which one is the default.
 """
 
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from typing import Any
 
 import anyio
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.plugin import Plugin
-from coco.api.provider import Model
+from coco.api.provider import FacadePlugin, Model
 
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
 DEFAULT_MODEL = "claude-sonnet-4-5"
 DEFAULT_MAX_TOKENS = 1024
+DEFAULT_SECRET = "anthropic_api_key"
 TIMEOUT_SECONDS = 120
+
+
+def _pool_from_config(section: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], str]:
+    """Parse the plugin's section into ``(pool, default)``.
+
+    A ``models`` table holds the named configs and ``default`` names the
+    default; without it, the section's own keys form an implicit single config
+    named ``"default"``. Errors name what is missing and what is available.
+    """
+    models = section.get("models")
+    if not isinstance(models, Mapping) or not models:
+        entry = {k: v for k, v in section.items() if k != "api_key_secret"}
+        if "model" not in entry:
+            raise ProviderError(
+                "anthropic: no model configured; set model in the anthropic "
+                "section or declare anthropic.models entries"
+            )
+        return {"default": entry}, "default"
+
+    default = section.get("default")
+    if default is None:
+        if len(models) == 1:
+            default = next(iter(models))
+        else:
+            raise ProviderError(
+                f"anthropic: several model configs exist ({', '.join(sorted(models))}); "
+                f"set default in the anthropic section"
+            )
+    if default not in models:
+        raise ProviderError(
+            f"anthropic: default {default!r} names no model config; "
+            f"known: {', '.join(sorted(models))}"
+        )
+    for name, entry in models.items():
+        if not isinstance(entry, Mapping) or "model" not in entry:
+            raise ProviderError(f"anthropic: model config {name!r} has no model")
+    return dict(models), str(default)
+
+
+def _payload(messages: list[Message], entry: Mapping[str, Any]) -> bytes:
+    max_tokens = int(entry.get("max_tokens", DEFAULT_MAX_TOKENS))
+    return json.dumps(
+        {
+            "model": entry["model"],
+            "max_tokens": max_tokens,
+            "messages": _to_anthropic_messages(messages),
+        }
+    ).encode()
 
 
 def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, str]]:
@@ -45,45 +98,46 @@ def _from_anthropic(response: dict[str, Any]) -> Message:
     return Message.agent(text)
 
 
-class AnthropicModel(Plugin, Model):
-    """Provides ``Model`` as ``"anthropic"``.
+class AnthropicModel(FacadePlugin, Model):
+    """Provides ``Model`` as ``"anthropic"``: the Messages API.
 
-    Credentials and tuning come from the deployment, not the code: the key is
-    the ``anthropic_api_key`` secret; ``model`` and ``max_tokens`` are this
-    plugin's own config section. Missing credentials fail the assembly at
-    setup, loudly.
+    Everything is deployment configuration, not code: the key is the secret
+    named by ``api_key_secret``, and the section's named model configs are the
+    switchable instances. Missing credentials fail the assembly at setup,
+    loudly.
     """
 
     provides = ((Model, "anthropic"),)
 
     def __init__(self) -> None:
         self._key = ""
-        self._model = DEFAULT_MODEL
-        self._max_tokens = DEFAULT_MAX_TOKENS
+        self._pool: dict[str, dict[str, Any]] = {}
+        self._default = "default"
 
     async def setup(self, ctx: Context) -> None:
-        ctx.provide(Model, "anthropic", self)
-        key = ctx.secret("anthropic_api_key")
+        await super().setup(ctx)
+        secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
+        key = ctx.secret(secret_name)
         if key is None:
             raise ProviderError(
-                "anthropic: no API key; set anthropic_api_key in credentials.toml"
+                f"anthropic: no API key; set {secret_name} in credentials.toml"
             )
         self._key = key
-        section = ctx.config()
-        self._model = str(section.get("model", DEFAULT_MODEL))
-        self._max_tokens = int(section.get("max_tokens", DEFAULT_MAX_TOKENS))
+        self._pool, self._default = _pool_from_config(ctx.config())
 
-    async def complete(self, messages: list[Message]) -> Message:
-        body = json.dumps(
-            {
-                "model": self._model,
-                "max_tokens": self._max_tokens,
-                "messages": _to_anthropic_messages(messages),
-            }
-        ).encode()
+    async def complete(
+        self, messages: list[Message], *, model: str | None = None
+    ) -> Message:
+        name = model or self._default
+        entry = self._pool.get(name)
+        if entry is None:
+            raise ProviderError(
+                f"anthropic: unknown model config {name!r}; "
+                f"known: {', '.join(sorted(self._pool))}"
+            )
         request = urllib.request.Request(
             API_URL,
-            data=body,
+            data=_payload(messages, entry),
             headers={
                 "Content-Type": "application/json",
                 "x-api-key": self._key,

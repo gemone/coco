@@ -22,11 +22,20 @@ Setup:
    base_url = "https://api.openai.com/v1"
    ```
 
-3. Use the bundled profile, which pairs this provider with the agent loop:
+3. The bundled `openai` profile carries two instances of one path --
+   `openai-fast` and `openai-deep` (both section names above). Which one is
+   the default is a config decision:
+
+   ```toml
+   [select]
+   Model = "openai-deep"
+   ```
 
    ```bash
    coco-agent chat -p openai
    ```
+
+   Inside a session, `/model openai-fast` switches instances.
 
 Errors raise `coco.api.provider.ProviderError`, naming the provider and the
 HTTP status.

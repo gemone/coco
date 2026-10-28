@@ -15,6 +15,7 @@ from coco.api.plugin import Plugin
 from coco.core.bus import EventBus
 from coco.core.resolve import solve
 from coco.runtime import assembly as assembly_module
+from coco.runtime.app import run_session
 from conftest import (
     ChatTransport,
     Loop,
@@ -490,3 +491,19 @@ async def test_plugin_setup_error_chains_the_cause():
 
     assert isinstance(exc.value.__cause__, ValueError)
     assert "the cause" in str(exc.value.__cause__)
+
+
+async def test_a_coco_error_from_inside_run_session_surfaces_unwrapped():
+    """The hosting nursery wraps everything in an ExceptionGroup; a CocoError
+    is the session reporting its own failure, so the driver's
+    ``except CocoError`` must catch it bare -- not a group."""
+    from coco.api.errors import DiscoveryError
+
+    async def drive(ctx):
+        raise DiscoveryError("the session says no")
+
+    with pytest.raises(DiscoveryError) as exc:
+        await run_session(AppConfig(), drive=drive)
+
+    assert "the session says no" in str(exc.value)
+    assert not isinstance(exc.value, BaseExceptionGroup)

@@ -13,6 +13,7 @@ plugins.
 import anyio
 from collections.abc import Awaitable, Callable
 from coco.api.config import AppConfig
+from coco.api.errors import CocoError
 from coco.core.bus import EventBus
 from coco.core.context import RealContext
 from coco.core.plan import plan_for
@@ -41,26 +42,46 @@ async def run_session(
     """
     plan = plan_for(config, profile=profile)
 
-    async with anyio.create_task_group() as tg:
-        bus = EventBus(
-            on_error=lambda event, exc: print(f"coco: subscriber failed on {event.kind}: {exc!r}")
-        )
-        ctx = RealContext(plan=plan, config=config, bus=bus, task_group=tg)
-        assembler = Assembler(ctx, plan)
+    try:
+        async with anyio.create_task_group() as tg:
+            bus = EventBus(
+                on_error=lambda event, exc: print(f"coco: subscriber failed on {event.kind}: {exc!r}")
+            )
+            ctx = RealContext(plan=plan, config=config, bus=bus, task_group=tg)
+            assembler = Assembler(ctx, plan)
 
-        async with bus:
-            # Drain may raise; the cleanup report must not be lost when it
-            # does, so it is printed from the finally rather than after it.
-            try:
-                await assembler.setup_all()
-                if drive is not None:
-                    await drive(ctx)
-                await bus.drain()
-            finally:
-                for problem in await assembler.rollback():
-                    print(f"coco: {problem}")
-                # Backstop, not bookkeeping: rollback already cancels every
-                # plugin's task scope, and nothing else may start tasks here --
-                # this guarantees the group still unwinds if that invariant is
-                # ever broken by a future change.
-                tg.cancel_scope.cancel()
+            async with bus:
+                # Drain may raise; the cleanup report must not be lost when it
+                # does, so it is printed from the finally rather than after it.
+                try:
+                    await assembler.setup_all()
+                    if drive is not None:
+                        await drive(ctx)
+                    await bus.drain()
+                finally:
+                    for problem in await assembler.rollback():
+                        print(f"coco: {problem}")
+                    # Backstop, not bookkeeping: rollback already cancels every
+                    # plugin's task scope, and nothing else may start tasks here --
+                    # this guarantees the group still unwinds if that invariant is
+                    # ever broken by a future change.
+                    tg.cancel_scope.cancel()
+    except BaseExceptionGroup as group:
+        # The nursery wraps everything; a CocoError from inside is the session
+        # reporting its own failure, and the driver's except CocoError only
+        # catches it bare. Unwrap the first and let the rest propagate.
+        coco = _first_coco_error(group)
+        if coco is not None:
+            raise coco from group
+        raise
+
+
+def _first_coco_error(group: BaseExceptionGroup) -> CocoError | None:
+    for exc in group.exceptions:
+        if isinstance(exc, CocoError):
+            return exc
+        if isinstance(exc, BaseExceptionGroup):
+            found = _first_coco_error(exc)
+            if found is not None:
+                return found
+    return None

@@ -94,7 +94,7 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
         loop = ctx.select(Loop)
         session = Session(id="t")
         session.append(Message.human("hi"))
-        await loop.run_turn(ctx, session)
+        await loop.run_turn(ctx, session, model=None)
         await bus.drain()
 
     assert [m.role for m in session.messages] == ["user", "assistant"]

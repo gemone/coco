@@ -12,7 +12,7 @@ from functools import partial
 import anyio
 import typer
 from coco.agent.capabilities import Loop
-from coco.api.errors import CocoError
+from coco.api.errors import CocoError, ProviderError
 from coco.api.models import Message, Session
 from coco.cli import _fail, app
 from coco.core.config import load
@@ -28,6 +28,7 @@ def chat(profile: str = PROFILE) -> None:
 
     Defaults to this distribution's own ``agent`` profile; the core's config
     default names an empty assembly and is not what a chat session means.
+    ``/model <name>`` switches to one of the provider's named configurations.
     """
     try:
         anyio.run(partial(_run, profile), backend="trio")
@@ -40,6 +41,7 @@ async def _run(profile: str | None) -> None:
 
     async def drive(ctx: RealContext) -> None:
         loop = ctx.select(Loop)
+        model: str | None = None  # the provider's configured default
         session = Session(id="cli")
         while True:
             line = await anyio.to_thread.run_sync(sys.stdin.readline)
@@ -50,8 +52,16 @@ async def _run(profile: str | None) -> None:
                 continue
             if text == "quit":
                 break
+            if text.startswith("/model "):
+                model = text.removeprefix("/model ").strip() or None
+                typer.echo(f"model -> {model or '(provider default)'}")
+                continue
             session.append(Message.human(text))
-            await loop.run_turn(ctx, session)
+            try:
+                await loop.run_turn(ctx, session, model=model)
+            except ProviderError as exc:
+                typer.echo(f"({exc})")
+                continue
             reply = next((m for m in reversed(session.messages) if m.role == "assistant"), None)
             typer.echo(reply.content if reply is not None else "(no reply)")
 
