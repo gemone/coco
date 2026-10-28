@@ -69,7 +69,7 @@ flowchart TD
 
 | 层 | 内容 | 可以 import |
 |:---|:---|:---|
-| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、hookspec 标记、错误类型 | 无 coco 层 |
+| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` | 全部 |
@@ -96,6 +96,7 @@ packages/
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
       hooks.py              # 扩展点标记（hookspec / hookimpl），不含任何 hook
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
+      provider.py           # Model 协议：provider 包适配的契约（只依赖 coco-api）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
@@ -126,12 +127,14 @@ packages/
         default.toml        # plugins = []，空装配
   coco-agent/               # 发行版 coco-agent：应用层，全部以扩展接入
     src/coco/agent/
-      capabilities.py       # Model（provider 门面）与 Loop（一轮）协议
+      capabilities.py       # Loop（一轮）协议——应用自己的能力
       loop.py               # agent-loop：一轮 = 事件 + 模型调用 + 消息落账
-      provider.py           # agent-echo：EchoModel 参考实现
+      provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       cli.py                # coco-agent chat：stdin 每行一轮
       profiles/agent.toml   # plugins = [agent-loop, agent-echo]
 ```
+
+真实的模型 provider 是各自的发行版：只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层，provider 包不依赖应用。
 
 ## 事件总线的内循环
 

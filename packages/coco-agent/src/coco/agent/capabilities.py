@@ -1,24 +1,15 @@
-"""The application capabilities: what an agent loop needs from a provider.
+"""The agent application's own capability.
 
-Protocols live in the layer that needs them -- the core defines none. Anything
-implementing them registers as a plugin providing the capability under its own
-name, and the profile's ``[select]`` says which one runs.
+The provider facade (``Model``) lives in ``coco.api`` -- it is the contract
+provider packages adapt to, and they must not depend on this application to
+get it. ``Loop`` is the application's own protocol: only this distribution's
+loop provides it, and only its driver selects it.
 """
 
 from typing import Protocol
 
 from coco.api.context import Context
-from coco.api.models import Message, Session
-
-
-class Model(Protocol):
-    """The provider facade: every model backend, one shape.
-
-    ``complete`` receives the conversation so far and answers with one
-    assistant message; appending it to the session is the loop's job.
-    """
-
-    async def complete(self, messages: list[Message]) -> Message: ...
+from coco.api.models import Session
 
 
 class Loop(Protocol):

@@ -1,9 +1,9 @@
 """The reference provider: an echo model for development and tests."""
 
-from coco.agent.capabilities import Model
 from coco.api.context import Context
 from coco.api.models import Message
 from coco.api.plugin import Plugin
+from coco.api.provider import Model
 
 
 class EchoModel(Plugin, Model):

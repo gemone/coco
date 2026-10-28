@@ -34,6 +34,7 @@ from coco.api.models import (
     ToolCall,
 )
 from coco.api.plugin import Plugin
+from coco.api.provider import Model
 
 __all__ = [
     "PLUGGY_PROJECT",
@@ -53,6 +54,7 @@ __all__ = [
     "EventHandler",
     "EventKind",
     "Message",
+    "Model",
     "Plugin",
     "PluginSetupError",
     "Priority",

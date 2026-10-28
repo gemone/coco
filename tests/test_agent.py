@@ -6,7 +6,7 @@ bus -- and the tests pin that the wiring holds end to end.
 """
 
 import pytest
-from coco.agent.capabilities import Loop, Model
+from coco.agent.capabilities import Loop
 from coco.agent.cli import app
 from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
@@ -14,6 +14,7 @@ from coco.api.config import AppConfig
 from coco.api.errors import DiscoveryError
 from coco.api.models import EventKind, Message, Session
 from coco.api.plugin import Plugin
+from coco.api.provider import Model
 from coco.core import registry
 from coco.core.bus import EventBus
 from coco.core.config import load

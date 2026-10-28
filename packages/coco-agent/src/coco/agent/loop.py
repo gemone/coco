@@ -1,10 +1,11 @@
 """The agent loop: one turn from the user's message to the assistant's reply."""
 
-from coco.agent.capabilities import Loop, Model
+from coco.agent.capabilities import Loop
 from coco.api import tracing
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Session
 from coco.api.plugin import Plugin
+from coco.api.provider import Model
 
 
 class AgentLoop(Plugin, Loop):
