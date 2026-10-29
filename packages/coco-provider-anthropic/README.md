@@ -30,7 +30,7 @@ Setup:
 3. Use the bundled profile, which pairs this provider with the agent loop:
 
    ```bash
-   coco-agent chat -p anthropic
+   coco chat -p anthropic
    ```
 
 Limitation of this first version: only plain user/assistant turns are mapped;

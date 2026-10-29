@@ -14,9 +14,9 @@ in as extensions.
 - `agent-loop` provides this application's own `Loop` protocol as `"simple"`
   and requires `Model`. One turn: push a trace, emit `TURN_STARTED`, call the
   model, append the reply, emit `TURN_FINISHED`. It does no I/O.
-- `coco-agent chat` reads lines from stdin and drives one turn per line. The
-  core's `coco` command stays mechanism-only; this script is the application
-  surface.
+- `coco chat` reads lines from stdin and drives one turn per line. It is a
+  `coco.commands` entry point: the core CLI discovers and attaches it at
+  startup, and the core neither knows nor imports this distribution.
 
 The bundled `agent` profile lists the two plugins; the core's registry finds
 it through the `coco.profile_packages` entry-point group, the same way plugin

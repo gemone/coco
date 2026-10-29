@@ -1,6 +1,6 @@
 Title: coco 最小核心
 Author(s): gemo
-Last updated: 2026-10-28
+Last updated: 2026-10-29
 Status: 已实现
 
 本文描述**当前代码**。
@@ -72,7 +72,7 @@ flowchart TD
 | `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
-| `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list` | 全部 |
+| `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
 | `coco.agent` | 应用层：agent 循环、provider 门面（`Model`）、chat 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
@@ -100,7 +100,7 @@ packages/
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
-      cli.py                # ls / explain / doctor / run
+      cli.py                # ls / explain / doctor / run / secret + 入口点发现的应用命令
       core/
         config.py           # 分层配置与合并
         constants.py        # 可调常量（容量、预算、宽限）集中地
@@ -225,7 +225,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 ## Profile
 
-Profile 是数据：一列插件名。它**从不 import 插件类**，所以分不出内置与第三方，两者也就没有差别。哪个实现被选用不是 Profile 的决定——`[select]` 映射在配置层。
+Profile 是数据：一列插件名。它**从不 import 插件类**，所以分不出内置与第三方，两者也就没有差别。哪个实现被选用不是 Profile 的决定——`[select]` 映射在配置层。列表顺序也是 Profile 的决定：依赖合法时，插件按列表顺序 setup（`coco explain` 显示的 order 就是它）。
 
 两个来源，用户优先：`<config>/profiles/<name>.toml`，然后是随包分发的 `coco.profiles` 数据包（可为空——纯核心构建可以一个 Profile 都不带）。同名时用户覆盖内置。
 

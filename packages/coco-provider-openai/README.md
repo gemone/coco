@@ -33,7 +33,7 @@ Setup:
 3. The bundled `openai` profile pairs the agent loop with this provider:
 
    ```bash
-   coco-agent chat -p openai
+   coco chat -p openai
    ```
 
    Inside a session, `/model <name>` switches to a named config.

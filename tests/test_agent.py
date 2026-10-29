@@ -7,7 +7,7 @@ bus -- and the tests pin that the wiring holds end to end.
 
 import pytest
 from coco.agent.capabilities import Loop
-from coco.agent.cli import app
+from coco.agent.cli import register
 from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
 from coco.api.config import AppConfig
@@ -104,9 +104,13 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
 
 
 def test_chat_replies_through_the_whole_stack(coco_home):
-    """`coco-agent chat` assembles the bundled profile, drives one turn per
-    line and prints the reply; EOF closes the session cleanly."""
-    result = runner.invoke(app, ["chat"], input="hi\n")
+    """`coco chat` assembles the bundled profile, drives one turn per line and
+    prints the reply; EOF closes the session cleanly."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+    result = runner.invoke(chat_app, [], input="hi\n")
 
     assert result.exit_code == 0, result.output
     assert "echo: hi" in result.output

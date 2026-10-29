@@ -13,15 +13,15 @@ dependencies = [
     "coco-api",
 ]
 
-[project.scripts]
-coco-agent = "coco.agent.cli:main"
-
 [project.entry-points."coco.plugins"]
 agent-loop = "coco.agent.loop:AgentLoop"
 agent-echo = "coco.agent.provider:EchoModel"
 
 [project.entry-points."coco.profile_packages"]
 agent = "coco.agent.profiles"
+
+[project.entry-points."coco.commands"]
+chat = "coco.agent.cli:register"
 
 [tool.uv.sources]
 coco = { workspace = true }

@@ -203,3 +203,57 @@ def test_secret_set_keeps_other_entries(coco_home):
     raw = (coco_home / "credentials.toml").read_text()
     assert 'other = "plain-value"' in raw, "unrelated entries survive the rewrite"
     assert "enc:v1:" in raw
+
+
+# --- command discovery: application commands attach via coco.commands --------
+
+
+def test_attach_commands_discovers_and_registers(monkeypatch):
+    """`_attach_commands` loads each coco.commands entry point and hands the
+    typer app to its register function."""
+    import typer
+    from coco import cli as cli_module
+
+    registered = []
+
+    def fake_register(app):
+        registered.append(app)
+
+        async def noop() -> None:
+            """A stand-in command."""
+
+        app.command(name="fake")(noop)
+
+    class EP:
+        name = "fake-cmd"
+
+        def load(self):
+            return fake_register
+
+    monkeypatch.setattr(cli_module, "entry_points", lambda group="": [EP()])
+
+    app = typer.Typer()
+    cli_module._attach_commands(app)
+
+    assert registered == [app]
+    assert "fake" in [c.name for c in app.registered_commands]
+
+
+def test_a_broken_command_package_is_a_discovery_error(monkeypatch):
+    import typer
+    from coco import cli as cli_module
+    from coco.api.errors import DiscoveryError
+
+    class EP:
+        name = "bad"
+
+        def load(self):
+            raise ImportError("boom")
+
+    monkeypatch.setattr(cli_module, "entry_points", lambda group="": [EP()])
+
+    with pytest.raises(DiscoveryError) as exc:
+        cli_module._attach_commands(typer.Typer())
+
+    assert "bad" in str(exc.value)
+    assert "boom" in str(exc.value)
