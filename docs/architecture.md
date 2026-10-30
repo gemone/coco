@@ -1,6 +1,6 @@
 Title: coco 最小核心
 Author(s): gemo
-Last updated: 2026-10-29
+Last updated: 2026-10-30
 Status: 已实现
 
 本文描述**当前代码**。
@@ -69,11 +69,11 @@ flowchart TD
 
 | 层 | 内容 | 可以 import |
 |:---|:---|:---|
-| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、hookspec 标记、错误类型 | 无 coco 层 |
+| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、工具契约（`Tool`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
-| `coco.agent` | 应用层：agent 循环、provider 门面（`Model`）、chat 入口 | 全部 |
+| `coco.agent` | 应用层：agent 循环（工具回合）、ChatUI（TUI / 行模式两个前端）、chat 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
 
@@ -81,7 +81,7 @@ flowchart TD
 - `coco.core` 不 import `coco.runtime` / `coco.cli` / `coco.agent`；
 - `coco.runtime` 不 import `coco.cli` / `coco.agent`。
 
-`coco.api` 是独立发行版 `coco-api`，`coco` 依赖它、反向不成立。两个发行版共用顶层目录 `coco/`，按 PEP 420 隐式命名空间包组织——谁都不提供 `coco/__init__.py`，各自贡献自己的子树。
+`coco.api` 是独立发行版 `coco-api`，`coco` 依赖它、反向不成立。全部发行版共用顶层目录 `coco/`，按 PEP 420 隐式命名空间包组织——谁都不提供 `coco/__init__.py`，各自贡献自己的子树。
 
 ## 包布局
 
@@ -96,7 +96,8 @@ packages/
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
       hooks.py              # 扩展点标记（hookspec / hookimpl），不含任何 hook
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
-      provider.py           # Model 协议：provider 包适配的契约（只依赖 coco-api）
+      provider.py           # Model 协议与命名配置池契约
+      tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
@@ -127,18 +128,21 @@ packages/
         default.toml        # plugins = []，空装配
   coco-agent/               # 发行版 coco-agent：应用层，全部以扩展接入
     src/coco/agent/
-      capabilities.py       # Loop（一轮）协议——应用自己的能力
-      loop.py               # agent-loop：一轮 = 事件 + 模型调用 + 消息落账
+      capabilities.py       # Loop / Gate / Console——应用自己的能力
+      loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
+      bridge.py             # trio 宿主与 TUI 线程的交接
+      tui.py                # ChatUI 两模式 + Textual app
+      cli.py                # coco chat 入口（coco.commands 应用命令）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      cli.py                # coco-agent chat：stdin 每行一轮
-      profiles/agent.toml   # plugins = [agent-loop, agent-echo]
-  coco-provider-openai/     # 发行版：OpenAI Chat Completions（stdlib HTTP，无 SDK）
-  coco-provider-anthropic/  # 发行版：Anthropic Messages API（stdlib HTTP，无 SDK）
+      profiles/agent.toml   # plugins = [tools, agent-loop, agent-echo]
+  coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
+  coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
     # 实例是配置不是代码：各自配置节里的命名配置池（[openai.models.fast] 等，
     # default 指名默认），complete(model=名字) 即调用时切换，条目可自带
     # base_url 与 api_key_secret。密钥经 coco secret set 写入
     # credentials.toml，自动加密为 enc:v1 值，ctx.secret 透明解密。
+  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / glob / grep）
 ```
 
 真实的模型 provider 是各自的发行版：只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层，provider 包不依赖应用。
@@ -169,6 +173,8 @@ emit(e)  →  [入口优先级堆]  →  派发
 调用图里唯一的环是「处理器自己 emit」，这是允许的，下面第一条规则保证它不递归。
 
 **交付永不内联。** 处理器里的那次 `emit` 只追加到全局队列，不重新进入派发。新事件排在当前事件之后，于是栈深恒定，无论级联多深。
+
+事件种类是封闭集：`TURN_STARTED` / `TOOL_STARTED` / `TOOL_FINISHED` / `TURN_FINISHED`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring。
 
 ## 优先级
 
@@ -269,7 +275,7 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 
 ## 核心不含什么
 
-- 任何具体协议：`ChatTransport` / `Loop` / `UI` / `Tool` 这类定义属于上层；
+- 任何具体协议：`Loop` / `Gate` / `Console` 属于应用层（`coco.agent.capabilities`），`Tool` 契约在 `coco.api`；
 - 任何具体扩展点：`tools()` 之类的 hookspec 由定义它的层注册；
 - 模型调用、工具实现、Agent Loop、会话存储格式、权限规则、沙箱、UI 渲染；
 - 任何 `openai` / `docker` / `react` 这类业务名词；
@@ -289,4 +295,4 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | 树内没有插件；`.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，第三方插件只依赖 `coco-api` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包与 `coco-tools` 只依赖 `coco-api` |
