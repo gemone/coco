@@ -1,23 +1,35 @@
 # coco-agent
 
-The agent application over the coco core: a simple loop and a chat CLI, wired
-in as extensions.
+The agent application over the coco core: a tool-round loop with permissions
+and approvals, a chat front, and a chat command -- all wired in as extensions
+the core never imports.
 
-- The provider facade (`Model`) is a contract, not an application artifact: it
-  lives in `coco.api` (`coco.api.provider`), so a provider package depends
-  only on coco-api -- never on this application.
-- `agent-echo` provides `Model` as `"echo"` -- the reference implementation
-  that replies with the user's line, so the whole loop runs with zero external
-  dependencies. Real providers arrive as their own packages implementing
-  `Model` under other names; the profile's `[select]` switches between them,
-  and `ctx.select(Model, "name")` reaches a non-default one directly.
 - `agent-loop` provides this application's own `Loop` protocol as `"simple"`
-  and requires `Model`. One turn: push a trace, emit `TURN_STARTED`, call the
-  model, append the reply, emit `TURN_FINISHED`. It does no I/O.
-- `coco chat` reads lines from stdin and drives one turn per line. It is a
-  `coco.commands` entry point: the core CLI discovers and attaches it at
-  startup, and the core neither knows nor imports this distribution.
+  and requires `Model`. One turn: model calls and tool rounds until a plain
+  reply. Each round resolves every tool call in order -- permission policy,
+  argument parsing, the approval gate, one call at a time -- then runs the
+  approved calls together; results land in the session in call order. The
+  `[agent-loop]` config section sets `max_rounds` (default 25) and per-tool
+  `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool behaves
+  as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
+  `TOOL_STARTED`, `TOOL_FINISHED` and `TURN_FINISHED` on one causal chain.
+- `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
+  on its own thread -- transcript, prompt, a y/n approval modal; ctrl+c
+  cancels the in-flight turn, ctrl+d quits. Everywhere else it is line mode:
+  stdin lines, no prompt surface, approvals refused. The driver injects it
+  through `run_session`'s `plugins` parameter, which registers it under a
+  `chat:`-prefixed key from the driver distribution.
+- `agent-echo` provides `Model` as `"echo"` -- the reference implementation
+  that needs no network. Real providers are their own distributions:
+  `coco-provider-openai` (Chat Completions and Responses) and
+  `coco-provider-anthropic` (Messages).
+- Tools come from the `coco-tools` distribution. The loop aggregates the
+  `tools` extension point (`coco.api.tools`) fresh each round, so a
+  third-party toolset joins the same way.
 
-The bundled `agent` profile lists the two plugins; the core's registry finds
-it through the `coco.profile_packages` entry-point group, the same way plugin
-entry points are discovered.
+`coco chat` -- a `coco.commands` entry point the core CLI discovers at
+startup -- drives the session: each line is one turn, `/model <name>`
+switches to one of the provider's named configs, `/tools` lists the
+aggregated toolset, `/quit` leaves. The bundled `agent` profile lists the
+tools, loop and echo plugins; the provider packages bundle profiles of their
+own (`coco chat -p openai`).

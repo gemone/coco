@@ -5,12 +5,12 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 ``coco.commands`` entry-point group -- the core neither knows nor imports it.
 """
 
-import sys
 from functools import partial
 
 import anyio
 import typer
-from coco.agent.capabilities import Loop
+from coco.agent.capabilities import Console, Loop
+from coco.agent.tui import ChatUI
 from coco.api.errors import CocoError, ProviderError
 from coco.api.models import Message, Session
 from coco.cli import _fail
@@ -32,39 +32,68 @@ def chat(profile: str = PROFILE) -> None:
     Defaults to this distribution's own ``agent`` profile; the core's config
     default names an empty assembly and is not what a chat session means.
     ``/model <name>`` switches to one of the provider's named configurations.
+    The UI plugin does the rendering -- replies and tool flow arrive off the
+    bus; the drive below only reads, dispatches and reports out-of-band lines.
     """
     try:
         anyio.run(partial(_run, profile), backend="trio")
     except CocoError as exc:
         _fail(exc)
+    except BaseExceptionGroup as group:
+        # The nursery wraps Ctrl-C; a pure KeyboardInterrupt group is the user
+        # leaving, so exit 130 like a shell does, silently -- no traceback.
+        interrupted, rest = group.split(KeyboardInterrupt)
+        if interrupted is not None and rest is None:
+            raise SystemExit(130) from None
+        raise
 
 
 async def _run(profile: str | None) -> None:
-    config = load()
+    await run_session(load(), profile=profile, plugins=(ChatUI,), drive=_drive)
 
-    async def drive(ctx: RealContext) -> None:
-        loop = ctx.select(Loop)
-        model: str | None = None  # the provider's configured default
-        session = Session(id="cli")
-        while True:
-            line = await anyio.to_thread.run_sync(sys.stdin.readline)
-            if not line:  # EOF
-                break
-            text = line.strip()
-            if not text:
-                continue
-            if text == "quit":
-                break
-            if text.startswith("/model "):
-                model = text.removeprefix("/model ").strip() or None
-                typer.echo(f"model -> {model or '(provider default)'}")
-                continue
-            session.append(Message.human(text))
+
+async def _drive(ctx: RealContext) -> None:
+    """Read a line, dispatch it, run the turn; print nothing the bus renders."""
+    loop = ctx.select(Loop)
+    console = ctx.select(Console)
+    model: str | None = None  # the provider's configured default
+    session = Session(id="cli")
+    while True:
+        line = await console.receive()
+        if line is None:  # EOF
+            break
+        text = line.strip()
+        if not text:
+            continue
+        if text in ("quit", "/quit"):
+            break
+        if text.startswith("/model "):
+            model = text.removeprefix("/model ").strip() or None
+            console.report(f"model -> {model or '(provider default)'}")
+            continue
+        if text == "/tools":
+            caller = getattr(ctx.hook, "tools", None)
+            contributed = caller() if caller is not None else ()
+            tools = tuple(tool for batch in contributed for tool in batch)
+            if not tools:
+                console.report("(no tools)")
+            else:
+                for tool in tools:
+                    console.report(f"{tool.name}  ro" if tool.read_only else tool.name)
+            continue
+        session.append(Message.human(text))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_watch_cancel, console, tg.cancel_scope)
             try:
                 await loop.run_turn(ctx, session, model=model)
             except ProviderError as exc:
-                typer.echo(f"({exc})")
-                continue
-            typer.echo(session.messages[-1].content)
+                console.report(f"({exc})")
+            finally:
+                tg.cancel_scope.cancel()
 
-    await run_session(config, profile=profile, drive=drive)
+
+async def _watch_cancel(console: Console, scope: anyio.CancelScope) -> None:
+    """The per-turn watcher: the console's wake is the drive's only way to stop
+    a turn mid-flight; the loop's repair pass then balances the ledger."""
+    await console.wait_cancel()
+    scope.cancel()
