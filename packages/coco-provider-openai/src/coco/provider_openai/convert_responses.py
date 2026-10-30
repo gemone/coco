@@ -1,0 +1,70 @@
+"""Wire mapping for the Responses API.
+
+The same pure-dict style as the Chat Completions mapping, against the other
+API's item shapes: history rides as flat input items, replies come back as
+output items.
+"""
+
+import json
+from collections.abc import Sequence
+from typing import Any
+
+from coco.api.errors import ProviderError
+from coco.api.models import Message, ToolCall
+from coco.api.tools import Tool
+
+
+def to_responses_input(messages: list[Message]) -> list[dict[str, Any]]:
+    """History to flat input items. An assistant turn's tool requests become
+    one ``function_call`` item per call -- its text, if any, rides ahead as
+    its own assistant item -- and each result answers as a
+    ``function_call_output`` item keyed by the call id."""
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        if message.role == "assistant" and message.tool_calls:
+            if message.content:
+                text = {"role": "assistant", "content": [{"type": "output_text", "text": message.content}]}
+                out.append(text)
+            for call in message.tool_calls:
+                try:
+                    json.loads(call.arguments)
+                except json.JSONDecodeError as exc:
+                    raise ProviderError(
+                        f"openai-responses: tool call {call.name!r} carries malformed JSON: {call.arguments!r}"
+                    ) from exc
+                item = {"type": "function_call", "call_id": call.id, "name": call.name, "arguments": call.arguments}
+                out.append(item)
+        elif message.role == "tool":
+            out.append({"type": "function_call_output", "call_id": message.tool_call_id, "output": message.content})
+        elif message.role == "assistant":
+            out.append({"role": "assistant", "content": [{"type": "output_text", "text": message.content}]})
+        else:
+            out.append({"role": "user", "content": [{"type": "input_text", "text": message.content}]})
+    return out
+
+
+def to_responses_tools(tools: Sequence[Tool]) -> list[dict[str, Any]]:
+    """Tools to the Responses API's flat function shape."""
+    return [
+        {"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters}
+        for t in tools
+    ]
+
+
+def from_responses_response(response: dict[str, Any]) -> Message:
+    """The reply message: ``output`` items of type ``message`` donate their
+    ``output_text`` parts (joined with newlines) and ``function_call`` items
+    become :class:`ToolCall`s; reasoning and other item types are ignored."""
+    text_parts: list[str] = []
+    calls: list[ToolCall] = []
+    try:
+        for item in response["output"]:
+            if item.get("type") == "message":
+                text_parts.extend(part["text"] for part in item["content"] if part.get("type") == "output_text")
+            elif item.get("type") == "function_call":
+                calls.append(ToolCall(id=item["call_id"], name=item["name"], arguments=item["arguments"]))
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ProviderError(f"openai-responses: unexpected response shape: {response!r}") from exc
+    if not text_parts and not calls:
+        raise ProviderError(f"openai-responses: unexpected response shape: {response!r}")
+    return Message.agent("\n".join(text_parts), tool_calls=tuple(calls))

@@ -1,8 +1,9 @@
 # coco-provider-anthropic
 
-The Anthropic Messages API as a coco `Model` provider. Depends only on
-`coco-api` -- the provider facade contract -- plus `anyio` for the worker
-thread; the HTTP call itself is the stdlib client, so there is no SDK to pin.
+The Anthropic Messages API as a coco `Model` provider, over the official
+`anthropic` SDK; the wire mapping lives in `convert.py` so tests pin it
+without a client or a network. Depends only on `coco-api` -- the provider
+facade contract -- never on the application or the core.
 
 Setup:
 
@@ -13,9 +14,9 @@ Setup:
    ```
 
 2. Optional per-deployment settings under the plugin's own section of
-   `config.toml` (`max_tokens` is the API's one required generation
-   parameter; `base_url` supports proxies; an entry may name its own secret
-   with `api_key_secret`):
+   `config.toml`. `max_tokens` is the API's one required generation
+   parameter; an entry may carry `base_url` (proxies), its own
+   `api_key_secret`, `headers`, `extra_body` and `timeout`:
 
    ```toml
    [anthropic]
@@ -33,6 +34,6 @@ Setup:
    coco chat -p anthropic
    ```
 
-Limitation of this first version: only plain user/assistant turns are mapped;
-a `tool` message in the conversation raises `ProviderError`. Errors raise
-`coco.api.errors.ProviderError`, naming the provider and the HTTP status.
+Inside a session, `/model <name>` switches to a named config. The client
+sends the default user agent `coco/<version>`; an entry's `headers` override
+it. Errors raise `coco.api.errors.ProviderError`, naming the provider.

@@ -1,59 +1,40 @@
 """The Anthropic Messages API adapter.
 
-The HTTP call goes through the facade's :func:`post_json` on a worker thread
--- the loop never blocks, and the package carries no SDK dependency. Payload
-building and response mapping are module functions so tests can pin them
-without network.
+One plugin: setup checks the credential loudly, parses the named-config pool,
+and builds one SDK client per named config lazily. Wire mapping lives in the
+convert module so tests pin it without a client or a network.
 """
 
-from collections.abc import Callable
+import importlib.metadata
+from collections.abc import Callable, Sequence
 from functools import partial
 from typing import Any
 
+import anthropic
 import anyio
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, model_pool, post_json
+from coco.api.provider import FacadePlugin, Model, model_pool
+from coco.api.tools import Tool
 
-API_URL = "https://api.anthropic.com/v1/messages"
-API_VERSION = "2023-06-01"
+from coco.provider_anthropic.convert import from_messages_response, to_messages, to_tools
+
+DEFAULT_BASE_URL = "https://api.anthropic.com"
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_SECRET = "anthropic_api_key"
+DEFAULT_TIMEOUT = 120.0
 
 
-def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, str]]:
-    """Wire mapping. The API wants strict user/assistant alternation, which a
-    turn-based session already satisfies; a tool message has no mapping yet."""
-    out: list[dict[str, str]] = []
-    for message in messages:
-        if message.role == "tool":
-            raise ProviderError(
-                "anthropic: tool messages are not supported by this provider yet"
-            )
-        out.append({"role": message.role, "content": message.content})
-    return out
-
-
-def _payload(messages: list[Message], entry: dict[str, Any]) -> bytes:
-    import json
-
-    max_tokens = int(entry.get("max_tokens", DEFAULT_MAX_TOKENS))
-    return json.dumps(
-        {
-            "model": entry["model"],
-            "max_tokens": max_tokens,
-            "messages": _to_anthropic_messages(messages),
-        }
-    ).encode()
-
-
-def _from_anthropic(response: dict[str, Any]) -> Message:
+def _version() -> str:
+    """The coco distribution's version, for the user agent; ``"0"`` if missing."""
     try:
-        text = next(block["text"] for block in response["content"] if block.get("type") == "text")
-    except (KeyError, IndexError, TypeError, StopIteration) as exc:
-        raise ProviderError(f"anthropic: unexpected response shape: {response!r}") from exc
-    return Message.agent(text)
+        return importlib.metadata.version("coco")
+    except importlib.metadata.PackageNotFoundError:
+        return "0"
+
+
+_USER_AGENT = f"coco/{_version()}"
 
 
 class AnthropicModel(FacadePlugin, Model):
@@ -72,16 +53,14 @@ class AnthropicModel(FacadePlugin, Model):
         self._secret_name = DEFAULT_SECRET
         self._pool: dict[str, dict[str, Any]] = {}
         self._default = "default"
+        self._clients: dict[str, Any] = {}
 
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
-        secret = ctx.secret
-        self._secret = secret
+        self._secret = ctx.secret
         self._secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
-        if secret(self._secret_name) is None:
-            raise ProviderError(
-                f"anthropic: no API key; set {self._secret_name} in credentials.toml"
-            )
+        if self._secret(self._secret_name) is None:
+            raise ProviderError(f"anthropic: no API key; set {self._secret_name} in credentials.toml")
         self._pool, self._default = model_pool(ctx.config(), provider="anthropic")
 
     def _key_for(self, entry: dict[str, Any]) -> str:
@@ -104,21 +83,46 @@ class AnthropicModel(FacadePlugin, Model):
             )
         return entry
 
-    async def complete(
-        self, messages: list[Message], *, model: str | None = None
-    ) -> Message:
-        entry = self._model_entry(model or self._default)
-        response = await anyio.to_thread.run_sync(
-            partial(
-                post_json,
-                f"{str(entry.get('base_url', API_URL)).rstrip('/')}/messages",
-                _payload(messages, entry),
-                {
-                    "Content-Type": "application/json",
-                    "x-api-key": self._key_for(entry),
-                    "anthropic-version": API_VERSION,
-                },
-                provider="anthropic",
+    def _headers_for(self, entry: dict[str, Any]) -> dict[str, str]:
+        """The client's default headers: the coco user agent, then the
+        entry's own ``headers`` -- which win."""
+        extra = {str(k): str(v) for k, v in entry.get("headers", {}).items()}
+        return {"User-Agent": _USER_AGENT, **extra}
+
+    def _client_for(self, name: str) -> Any:
+        """One SDK client per named config, cached: the client is built with
+        the entry's base URL, key and headers, so it holds for its whole life."""
+        client = self._clients.get(name)
+        if client is None:
+            entry = self._model_entry(name)
+            client = anthropic.Anthropic(
+                base_url=str(entry.get("base_url", DEFAULT_BASE_URL)),
+                api_key=self._key_for(entry),
+                default_headers=self._headers_for(entry),
             )
+            self._clients[name] = client
+        return client
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        model: str | None = None,
+        tools: Sequence[Tool] | None = None,
+    ) -> Message:
+        name = model or self._default
+        entry = self._model_entry(name)
+        kwargs: dict[str, Any] = {
+            "model": entry["model"],
+            "max_tokens": int(entry.get("max_tokens", DEFAULT_MAX_TOKENS)),
+            "messages": to_messages(messages),
+            "timeout": float(entry.get("timeout", DEFAULT_TIMEOUT)),
+        }
+        if tools:
+            kwargs["tools"] = to_tools(tools)
+        if "extra_body" in entry:
+            kwargs["extra_body"] = entry["extra_body"]
+        response = await anyio.to_thread.run_sync(
+            partial(self._client_for(name).messages.create, **kwargs)
         )
-        return _from_anthropic(response)
+        return from_messages_response(response.model_dump())

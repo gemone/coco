@@ -1,8 +1,11 @@
 # coco-provider-openai
 
-The OpenAI Chat Completions backend as a coco `Model` provider. Depends only
-on `coco-api` -- the provider facade contract -- plus `anyio` for the worker
-thread; the HTTP call itself is the stdlib client, so there is no SDK to pin.
+The official OpenAI SDK as coco `Model` providers: two adapters -- Chat
+Completions (`openai`, wire mapping in `convert.py`) and the Responses API
+(`openai-responses`, `convert_responses.py`) -- sharing the credential check,
+the named-config pool and one SDK client per named config. Depends only on
+`coco-api` -- the provider facade contract -- never on the application or
+the core.
 
 Setup:
 
@@ -13,9 +16,9 @@ Setup:
    ```
 
 2. Optional per-deployment settings under the plugin's own section of
-   `config.toml`. Named configs are the switchable instances; `base_url`
-   makes any OpenAI-compatible endpoint work (vLLM, gateways); an entry may
-   point at its own secret with `api_key_secret`:
+   `config.toml`. Named configs are the switchable instances; an entry may
+   carry `base_url` (any OpenAI-compatible endpoint: vLLM, gateways), its own
+   `api_key_secret`, `headers`, `extra_body` and `timeout`:
 
    ```toml
    [openai]
@@ -30,13 +33,16 @@ Setup:
    api_key_secret = "openai_gateway_key"
    ```
 
-3. The bundled `openai` profile pairs the agent loop with this provider:
+   The Responses adapter reads the same shape from its own
+   `[openai-responses]` section.
+
+3. The bundled profiles pair the agent loop with each adapter:
 
    ```bash
    coco chat -p openai
+   coco chat -p openai-responses
    ```
 
-   Inside a session, `/model <name>` switches to a named config.
-
-Errors raise `coco.api.errors.ProviderError`, naming the provider and the
-HTTP status.
+Inside a session, `/model <name>` switches to a named config. Clients send
+the default user agent `coco/<version>`; an entry's `headers` override it.
+Errors raise `coco.api.errors.ProviderError`, naming the adapter.

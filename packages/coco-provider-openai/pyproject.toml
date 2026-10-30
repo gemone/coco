@@ -1,20 +1,22 @@
-# The OpenAI provider: Chat Completions over the stdlib HTTP client, no SDK.
-# Depends on the contract (coco-api) and an event loop -- never on the
-# application or the core.
+# The OpenAI provider: the official SDK's two adapters -- Chat Completions and
+# the Responses API -- as coco Models. Depends on the contract (coco-api), the
+# SDK and an event loop -- never on the application or the core.
 
 [project]
 name = "coco-provider-openai"
 version = "0.1.0"
-description = "OpenAI Chat Completions as a coco Model provider."
+description = "OpenAI Chat Completions and Responses API as coco Model providers."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "coco-api",
     "anyio>=4.15.1",
+    "openai>=1.100",
 ]
 
 [project.entry-points."coco.plugins"]
 openai = "coco.provider_openai.provider:OpenAIModel"
+openai-responses = "coco.provider_openai.provider:OpenAIResponsesModel"
 
 [project.entry-points."coco.profile_packages"]
 openai = "coco.provider_openai.profiles"

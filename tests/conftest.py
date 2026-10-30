@@ -7,9 +7,9 @@ fixture, not seventeen copies: a change to RealContext's signature should be one
 edit, not seventeen.
 """
 
-import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 import anyio
@@ -90,7 +90,7 @@ class NeedsTransport(Plugin):
 
 
 @asynccontextmanager
-async def assembly(plan, *, bus=None):
+async def assembly(plan, *, bus=None, config=None):
     """A live task group, context and assembler, yielded as ``(ctx, asm)``;
     cancelled on the way out.
 
@@ -99,10 +99,12 @@ async def assembly(plan, *, bus=None):
     belong inside the block, where the fixtures are still alive.
 
     Pass ``bus`` to run one alongside; a test that subscribes needs it, and this
-    is the only place the wiring lives.
+    is the only place the wiring lives. Pass ``config`` to hand the plugins a
+    snapshot other than the empty default -- the same one the plan was solved
+    with.
     """
     async with anyio.create_task_group() as tg:
-        ctx = RealContext(plan=plan, config=AppConfig(), bus=bus, task_group=tg)
+        ctx = RealContext(plan=plan, config=config or AppConfig(), bus=bus, task_group=tg)
         asm = Assembler(ctx, plan)
         try:
             if bus is None:
@@ -114,26 +116,37 @@ async def assembly(plan, *, bus=None):
             tg.cancel_scope.cancel()
 
 
-def capture_post(monkeypatch, module) -> dict[str, Any]:
-    """Replace the module's ``post_json`` with a capture; the fake returns a
-    canned response that both the openai and anthropic mappers accept.
+def capture_client(monkeypatch, plugin_cls, response: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Replace the plugin's client hook (``_client_for``) with a fake: it
+    hands out one scripted client whose ``create`` records every call's
+    kwargs, and whose reply's ``model_dump`` is ``response`` -- or a canned
+    shape all three mappers accept when no script is given.
 
-    The captured dict carries ``url``, ``provider``, lowercase-keyed
-    ``headers`` and the decoded ``body`` of the last call.
+    The captured dict carries ``calls`` (the create kwargs, last call last)
+    and ``names`` (the model configs the hook was asked for, in order).
     """
-    captured: dict[str, Any] = {}
+    captured: dict[str, Any] = {"calls": [], "names": []}
+    scripted = response if response is not None else {
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "content": [{"type": "text", "text": "ok"}],
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+    }
 
-    def fake_post_json(url, body, headers, *, provider, timeout=120):
-        captured["url"] = url
-        captured["provider"] = provider
-        captured["headers"] = {k.lower(): v for k, v in headers.items()}
-        captured["body"] = json.loads(body)
-        return {
-            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-            "content": [{"type": "text", "text": "ok"}],
-        }
+    def create(**kwargs: Any) -> Any:
+        captured["calls"].append(kwargs)
+        return SimpleNamespace(model_dump=lambda: dict(scripted))
 
-    monkeypatch.setattr(module, "post_json", fake_post_json)
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        responses=SimpleNamespace(create=create),
+        messages=SimpleNamespace(create=create),
+    )
+
+    def fake_client_for(self, name: str) -> Any:
+        captured["names"].append(name)
+        return client
+
+    monkeypatch.setattr(plugin_cls, "_client_for", fake_client_for)
     return captured
 
 

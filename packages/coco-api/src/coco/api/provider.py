@@ -12,16 +12,14 @@ declare any number of named model configs (see :func:`model_pool`), and
 :attr:`Model.complete` takes the name to use for one call.
 """
 
-import json
-import urllib.error
-import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
 from coco.api.plugin import Plugin
+from coco.api.tools import Tool
 
 
 class Model(Protocol):
@@ -31,10 +29,18 @@ class Model(Protocol):
     call; ``None`` uses the provider's configured default. It is a
     configuration name, not a backend model string. Appending the reply to
     the session is the caller's job (the loop's), not the provider's.
+
+    ``tools`` is the aggregated toolset the loop collected for the turn; the
+    provider serializes it to its wire format. ``None`` or empty means the
+    provider sends none.
     """
 
     async def complete(
-        self, messages: list[Message], *, model: str | None = None
+        self,
+        messages: list[Message],
+        *,
+        model: str | None = None,
+        tools: Sequence[Tool] | None = None,
     ) -> Message: ...
 
 
@@ -90,27 +96,3 @@ def model_pool(
         if not isinstance(entry, Mapping) or "model" not in entry:
             raise ProviderError(f"{provider}: model config {name!r} has no model")
     return dict(models), str(default)
-
-
-def post_json(
-    url: str,
-    body: bytes,
-    headers: Mapping[str, str],
-    *,
-    provider: str,
-    timeout: int = 120,
-) -> dict[str, Any]:
-    """POST ``body`` and parse the JSON response.
-
-    The stdlib client keeps the contract dependency-free; HTTP and URL
-    failures raise :class:`ProviderError` naming ``provider`` and the status.
-    """
-    request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:200]
-        raise ProviderError(f"{provider}: HTTP {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(f"{provider}: {exc.reason}") from exc
