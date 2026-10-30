@@ -1,22 +1,71 @@
 """The agent loop: one turn from the user's message to the assistant's reply."""
 
-from coco.agent.capabilities import Loop
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import anyio
+
+from coco.agent.capabilities import Gate, Loop
 from coco.api import tracing
 from coco.api.context import Context
-from coco.api.models import Event, EventKind, Session
+from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Model
+from coco.api.tools import Tool
+
+#: Subscriber payloads -- event details and gate previews -- are clipped to
+#: this many characters; the model always sees the full text.
+_CLIP = 200
+
+
+def _clip(text: str, limit: int = _CLIP) -> str:
+    """``text``, head-clipped for subscriber payloads when it runs long."""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…(clipped)"
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    """One approved call, staged by the resolution phase for the execution
+    phase: the call itself for events and the ledger, the tool, the parsed
+    arguments."""
+
+    call: ToolCall
+    tool: Tool
+    arguments: dict[str, Any]
+
+
+class _Batch:
+    """One round's in-flight ledger state, shared between ``run_turn`` and the
+    repair pass in its ``finally``. While a round runs, ``calls`` is the batch
+    in call order and ``results`` holds every landed text keyed by call id --
+    phase-1 refusals and executed results alike; once the round's ledger lands,
+    both empty out, so the repair has nothing to recover. A plain dict is safe:
+    trio tasks are single-threaded, so no result write overlaps the repair.
+    """
+
+    def __init__(self) -> None:
+        self.calls: tuple[ToolCall, ...] = ()
+        self.results: dict[str, str] = {}
 
 
 class AgentLoop(Plugin, Loop):
-    """Provides ``Loop`` as ``"simple"``: events, model call, message ledger.
+    """Provides ``Loop`` as ``"simple"``: events, model calls, tool rounds.
 
-    The turn is one causal chain: the trace pushed around the body makes both
-    events -- and anything the provider emits -- join one flow. The loop does
+    The turn is one causal chain: the trace pushed around the body makes every
+    event -- and anything the provider emits -- join one flow. The loop does
     no I/O; reading the user and printing replies belong to the driver.
 
     ``model`` names one of the provider's configurations for this turn;
     ``None`` uses the provider's default.
+
+    Its ``[agent-loop]`` config section: ``max_rounds`` bounds the tool rounds
+    of one turn (default 25), and ``permissions`` maps a tool name to
+    ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
+    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise.
     """
 
     provides = ((Loop, "simple"),)
@@ -24,23 +73,182 @@ class AgentLoop(Plugin, Loop):
 
     def __init__(self) -> None:
         self._model: Model | None = None
+        self._max_rounds = 25
+        self._permissions: dict[str, str] = {}
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
         self._model = ctx.select(Model)
+        section = ctx.config()
+        self._max_rounds = section.get("max_rounds", self._max_rounds)
+        self._permissions = dict(section.get("permissions", {}))
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: str | None = None
     ) -> None:
+        """One turn: model calls and tool rounds until a plain reply.
+
+        The turn exits with a balanced ledger -- every assistant tool_calls
+        segment has its tool replies -- so the next provider call never sees
+        dangling tool_use. A round's tool messages land in call order even
+        though approved calls execute concurrently. The round limit fills
+        ``(round limit reached)``; an interrupted turn repairs the ledger with
+        ``(turn interrupted)``, keeping whatever completed before the break.
+        """
         selected = self._model
         if selected is None:
             raise RuntimeError("the loop has not been set up; no model is selected")
         turn = sum(1 for m in session.messages if m.role == "user") + 1
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
+        batch = _Batch()
         try:
             ctx.emit(Event(kind=EventKind.TURN_STARTED))
-            reply = await selected.complete(list(session.messages), model=model)
-            session.append(reply)
-            ctx.emit(Event(kind=EventKind.TURN_FINISHED))
+            rounds = 0
+            while True:
+                tools = self._toolset(ctx)
+                reply = await selected.complete(list(session.messages), model=model, tools=tools)
+                session.append(reply)
+                if not reply.tool_calls:
+                    break
+                if rounds >= self._max_rounds:
+                    self._fill(session, "(round limit reached)")
+                    break
+                rounds += 1
+                await self._run_batch(ctx, session, reply.tool_calls, tools, batch)
+            reply_text = next(
+                (m.content for m in reversed(session.messages) if m.role == "assistant"), ""
+            )
+            ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
         finally:
+            self._repair(session, batch)
             tracing.pop(token)
+
+    def _toolset(self, ctx: Context) -> tuple[Tool, ...]:
+        """The aggregated toolset for one model call, read fresh each round.
+
+        Not cached: tool plugins may set up after the loop, and aggregation
+        must see the final state. A pluggy call is cheap; flattening keeps the
+        callers on plain tuples instead of one list per contributor.
+        """
+        caller = getattr(ctx.hook, "tools", None)
+        if caller is None:
+            return ()
+        return tuple(t for ts in caller() for t in ts)
+
+    async def _run_batch(
+        self,
+        ctx: Context,
+        session: Session,
+        calls: Sequence[ToolCall],
+        tools: Sequence[Tool],
+        batch: _Batch,
+    ) -> None:
+        """One tool round, in two phases: resolve every call in order -- policy,
+        arguments, gate -- then run the approved ones together.
+
+        Phase 1 is strictly serial, so approvals never overlap: each refusal
+        lands in the batch ledger right away, each approval yields a plan.
+        Phase 2 runs the plans as task-group children; every child emits its
+        own started/finished events and lands its result keyed by call id, and
+        the group closes only once every child has stopped. When it does, the
+        batch lands in call order -- refusals and results interleaved by the
+        call's position, whoever finished first -- and the batch state empties,
+        so the turn's repair pass later finds nothing in flight.
+        """
+        batch.calls = tuple(calls)
+        batch.results = {}
+        plans: list[_Plan] = []
+        for call in batch.calls:
+            resolved = await self._resolve(ctx, call, tools)
+            if isinstance(resolved, str):
+                batch.results[call.id] = resolved
+            else:
+                plans.append(resolved)
+        if plans:
+            async with anyio.create_task_group() as tg:
+                for plan in plans:
+                    tg.start_soon(self._run_one, ctx, plan, batch.results)
+        for call in batch.calls:
+            session.append(Message.tool(call.id, batch.results[call.id]))
+        batch.calls = ()
+        batch.results = {}
+
+    async def _run_one(self, ctx: Context, plan: _Plan, results: dict[str, str]) -> None:
+        """One approved call as a task-group child: its events, its run, its
+        result. The tool's exception becomes the result text, never an escape.
+        After the run returns there is no further checkpoint, so cancellation
+        cannot split the finish from the store: a TOOL_FINISHED always has its
+        result in ``results``. Single-threaded trio tasks make the shared dict
+        safe without locks."""
+        call = plan.call
+        ctx.emit(
+            Event(
+                kind=EventKind.TOOL_STARTED,
+                detail={"tool": call.name, "args": _clip(call.arguments)},
+            )
+        )
+        try:
+            answer = await plan.tool.run(plan.arguments)
+        except Exception as exc:
+            answer = f"(error: {exc})"
+        result = str(answer)
+        ctx.emit(
+            Event(
+                kind=EventKind.TOOL_FINISHED,
+                detail={"tool": call.name, "result": _clip(result)},
+            )
+        )
+        results[call.id] = result
+
+    async def _resolve(self, ctx: Context, call: ToolCall, tools: Sequence[Tool]) -> str | _Plan:
+        """One call through policy and gate, without running anything -- the
+        serial phase of a batch. Every refusal -- unknown name, bad arguments,
+        deny, ``ask`` with no gate, the operator's no -- comes back as the
+        final result text; a call that passes returns the plan the execution
+        phase runs. Gate asks happen here, strictly one call at a time."""
+        tool = next((t for t in tools if t.name == call.name), None)
+        if tool is None:
+            return f"(unknown tool: {call.name})"
+        try:
+            arguments = json.loads(call.arguments)
+        except ValueError as exc:
+            return f"(invalid arguments: {exc})"
+        if not isinstance(arguments, dict):
+            return "(invalid arguments: the arguments must be a JSON object)"
+        policy = self._permissions.get(call.name)
+        if policy is None:
+            policy = "allow" if tool.read_only else "ask"
+        if policy == "deny":
+            return f"(denied: {call.name})"
+        if policy == "ask":
+            gate = ctx.try_select(Gate)
+            if gate is None:
+                return f"(denied: {call.name} needs approval and no UI is attached)"
+            if not await gate.ask(call.name, _clip(f"{call.name} {call.arguments}")):
+                return "(denied by operator)"
+        return _Plan(call=call, tool=tool, arguments=arguments)
+
+    def _repair(self, session: Session, batch: _Batch) -> None:
+        """The interrupted turn's ledger pass: land whatever the in-flight
+        batch finished -- completed-but-unappended results, in call order --
+        then fill the still-missing calls with the reason. A batch that was
+        delivered emptied itself on the way out, so on the normal path this
+        touches nothing but the fill's unanswered scan, which also finds
+        nothing."""
+        for call in batch.calls:
+            if call.id in batch.results:
+                session.append(Message.tool(call.id, batch.results[call.id]))
+        self._fill(session, "(turn interrupted)")
+
+    def _fill(self, session: Session, reason: str) -> None:
+        """Answer every still-unanswered tool call with ``reason``.
+
+        Walking in order means an earlier round's unanswered calls fill first,
+        keeping the ledger in conversation order.
+        """
+        answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
+        for message in list(session.messages):
+            for call in message.tool_calls:
+                if call.id not in answered:
+                    session.append(Message.tool(call.id, reason))
+                    answered.add(call.id)

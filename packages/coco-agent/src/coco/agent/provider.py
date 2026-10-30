@@ -1,7 +1,10 @@
 """The reference provider: an echo model for development and tests."""
 
+from collections.abc import Sequence
+
 from coco.api.models import Message
 from coco.api.provider import FacadePlugin, Model
+from coco.api.tools import Tool
 
 
 class EchoModel(FacadePlugin, Model):
@@ -15,7 +18,11 @@ class EchoModel(FacadePlugin, Model):
     provides = ((Model, "echo"),)
 
     async def complete(
-        self, messages: list[Message], *, model: str | None = None
+        self,
+        messages: list[Message],
+        *,
+        model: str | None = None,
+        tools: Sequence[Tool] | None = None,
     ) -> Message:
         last = next((m for m in reversed(messages) if m.role == "user"), None)
         text = f"echo: {last.content}" if last is not None else "echo: (nothing to echo)"
