@@ -1,0 +1,29 @@
+# The built-in coding toolset: the tools a coding agent needs on the working
+# tree. Depends on the contract (coco-api) and anyio's worker thread -- never
+# on the application or the core. Third parties contribute their own tools
+# through the same extension point.
+
+[project]
+name = "coco-tools"
+version = "0.1.0"
+description = "The built-in coco coding tools: read, write, edit, run, glob, grep."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+    "anyio>=4.15.1",
+]
+
+[project.entry-points."coco.plugins"]
+tools = "coco.tools.builtin:CodingTools"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true
