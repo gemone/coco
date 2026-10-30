@@ -9,6 +9,7 @@ Types nothing produces yet are absent on purpose: ``Usage``, ``ToolResult`` and
 code fills in is a field plugins may start depending on for free.
 """
 
+from collections.abc import Mapping
 from enum import IntEnum, StrEnum
 from typing import Annotated, Literal
 
@@ -94,10 +95,16 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
 
 
 class EventKind(StrEnum):
-    """Closed set of events. Members arrive with their first producer."""
+    """Closed set of events. Members arrive with their first producer.
+
+    ``Event.detail`` conventions: ``TURN_FINISHED`` carries ``{reply}``,
+    ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED`` ``{tool, result}``.
+    """
 
     TURN_STARTED = "turn.started"
     TURN_FINISHED = "turn.finished"
+    TOOL_STARTED = "tool.started"
+    TOOL_FINISHED = "tool.finished"
 
 
 class Priority(IntEnum):
@@ -126,9 +133,13 @@ class Event(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     chain being handled, so a request crossing several plugins stays one trace;
     emitted at top level it keeps the id you set, or the bus names a new chain.
     Set it to join a chain you already hold (a resumed session, another process).
+
+    ``detail`` carries the kind-specific payload for subscribers; per-kind
+    conventions sit with the members in :class:`EventKind`.
     """
 
     kind: EventKind
     priority: Priority = Priority.NORMAL
     seq: int = 0
     trace_id: str = ""
+    detail: Mapping[str, str] | None = None

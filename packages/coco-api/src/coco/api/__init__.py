@@ -36,6 +36,7 @@ from coco.api.models import (
 )
 from coco.api.plugin import Plugin
 from coco.api.provider import Model
+from coco.api.tools import Tool, ToolPlugin, ToolsSpec
 
 __all__ = [
     "PLUGGY_PROJECT",
@@ -65,7 +66,10 @@ __all__ = [
     "Session",
     "ShutdownCallback",
     "Subscription",
+    "Tool",
     "ToolCall",
+    "ToolPlugin",
+    "ToolsSpec",
     "hookimpl",
     "hookspec",
 ]
