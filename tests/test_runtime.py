@@ -507,3 +507,21 @@ async def test_a_coco_error_from_inside_run_session_surfaces_unwrapped():
 
     assert "the session says no" in str(exc.value)
     assert not isinstance(exc.value, BaseExceptionGroup)
+
+
+async def test_driver_plugins_get_the_full_lifecycle():
+    """``plugins`` injects driver-owned classes: each joins the plan as
+    ``chat:<ClassName>``, gets its setup run and its teardown rolled back --
+    the same lifecycle as a discovered plugin, without a profile entry."""
+    ran: list[str] = []
+
+    class Dummy(Plugin):
+        async def setup(self, ctx):
+            ran.append("setup")
+
+        async def teardown(self) -> None:
+            ran.append("teardown")
+
+    await run_session(AppConfig(), plugins=(Dummy,))
+
+    assert ran == ["setup", "teardown"]

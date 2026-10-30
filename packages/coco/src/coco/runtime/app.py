@@ -11,11 +11,13 @@ plugins.
 """
 
 import anyio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from coco.api.config import AppConfig
 from coco.api.errors import CocoError
+from coco.api.plugin import Plugin
 from coco.core.bus import EventBus
 from coco.core.context import RealContext
+from coco.core.discovery import Discovered
 from coco.core.plan import plan_for
 from coco.runtime.assembly import Assembler
 
@@ -25,6 +27,7 @@ async def run_session(
     *,
     profile: str | None = None,
     drive: Callable[[RealContext], Awaitable[None]] | None = None,
+    plugins: Sequence[type[Plugin]] = (),
 ) -> None:
     """Assemble a profile, host the bus until it settles, then tear down.
 
@@ -34,13 +37,21 @@ async def run_session(
     settle before teardown. Without it the session hosts an idle bus until
     interrupted, which is what ``coco run`` does.
 
+    ``plugins`` are driver-injected plugins: each class joins the plan as
+    ``chat:<ClassName>`` from the ``driver`` distribution -- same ownership,
+    disposal, rollback as discovered ones.
+
     Two task groups are in play and they are not the same thing: the bus owns the
     one running its dispatcher and the actor tasks it starts on demand, and this
     function owns the one running long-lived plugin tasks registered through
     ``ctx.task``. Keeping them apart means a plugin's background work cannot keep
     the bus alive, and the bus cannot keep a plugin alive.
     """
-    plan = plan_for(config, profile=profile)
+    extra = {
+        f"chat:{cls.__name__}": Discovered(key=f"chat:{cls.__name__}", cls=cls, dist="driver")
+        for cls in plugins
+    }
+    plan = plan_for(config, profile=profile, extra=extra)
 
     try:
         async with anyio.create_task_group() as tg:

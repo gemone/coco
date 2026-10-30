@@ -25,12 +25,24 @@ def plan_for(
     profile: str | None = None,
     discovered: Mapping[str, discovery.Discovered] | None = None,
     profiles: Mapping[str, Path | Traversable] | None = None,
+    extra: Mapping[str, discovery.Discovered] | None = None,
 ) -> Plan:
     """Resolve a profile into a plan without instantiating anything.
 
     The default lives on ``CoreConfig.profile``, in one place: a second fallback
     here would be unreachable and would quietly disagree with the first.
+
+    ``extra`` is the driver's injection seam: driver-contributed plugins join
+    the plan without touching profile files or entry points. The entries merge
+    into the discovered map -- a colliding key replaces the discovered one --
+    and their keys are appended to the profile's own names, so ordering and
+    validation are identical to a discovered plugin; a name the profile also
+    lists fails exactly the way listing it twice in the profile would.
     """
     name = profile or config.core.profile
-    found = discovered if discovered is not None else discovery.plugins()
-    return resolve.solve(registry.plugin_names(name, profiles), found, config, name)
+    found = dict(discovered if discovered is not None else discovery.plugins())
+    listing = list(registry.plugin_names(name, profiles))
+    if extra:
+        found.update(extra)
+        listing.extend(extra)
+    return resolve.solve(listing, found, config, name)
