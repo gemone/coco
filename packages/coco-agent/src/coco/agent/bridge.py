@@ -39,6 +39,8 @@ class Bridge:
         self._token: trio.lowlevel.TrioToken | None = None
         self._waiters: set[anyio.Event] = set()
         self._closed = False
+        #: The profile a restart asked for, or None while none did.
+        self._restart: str | None = None
         #: Posts an approval question to the app; injected by the UI plugin.
         self.ask_ui: Callable[[str], None] | None = None
 
@@ -66,9 +68,28 @@ class Bridge:
             self._closed = True
         self._wake_soon()
 
+    def request_restart(self, profile: str | None) -> None:
+        """Ask for the session to end and come back with another profile.
+
+        Provider switches cannot hot-swap -- a session's assembly is solved
+        once per run -- so the front ends the session naming the profile the
+        driver should come back with. Setting the profile also closes the
+        bridge, so parked receives drain and the session unwinds.
+        """
+        with self._lock:
+            self._restart = profile
+            self._closed = True
+        self._wake_soon()
+
     def closed(self) -> bool:
         with self._lock:
             return self._closed
+
+    @property
+    def restart_profile(self) -> str | None:
+        """The profile a restart asked for; ``None`` when none did."""
+        with self._lock:
+            return self._restart
 
     def _push(self, kind: str, value: Any) -> None:
         with self._lock:

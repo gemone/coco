@@ -6,6 +6,7 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 """
 
 from functools import partial
+from typing import cast
 
 import anyio
 import typer
@@ -49,11 +50,35 @@ def chat(profile: str = PROFILE) -> None:
 
 
 async def _run(profile: str | None) -> None:
-    await run_session(load(), profile=profile, plugins=(ChatUI,), drive=_drive)
+    """Run chat sessions back to back, restarting into the profile the front
+    asked for.
+
+    The loop is the provider switch: one session per provider, and because
+    ``run_session`` tears down cleanly, the next iteration re-solves with
+    fresh config -- the front wrote a model entry or picked a provider and
+    closed its bridge to ask for exactly this. ``None`` (ctrl+d, /quit, EOF)
+    ends it. ``ChatUI`` is captured through the drive because ``run_session``
+    instantiates its plugins itself.
+    """
+    current = profile
+    front: list[ChatUI] = []  # one entry: the session's UI plugin, set by the drive
+    while True:
+        config = load()
+        front.clear()
+        await run_session(config, profile=current, plugins=(ChatUI,), drive=partial(_drive, front))
+        nxt = front[0].restart_profile if front else None
+        if nxt is None:
+            return
+        current = nxt
 
 
-async def _drive(ctx: RealContext) -> None:
-    """Read a line, dispatch it, run the turn; print nothing the bus renders."""
+async def _drive(front: list[ChatUI], ctx: RealContext) -> None:
+    """Read a line, dispatch it, run the turn; print nothing the bus renders.
+
+    ``front`` collects the session's UI plugin so the restart loop above can
+    read the front's restart request once the session has unwound.
+    """
+    front.append(cast(ChatUI, ctx.select(Console)))
     loop = ctx.select(Loop)
     console = ctx.select(Console)
     model: str | None = None  # the provider's configured default

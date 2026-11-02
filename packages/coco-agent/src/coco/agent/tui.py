@@ -8,27 +8,35 @@ implementation: stdin lines, typer.echo rendering, no prompts.
 """
 
 import contextlib
+import re
 import signal
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import anyio
 import typer
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
 from coco.api.context import Context
+from coco.api.errors import ProviderError
 from coco.api.models import Event, EventKind
 from coco.api.plugin import Plugin
+from coco.api.provider import Model, model_pool
+from coco.core.config import load
+from coco.core.crypto import encrypt, load_or_create_keyfile
+from coco.core.paths import config_file, credentials_file, keyfile
+from coco.core.toml import read_toml, write_toml
 from rich.markdown import Markdown
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Header, Input, RichLog, Static
+from textual.widgets import Footer, Header, Input, OptionList, RichLog, Static
+from textual.widgets.option_list import Option
 
 
 class ApprovalScreen(ModalScreen[bool]):
@@ -57,6 +65,188 @@ class ApprovalScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+#: The model menu's provider catalogue: provider key -> (config section, profile
+#: name, default credential name). openai-responses shares the openai adapter's
+#: credential -- one ``DEFAULT_SECRET`` covers both adapters of a distribution --
+#: so the credential name is not derived from the key.
+PROVIDERS: dict[str, tuple[str, str, str]] = {
+    "openai": ("openai", "openai", "openai_api_key"),
+    "openai-responses": ("openai-responses", "openai-responses", "openai_api_key"),
+    "anthropic": ("anthropic", "anthropic", "anthropic_api_key"),
+}
+
+#: The bundled echo profile the menu restarts into when the user picks echo.
+ECHO_PROFILE = "agent"
+
+#: The add-model form's config-name rule.
+_NAME = re.compile(r"[a-z0-9_-]+")
+
+
+class ModelScreen(ModalScreen[None]):
+    """The model menu: the active provider's named configs, echo, the add-model
+    form and the other providers, one selectable row each.
+
+    Selection verbs: a same-provider row reuses the drive's existing
+    ``/model <name>`` line over the bridge -- the command channel is the
+    app's, nothing new; echo and a provider row close the session naming the
+    profile the cli restart loop should come back with. The marked row is the
+    provider's configured default, not the drive's live /model choice --
+    drive-side state the front cannot see. On the echo front every add row
+    names a provider: the form's provider is fixed before the form opens, and
+    picking a provider row without a credential would fail the next assembly
+    loudly, so adding is the path a fresh install takes.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
+
+    def __init__(self, chat: ChatApp) -> None:
+        # The app is passed in, not taken from ``self.app``: that property is
+        # typed ``App``, and the screens need the concrete front.
+        super().__init__()
+        self._chat = chat
+
+    def compose(self) -> ComposeResult:
+        app = self._chat
+        options: list[Option] = [
+            Option(
+                f"{app.provider} · {name} ({model})" + ("  · default" if default else ""),
+                id=f"model:{name}",
+            )
+            for name, model, default in app.entries
+        ]
+        options.append(Option("echo · built-in", id="echo"))
+        if app.provider is not None:
+            options.append(Option("add model…", id="add"))
+        else:
+            options.extend(Option(f"add model · {key}", id=f"add:{key}") for key in PROVIDERS)
+        options.extend(
+            Option(f"switch provider · {key}", id=f"provider:{key}")
+            for key in PROVIDERS
+            if key != app.provider
+        )
+        yield OptionList(*options, id="menu", markup=False)
+
+    def action_close(self) -> None:
+        """escape: leave the menu, changing nothing."""
+        self.dismiss(None)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """Dispatch one row: send the /model line, push the form, or ask for the
+        restart; the menu closes unless the form takes over the floor."""
+        option_id = event.option.id or ""
+        if option_id == "echo":
+            self._chat.show_notice(f"switching to {ECHO_PROFILE}…")
+            self._chat.request_restart(ECHO_PROFILE)
+            self.dismiss()
+        elif option_id == "add":
+            provider = self._chat.provider
+            if provider is not None:  # the row only exists when a provider is active
+                self._chat.push_screen(AddModelScreen(self._chat, provider))
+        elif option_id.startswith("add:"):
+            self._chat.push_screen(AddModelScreen(self._chat, option_id.removeprefix("add:")))
+        elif option_id.startswith("model:"):
+            self._chat.switch_model(option_id.removeprefix("model:"))
+            self.dismiss()
+        elif option_id.startswith("provider:"):
+            profile = PROVIDERS[option_id.removeprefix("provider:")][1]
+            self._chat.show_notice(f"switching to {profile}…")
+            self._chat.request_restart(profile)
+            self.dismiss()
+
+
+class AddModelScreen(ModalScreen[None]):
+    """The add-model form: one provider's new named config plus its credential.
+
+    The provider is named by the menu row that pushed the form. Saving happens
+    here, on the TUI thread -- one small config rewrite plus one credential
+    entry, deliberately tiny file I/O with no loops, so the front stays
+    responsive; handing it to the trio side would need a new bridge kind for
+    one file write. The restart request at the end is the switch: the cli loop
+    comes back with the provider's profile and a fresh solve over the
+    just-written config.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "cancel")]
+
+    def __init__(self, chat: ChatApp, provider: str) -> None:
+        super().__init__()
+        self._chat = chat
+        self._provider = provider
+
+    def compose(self) -> ComposeResult:
+        with Container(id="add-model") as box:
+            box.border_title = f"add model · {self._provider}"
+            yield Static("name")
+            yield Input(id="name", placeholder="fast")
+            yield Static("model id")
+            yield Input(id="model", placeholder="gpt-4o-mini")
+            yield Static("base url (optional)")
+            yield Input(id="base", placeholder="(provider default)")
+            yield Static("api key (stored encrypted)")
+            yield Input(id="key", placeholder="(required)")
+            yield Static("", id="error")
+
+    def on_mount(self) -> None:
+        self.query_one("#name", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Enter walks the fields in order; the last one submits the form.
+        Stopped here so the app's own submitted-line handler never treats a
+        form field as a chat line."""
+        event.stop()
+        if event.input.id == "key":
+            self._save()
+        elif event.input.id == "name":
+            self.query_one("#model", Input).focus()
+        elif event.input.id == "model":
+            self.query_one("#base", Input).focus()
+        elif event.input.id == "base":
+            self.query_one("#key", Input).focus()
+
+    def action_cancel(self) -> None:
+        """escape: leave the form, saving nothing."""
+        self.dismiss(None)
+
+    def _save(self) -> None:
+        """Validate, persist one merged rewrite of both files, then ask for the
+        restart that switches provider; the form stays up over any problem.
+
+        The config is re-read whole and re-written whole, so sections the front
+        knows nothing about survive. The key lands encrypted and the file kept
+        at 0600 -- the credential facade's own rule, mirrored.
+        """
+        name = self.query_one("#name", Input).value.strip()
+        model_id = self.query_one("#model", Input).value.strip()
+        base = self.query_one("#base", Input).value.strip()
+        key = self.query_one("#key", Input).value.strip()
+        if not name or not _NAME.fullmatch(name):
+            error = "name: lowercase letters, digits, - and _ only"
+        elif not model_id:
+            error = "model id is required"
+        elif not key:
+            error = "api key is required"
+        else:
+            error = None
+        if error is not None:
+            self.query_one("#error", Static).update(error)
+            return
+        raw = read_toml(config_file(), what="configuration")
+        section = raw.setdefault(self._provider, {})
+        models = section.setdefault("models", {})
+        models[name] = {"model": model_id, **({"base_url": base} if base else {})}
+        if section.get("default") is None and len(models) == 1:
+            section["default"] = name
+        write_toml(config_file(), raw)
+        creds = read_toml(credentials_file(), what="credentials")
+        creds[PROVIDERS[self._provider][2]] = encrypt(key, load_or_create_keyfile(keyfile()))
+        write_toml(credentials_file(), creds)
+        credentials_file().chmod(0o600)
+        profile = PROVIDERS[self._provider][1]
+        self._chat.show_notice(f"switching to {profile}…")
+        self._chat.request_restart(profile)
+        self.dismiss()
+
+
 class ChatApp(App[None]):
     """The chat front: transcript, status bar, prompt, approval modal.
 
@@ -69,7 +259,10 @@ class ChatApp(App[None]):
 
     #: One dim banner the app writes for itself on mount; the keys are the
     #: app's, not the model's or the profile's.
-    WELCOME = "coco chat · /model /tools /quit · ctrl+c cancel · ctrl+d quit · ctrl+p/ctrl+n history"
+    WELCOME = (
+        "coco chat · /model /tools /quit · tab models · ctrl+c cancel · ctrl+d quit"
+        " · ctrl+p/ctrl+n history"
+    )
 
     CSS = """
     RichLog { height: 1fr; }
@@ -77,21 +270,38 @@ class ChatApp(App[None]):
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
     #approval { border: round $primary; background: $panel; padding: 1 2; width: auto; max-width: 80; }
+    #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
+    #add-model { border: round $primary; background: $panel; padding: 1 2; width: 46; }
     """
 
     # Priority: the input owns ctrl+c/ctrl+d for copy/delete otherwise. The
     # history keys are the readline pair -- arrows stay with cursor movement
     # inside the input; walking submitted lines rides ctrl+p/ctrl+n instead.
+    # tab rides the priority lane like the other app keys: with the prompt
+    # focused it would otherwise land as the screen's focus-next.
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "cancel_turn", "cancel", priority=True),
         Binding("ctrl+d", "quit", "quit", priority=True),
         Binding("ctrl+p", "history_prev", "prev", priority=True),
         Binding("ctrl+n", "history_next", "next", priority=True),
+        Binding("tab", "models", "models", priority=True),
     ]
 
-    def __init__(self, bridge: Bridge) -> None:
+    def __init__(
+        self,
+        bridge: Bridge,
+        *,
+        provider: str | None = None,
+        entries: Sequence[tuple[str, str, bool]] = (),
+        open_menu: bool = False,
+    ) -> None:
         super().__init__()
         self._bridge = bridge
+        #: The active provider's key ("openai", ...); None on the echo front.
+        self.provider: str | None = provider
+        #: The active provider's named configs: (name, model id, is-default).
+        self.entries: Sequence[tuple[str, str, bool]] = entries
+        self._open_menu = open_menu
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
@@ -106,6 +316,25 @@ class ChatApp(App[None]):
     def on_mount(self) -> None:
         self._transcript().write(Text(self.WELCOME, style="dim"))
         self.query_one(Input).focus()
+        # First-run onboarding: the front knows no provider is configured, so
+        # the menu is the session's first surface.
+        if self._open_menu:
+            self.push_screen(ModelScreen(self))
+
+    def switch_model(self, name: str) -> None:
+        """One same-provider switch: the drive's existing /model line."""
+        self._bridge.send(f"/model {name}")
+
+    def request_restart(self, profile: str) -> None:
+        """Close the session asking for the named profile -- the cli loop's
+        restart is the provider switch."""
+        self._bridge.request_restart(profile)
+
+    def action_models(self) -> None:
+        """tab: the model menu, unless a modal holds the floor."""
+        if isinstance(self.screen, ModalScreen):
+            return
+        self.push_screen(ModelScreen(self))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """The raw line crosses the bridge; the drive owns what it means."""
@@ -234,7 +463,11 @@ class ChatUI(Plugin, Gate, Console):
         """The tty branch: build the bridge, start the app on its own thread."""
         bridge = Bridge()
         await bridge.start()
-        app = ChatApp(bridge)
+        model = ctx.try_select(Model)
+        plugin = cast(Plugin, model) if model is not None else None
+        impl = str(plugin.provides[0][1]) if plugin is not None else ""
+        provider, entries, open_menu = self._front(impl, load().plugin_config)
+        app = ChatApp(bridge, provider=provider, entries=entries, open_menu=open_menu)
         bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
         self._bridge = bridge
         self._app = app
@@ -243,6 +476,35 @@ class ChatUI(Plugin, Gate, Console):
         )
         self._thread.start()
         ctx.on_shutdown(self._join)
+
+    @staticmethod
+    def _front(
+        impl: str, plugin_config: Mapping[str, Any]
+    ) -> tuple[str | None, list[tuple[str, str, bool]], bool]:
+        """What the menu needs from the session and the config, before the app
+        starts: the provider key, the active provider's named configs, and the
+        first-run flag.
+
+        The provider key is read off the assembled ``Model`` implementation's
+        ``provides`` declaration -- the Context contract exposes no profile
+        name to a plugin, and that declaration IS the profile's selection
+        (``echo``/empty maps to the echo front's ``None``). The named configs
+        come from the provider's section, parsed by the same ``model_pool``
+        the providers themselves use; a broken section lists no rows rather
+        than killing the front. ``open_menu`` is the onboarding rule: echo
+        front and not one provider section anywhere in the config.
+        """
+        provider = None if impl in ("", "echo") else impl
+        open_menu = provider is None and not (set(plugin_config) & set(PROVIDERS))
+        section = plugin_config.get(PROVIDERS[provider][0], {}) if provider else {}
+        try:
+            pool, default = model_pool(section, provider=provider or "openai")
+        except ProviderError:
+            pool, default = {}, ""
+        entries = [
+            (name, str(entry.get("model", "")), name == default) for name, entry in pool.items()
+        ]
+        return provider, entries, open_menu
 
     @staticmethod
     def _run_app(app: ChatApp, bridge: Bridge) -> None:
@@ -321,6 +583,14 @@ class ChatUI(Plugin, Gate, Console):
                 typer.echo(f"  └ {detail['result']}")
         elif event.kind is EventKind.TURN_FINISHED:
             typer.echo(detail["reply"])
+
+    @property
+    def restart_profile(self) -> str | None:
+        """The profile the cli restart loop should come back with: the bridge's
+        value, read after the session has unwound; ``None`` in line mode, where
+        no restart channel exists."""
+        bridge = self._bridge
+        return bridge.restart_profile if bridge is not None else None
 
     async def receive(self) -> str | None:
         """The next line, or ``None`` at EOF / a closed front.

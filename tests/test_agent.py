@@ -12,10 +12,11 @@ from typing import Any, ClassVar
 
 import anyio
 import pytest
-from coco.agent.capabilities import Gate, Loop
+from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
 from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
+from coco.agent.tui import ChatUI
 from coco.api.config import AppConfig
 from coco.api.errors import DiscoveryError, ProviderError
 from coco.api.hooks import hookimpl
@@ -44,6 +45,27 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
 
     assert "agent" in files
     assert registry.plugin_names("agent") == ["tools", "agent-loop", "agent-echo"]
+
+
+def test_the_provider_profiles_gain_the_tools_plugin(coco_home):
+    """The three provider profiles list tools ahead of the loop: tools has no
+    requires and keeps its listing slot, and the loop still orders behind its
+    provider (Model before Loop) at solve time."""
+    assert registry.plugin_names("openai") == ["tools", "agent-loop", "openai"]
+    assert registry.plugin_names("openai-responses") == ["tools", "agent-loop", "openai-responses"]
+    assert registry.plugin_names("anthropic") == ["tools", "agent-loop", "anthropic"]
+
+
+def test_the_provider_plans_order_the_loop_after_the_provider(coco_home):
+    """The solved order for a provider profile: tools, then the provider
+    (Model), then the loop (which requires Model)."""
+    for profile, provider in (
+        ("openai", "openai"),
+        ("openai-responses", "openai-responses"),
+        ("anthropic", "anthropic"),
+    ):
+        plan = plan_for(load(), profile=profile)
+        assert [e.key for e in plan.order] == ["tools", provider, "agent-loop"]
 
 
 def test_a_broken_profile_package_is_a_discovery_error(monkeypatch, coco_home):
@@ -153,6 +175,79 @@ def test_chat_exits_cleanly_on_both_quit_spellings(coco_home):
         result = runner.invoke(chat_app, [], input=farewell)
 
         assert result.exit_code == 0, result.output
+
+
+async def test_the_chat_loop_restarts_into_the_profile_the_front_asked_for(
+    coco_home, monkeypatch
+):
+    """The restart loop is the provider switch: the front's restart profile
+    names the next session's profile, config is re-loaded each iteration, and
+    a session without a request ends the loop."""
+    from coco.agent import cli as agent_cli
+    from types import SimpleNamespace
+
+    class StubUI:
+        """The front stand-in: each session leaves one scripted restart ask."""
+
+        restart_profile: str | None = None
+
+    restarts = iter(["openai", None])
+    profiles: list[str | None] = []
+    front: list[StubUI] = []
+
+    async def fake_run_session(config, *, profile=None, drive=None, plugins=()):
+        profiles.append(profile)
+        ui = StubUI()
+        ui.restart_profile = next(restarts)
+        front.append(ui)
+        if drive is not None:
+            await drive(SimpleNamespace(select=lambda cap: ui))
+
+    async def fake_drive(seen, ctx):
+        seen.append(ctx.select(Console))
+
+    monkeypatch.setattr(agent_cli, "run_session", fake_run_session)
+    monkeypatch.setattr(agent_cli, "_drive", fake_drive)
+
+    await agent_cli._run(None)
+
+    assert profiles == [None, "openai"]
+
+
+def test_the_front_config_maps_the_active_provider_to_menu_rows(coco_home):
+    """The menu's rows come from the active provider's section: named configs
+    with model ids, the configured default marked; other sections are ignored
+    and a provider front never auto-opens the menu."""
+    config = {
+        "openai": {
+            "default": "fast",
+            "models": {
+                "fast": {"model": "gpt-4o-mini"},
+                "big": {"model": "gpt-4o"},
+            },
+        },
+        "anthropic": {"models": {"claude": {"model": "claude-sonnet-4"}}},
+    }
+    provider, entries, open_menu = ChatUI._front("openai", config)
+
+    assert provider == "openai"
+    assert entries == [("fast", "gpt-4o-mini", True), ("big", "gpt-4o", False)]
+    assert open_menu is False
+
+
+def test_the_front_config_marks_first_run(coco_home):
+    """No provider section anywhere: the echo front flags the menu to open on
+    mount (first-run onboarding); on a provider front it never does."""
+    assert ChatUI._front("", {}) == (None, [], True)
+    assert ChatUI._front("echo", {}) == (None, [], True)
+
+
+def test_a_broken_provider_section_lists_no_rows(coco_home):
+    """Several configs and no default is a broken section: the menu lists no
+    model rows rather than failing the front."""
+    broken = {"openai": {"models": {"a": {"model": "x"}, "b": {"model": "y"}}}}
+
+    assert ChatUI._front("openai", broken) == ("openai", [], False)
 
 
 def test_chat_tools_lists_the_builtins(coco_home):

@@ -70,6 +70,20 @@ async def test_close_wakes_a_blocked_receive():
     assert got == [None]
 
 
+async def test_a_restart_request_names_the_profile_and_ends_the_session():
+    """``request_restart`` records the profile and closes the bridge: a receive
+    parked before the request drains to ``None`` and the profile survives the
+    unwind -- the cli loop reads it once the session is gone."""
+    bridge = Bridge()
+    await bridge.start()
+    assert bridge.restart_profile is None
+    _tui_side(bridge.request_restart, "openai")
+    while not bridge.closed():
+        await anyio.sleep(0.01)
+    assert await bridge.receive() is None
+    assert bridge.restart_profile == "openai"
+
+
 async def test_cancel_fires_wait_cancel_and_re_arms():
     """A cancel reaches a parked watcher, and the wake re-arms: without a new
     cancel the second wait blocks."""
@@ -175,7 +189,7 @@ class FakeApp:
     """A ChatApp stand-in: records what crosses ``call_from_thread`` and runs
     a poll loop instead of textual's event loop, so no real TUI is needed."""
 
-    def __init__(self, bridge: Bridge) -> None:
+    def __init__(self, bridge: Bridge, **_: object) -> None:
         self.bridge = bridge
         self.questions: list[str] = []
         self.log: list[tuple[str, tuple[object, ...]]] = []
@@ -207,10 +221,11 @@ class FakeApp:
         pass
 
 
-async def test_the_tty_branch_wires_the_front_through_the_bridge(monkeypatch):
+async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monkeypatch):
     """With ttys on both ends, the UI plugin builds a bridge and a (faked)
     app on a thread; renders cross onto the app, an approval round-trips, and
-    the console surface routes to the bridge -- the drive stays mode-agnostic."""
+    the console surface routes to the bridge -- the drive stays mode-agnostic.
+    ``coco_home`` keeps the setup-time config read hermetic."""
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(tui, "ChatApp", FakeApp)
