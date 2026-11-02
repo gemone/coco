@@ -45,7 +45,8 @@ class ApprovalScreen(ModalScreen[bool]):
         self._question = question
 
     def compose(self) -> ComposeResult:
-        with Container(id="approval"):
+        with Container(id="approval") as box:
+            box.border_title = "approve?"
             yield Static(self._question)
             yield Static("y approve  ·  n refuse", id="approval-hint")
 
@@ -57,7 +58,7 @@ class ApprovalScreen(ModalScreen[bool]):
 
 
 class ChatApp(App[None]):
-    """The chat front: transcript, prompt, approval modal.
+    """The chat front: transcript, status bar, prompt, approval modal.
 
     Runs on its own thread under textual's event loop. The trio side never
     touches widgets directly -- every entry point below is either called by
@@ -66,35 +67,84 @@ class ChatApp(App[None]):
     is data, not markup to interpret.
     """
 
+    #: One dim banner the app writes for itself on mount; the keys are the
+    #: app's, not the model's or the profile's.
+    WELCOME = "coco chat · /model /tools /quit · ctrl+c cancel · ctrl+d quit · ctrl+p/ctrl+n history"
+
     CSS = """
     RichLog { height: 1fr; }
-    Input { dock: bottom; }
-    #approval { border: round $primary; padding: 1 2; width: auto; max-width: 80; }
+    Static#status { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
+    Input { border: round $panel; }
+    Input:focus { border: round $primary; }
+    #approval { border: round $primary; background: $panel; padding: 1 2; width: auto; max-width: 80; }
     """
 
-    # Priority: the input owns ctrl+c/ctrl+d for copy/delete otherwise.
+    # Priority: the input owns ctrl+c/ctrl+d for copy/delete otherwise. The
+    # history keys are the readline pair -- arrows stay with cursor movement
+    # inside the input; walking submitted lines rides ctrl+p/ctrl+n instead.
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "cancel_turn", "cancel", priority=True),
         Binding("ctrl+d", "quit", "quit", priority=True),
+        Binding("ctrl+p", "history_prev", "prev", priority=True),
+        Binding("ctrl+n", "history_next", "next", priority=True),
     ]
 
     def __init__(self, bridge: Bridge) -> None:
         super().__init__()
         self._bridge = bridge
+        self._history: list[str] = []
+        self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
+        self._draft = ""
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield RichLog(markup=False, highlight=False, id="log")
+        yield Static("ready", id="status")
         yield Input(placeholder="message  (/model, /tools, /quit)")
-        yield Footer()
+        yield Footer(show_command_palette=False)  # ctrl+p is history, not the palette
 
     def on_mount(self) -> None:
+        self._transcript().write(Text(self.WELCOME, style="dim"))
         self.query_one(Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """The raw line crosses the bridge; the drive owns what it means."""
-        self._bridge.send(event.value)
+        line = event.value
+        self._bridge.send(line)
+        self._remember(line)
+        # The prompt clears on submit, so the transcript would lose the
+        # question; echoing it here is the front's own rendering. Slash
+        # commands stay out -- the drive answers them with notices.
+        if line and not line.startswith("/"):
+            self.show_user(line)
         event.input.value = ""
+
+    def _remember(self, line: str) -> None:
+        """Ring the submitted lines: adjacent dupes collapse, the cursor resets."""
+        if line and (not self._history or line != self._history[-1]):
+            self._history.append(line)
+        self._cursor = len(self._history)
+        self._draft = ""
+
+    def action_history_prev(self) -> None:
+        """Step back through submitted lines; the bottom entry is saved as draft."""
+        if self.focused is not self.query_one(Input):
+            return
+        if self._cursor == len(self._history):
+            self._draft = self.query_one(Input).value
+        if self._cursor > 0:
+            self._cursor -= 1
+            self.query_one(Input).value = self._history[self._cursor]
+
+    def action_history_next(self) -> None:
+        """Step forward; past the newest entry the saved draft comes back."""
+        if self.focused is not self.query_one(Input):
+            return
+        if self._cursor < len(self._history):
+            self._cursor += 1
+            self.query_one(Input).value = (
+                self._history[self._cursor] if self._cursor < len(self._history) else self._draft
+            )
 
     def action_cancel_turn(self) -> None:
         self._bridge.cancel()
@@ -106,26 +156,38 @@ class ChatApp(App[None]):
 
     def ask_approval(self, question: str) -> None:
         """Show the approval modal; its dismissal answers through the bridge."""
+        self.show_status("waiting for approval…")
         self.push_screen(ApprovalScreen(question), callback=self._answer)
 
     def _answer(self, ok: bool | None) -> None:
+        self.show_status("thinking…")
         self._bridge.answer(bool(ok))
 
     def show_user(self, text: str) -> None:
-        self._transcript().write(Text("you: ", style="bold") + Text(text))
+        self._transcript().write(Text())
+        self._transcript().write(Text("you", style="bold cyan") + Text("  ") + Text(text))
 
     def show_assistant(self, text: str) -> None:
         self._transcript().write(Markdown(text))
+        self._transcript().write(Text())
 
     def show_tool(self, detail: Mapping[str, str]) -> None:
         """One tool line: a start (name and arguments) or a result, by key."""
         if "result" in detail:
-            self._transcript().write(Text(f"  └ {detail['result']}", style="dim"))
+            self._transcript().write(Text(f"│ {detail['result']}", style="dim"))
         else:
-            self._transcript().write(Text(f"● {detail['tool']} {detail['args']}"))
+            self._transcript().write(
+                Text("● ", style="bold")
+                + Text(detail["tool"], style="bold")
+                + Text(f" {detail['args']}", style="dim")
+            )
 
     def show_notice(self, text: str) -> None:
-        self._transcript().write(Text(text, style="yellow"))
+        self._transcript().write(Text(text, style="yellow italic"))
+
+    def show_status(self, text: str) -> None:
+        """One line of turn state; the trio side drives it from the render flow."""
+        self.query_one("#status", Static).update(text)
 
     def _transcript(self) -> RichLog:
         return self.query_one(RichLog)
@@ -235,23 +297,30 @@ class ChatUI(Plugin, Gate, Console):
     async def _render(self, event: Event) -> None:
         """Deliver the turn's flow to whichever front is attached: each tool's
         start and result, then the reply -- the drive's old reply echo lives
-        here now. TURN_STARTED is the silent marker that opens the chain."""
-        if event.kind is EventKind.TURN_STARTED:
-            return
+        here now. The TUI also gets one status line per event (thinking /
+        running / ready); line mode keeps its plain echo, no status."""
         detail = event.detail or {}
         tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
-        if tool_line:
-            if self._app is not None:
+        if self._app is not None:
+            if event.kind is EventKind.TURN_STARTED:
+                self._to_app(self._app.show_status, "thinking…")
+            elif tool_line:
                 self._to_app(self._app.show_tool, detail)
-            elif event.kind is EventKind.TOOL_STARTED:
+                if event.kind is EventKind.TOOL_STARTED:
+                    self._to_app(self._app.show_status, f"running {detail['tool']}…")
+                else:
+                    self._to_app(self._app.show_status, "thinking…")
+            else:
+                self._to_app(self._app.show_assistant, detail["reply"])
+                self._to_app(self._app.show_status, "ready")
+            return
+        if tool_line:
+            if event.kind is EventKind.TOOL_STARTED:
                 typer.echo(f"● {detail['tool']} {detail['args']}")
             else:
                 typer.echo(f"  └ {detail['result']}")
         elif event.kind is EventKind.TURN_FINISHED:
-            if self._app is not None:
-                self._to_app(self._app.show_assistant, detail["reply"])
-            else:
-                typer.echo(detail["reply"])
+            typer.echo(detail["reply"])
 
     async def receive(self) -> str | None:
         """The next line, or ``None`` at EOF / a closed front.

@@ -194,6 +194,9 @@ class FakeApp:
     def show_tool(self, detail: Mapping[str, str]) -> None:
         pass
 
+    def show_status(self, text: str) -> None:
+        pass
+
     def show_assistant(self, text: str) -> None:
         pass
 
