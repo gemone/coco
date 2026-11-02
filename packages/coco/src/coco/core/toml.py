@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import msgspec
+import tomli_w
 from coco.api.errors import ConfigError
 
 
@@ -23,6 +24,17 @@ def read_toml(path: Path | Traversable, *, what: str = "configuration") -> dict[
         return msgspec.toml.decode(path.read_bytes())
     except msgspec.DecodeError as exc:
         raise ConfigError(f"{path}: {what} is not valid TOML: {exc}") from exc
+
+
+def write_toml(path: Path, table: Mapping[str, Any]) -> None:
+    """Write one TOML table to ``path`` as UTF-8 text.
+
+    Preserves nothing itself: whatever should survive the write must already
+    sit in ``table`` -- callers read, merge, then hand over the whole file
+    content. Nested tables land as ``[dotted.sections]``.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(tomli_w.dumps(dict(table)), encoding="utf-8")
 
 
 def dump_strings(table: Mapping[str, str]) -> str:
