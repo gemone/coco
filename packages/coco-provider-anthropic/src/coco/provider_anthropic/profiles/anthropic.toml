@@ -1,1 +1,1 @@
-plugins = ["agent-loop", "anthropic"]
+plugins = ["tools", "agent-loop", "anthropic"]

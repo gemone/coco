@@ -1,1 +1,1 @@
-plugins = ["agent-loop", "openai"]
+plugins = ["tools", "agent-loop", "openai"]

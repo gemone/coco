@@ -700,5 +700,5 @@ def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
         ("anthropic", "anthropic"),
     ):
         plan = plan_for(load(), profile=profile)
-        assert [e.key for e in plan.order] == [key, "agent-loop"]
+        assert [e.key for e in plan.order] == ["tools", key, "agent-loop"]
         assert plan.selected == {Model: key, Loop: "simple"}
