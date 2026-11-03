@@ -216,8 +216,9 @@ async def test_the_chat_loop_restarts_into_the_profile_the_front_asked_for(
 
 def test_the_front_config_maps_the_active_provider_to_menu_rows(coco_home):
     """The menu's rows come from the active provider's section: named configs
-    with model ids, the configured default marked; other sections are ignored
-    and a provider front never auto-opens the menu."""
+    with model ids, the configured default marked; a section that parses puts
+    its provider among the switch targets and its names into the suggestion
+    pool."""
     config = {
         "openai": {
             "default": "fast",
@@ -228,26 +229,31 @@ def test_the_front_config_maps_the_active_provider_to_menu_rows(coco_home):
         },
         "anthropic": {"models": {"claude": {"model": "claude-sonnet-4"}}},
     }
-    provider, entries, open_menu = ChatUI._front("openai", config)
+    front = ChatUI._front("openai", config)
 
-    assert provider == "openai"
-    assert entries == [("fast", "gpt-4o-mini", True), ("big", "gpt-4o", False)]
-    assert open_menu is False
+    assert front.provider == "openai"
+    assert front.entries == [("fast", "gpt-4o-mini", True), ("big", "gpt-4o", False)]
+    assert front.configured == {"openai", "anthropic"}
+    assert front.names == {"openai": {"fast", "big"}, "anthropic": {"claude"}}
 
 
-def test_the_front_config_marks_first_run(coco_home):
-    """No provider section anywhere: the echo front flags the menu to open on
-    mount (first-run onboarding); on a provider front it never does."""
-    assert ChatUI._front("", {}) == (None, [], True)
-    assert ChatUI._front("echo", {}) == (None, [], True)
+def test_the_front_config_offers_only_parsing_providers_as_switch_targets(coco_home):
+    """A missing, empty or broken section keeps its provider off the switch
+    list -- the menu offers it as an add-model row instead, never a switch
+    that would fail the next assembly."""
+    assert ChatUI._front("", {}).configured == frozenset()
+    broken = {"openai": {"models": {"a": {"model": "x"}, "b": {"model": "y"}}}}
+    assert ChatUI._front("echo", broken).configured == frozenset()
+    assert ChatUI._front("openai", broken).configured == frozenset()
 
 
 def test_a_broken_provider_section_lists_no_rows(coco_home):
     """Several configs and no default is a broken section: the menu lists no
     model rows rather than failing the front."""
     broken = {"openai": {"models": {"a": {"model": "x"}, "b": {"model": "y"}}}}
+    front = ChatUI._front("openai", broken)
 
-    assert ChatUI._front("openai", broken) == ("openai", [], False)
+    assert (front.provider, front.entries) == ("openai", [])
 
 
 def test_chat_tools_lists_the_builtins(coco_home):
@@ -872,3 +878,42 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
         ("t2", "the content"),
         ("t1", "(turn interrupted)"),
     ]
+
+
+def test_presets_come_from_discovered_facade_plugins(monkeypatch):
+    """The menu's preset catalogue is read off every discovered provider
+    plugin's static declaration -- installed but unassembled providers
+    included -- keeping only providers the front knows how to configure."""
+    from coco.api.provider import ModelPreset
+
+    class Chat(FacadePlugin):
+        provides = ((Model, "openai"),)
+        presets = (ModelPreset(model="a-model", note="one"), ModelPreset(model="b-model"))
+
+    class Odd(FacadePlugin):
+        provides = ((Model, "elsewhere"),)
+        presets = (ModelPreset(model="x"),)
+
+    class Plain(Plugin):
+        provides = ()
+        presets = (ModelPreset(model="y"),)
+
+    found = {
+        "chat": Discovered(key="chat", cls=Chat),
+        "odd": Discovered(key="odd", cls=Odd),
+        "plain": Discovered(key="plain", cls=Plain),
+    }
+    monkeypatch.setattr("coco.agent.tui.discovery.plugins", lambda: found)
+
+    assert ChatUI._presets() == [("openai", "a-model", "one"), ("openai", "b-model", "")]
+
+
+def test_a_broken_discovery_leaves_the_menu_without_presets(monkeypatch):
+    """A provider package that fails to load empties the preset catalogue
+    instead of killing the front; the session itself fails elsewhere."""
+    def boom():
+        raise DiscoveryError("broken provider package")
+
+    monkeypatch.setattr("coco.agent.tui.discovery.plugins", boom)
+
+    assert ChatUI._presets() == []

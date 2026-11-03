@@ -12,7 +12,7 @@ from typing import cast
 
 import pytest
 from coco.agent.bridge import Bridge
-from coco.agent.tui import AddModelScreen, ChatApp, ChatUI, ModelScreen
+from coco.agent.tui import AddModelScreen, ChatApp, ChatUI, ModelScreen, _suggest_name
 from coco.api.models import Event, EventKind
 from coco.core.crypto import is_encrypted
 from coco.core.paths import config_file, credentials_file
@@ -281,10 +281,15 @@ async def test_a_modal_keeps_tab_from_stacking_the_menu():
 
 async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
     """Rows: the provider's named configs (the default marked), echo, add, then
-    the other providers; a model row queues the drive's /model line and closes
-    the menu."""
+    the other providers -- configured ones as switch rows, the rest as add
+    rows; a model row queues the drive's /model line and closes the menu."""
     bridge = Bridge()
-    app = ChatApp(bridge, provider="openai", entries=[("fast", "gpt-4o-mini", True)])
+    app = ChatApp(
+        bridge,
+        provider="openai",
+        entries=[("fast", "gpt-4o-mini", True)],
+        configured={"openai-responses", "anthropic"},
+    )
     async with app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
@@ -311,7 +316,12 @@ async def test_the_echo_and_provider_rows_ask_for_restarts():
     which closes the bridge the receive loop reads."""
     for index, expected in ((1, "agent"), (4, "anthropic")):
         bridge = Bridge()
-        app = ChatApp(bridge, provider="openai", entries=[("fast", "gpt-4o-mini", True)])
+        app = ChatApp(
+            bridge,
+            provider="openai",
+            entries=[("fast", "gpt-4o-mini", True)],
+            configured={"openai-responses", "anthropic"},
+        )
         async with app.run_test() as pilot:
             await pilot.press("tab")
             await pilot.pause()
@@ -323,22 +333,40 @@ async def test_the_echo_and_provider_rows_ask_for_restarts():
             assert bridge.closed()
 
 
+async def test_the_menu_never_opens_by_itself():
+    """The menu is tab's alone: a fresh mount -- even with no provider
+    configured anywhere -- lands on the prompt, not the menu."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelScreen)
+
+
 async def test_the_add_rows_push_the_form():
     """On a provider front the add row opens the form for the active provider;
-    on the echo front each add row names its provider."""
+    on the echo front there is no echo row to restart into itself, and every
+    other provider shows up as an add row until its section parses."""
     bridge = Bridge()
     app = ChatApp(bridge, provider="openai", entries=())
     async with app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
-        await pilot.press("down")  # past echo (no model rows without entries), onto "add"
-        await pilot.press("enter")
+        await pilot.press("enter")  # row 0 is echo (no model rows without entries)
         await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert form._provider == "openai"
+        assert bridge.restart_profile == "agent"  # echo on a provider front is a switch
+        bridge2 = Bridge()
+        app2 = ChatApp(bridge2, provider="openai", entries=())
+        async with app2.run_test() as pilot2:
+            await pilot2.press("tab")
+            await pilot2.pause()
+            await pilot2.press("down")  # past echo, onto "add"
+            await pilot2.press("enter")
+            await pilot2.pause()
+            form = app2.screen
+            assert isinstance(form, AddModelScreen)
+            assert form._provider == "openai"
 
-    echo_app = ChatApp(Bridge())
+    echo_app = ChatApp(Bridge(), configured={"anthropic"})
     async with echo_app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
@@ -347,16 +375,11 @@ async def test_the_add_rows_push_the_form():
         options = menu.query_one(OptionList)
         ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
         assert ids == [
-            "echo",
             "add:openai",
             "add:openai-responses",
-            "add:anthropic",
-            "provider:openai",
-            "provider:openai-responses",
             "provider:anthropic",
         ]
-        await pilot.press("down")
-        await pilot.press("enter")
+        await pilot.press("enter")  # row 0 is add:openai
         await pilot.pause()
         assert isinstance(echo_app.screen, AddModelScreen)
         assert echo_app.screen._provider == "openai"
@@ -440,3 +463,64 @@ async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
     assert raw["openai"]["default"] == "old"
     assert set(raw["openai"]["models"]) == {"old", "probe"}
     assert raw["openai"]["models"]["probe"] == {"model": "gpt-4o-mini"}
+
+
+async def test_preset_rows_open_the_form_prefilled():
+    """A preset row carries provider and model into the form, suggests a config
+    name (numbered past taken names) and marks the key optional when the
+    provider already has a stored credential."""
+    bridge = Bridge()
+    app = ChatApp(
+        bridge,
+        presets=[("openai", "gpt-4o-mini", "fast and cheap"), ("anthropic", "claude-sonnet-5-5", "")],
+        names={"openai": frozenset({"gpt-4o-mini"})},
+        has_key={"openai": True},
+    )
+    async with app.run_test() as pilot:
+        await pilot.press("tab")
+        await pilot.pause()
+        menu = app.screen
+        assert isinstance(menu, ModelScreen)
+        options = menu.query_one(OptionList)
+        ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
+        assert ids[:2] == ["preset:openai:gpt-4o-mini", "preset:anthropic:claude-sonnet-5-5"]
+        await pilot.press("enter")  # the first preset row
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert form._provider == "openai"
+        assert form.query_one("#model", Input).value == "gpt-4o-mini"
+        assert form.query_one("#name", Input).value == "gpt-4o-mini-2"  # deduped
+        assert "stored" in str(form.query_one("#key", Input).placeholder)
+
+
+async def test_a_stored_credential_lets_the_form_skip_the_key(coco_home):
+    """With key_saved the empty key is legal and nothing is written to the
+    credentials file -- the provider keeps the credential it already has."""
+    bridge = Bridge()
+    app = ChatApp(bridge, provider="openai")
+    async with app.run_test() as pilot:
+        app.push_screen(
+            AddModelScreen(app, "openai", model="gpt-4o", name="big", key_saved=True)
+        )
+        await pilot.pause()
+        await pilot.press("enter")  # name prefilled
+        await pilot.press("enter")  # model prefilled
+        await pilot.press("enter")  # base empty
+        await pilot.press("enter")  # key empty, allowed
+        await pilot.pause()
+
+    raw = read_toml(config_file())
+    assert raw["openai"]["models"]["big"] == {"model": "gpt-4o"}
+    assert not credentials_file().exists()
+    assert bridge.restart_profile == "openai"
+
+
+def test_suggested_names_fold_and_number():
+    """model ids become config names: lowercase, foreign characters to dashes,
+    numbered past collisions."""
+    assert _suggest_name("GPT-4o.Mini", frozenset()) == "gpt-4o-mini"
+    assert _suggest_name("gpt-4o-mini", frozenset({"gpt-4o-mini"})) == "gpt-4o-mini-2"
+    assert _suggest_name("gpt-4o-mini", frozenset({"gpt-4o-mini", "gpt-4o-mini-2"})) == (
+        "gpt-4o-mini-3"
+    )

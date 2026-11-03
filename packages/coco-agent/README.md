@@ -19,6 +19,14 @@ the core never imports.
   stdin lines, no prompt surface, approvals refused. The driver injects it
   through `run_session`'s `plugins` parameter, which registers it under a
   `chat:`-prefixed key from the driver distribution.
+- Tab opens the model menu: the active provider's named configs (a pick sends
+  `/model`), each installed provider's static preset catalogue
+  (`FacadePlugin.presets`, read by discovery without setup -- see the provider
+  packages), add-model and provider rows. The add form writes the provider's
+  config section and the encrypted credential, then ends the session naming
+  the profile the CLI restart loop comes back with -- a provider switch is a
+  fresh assembly, not a hot swap. Choosing a preset only prefills the form;
+  the key is optional when the provider already has a stored credential.
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation
   that needs no network. Real providers are their own distributions:
   `coco-provider-openai` (Chat Completions and Responses) and

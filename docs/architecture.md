@@ -96,7 +96,7 @@ packages/
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
       hooks.py              # 扩展点标记（hookspec / hookimpl），不含任何 hook
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
-      provider.py           # Model 协议与命名配置池契约
+      provider.py           # Model 协议、命名配置池、预设目录声明
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
