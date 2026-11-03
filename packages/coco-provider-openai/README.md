@@ -46,3 +46,7 @@ Setup:
 Inside a session, `/model <name>` switches to a named config. Clients send
 the default user agent `coco/<version>`; an entry's `headers` override it.
 Errors raise `coco.api.errors.ProviderError`, naming the adapter.
+
+## Presets
+
+A static catalogue on the plugin class (`presets`) lists the models a chat front offers on a fresh install: `gpt-4o-mini`, `gpt-4o`, `o3` (Chat Completions), `gpt-5` (Responses). It is read without any setup and maintained next to the adapter -- update it with the vendor's model directory.

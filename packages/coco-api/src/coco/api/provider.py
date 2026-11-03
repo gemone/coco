@@ -9,17 +9,34 @@ each other here, at the contract layer.
 
 Instances are configuration, not code: a provider's own config section may
 declare any number of named model configs (see :func:`model_pool`), and
-:attr:`Model.complete` takes the name to use for one call.
+:attr:`Model.complete` takes the name to use for one call. A provider also
+publishes a static :class:`ModelPreset` catalogue on its plugin class, so a
+chat front can offer fresh-install choices before anything is configured.
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
+
+import msgspec
 
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
+
+
+class ModelPreset(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
+    """One model a provider package suggests for a fresh configuration.
+
+    Presets are static data the provider maintains next to its adapter, read
+    off the plugin class without running ``setup`` -- a chat front can list a
+    provider's catalogue before any credential exists. They are suggestions,
+    not configuration: nothing in the core reads them.
+    """
+
+    model: str
+    note: str = ""
 
 
 class Model(Protocol):
@@ -50,7 +67,13 @@ class FacadePlugin(Plugin):
     ``provides`` must be exactly one ``(capability, name)`` pair; ``setup``
     registers the plugin itself under that name, so subclasses that add their
     own ``setup`` must call ``super().setup(ctx)``.
+
+    ``presets`` is the provider's model catalogue: static declarations a front
+    may read from the plugin class without declaring a capability or running
+    ``setup``. Update it with the provider's own model directory.
     """
+
+    presets: ClassVar[tuple[ModelPreset, ...]] = ()
 
     async def setup(self, ctx: Context) -> None:
         capability, impl = type(self).provides[0]

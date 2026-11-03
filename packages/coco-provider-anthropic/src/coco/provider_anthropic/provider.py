@@ -15,7 +15,7 @@ import anyio
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, model_pool
+from coco.api.provider import FacadePlugin, Model, ModelPreset, model_pool
 from coco.api.tools import Tool
 
 from coco.provider_anthropic.convert import from_messages_response, to_messages, to_tools
@@ -47,6 +47,12 @@ class AnthropicModel(FacadePlugin, Model):
     """
 
     provides = ((Model, "anthropic"),)
+    #: Kept next to the adapter; update with the Messages catalogue.
+    presets = (
+        ModelPreset(model="claude-sonnet-5-5", note="balanced"),
+        ModelPreset(model="claude-opus-5-5", note="deepest"),
+        ModelPreset(model="claude-haiku-5-5", note="fastest"),
+    )
 
     def __init__(self) -> None:
         self._secret: Callable[[str], str | None] | None = None

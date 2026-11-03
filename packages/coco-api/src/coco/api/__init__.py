@@ -35,7 +35,7 @@ from coco.api.models import (
     ToolCall,
 )
 from coco.api.plugin import Plugin
-from coco.api.provider import Model
+from coco.api.provider import Model, ModelPreset
 from coco.api.tools import Tool, ToolPlugin, ToolsSpec
 
 __all__ = [
@@ -57,6 +57,7 @@ __all__ = [
     "EventKind",
     "Message",
     "Model",
+    "ModelPreset",
     "Plugin",
     "PluginSetupError",
     "Priority",

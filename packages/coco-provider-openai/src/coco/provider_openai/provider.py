@@ -16,7 +16,7 @@ import openai
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, model_pool
+from coco.api.provider import FacadePlugin, Model, ModelPreset, model_pool
 from coco.api.tools import Tool
 
 from coco.provider_openai.convert import from_chat_completion, to_chat_messages, to_chat_tools
@@ -120,6 +120,12 @@ class OpenAIModel(_SharedModel):
     """
 
     provides = ((Model, "openai"),)
+    #: Kept next to the adapter; update with the Chat Completions catalogue.
+    presets = (
+        ModelPreset(model="gpt-4o-mini", note="fast and cheap"),
+        ModelPreset(model="gpt-4o"),
+        ModelPreset(model="o3", note="reasoning"),
+    )
 
     async def complete(
         self,
@@ -150,6 +156,7 @@ class OpenAIResponsesModel(_SharedModel):
     same config pool, headers and timeouts, the other wire format."""
 
     provides = ((Model, "openai-responses"),)
+    presets = (ModelPreset(model="gpt-5"),)
 
     async def complete(
         self,

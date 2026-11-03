@@ -702,3 +702,14 @@ def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
         plan = plan_for(load(), profile=profile)
         assert [e.key for e in plan.order] == ["tools", key, "agent-loop"]
         assert plan.selected == {Model: key, Loop: "simple"}
+
+def test_each_provider_declares_its_preset_catalogue():
+    """Presets are static declarations on the adapter class, read without any
+    setup; they are suggestions a front lists, nothing the core consumes."""
+    assert [preset.model for preset in OpenAIModel.presets] == ["gpt-4o-mini", "gpt-4o", "o3"]
+    assert [preset.model for preset in OpenAIResponsesModel.presets] == ["gpt-5"]
+    assert [preset.model for preset in AnthropicModel.presets] == [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-haiku-5-5",
+    ]
