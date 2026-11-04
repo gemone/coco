@@ -145,9 +145,13 @@ class OpenAIModel(_SharedModel):
             kwargs["tools"] = to_chat_tools(tools)
         if "extra_body" in entry:
             kwargs["extra_body"] = entry["extra_body"]
-        response = await anyio.to_thread.run_sync(
-            partial(self._client_for(name).chat.completions.create, **kwargs)
-        )
+        client = self._client_for(name)
+        try:
+            response = await anyio.to_thread.run_sync(
+                partial(client.chat.completions.create, **kwargs)
+            )
+        except Exception as exc:
+            raise ProviderError(f"{self._label}: {exc}") from exc
         return from_chat_completion(response.model_dump())
 
 
@@ -176,7 +180,11 @@ class OpenAIResponsesModel(_SharedModel):
             kwargs["tools"] = to_responses_tools(tools)
         if "extra_body" in entry:
             kwargs["extra_body"] = entry["extra_body"]
-        response = await anyio.to_thread.run_sync(
-            partial(self._client_for(name).responses.create, **kwargs)
-        )
+        client = self._client_for(name)
+        try:
+            response = await anyio.to_thread.run_sync(
+                partial(client.responses.create, **kwargs)
+            )
+        except Exception as exc:
+            raise ProviderError(f"{self._label}: {exc}") from exc
         return from_responses_response(response.model_dump())

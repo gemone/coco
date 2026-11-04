@@ -128,7 +128,11 @@ class AnthropicModel(FacadePlugin, Model):
             kwargs["tools"] = to_tools(tools)
         if "extra_body" in entry:
             kwargs["extra_body"] = entry["extra_body"]
-        response = await anyio.to_thread.run_sync(
-            partial(self._client_for(name).messages.create, **kwargs)
-        )
+        client = self._client_for(name)
+        try:
+            response = await anyio.to_thread.run_sync(
+                partial(client.messages.create, **kwargs)
+            )
+        except Exception as exc:
+            raise ProviderError(f"anthropic: {exc}") from exc
         return from_messages_response(response.model_dump())

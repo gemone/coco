@@ -365,6 +365,46 @@ async def _set_up_anthropic(
     return ctx.select(Model), captured
 
 
+def failed_client(monkeypatch, plugin_cls) -> None:
+    """Replace the plugin's client hook with a fake whose create raises the
+    plain error an SDK would surface for a bad key or a network blip."""
+
+    def create(**kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        responses=SimpleNamespace(create=create),
+        messages=SimpleNamespace(create=create),
+    )
+    monkeypatch.setattr(plugin_cls, "_client_for", lambda self, name: client)
+
+
+@pytest.mark.parametrize(
+    ("plugin_cls", "set_up", "label"),
+    (
+        (OpenAIModel, _set_up_openai, "openai"),
+        (OpenAIResponsesModel, _set_up_responses, "openai-responses"),
+        (AnthropicModel, _set_up_anthropic, "anthropic"),
+    ),
+    ids=("chat", "responses", "anthropic"),
+)
+async def test_an_sdk_call_failure_raises_provider_error(
+    plugin_cls, set_up, label, coco_home, monkeypatch
+):
+    """A failed SDK call (bad key, rate limit, network) surfaces as
+    ProviderError naming the adapter, the original exception chained."""
+    model, _ = await set_up({"model": "m"}, coco_home, monkeypatch)
+    failed_client(monkeypatch, plugin_cls)
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")])
+
+    assert str(exc.value).startswith(f"{label}: ")
+    assert "boom" in str(exc.value)
+    assert isinstance(exc.value.__cause__, RuntimeError)
+
+
 async def test_complete_uses_the_named_config(coco_home, monkeypatch):
     """The named config decides the model on the wire; an unknown name is a
     loud error listing what exists."""
