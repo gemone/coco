@@ -3,7 +3,7 @@
 Caps are module constants, so each cap test monkeypatches the constant and
 pins the behavior it produces. The closing test pins the whole chain -- the
 ``tools`` entry point lands in the agent profile, sets up through the
-extension point, and the aggregation yields the six wire names.
+extension point, and the aggregation yields the wire names.
 """
 
 import pytest
@@ -165,7 +165,7 @@ async def test_grep_skips_oversized_files_and_notes_them(tmp_path, monkeypatch):
 async def test_the_agent_profile_aggregates_the_six_tools_through_the_hook(coco_home):
     """Entry point -> hookimpl -> aggregation: the ``tools`` plugin rides the
     agent profile, its hookimpl registers during setup, and the aggregated
-    hook call yields the six wire names."""
+    hook call yields the wire names."""
     plan = plan_for(load(), profile="agent")
 
     async with assembly(plan) as (ctx, asm):

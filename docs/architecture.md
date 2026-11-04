@@ -73,7 +73,7 @@ flowchart TD
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
-| `coco.agent` | 应用层：agent 循环（工具回合）、ChatUI（TUI / 行模式两个前端）、chat 入口 | 全部 |
+| `coco.agent` | 应用层：agent 循环（工具回合）、ChatUI（TUI / 行模式）、chat 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
 
@@ -119,9 +119,9 @@ packages/
           host.py           # actor 所在 task group，跨线程唤醒
           __init__.py       # re-export EventBus
         plan.py             # 发现 + 求解，无副作用
-        toml.py             # 一处 TOML 读取
+        toml.py             # 一处 TOML 读写
         paths.py            # 一处目录解析（XDG / 平台目录）
-      runtime/              # 生命周期，核心之外
+      runtime/              # 生命周期，核心之外（驱动注入接缝：extra 由调用方带 key）
         app.py              # 启动与关闭序列（drive 是驱动者的协作点）
         assembly.py         # setup / 回滚 / 关闭
       profiles/
@@ -131,7 +131,7 @@ packages/
       capabilities.py       # Loop / Gate / Console——应用自己的能力
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
       bridge.py             # trio 宿主与 TUI 线程的交接
-      tui.py                # ChatUI 两模式 + Textual app
+      tui.py                # ChatUI：TUI 与行模式 + Textual app
       cli.py                # coco chat 入口（coco.commands 应用命令）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.toml   # plugins = [tools, agent-loop, agent-echo]
@@ -140,12 +140,12 @@ packages/
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
     # 实例是配置不是代码：各自配置节里的命名配置池（[openai.models.fast] 等，
     # default 指名默认），complete(model=名字) 即调用时切换，条目可自带
-    # base_url 与 api_key_secret。密钥经 coco secret set 写入
-    # credentials.toml，自动加密为 enc:v1 值，ctx.secret 透明解密。
+    # base_url 与 api_key_secret。密钥经 coco secret set 或 chat 的模型
+    # 菜单写入 credentials.toml，自动加密为 enc:v1 值，ctx.secret 透明解密。
   coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / glob / grep）
 ```
 
-真实的模型 provider 是各自的发行版：只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层，provider 包不依赖应用。
+真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
 
 ## 事件总线的内循环
 

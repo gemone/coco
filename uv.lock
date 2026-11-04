@@ -122,7 +122,6 @@ dependencies = [
     { name = "coco-api" },
     { name = "msgspec", extra = ["toml"] },
     { name = "platformdirs" },
-    { name = "tomli-w" },
     { name = "typer" },
 ]
 
@@ -132,7 +131,6 @@ requires-dist = [
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "msgspec", extras = ["toml"], specifier = ">=0.22.0" },
     { name = "platformdirs", specifier = ">=4.13" },
-    { name = "tomli-w", specifier = ">=1.0.0" },
     { name = "typer", specifier = ">=0.27.0" },
 ]
 
@@ -143,6 +141,7 @@ source = { editable = "packages/coco-agent" }
 dependencies = [
     { name = "coco" },
     { name = "coco-api" },
+    { name = "coco-tools" },
     { name = "textual" },
 ]
 
@@ -150,6 +149,7 @@ dependencies = [
 requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "textual", specifier = ">=8.2" },
 ]
 
@@ -175,14 +175,18 @@ source = { editable = "packages/coco-provider-anthropic" }
 dependencies = [
     { name = "anthropic" },
     { name = "anyio" },
+    { name = "coco-agent" },
     { name = "coco-api" },
+    { name = "coco-tools" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.70" },
     { name = "anyio", specifier = ">=4.15.1" },
+    { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-tools", editable = "packages/coco-tools" },
 ]
 
 [[package]]
@@ -191,14 +195,18 @@ version = "0.1.0"
 source = { editable = "packages/coco-provider-openai" }
 dependencies = [
     { name = "anyio" },
+    { name = "coco-agent" },
     { name = "coco-api" },
+    { name = "coco-tools" },
     { name = "openai" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.15.1" },
+    { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "openai", specifier = ">=1.100" },
 ]
 

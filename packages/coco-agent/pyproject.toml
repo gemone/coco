@@ -11,6 +11,7 @@ requires-python = ">=3.14"
 dependencies = [
     "coco",
     "coco-api",
+    "coco-tools",
     "textual>=8.2",
 ]
 
@@ -27,6 +28,7 @@ chat = "coco.agent.cli:register"
 [tool.uv.sources]
 coco = { workspace = true }
 coco-api = { workspace = true }
+coco-tools = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

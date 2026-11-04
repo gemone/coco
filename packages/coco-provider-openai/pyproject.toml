@@ -9,7 +9,9 @@ description = "OpenAI Chat Completions and Responses API as coco Model providers
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "coco-agent",
     "coco-api",
+    "coco-tools",
     "anyio>=4.15.1",
     "openai>=1.100",
 ]
@@ -22,7 +24,9 @@ openai-responses = "coco.provider_openai.provider:OpenAIResponsesModel"
 openai = "coco.provider_openai.profiles"
 
 [tool.uv.sources]
+coco-agent = { workspace = true }
 coco-api = { workspace = true }
+coco-tools = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

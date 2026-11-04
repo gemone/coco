@@ -9,7 +9,9 @@ description = "Anthropic Messages API as a coco Model provider."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "coco-agent",
     "coco-api",
+    "coco-tools",
     "anyio>=4.15.1",
     "anthropic>=0.70",
 ]
@@ -21,7 +23,9 @@ anthropic = "coco.provider_anthropic.provider:AnthropicModel"
 anthropic = "coco.provider_anthropic.profiles"
 
 [tool.uv.sources]
+coco-agent = { workspace = true }
 coco-api = { workspace = true }
+coco-tools = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]
