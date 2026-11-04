@@ -1,4 +1,4 @@
-"""Small shared helpers for the core's own file reading and writing."""
+"""One place for the core's own TOML reading and writing."""
 
 from collections.abc import Mapping
 from importlib.resources.abc import Traversable
@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import msgspec
-import tomli_w
 from coco.api.errors import ConfigError
 
 
@@ -34,7 +33,7 @@ def write_toml(path: Path, table: Mapping[str, Any]) -> None:
     content. Nested tables land as ``[dotted.sections]``.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(tomli_w.dumps(dict(table)), encoding="utf-8")
+    path.write_text(msgspec.toml.encode(dict(table)).decode(), encoding="utf-8")
 
 
 def dump_strings(table: Mapping[str, str]) -> str:

@@ -28,8 +28,8 @@ from coco.api.plugin import Plugin
 from coco.api.provider import FacadePlugin, Model, model_pool
 from coco.core import discovery
 from coco.core.config import load
-from coco.core.crypto import encrypt, load_or_create_keyfile
-from coco.core.paths import config_file, credentials_file, keyfile
+from coco.core.credentials import store
+from coco.core.paths import config_file
 from coco.core.toml import read_toml, write_toml
 from rich.markdown import Markdown
 from rich.text import Text
@@ -258,8 +258,8 @@ class AddModelScreen(ModalScreen[None]):
         restart that switches provider; the form stays up over any problem.
 
         The config is re-read whole and re-written whole, so sections the front
-        knows nothing about survive. The key lands encrypted and the file kept
-        at 0600 -- the credential facade's own rule, mirrored.
+        knows nothing about survive. The key is stored through the credential
+        facade, so its encryption and the 0600 mode stay in one place.
         """
         name = self.query_one("#name", Input).value.strip()
         model_id = self.query_one("#model", Input).value.strip()
@@ -284,10 +284,7 @@ class AddModelScreen(ModalScreen[None]):
             section["default"] = name
         write_toml(config_file(), raw)
         if key:  # an empty key keeps the credential the provider already has
-            creds = read_toml(credentials_file(), what="credentials")
-            creds[PROVIDERS[self._provider][2]] = encrypt(key, load_or_create_keyfile(keyfile()))
-            write_toml(credentials_file(), creds)
-            credentials_file().chmod(0o600)
+            store(PROVIDERS[self._provider][2], key)
         profile = PROVIDERS[self._provider][1]
         self._chat.show_notice(f"switching to {profile}…")
         self._chat.request_restart(profile)

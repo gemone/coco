@@ -195,7 +195,7 @@ async def test_the_chat_loop_restarts_into_the_profile_the_front_asked_for(
     profiles: list[str | None] = []
     front: list[StubUI] = []
 
-    async def fake_run_session(config, *, profile=None, drive=None, plugins=()):
+    async def fake_run_session(config, *, profile=None, drive=None, extra=None):
         profiles.append(profile)
         ui = StubUI()
         ui.restart_profile = next(restarts)

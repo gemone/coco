@@ -510,10 +510,12 @@ async def test_a_coco_error_from_inside_run_session_surfaces_unwrapped():
 
 
 async def test_driver_plugins_get_the_full_lifecycle():
-    """``plugins`` injects driver-owned classes: each joins the plan as
-    ``chat:<ClassName>``, gets its setup run and its teardown rolled back --
-    the same lifecycle as a discovered plugin, without a profile entry."""
+    """``extra`` injects driver-owned entries, pre-keyed by the caller: the
+    entry joins the plan under that key and gets its setup run and its
+    teardown rolled back -- the same lifecycle as a discovered plugin,
+    without a profile entry."""
     ran: list[str] = []
+    order: list[str] = []
 
     class Dummy(Plugin):
         async def setup(self, ctx):
@@ -522,6 +524,11 @@ async def test_driver_plugins_get_the_full_lifecycle():
         async def teardown(self) -> None:
             ran.append("teardown")
 
-    await run_session(AppConfig(), plugins=(Dummy,))
+    async def drive(ctx):
+        order.extend(item.key for item in ctx._plan.order)
+
+    key = "chat:Dummy"
+    await run_session(AppConfig(), extra={key: entry(key, Dummy, dist="driver")}, drive=drive)
 
     assert ran == ["setup", "teardown"]
+    assert key in order

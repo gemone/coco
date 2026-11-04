@@ -17,6 +17,7 @@ from coco.api.models import Message, Session
 from coco.cli import _fail
 from coco.core.config import load
 from coco.core.context import RealContext
+from coco.core.discovery import Discovered
 from coco.runtime.app import run_session
 
 PROFILE = typer.Option("agent", "--profile", "-p", help="Profile name; overrides config.")
@@ -58,14 +59,17 @@ async def _run(profile: str | None) -> None:
     fresh config -- the front wrote a model entry or picked a provider and
     closed its bridge to ask for exactly this. ``None`` (ctrl+d, /quit, EOF)
     ends it. ``ChatUI`` is captured through the drive because ``run_session``
-    instantiates its plugins itself.
+    instantiates its plugins itself; the chat front joins the plan under this
+    caller's key and distribution name.
     """
     current = profile
     front: list[ChatUI] = []  # one entry: the session's UI plugin, set by the drive
+    key = f"chat:{ChatUI.__name__}"
+    plugins = {key: Discovered(key=key, cls=ChatUI, dist="coco-agent")}
     while True:
         config = load()
         front.clear()
-        await run_session(config, profile=current, plugins=(ChatUI,), drive=partial(_drive, front))
+        await run_session(config, profile=current, extra=plugins, drive=partial(_drive, front))
         nxt = front[0].restart_profile if front else None
         if nxt is None:
             return

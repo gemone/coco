@@ -138,19 +138,12 @@ def secret_set(
     """Store a value encrypted in credentials.toml. Other entries are kept."""
     import getpass
 
-    from coco.core.crypto import encrypt, load_or_create_keyfile
-    from coco.core.paths import credentials_file, keyfile
-    from coco.core.toml import dump_strings, read_toml
+    from coco.core.credentials import store
 
     value = sys.stdin.read().rstrip("\r\n") if stdin else getpass.getpass(f"value for {name}: ")
     if not value:
         _fail(ConfigError("no value given"))
-    table = {str(k): str(v) for k, v in read_toml(credentials_file(), what="credentials").items()}
-    key = load_or_create_keyfile(keyfile())
-    table[name] = encrypt(value, key)
-    path = credentials_file()
-    path.write_text(dump_strings(table))
-    path.chmod(0o600)
+    store(name, value)
     typer.echo(f"{name} stored (encrypted)")
 
 

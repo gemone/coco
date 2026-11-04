@@ -205,6 +205,28 @@ def test_secret_set_keeps_other_entries(coco_home):
     assert "enc:v1:" in raw
 
 
+def test_store_encrypts_merges_and_keeps_the_file_owner_only(coco_home):
+    """The one credential writer: the value lands encrypted, other entries
+    survive the merged rewrite, and the file stays at 0600."""
+    import stat
+
+    from coco.core.credentials import store
+    from coco.core.crypto import is_encrypted
+    from coco.core.paths import credentials_file
+    from coco.core.toml import read_toml
+
+    (coco_home / "credentials.toml").write_text('other = "plain-value"\n')
+
+    store("openai_api_key", "sk-test")
+
+    raw = (coco_home / "credentials.toml").read_text()
+    assert "sk-test" not in raw, "the value must not sit on disk in plaintext"
+    assert 'other = "plain-value"' in raw, "unrelated entries survive the rewrite"
+    table = read_toml(credentials_file(), what="credentials")
+    assert is_encrypted(str(table["openai_api_key"]))
+    assert stat.S_IMODE(credentials_file().stat().st_mode) == 0o600
+
+
 # --- command discovery: application commands attach via coco.commands --------
 
 
