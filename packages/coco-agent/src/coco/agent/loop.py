@@ -16,8 +16,11 @@ from coco.api.provider import Model
 from coco.api.tools import Tool
 
 #: Subscriber payloads -- event details and gate previews -- are clipped to
-#: this many characters; the model always sees the full text.
+#: this many characters; the model always sees the full text. A tool result
+#: keeps more: the transcript is where a human checks what the tool actually
+#: returned, while arguments and previews only need enough to identify the call.
 _CLIP = 200
+_RESULT_CLIP = 4000
 
 
 def _clip(text: str, limit: int = _CLIP) -> str:
@@ -195,7 +198,7 @@ class AgentLoop(Plugin, Loop):
         ctx.emit(
             Event(
                 kind=EventKind.TOOL_FINISHED,
-                detail={"tool": call.name, "result": _clip(result)},
+                detail={"tool": call.name, "result": _clip(result, _RESULT_CLIP)},
             )
         )
         results[call.id] = result

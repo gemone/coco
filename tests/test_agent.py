@@ -164,6 +164,35 @@ def test_chat_replies_through_the_whole_stack(coco_home):
     assert "echo: hi" in result.output
 
 
+async def test_a_tool_result_reaches_the_front_whole(coco_home):
+    """The transcript is where a human checks what a tool returned, so the
+    TOOL_FINISHED detail keeps thousands of characters while the call's
+    arguments stay head-clipped for identification."""
+
+    class LongTool(Tool):
+        name = "long"
+        description = "returns a long text"
+        #: A proxy, not a dict literal: the protocol declares it mutable, so a
+        #: ClassVar would break the structural match pyright does.
+        parameters: Mapping[str, Any] = MappingProxyType({})
+        read_only = True
+
+        async def run(self, arguments):
+            return "x" * 1000
+
+    class LongTools(ToolPlugin):
+        @hookimpl
+        def tools(self):
+            return (LongTool(),)
+
+    scripted = Message.agent("", tool_calls=(ToolCall(id="t1", name="long", arguments="{}"),))
+    outcome = await scripted_turn(scripted, Message.agent("done"), tool_plugin=LongTools)
+
+    finished = [e for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert finished and finished[0].detail is not None
+    assert len(finished[0].detail["result"]) == 1000
+
+
 def test_line_mode_says_when_no_provider_is_configured(coco_home):
     """A pipe with nothing configured keeps running on echo, but stderr says
     so -- the echo stand-in must not pass for a real model choice."""
@@ -177,9 +206,10 @@ def test_line_mode_says_when_no_provider_is_configured(coco_home):
     assert "no model provider configured" in (result.stderr + result.output)
 
 
-def test_line_mode_is_quiet_once_a_provider_is_configured(coco_home):
-    """A configured provider section silences the notice: echo is then the
-    operator's choice of profile, not a missing setup."""
+def test_line_mode_names_the_configured_provider_while_echo_runs(coco_home):
+    """With a real provider configured, a line-mode session still runs on the
+    echo profile the default names -- so stderr says echo is in use and how
+    to reach the configured provider instead."""
     import typer
 
     from coco.core.paths import config_file
@@ -190,7 +220,8 @@ def test_line_mode_is_quiet_once_a_provider_is_configured(coco_home):
     result = runner.invoke(chat_app, [], input="hi\n")
 
     assert result.exit_code == 0, result.output
-    assert "no model provider configured" not in (result.stderr + result.output)
+    assert "echo model in use; configured providers: openai" in (result.stderr + result.output)
+    assert "coco chat -p openai" in result.stderr + result.output
 
 
 def test_chat_exits_cleanly_on_both_quit_spellings(coco_home):

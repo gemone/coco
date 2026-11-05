@@ -386,6 +386,11 @@ class ChatApp(App[None]):
         if self._open_menu:
             self.show_notice("no model provider configured yet — add one from the menu")
             self.push_screen(ModelScreen(self))
+        elif self.provider is None and self.configured:
+            # echo is the active front while real providers sit configured:
+            # say so instead of letting the echo reply pass for a model call.
+            known = ", ".join(sorted(self.configured))
+            self.show_notice(f"echo model in use — configured: {known}; tab to switch")
         self.query_one(Input).focus()
 
     def switch_model(self, name: str) -> None:
@@ -546,12 +551,20 @@ class ChatUI(Plugin, Gate, Console):
         plugin = cast(Plugin, model) if model is not None else None
         impl = str(plugin.provides[0][1]) if plugin is not None else ""
         front = self._front(impl, load().plugin_config)
-        if front.provider is None and not front.configured:
-            typer.echo(
-                "coco: no model provider configured; using the echo model —"
-                " add one with `coco chat` in a terminal",
-                err=True,
-            )
+        if front.provider is None:
+            known = ", ".join(sorted(front.configured))
+            if known:
+                typer.echo(
+                    f"coco: echo model in use; configured providers: {known} —"
+                    f" run `coco chat -p {min(front.configured)}` to use one",
+                    err=True,
+                )
+            else:
+                typer.echo(
+                    "coco: no model provider configured; using the echo model —"
+                    " add one with `coco chat` in a terminal",
+                    err=True,
+                )
 
     async def _start_tui(self, ctx: Context) -> None:
         """The tty branch: build the bridge, start the app on its own thread."""

@@ -560,3 +560,16 @@ async def test_a_broken_credentials_file_keeps_the_form_up(coco_home):
         assert "cannot save" in str(form.query_one("#error", Static).content)
         assert bridge.restart_profile is None
         assert not bridge.closed()
+
+
+async def test_the_echo_front_names_the_configured_providers():
+    """Echo stays the front when no profile selects a provider, even with one
+    configured; the transcript says so instead of passing echo off as the
+    configured model."""
+    app = ChatApp(Bridge(), configured={"openai"})
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert any(
+            "echo model in use" in line.text and "openai" in line.text
+            for line in app.query_one(RichLog).lines
+        )
