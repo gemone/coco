@@ -19,8 +19,6 @@ Status: 已实现
 ## 布局
 
 ```
- openai  deepseek-flash                                 ready
-╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 ❯ 为什么测试挂了？
 
   ⠋ thinking                                        0:12
@@ -29,19 +27,19 @@ Status: 已实现
   ● run_command  pytest -q                       exit 1
     │ 12 lines · ctrl+t
   ✕ read_file  missing.txt              no such file
-
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ openai  deepseek-flash                                 ready
 ❯ _
-tab models   ctrl+c cancel   ctrl+d quit   ctrl+t expand
+tab models   ctrl+t expand   ctrl+c cancel   ctrl+d quit
 ```
 
 自上而下：
 
 | 区域 | 内容 |
 |:---|:---|
-| 上下文行 | 左侧 `provider  model 配置(线格式模型)`，右侧当前状态（`ready` / `⠋ thinking 0:12` / `▸ running <tool>` / `⚠ waiting for approval`）。切换 `/model` 或重启换 provider 后立即更新 |
-| 分割线 | 一条 `╌`，上下文行与会话记录之间的固定边界 |
-| 会话记录 | 块列表，见「块语言」；新块追加在底部，跟随滚动到底 |
+| 会话记录 | 占满头部，块列表，见「块语言」；新块追加在底部，跟随滚动到底。新会话从空记录开始，头部直接就是消息 |
+| 分割线 | 一条 `╌`，会话记录与底部界栏之间 |
+| 状态栏 | 左侧 `provider  model 配置(线格式模型)`，右侧当前状态（`ready` / `⠋ thinking 0:12` / `▸ running <tool>` / `⚠ waiting for approval`）。切换 `/model` 或重启换 provider 后立即更新 |
 | 输入行 | `❯` 前缀，无边框；占位提示只在空输入且会话无消息时出现 |
 | 键位行 | 一行 dim 提示，固定文案，不随焦点变化 |
 

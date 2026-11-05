@@ -101,22 +101,22 @@ async def test_compose_mounts_the_transcript_and_prompt():
         assert app.query_one(Input) is not None
 
 
-async def test_the_layout_stacks_the_design_regions_in_order():
-    """Top to bottom: the ribbon, the glyph rule, the transcript, the prompt
-    row and the fixed hint line -- each region in its design slot."""
+async def test_the_layout_puts_messages_on_top_and_chrome_at_the_bottom():
+    """Top to bottom: the transcript owns the head, then the rule, the ribbon,
+    the prompt row and the fixed hint line -- the chrome sinks."""
     app = ChatApp(Bridge())
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         children = list(app.screen.children)
         assert [child.id for child in children] == [
-            "status",
-            "rule",
             "log",
+            "rule",
+            "status",
             "prompt-row",
             "hints",
         ]
+        assert isinstance(children[0], VerticalScroll)
         assert isinstance(children[1], RailRule)
-        assert isinstance(children[2], VerticalScroll)
         assert isinstance(children[3], Horizontal)
         rule = app.query_one("#rule", RailRule)
         assert str(rule.content) == "╌" * app.size.width
@@ -268,15 +268,14 @@ async def test_the_approval_modal_renders_its_question_and_hint():
         assert ("answer", True) in queued(bridge)
 
 
-async def test_the_session_opens_with_the_banner_and_a_ready_ribbon():
-    """Mount writes the app's own key cheatsheet and parks the ribbon at ready,
+async def test_the_session_opens_empty_with_a_ready_ribbon():
+    """The head of the screen belongs to the conversation, so a fresh session
+    starts with no blocks at all; the ribbon sinks to the bottom at ready,
     labelled with the echo front."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
-        banner = transcript(app).children[0]
-        assert isinstance(banner, Static) and banner.has_class("banner")
-        assert "coco chat" in block_text(banner)
+        assert not transcript(app).children
         assert status_text(app).strip().startswith("echo")
         assert status_text(app).strip().endswith("ready")
 

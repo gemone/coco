@@ -561,15 +561,8 @@ class ChatApp(App[None]):
     is data, not markup to interpret.
     """
 
-    #: One dim banner the app writes for itself on mount; the keys are the
-    #: app's, not the model's or the profile's.
     #: The terminal window title; the app draws no header bar of its own.
     TITLE = "coco chat"
-
-    WELCOME = (
-        "coco chat · /model /tools /quit · tab models · ctrl+t expand · ctrl+c cancel"
-        " · ctrl+d quit · ctrl+p/ctrl+n history"
-    )
 
     CSS = """
     Static#status { height: 1; width: 1fr; background: $panel; color: $text-muted; padding: 0 1; }
@@ -651,16 +644,15 @@ class ChatApp(App[None]):
         self._last_detail: ToolBlock | None = None
 
     def compose(self) -> ComposeResult:
-        yield Static("ready", id="status")
-        yield RailRule("", id="rule")
         yield VerticalScroll(id="log")
+        yield RailRule("", id="rule")
+        yield Static("ready", id="status")
         with Horizontal(id="prompt-row"):
             yield Static(f"{_USER_GLYPH} ", id="prompt")
             yield Input(placeholder="message  (/model, /tools, /quit)")
         yield Static(_HINTS, id="hints")
 
     def on_mount(self) -> None:
-        self._append(Static(Text(self.WELCOME, style="dim"), classes="banner"))
         self.set_interval(0.12, self._tick)
         self._paint_ribbon()
         if self._open_menu:
@@ -917,13 +909,11 @@ class ChatApp(App[None]):
 
     def _append(self, block: Static) -> None:
         """Mount one block at the tail and follow it. The prompt's placeholder
-        belongs to an empty session, so the first conversation block clears it;
-        the mount-time banner is not a conversation block."""
+        belongs to an empty session, so the first block retires it."""
         log = self._transcript()
         log.mount(block)
         log.scroll_end(animate=False)
-        if not block.has_class("banner"):
-            self.query_one(Input).placeholder = ""
+        self.query_one(Input).placeholder = ""
 
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#log", VerticalScroll)
