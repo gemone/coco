@@ -8,6 +8,7 @@ Localized user-facing text is not here: it belongs to a plugin providing an I18n
 capability, so a deployment that needs no translation carries none.
 """
 
+from coco.api.commands import Command, CommandPlugin, CommandsSpec
 from coco.api.config import AppConfig, CoreConfig
 from coco.api.context import Context, EventHandler, ShutdownCallback, Subscription
 from coco.api.errors import (
@@ -45,6 +46,9 @@ __all__ = [
     "BusOverflow",
     "CapabilityNotFound",
     "CocoError",
+    "Command",
+    "CommandPlugin",
+    "CommandsSpec",
     "ConfigError",
     "Context",
     "ContractViolation",
