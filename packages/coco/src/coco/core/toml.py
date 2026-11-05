@@ -34,9 +34,3 @@ def write_toml(path: Path, table: Mapping[str, Any]) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(msgspec.toml.encode(dict(table)).decode(), encoding="utf-8")
-
-
-def dump_strings(table: Mapping[str, str]) -> str:
-    """Render a flat string table as TOML (msgspec's encoder, verified against
-    the hand-written form it replaced)."""
-    return msgspec.toml.encode(dict(table)).decode()
