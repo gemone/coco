@@ -600,8 +600,8 @@ async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
     assert ThingTool.ran_with == [{"x": 1}]
     assert [(e.kind, e.detail) for e in outcome.events] == [
         (EventKind.TURN_STARTED, None),
-        (EventKind.TOOL_STARTED, {"tool": "read_thing", "args": '{"x": 1}'}),
-        (EventKind.TOOL_FINISHED, {"tool": "read_thing", "result": "the content"}),
+        (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": '{"x": 1}'}),
+        (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "read_thing", "result": "the content"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
     assert len({e.trace_id for e in outcome.events}) == 1, "the turn is one causal chain"
@@ -716,8 +716,8 @@ async def test_a_raising_tool_reports_the_error_and_the_loop_continues():
 
     assert outcome.session.messages[2].content == "(error: boom)"
     assert [(e.kind, e.detail) for e in outcome.events][1:3] == [
-        (EventKind.TOOL_STARTED, {"tool": "read_thing", "args": "{}"}),
-        (EventKind.TOOL_FINISHED, {"tool": "read_thing", "result": "(error: boom)"}),
+        (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": "{}"}),
+        (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "read_thing", "result": "(error: boom)"}),
     ]
     assert outcome.session.messages[-1].content == "done"
     assert outcome.failure is None

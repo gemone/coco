@@ -187,7 +187,7 @@ class AgentLoop(Plugin, Loop):
         ctx.emit(
             Event(
                 kind=EventKind.TOOL_STARTED,
-                detail={"tool": call.name, "args": _clip(call.arguments)},
+                detail={"call": call.id, "tool": call.name, "args": _clip(call.arguments)},
             )
         )
         try:
@@ -198,7 +198,7 @@ class AgentLoop(Plugin, Loop):
         ctx.emit(
             Event(
                 kind=EventKind.TOOL_FINISHED,
-                detail={"tool": call.name, "result": _clip(result, _RESULT_CLIP)},
+                detail={"call": call.id, "tool": call.name, "result": _clip(result, _RESULT_CLIP)},
             )
         )
         results[call.id] = result
