@@ -1,7 +1,7 @@
 Title: coco chat TUI 设计（Rail）
 Author(s): gemo
 Last updated: 2026-11-05
-Status: 设计稿
+Status: 已实现
 
 本文描述 TUI 的目标形态。实现以本文为参照，代码是最终权威。
 

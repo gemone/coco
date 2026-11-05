@@ -14,11 +14,14 @@ the core never imports.
   as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
   `TOOL_STARTED`, `TOOL_FINISHED` and `TURN_FINISHED` on one causal chain.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
-  on its own thread -- transcript, prompt, a y/n approval modal; ctrl+c
-  cancels the in-flight turn, ctrl+d quits. Everywhere else it is line mode:
-  stdin lines, no prompt surface, approvals refused. The driver injects it
-  through `run_session`'s `plugins` parameter, which registers it under a
-  `chat:`-prefixed key from the driver distribution.
+  on its own thread, laid out as the Rail design in `docs/tui-design.md`: a
+  context ribbon naming the provider, config and wire model beside the turn
+  state, a block transcript where each tool call is one rail line that
+  settles in place, `ctrl+t` folding the latest result, and a y/n approval
+  overlay. ctrl+c cancels the in-flight turn, ctrl+d quits. Everywhere else
+  it is line mode: stdin lines, no prompt surface, approvals refused. The
+  driver injects it through `run_session`'s `extra` parameter, which
+  registers it under the driver's own key and distribution name.
 - Tab opens the model menu: the active provider's named configs (a pick sends
   `/model`), each installed provider's static preset catalogue
   (`FacadePlugin.presets`, read by discovery without setup -- see the provider

@@ -920,3 +920,36 @@ async def test_a_denied_call_shows_as_a_failed_rail_block():
         block = tool_blocks(app)[0]
         assert block.state == "failed"
         assert "denied by operator" in block_text(block)
+
+
+async def test_a_narrow_terminal_drops_the_right_aligned_meta():
+    """Under the width threshold the rail keeps glyph and text; exit codes and
+    the ribbon's state give way to width instead of wrapping."""
+    narrow = ChatApp(Bridge(), provider="openai")
+    async with narrow.run_test(size=(50, 20)) as pilot:
+        narrow.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "x"}'})
+        narrow.show_tool({"call": "t1", "tool": "run_command", "result": "exit 0"})
+        await pilot.pause()
+        text = block_text(tool_blocks(narrow)[0])
+        assert "run_command" in text and "exit 0" not in text
+        assert "ready" not in block_text(narrow.query_one("#status", Static))
+
+    wide = ChatApp(Bridge(), provider="openai")
+    async with wide.run_test(size=(100, 30)) as pilot:
+        wide.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "x"}'})
+        wide.show_tool({"call": "t1", "tool": "run_command", "result": "exit 0"})
+        await pilot.pause()
+        assert "exit 0" in block_text(tool_blocks(wide)[0])
+        assert "ready" in block_text(wide.query_one("#status", Static))
+
+
+def test_no_color_maps_semantics_to_weight(monkeypatch):
+    """NO_COLOR trades every colour for weight or plain text; the glyphs keep
+    carrying the meaning."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    app = ChatApp(Bridge())
+
+    assert app._token("accent", "cyan") == "bold"
+    assert app._token("text-muted", "dim") == "dim"
+    assert app._token("success", "green") == ""
+    assert app._token("error", "red") == "bold"

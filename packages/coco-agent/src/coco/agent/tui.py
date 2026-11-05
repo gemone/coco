@@ -9,6 +9,7 @@ implementation: stdin lines, typer.echo rendering, no prompts.
 
 import contextlib
 import json
+import os
 import re
 import signal
 import sys
@@ -162,6 +163,16 @@ def _two_column(left: Text, right: Text) -> Table:
     return grid
 
 
+#: Below this many columns the right-aligned metadata is dropped: the rail
+#: keeps its glyph and text, the exit codes and reasons give way to width.
+_NARROW = 60
+
+
+def _is_narrow(width: int) -> bool:
+    """Narrow, unless the widget has not been laid out yet (width 0)."""
+    return 0 < width < _NARROW
+
+
 def _tool_line(
     tool: str,
     summary: str,
@@ -171,6 +182,7 @@ def _tool_line(
     accent: str,
     ok: str,
     error: str,
+    narrow: bool = False,
 ) -> Text | Table:
     """One tool rail line; with meta it is a two-column grid so the meta sits
     against the right edge of the transcript."""
@@ -185,7 +197,7 @@ def _tool_line(
     if summary:
         line.append(f"  {summary}")
     meta = _tool_meta(state, result, error)
-    if meta is None:
+    if meta is None or narrow:
         return line
     return _two_column(line, meta)
 
@@ -271,6 +283,19 @@ class ToolBlock(Static):
         self._muted = muted
         super().__init__(self._content())
 
+    def on_resize(self, _event: object) -> None:
+        """The rail's metadata depends on the width; repaint when it changes."""
+        self._paint()
+
+    def _narrow(self) -> bool:
+        """Narrow terminal, tolerating the pre-init render (``_content`` runs
+        before ``Static.__init__`` has attached the widget; the size property
+        refuses to answer until then)."""
+        try:
+            return _is_narrow(self.size.width)
+        except (AttributeError, RuntimeError):
+            return False
+
     def update_running(self) -> None:
         """Back to the running rail for a fresh attempt."""
         self.state = "running"
@@ -305,6 +330,7 @@ class ToolBlock(Static):
             accent=self._accent,
             ok=self._ok,
             error=self._error,
+            narrow=self._narrow(),
         )
         if not self._has_detail():
             return main
@@ -805,10 +831,14 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def _paint_ribbon(self) -> None:
-        """Repaint the context line: the model label left, the turn state right."""
-        self.query_one("#status", Static).update(
-            _two_column(Text(self._model_label()), Text(self._state_text()))
-        )
+        """Repaint the context line: the model label left, the turn state right
+        -- the state gives way first on a narrow terminal."""
+        right = Text("" if _is_narrow(self.size.width) else self._state_text())
+        self.query_one("#status", Static).update(_two_column(Text(self._model_label()), right))
+
+    def on_resize(self, _event: object) -> None:
+        """The ribbon's right side depends on the width; repaint when it changes."""
+        self._paint_ribbon()
 
     def _model_label(self) -> str:
         """The left half: echo, or provider plus the chosen config and its wire
@@ -868,9 +898,21 @@ class ChatApp(App[None]):
                 return block
         return None
 
+    #: Semantics under NO_COLOR: the glyph and weight carry the meaning that
+    #: colour carries elsewhere.
+    _NO_COLOR_STYLES: ClassVar[dict[str, str]] = {
+        "accent": "bold",
+        "success": "",
+        "warning": "bold",
+        "error": "bold",
+        "text-muted": "dim",
+    }
+
     def _token(self, name: str, fallback: str) -> str:
         """One theme colour as a Rich style; the fallback covers themes that
-        do not define it."""
+        do not define it, and NO_COLOR swaps every colour for weight."""
+        if os.environ.get("NO_COLOR"):
+            return self._NO_COLOR_STYLES.get(name, "")
         return self.theme_variables.get(name, fallback)
 
     def _append(self, block: Static) -> None:

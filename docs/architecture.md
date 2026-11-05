@@ -131,7 +131,7 @@ packages/
       capabilities.py       # Loop / Gate / Console——应用自己的能力
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
       bridge.py             # trio 宿主与 TUI 线程的交接
-      tui.py                # ChatUI：TUI 与行模式 + Textual app
+      tui.py                # ChatUI：Rail 布局的 TUI（见 docs/tui-design.md）+ 行模式
       cli.py                # coco chat 入口（coco.commands 应用命令）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.toml   # plugins = [tools, agent-loop, agent-echo]
