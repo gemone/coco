@@ -328,8 +328,9 @@ class ToolBlock(Static):
         self.update(self._content())
 
 
-class ModelScreen(ModalScreen[None]):
-    """The model menu, opened by tab and by nothing else.
+class MenuPanel(Container):
+    """The unified menu: an inline panel docked above the editor, toggled by
+    tab or the ``/menu`` line -- it never covers the conversation.
 
     Rows: the active provider's named configs (a selection reuses the drive's
     existing ``/model <name>`` line over the bridge), echo and the add form on
@@ -379,18 +380,21 @@ class ModelScreen(ModalScreen[None]):
                 options.append(Option(f"add model · {key}", id=f"add:{key}"))
         yield OptionList(*options, id="menu", markup=False)
 
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
     def action_close(self) -> None:
         """escape: leave the menu, changing nothing."""
-        self.dismiss(None)
+        self._chat.close_menu()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Dispatch one row: send the /model line, push the form, or ask for the
         restart; the menu closes unless the form takes over the floor."""
         option_id = event.option.id or ""
+        self._chat.close_menu()
         if option_id == "echo":
             self._chat.show_notice(f"switching to {ECHO_PROFILE}…")
             self._chat.request_restart(ECHO_PROFILE)
-            self.dismiss()
         elif option_id == "add":
             provider = self._chat.provider
             if provider is not None:  # the row only exists when a provider is active
@@ -411,12 +415,10 @@ class ModelScreen(ModalScreen[None]):
             )
         elif option_id.startswith("model:"):
             self._chat.switch_model(option_id.removeprefix("model:"))
-            self.dismiss()
         elif option_id.startswith("provider:"):
             profile = PROVIDERS[option_id.removeprefix("provider:")][1]
             self._chat.show_notice(f"switching to {profile}…")
             self._chat.request_restart(profile)
-            self.dismiss()
 
 
 class AddModelScreen(ModalScreen[None]):
@@ -547,6 +549,9 @@ class ChatApp(App[None]):
     CSS = """
     Static#status { height: 1; width: 1fr; background: $panel; color: $text-muted; padding: 0 1; }
     #prompt-row { height: 3; width: 1fr; border: round $panel; padding: 0 1; }
+    MenuPanel { height: auto; max-height: 14; border: round $panel; padding: 0 1; }
+    MenuPanel #menu { border: none; width: 1fr; background: transparent; }
+    MenuPanel #menu:focus { border: none; }
     #prompt-row:focus-within { border: round $primary; }
     #log { height: 1fr; }
     #log Static { width: 1fr; }
@@ -621,6 +626,8 @@ class ChatApp(App[None]):
         self._frame = 0
         #: ctrl+t's target: the last completed tool block carrying a result.
         self._last_detail: ToolBlock | None = None
+        #: The inline menu while it is open; None when docked away.
+        self._menu: MenuPanel | None = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
@@ -634,7 +641,7 @@ class ChatApp(App[None]):
         self._paint_ribbon()
         if self._open_menu:
             self.show_notice("no model provider configured yet — add one from the menu")
-            self.push_screen(ModelScreen(self))
+            self.toggle_menu()
         elif self.provider is None and self.configured:
             # echo is the active front while real providers sit configured:
             # say so instead of letting the echo reply pass for a model call.
@@ -652,14 +659,38 @@ class ChatApp(App[None]):
         self._bridge.request_restart(profile)
 
     def action_models(self) -> None:
-        """tab: the model menu, unless a modal holds the floor."""
+        """tab: toggle the unified menu, unless a modal holds the floor."""
+        self.toggle_menu()
+
+    def toggle_menu(self) -> None:
+        """Open or close the inline menu above the editor. A modal (the add
+        form, an approval) owns the floor while it is up, so tab does nothing
+        then."""
         if isinstance(self.screen, ModalScreen):
             return
-        self.push_screen(ModelScreen(self))
+        if self._menu is not None:
+            self.close_menu()
+            return
+        panel = MenuPanel(self)
+        self._menu = panel
+        self.mount(panel, before=self.query_one("#prompt-row"))
+
+    def close_menu(self) -> None:
+        """Take the menu down and put the cursor back in the editor."""
+        panel, self._menu = self._menu, None
+        if panel is not None:
+            panel.remove()
+        self.query_one(Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        """The raw line crosses the bridge; the drive owns what it means."""
+        """The raw line crosses the bridge; the drive owns what it means --
+        except ``/menu``, which opens the front's own panel."""
         line = event.value
+        if line.strip() == "/menu":
+            event.input.value = ""
+            self._remember(line)
+            self.toggle_menu()
+            return
         self._bridge.send(line)
         self._remember(line)
         # The prompt clears on submit, so the transcript would lose the

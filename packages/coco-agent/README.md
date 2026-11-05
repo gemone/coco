@@ -22,8 +22,9 @@ the core never imports.
   it is line mode: stdin lines, no prompt surface, approvals refused. The
   driver injects it through `run_session`'s `extra` parameter, which
   registers it under the driver's own key and distribution name.
-- Tab opens the model menu: the active provider's named configs (a pick sends
-  `/model`), each installed provider's static preset catalogue
+- Tab toggles the unified menu -- an inline panel docked above the editor,
+  opened also by the `/menu` line: the active provider's named configs (a
+  pick sends `/model`), each installed provider's static preset catalogue
   (`FacadePlugin.presets`, read by discovery without setup -- see the provider
   packages), add-model and provider rows. With nothing configured the menu is
   the first surface of a chat session, and line mode says the echo model is a

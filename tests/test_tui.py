@@ -23,7 +23,7 @@ from coco.agent.tui import (
     ApprovalScreen,
     ChatApp,
     ChatUI,
-    ModelScreen,
+    MenuPanel,
     NoticeBlock,
     ToolBlock,
     UserBlock,
@@ -37,6 +37,7 @@ from coco.core.toml import read_toml
 from rich.console import Console
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 
 pytestmark = pytest.mark.anyio
@@ -88,6 +89,12 @@ def tool_blocks(app: ChatApp) -> list[ToolBlock]:
 def status_text(app: ChatApp) -> str:
     """The context line's rendered text: the model label left, turn state right."""
     return block_text(app.query_one("#status", Static))
+
+
+def menu_panel(app) -> MenuPanel | None:
+    """The inline menu while it is mounted; None when docked away."""
+    found = list(app.query(MenuPanel))
+    return found[0] if found else None
 
 
 async def test_compose_mounts_the_transcript_and_prompt():
@@ -567,21 +574,23 @@ async def test_args_summary_takes_the_first_value_and_clips():
 
 
 async def test_tab_opens_the_menu_and_escape_closes_it():
-    """tab pushes the menu; escape leaves the transcript as it was."""
+    """tab docks the inline menu above the editor -- no screen covers the
+    conversation -- and escape takes it down again."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
-        assert isinstance(app.screen, ModelScreen)
+        assert menu_panel(app) is not None
+        assert not isinstance(app.screen, ModalScreen)
         await pilot.press("escape")
         await pilot.pause()
-        assert not isinstance(app.screen, ModelScreen)
+        assert menu_panel(app) is None
 
 
-async def test_a_modal_keeps_tab_from_stacking_the_menu():
+async def test_a_modal_keeps_tab_from_opening_the_menu():
     """The tab binding is guarded: with the form (a modal) on screen, tab does
-    not stack the menu on top of it."""
+    not open the panel beneath it."""
     bridge = Bridge()
     app = ChatApp(bridge, provider="openai")
     async with app.run_test() as pilot:
@@ -590,6 +599,7 @@ async def test_a_modal_keeps_tab_from_stacking_the_menu():
         await pilot.press("tab")
         await pilot.pause()
         assert isinstance(app.screen, AddModelScreen)
+        assert menu_panel(app) is None
 
 
 async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
@@ -606,8 +616,8 @@ async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
     async with app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
-        menu = app.screen
-        assert isinstance(menu, ModelScreen)
+        menu = menu_panel(app)
+        assert menu is not None
         options = menu.query_one(OptionList)
         ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
         assert ids == [
@@ -620,7 +630,7 @@ async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
         await pilot.press("enter")  # the first row, model:fast, is highlighted
         await pilot.pause()
         assert queued(bridge) == [("line", "/model fast")]
-        assert not isinstance(app.screen, ModelScreen)
+        assert menu_panel(app) is None
 
 
 async def test_the_echo_and_provider_rows_ask_for_restarts():
@@ -653,18 +663,18 @@ async def test_the_menu_opens_only_on_first_run():
     app = ChatApp(Bridge())
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert not isinstance(app.screen, ModelScreen)
+        assert menu_panel(app) is None
 
     first = ChatApp(Bridge(), open_menu=True)
     async with first.run_test() as pilot:
         await pilot.pause()
-        assert isinstance(first.screen, ModelScreen)
+        assert menu_panel(first) is not None
         assert any(
             "no model provider configured" in block_text(block) for block in blocks(first)
         )
         await pilot.press("escape")
         await pilot.pause()
-        assert not isinstance(first.screen, ModelScreen)
+        assert menu_panel(first) is None
 
 
 async def test_the_add_rows_push_the_form():
@@ -695,8 +705,8 @@ async def test_the_add_rows_push_the_form():
     async with echo_app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
-        menu = echo_app.screen
-        assert isinstance(menu, ModelScreen)
+        menu = menu_panel(echo_app)
+        assert menu is not None
         options = menu.query_one(OptionList)
         ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
         assert ids == [
@@ -804,8 +814,8 @@ async def test_preset_rows_open_the_form_prefilled():
     async with app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
-        menu = app.screen
-        assert isinstance(menu, ModelScreen)
+        menu = menu_panel(app)
+        assert menu is not None
         options = menu.query_one(OptionList)
         ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
         assert ids[:2] == ["preset:openai:gpt-4o-mini", "preset:anthropic:claude-sonnet-5-5"]
@@ -931,3 +941,19 @@ def test_no_color_maps_semantics_to_weight(monkeypatch):
     assert app._token("text-muted", "dim") == "dim"
     assert app._token("success", "green") == ""
     assert app._token("error", "red") == "bold"
+
+
+async def test_the_menu_line_opens_the_inline_panel_and_tab_toggles_it():
+    """``/menu`` is the unified entry next to tab: the line never reaches the
+    drive, the panel docks above the editor, and tab closes what tab opened."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        await pilot.press(*"/menu")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert menu_panel(app) is not None
+        assert queued(bridge) == [], "the menu line is the front's own"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert menu_panel(app) is None
