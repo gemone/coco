@@ -907,3 +907,16 @@ async def test_the_echo_front_names_the_configured_providers():
             "echo model in use" in block_text(block) and "openai" in block_text(block)
             for block in blocks(app)
         )
+
+
+async def test_a_denied_call_shows_as_a_failed_rail_block():
+    """A refusal is a finished-with-result event like any other: the rail
+    shows the attempted call and the reason it never ran."""
+    app = ChatApp(Bridge(), provider="openai")
+    async with app.run_test() as pilot:
+        app.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "rm -rf /"}'})
+        app.show_tool({"call": "t1", "tool": "run_command", "result": "(denied by operator)"})
+        await pilot.pause()
+        block = tool_blocks(app)[0]
+        assert block.state == "failed"
+        assert "denied by operator" in block_text(block)

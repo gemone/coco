@@ -164,6 +164,24 @@ class AgentLoop(Plugin, Loop):
         for call in batch.calls:
             resolved = await self._resolve(ctx, call, tools)
             if isinstance(resolved, str):
+                # A refusal is still an event the front must show: the call
+                # happened, and the operator saw (or caused) its answer.
+                ctx.emit(
+                    Event(
+                        kind=EventKind.TOOL_STARTED,
+                        detail={"call": call.id, "tool": call.name, "args": _clip(call.arguments)},
+                    )
+                )
+                ctx.emit(
+                    Event(
+                        kind=EventKind.TOOL_FINISHED,
+                        detail={
+                            "call": call.id,
+                            "tool": call.name,
+                            "result": _clip(resolved, _RESULT_CLIP),
+                        },
+                    )
+                )
                 batch.results[call.id] = resolved
             else:
                 plans.append(resolved)

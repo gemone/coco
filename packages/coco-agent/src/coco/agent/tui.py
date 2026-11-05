@@ -136,7 +136,11 @@ def _args_summary(arguments: str) -> str:
 
 def _tool_state(result: str) -> str:
     """The rail state a finished call lands in: failed on a tool error."""
-    return "failed" if result.startswith(("(error:", "(unknown tool:")) else "done"
+    return (
+        "failed"
+        if result.startswith(("(error:", "(unknown tool:", "(invalid arguments:", "(denied"))
+        else "done"
+    )
 
 
 def _tool_meta(state: str, result: str, error: str) -> Text | None:

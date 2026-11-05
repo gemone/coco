@@ -620,6 +620,20 @@ async def test_a_deny_policy_answers_the_call_without_running_the_tool():
     assert ThingTool.ran_with == []
     assert len(ScriptedModel.tools_seen) == 2, "the denial went back; the model answered"
     assert outcome.session.messages[-1].content == "done"
+    # The refusal is still a pair of events: a front shows the call the agent
+    # attempted and why it never ran.
+    finished = [e for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert finished and finished[0].detail is not None
+    assert (finished[0].detail["call"], finished[0].detail["result"]) == (
+        "t1",
+        "(denied: read_thing)",
+    )
+    assert [e.kind for e in outcome.events] == [
+        EventKind.TURN_STARTED,
+        EventKind.TOOL_STARTED,
+        EventKind.TOOL_FINISHED,
+        EventKind.TURN_FINISHED,
+    ]
     assert outcome.failure is None
 
 
