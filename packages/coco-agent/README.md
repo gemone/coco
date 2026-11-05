@@ -33,6 +33,16 @@ the core never imports.
   the profile the CLI restart loop comes back with -- a provider switch is a
   fresh assembly, not a hot swap. Choosing a preset only prefills the form;
   the key is optional when the provider already has a stored credential.
+- Slash commands: the front intercepts `/menu` itself, the drive dispatches
+  its own `/model` and `/quit`, and every plugin command contributed through
+  the `commands` extension point (`coco.api.commands`, base
+  `CommandPlugin`). The bundled `agent-commands` plugin supplies `/tools`;
+  a third-party plugin adds commands the same way. In the TUI a bare
+  `/word` opens a completion panel above the editor: rows read
+  `/name  summary`, the list filters by prefix, up/down move the highlight,
+  tab or enter accepts the highlighted name into the editor (a second enter
+  submits), escape closes. Line mode has no panel; `/menu` there says the
+  menu is a terminal feature.
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation
   that needs no network. Real providers are their own distributions:
   `coco-provider-openai` (Chat Completions and Responses) and
@@ -43,7 +53,7 @@ the core never imports.
 
 `coco chat` -- a `coco.commands` entry point the core CLI discovers at
 startup -- drives the session: each line is one turn, `/model <name>`
-switches to one of the provider's named configs, `/tools` lists the
-aggregated toolset, `/quit` leaves. The bundled `agent` profile lists the
-tools, loop and echo plugins; the provider packages bundle profiles of their
-own (`coco chat -p openai`).
+switches to one of the provider's named configs, `/tools` (a plugin command)
+lists the aggregated toolset, `/quit` leaves. The bundled `agent` profile
+lists the tools, loop, echo and built-in commands plugins; the provider
+packages bundle profiles of their own (`coco chat -p openai`).

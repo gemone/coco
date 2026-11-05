@@ -23,6 +23,7 @@ from coco.agent.tui import (
     ApprovalScreen,
     ChatApp,
     ChatUI,
+    CommandPanel,
     MenuPanel,
     NoticeBlock,
     ToolBlock,
@@ -95,6 +96,30 @@ def menu_panel(app) -> MenuPanel | None:
     """The inline menu while it is mounted; None when docked away."""
     found = list(app.query(MenuPanel))
     return found[0] if found else None
+
+
+def command_panel(app) -> CommandPanel | None:
+    """The slash completion panel while it is mounted; None when docked away."""
+    found = list(app.query(CommandPanel))
+    return found[0] if found else None
+
+
+def command_names(app) -> list[str]:
+    """The completion rows' bare names, in list order."""
+    panel = command_panel(app)
+    assert panel is not None
+    options = panel.query_one(OptionList)
+    return [str(options.get_option_at_index(i).id) for i in range(options.option_count)]
+
+
+#: The catalogue ``ChatUI.setup`` hands the app: front built-ins, drive
+#: built-ins, then plugin commands.
+COMMANDS = [
+    ("menu", "open the menu"),
+    ("model", "switch the model config"),
+    ("quit", "leave the session"),
+    ("tools", "list the aggregated toolset"),
+]
 
 
 async def open_menu(pilot) -> None:
@@ -961,3 +986,128 @@ async def test_the_menu_line_opens_the_inline_panel_and_tab_toggles_it():
         app.toggle_menu()
         await pilot.pause()
         assert menu_panel(app) is None
+
+
+# --- slash completion ---------------------------------------------------------
+
+
+async def test_a_slash_shows_every_command_and_the_word_narrows_it():
+    """A bare slash word opens the candidate list; typing on filters by prefix,
+    and a word no command starts with closes it."""
+    app = ChatApp(Bridge(), commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press("/")
+        await pilot.pause()
+        assert command_panel(app) is not None
+        assert command_names(app) == ["menu", "model", "quit", "tools"]
+
+        await pilot.press("t", "o")
+        await pilot.pause()
+        assert command_names(app) == ["tools"]
+
+        await pilot.press("z")
+        await pilot.pause()
+        assert command_panel(app) is None
+
+
+async def test_a_space_after_the_slash_closes_the_completion():
+    """The panel is for the bare command word; the first space ends that state
+    and takes the list down."""
+    app = ChatApp(Bridge(), commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press("/")
+        await pilot.pause()
+        assert command_panel(app) is not None
+        await pilot.press("space")
+        await pilot.pause()
+        assert command_panel(app) is None
+
+
+async def test_enter_accepts_the_highlighted_command_without_submitting():
+    """Enter completes ``/to`` to ``/tools ``: nothing queued for the drive and
+    no history entry -- the next enter owns submission."""
+    bridge = Bridge()
+    app = ChatApp(bridge, commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press(*"/to")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.query_one(Input).value == "/tools "
+        assert command_panel(app) is None
+        assert queued(bridge) == []
+        assert app._history == []
+
+
+async def test_tab_accepts_the_highlighted_command():
+    """Tab shares the accept path with enter and keeps its focus-swallowing
+    job when no panel is up."""
+    bridge = Bridge()
+    app = ChatApp(bridge, commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press(*"/mo")
+        await pilot.pause()
+        await pilot.press("tab")
+        await pilot.pause()
+        assert app.query_one(Input).value == "/model "
+        assert command_panel(app) is None
+        assert queued(bridge) == []
+        assert app.focused is app.query_one(Input)
+
+
+async def test_down_and_up_move_the_completion_highlight():
+    """The app's arrow bindings walk the candidates while the panel is up; the
+    menu's own list keeps its bindings when the panel is down."""
+    app = ChatApp(Bridge(), commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press("/")
+        await pilot.pause()
+        panel = command_panel(app)
+        assert panel is not None
+        assert panel.selected() == "menu"
+        await pilot.press("down")
+        assert panel.selected() == "model"
+        await pilot.press("up")
+        assert panel.selected() == "menu"
+
+
+async def test_escape_closes_the_completion_panel():
+    """Escape dismisses the list and leaves the typed word in the editor."""
+    app = ChatApp(Bridge(), commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press(*"/to")
+        await pilot.pause()
+        assert command_panel(app) is not None
+        await pilot.press("escape")
+        await pilot.pause()
+        assert command_panel(app) is None
+        assert app.query_one(Input).value == "/to"
+
+
+async def test_the_menu_and_the_completion_never_coexist():
+    """Opening the menu takes the completion panel down; a subsequent accept
+    path cannot run against a hidden list."""
+    app = ChatApp(Bridge(), commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press("/")
+        await pilot.pause()
+        assert command_panel(app) is not None
+        app.toggle_menu()
+        await pilot.pause()
+        assert command_panel(app) is None
+        assert menu_panel(app) is not None
+
+
+async def test_an_accepted_command_line_still_reaches_the_drive():
+    """Completing ``/tools`` fills the editor; the following enter submits the
+    line to the drive exactly as a typed command would."""
+    bridge = Bridge()
+    app = ChatApp(bridge, commands=COMMANDS)
+    async with app.run_test() as pilot:
+        await pilot.press(*"/tools")
+        await pilot.pause()
+        await pilot.press("enter")  # accept
+        await pilot.pause()
+        assert app.query_one(Input).value == "/tools "
+        await pilot.press("enter")  # submit
+        assert queued(bridge) == [("line", "/tools ")]

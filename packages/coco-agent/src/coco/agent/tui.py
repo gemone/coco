@@ -421,6 +421,43 @@ class MenuPanel(Container):
             self._chat.request_restart(profile)
 
 
+class CommandPanel(Container):
+    """The slash completion: an inline candidate list docked above the editor.
+
+    The editor keeps focus while the panel is up -- the panel mirrors what is
+    being typed, it is never typed into. Rows read ``/name  summary``; the
+    highlighted row's bare name is what an accept inserts.
+    """
+
+    def __init__(self, commands: Sequence[tuple[str, str]]) -> None:
+        super().__init__()
+        self.commands: list[tuple[str, str]] = list(commands)
+
+    def compose(self) -> ComposeResult:
+        yield OptionList(*self._options(), id="menu", markup=False)
+
+    def _options(self) -> list[Option]:
+        return [Option(f"/{name}  {summary}", id=name) for name, summary in self.commands]
+
+    def on_mount(self) -> None:
+        """Start on the first row; a fresh filter does the same."""
+        self.query_one(OptionList).highlighted = 0
+
+    def set_commands(self, commands: Sequence[tuple[str, str]]) -> None:
+        """Replace the candidates and highlight the first; focus does not move."""
+        self.commands = list(commands)
+        options = self.query_one(OptionList)
+        options.clear_options()
+        options.add_options(self._options())
+        options.highlighted = 0
+
+    def selected(self) -> str | None:
+        """The highlighted command's bare name."""
+        options = self.query_one(OptionList)
+        index = options.highlighted
+        return None if index is None else options.get_option_at_index(index).id
+
+
 class AddModelScreen(ModalScreen[None]):
     """The add-model form: one provider's new named config plus its credential.
 
@@ -552,6 +589,8 @@ class ChatApp(App[None]):
     MenuPanel { height: auto; max-height: 14; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; background: transparent; }
     MenuPanel #menu:focus { border: none; }
+    CommandPanel { height: auto; max-height: 8; border: round $panel; padding: 0 1; }
+    CommandPanel #menu { border: none; width: 1fr; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
     #log { height: 1fr; }
     #log Static { width: 1fr; }
@@ -580,6 +619,12 @@ class ChatApp(App[None]):
         # tab is not an entry: swallow it so focus traversal cannot move the
         # cursor off the prompt mid-typing.
         Binding("tab", "swallow_tab", "", priority=True, show=False),
+        # Down/up move the completion highlight; the guard in ``check_action``
+        # keeps them out of the way whenever the panel is down, so the menu's
+        # own list and the editor keep their behaviour.
+        Binding("down", "command_down", "", show=False),
+        Binding("up", "command_up", "", show=False),
+        Binding("escape", "close_commands", "", show=False),
         Binding("ctrl+c", "cancel_turn", "cancel", priority=True),
         Binding("ctrl+d", "quit", "quit", priority=True),
         Binding("ctrl+p", "history_prev", "prev", priority=True),
@@ -598,6 +643,7 @@ class ChatApp(App[None]):
         presets: Sequence[tuple[str, str, str]] = (),
         has_key: Mapping[str, bool] = {},
         open_menu: bool = False,
+        commands: Sequence[tuple[str, str]] = (),
     ) -> None:
         super().__init__()
         self._bridge = bridge
@@ -616,6 +662,8 @@ class ChatApp(App[None]):
         #: First run with nothing configured: the menu is the session's first
         #: surface, so no silent echo stand-in is mistaken for a real model.
         self._open_menu = open_menu
+        #: The completion catalogue: (bare name, one-line summary) pairs.
+        self.commands: Sequence[tuple[str, str]] = commands
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
@@ -630,12 +678,14 @@ class ChatApp(App[None]):
         self._last_detail: ToolBlock | None = None
         #: The inline menu while it is open; None when docked away.
         self._menu: MenuPanel | None = None
+        #: The slash completion panel while it is up; None when docked away.
+        self._command_panel: CommandPanel | None = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
         with Horizontal(id="prompt-row"):
             yield Static(f"{_USER_GLYPH} ", id="prompt")
-            yield Input(placeholder="message")
+            yield Input(placeholder="message", id="prompt-input")
         yield Static("ready", id="status")
 
     def on_mount(self) -> None:
@@ -656,7 +706,9 @@ class ChatApp(App[None]):
         self._bridge.send(f"/model {name}")
 
     def action_swallow_tab(self) -> None:
-        """Nothing; the binding exists to keep tab from moving focus."""
+        """Keep tab from moving focus: it accepts the highlighted command while
+        the completion panel is up, and does nothing otherwise."""
+        self._accept_command()
 
     def request_restart(self, profile: str) -> None:
         """Close the session asking for the named profile -- the cli loop's
@@ -672,6 +724,7 @@ class ChatApp(App[None]):
         if self._menu is not None:
             self.close_menu()
             return
+        self.close_commands()  # the two panels never share the floor
         panel = MenuPanel(self)
         self._menu = panel
         self.mount(panel, before=self.query_one("#prompt-row"))
@@ -683,14 +736,86 @@ class ChatApp(App[None]):
             panel.remove()
         self.query_one(Input).focus()
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Slash completion: a bare ``/word`` opens the candidate list and
+        narrows it as the word grows; anything else closes it."""
+        if event.input.id == "prompt-input":
+            self._complete(event.value)
+
+    def _complete(self, value: str) -> None:
+        """Recompute the candidates for the prompt's current value."""
+        if not value.startswith("/") or " " in value:
+            self.close_commands()
+            return
+        prefix = value[1:]
+        candidates = [
+            (name, summary) for name, summary in self.commands if name.startswith(prefix)
+        ]
+        if not candidates or self._menu is not None:
+            self.close_commands()
+            return
+        panel = self._command_panel
+        if panel is None:
+            panel = CommandPanel(candidates)
+            self._command_panel = panel
+            self.mount(panel, before=self.query_one("#prompt-row"))
+        else:
+            panel.set_commands(candidates)
+
+    def close_commands(self) -> None:
+        """Take the completion panel down; the editor keeps the focus."""
+        panel, self._command_panel = self._command_panel, None
+        if panel is not None:
+            panel.remove()
+
+    def _accept_command(self) -> bool:
+        """Insert the highlighted command as ``/name `` and put the panel away.
+        Returns whether anything was accepted; submission stays with the next
+        enter, so accepting never reaches the bridge."""
+        panel = self._command_panel
+        name = None if panel is None else panel.selected()
+        if name is None:
+            return False
+        self.query_one(Input).value = f"/{name} "
+        self.close_commands()
+        return True
+
+    def action_command_down(self) -> None:
+        """down: walk the completion highlight down."""
+        panel = self._command_panel
+        if panel is not None:
+            panel.query_one(OptionList).action_cursor_down()
+
+    def action_command_up(self) -> None:
+        """up: walk the completion highlight up."""
+        panel = self._command_panel
+        if panel is not None:
+            panel.query_one(OptionList).action_cursor_up()
+
+    def action_close_commands(self) -> None:
+        """escape: take the completion panel down, changing nothing."""
+        self.close_commands()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """The completion keys exist only while the panel is up; with it down
+        the key travels on to the focused widget (the menu's own list, or the
+        editor's own handling)."""
+        if action in ("command_down", "command_up", "close_commands"):
+            return self._command_panel is not None
+        return True
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """The raw line crosses the bridge; the drive owns what it means --
-        except ``/menu``, which opens the front's own panel."""
+        except ``/menu``, which opens the front's own panel, and an accept of
+        the highlighted completion, which only fills the editor."""
         line = event.value
         if line.strip() == "/menu":
             event.input.value = ""
             self._remember(line)
+            self.close_commands()
             self.toggle_menu()
+            return
+        if self._accept_command():
             return
         self._bridge.send(line)
         self._remember(line)
@@ -1018,6 +1143,7 @@ class ChatUI(Plugin, Gate, Console):
             presets=self._presets(),
             has_key=has_key,
             open_menu=front.provider is None and not front.configured,
+            commands=self._commands(ctx),
         )
         bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
         self._bridge = bridge
@@ -1027,6 +1153,26 @@ class ChatUI(Plugin, Gate, Console):
         )
         self._thread.start()
         ctx.on_shutdown(self._join)
+
+    @staticmethod
+    def _commands(ctx: Context) -> list[tuple[str, str]]:
+        """The completion catalogue: the front's built-in ``/menu``, the drive's
+        built-ins, then every plugin command whose name they do not already
+        own -- built-ins win, so a plugin can never shadow them."""
+        commands = [
+            ("menu", "open the menu"),
+            ("model", "switch the model config"),
+            ("quit", "leave the session"),
+        ]
+        caller = getattr(ctx.hook, "commands", None)
+        if caller is not None:
+            seen = {name for name, _ in commands}
+            for batch in caller() or ():
+                for command in batch:
+                    if command.name not in seen:
+                        seen.add(command.name)
+                        commands.append((command.name, command.summary))
+        return commands
 
     @staticmethod
     def _front(impl: str, plugin_config: Mapping[str, Any]) -> Front:
@@ -1224,6 +1370,17 @@ class ChatUI(Plugin, Gate, Console):
             self._to_app(self._app.show_model, name)
         else:
             typer.echo(f"model -> {name or '(provider default)'}")
+
+    def open_menu(self) -> None:
+        """Open the front's menu; line mode has no panel to open, so it says
+        the menu is a terminal feature instead."""
+        if self._app is not None:
+            self._to_app(self._app.toggle_menu)
+        else:
+            typer.echo(
+                "coco: the menu needs the terminal front; edit config or run"
+                " `coco chat` in a terminal"
+            )
 
     async def ask(self, tool: str, preview: str) -> bool:
         """One approval. The tty front asks its modal; line mode has no prompt

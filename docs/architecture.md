@@ -69,7 +69,7 @@ flowchart TD
 
 | 层 | 内容 | 可以 import |
 |:---|:---|:---|
-| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、工具契约（`Tool`）、hookspec 标记、错误类型 | 无 coco 层 |
+| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、工具契约（`Tool`）、命令扩展点（`Command`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
@@ -133,6 +133,7 @@ packages/
       bridge.py             # trio 宿主与 TUI 线程的交接
       tui.py                # ChatUI：Rail 布局的 TUI（见 docs/tui-design.md）+ 行模式
       cli.py                # coco chat 入口（coco.commands 应用命令）
+      commands.py           # agent-commands：内置命令插件
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.toml   # plugins = [tools, agent-loop, agent-echo]
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）

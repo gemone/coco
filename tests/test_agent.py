@@ -17,6 +17,7 @@ from coco.agent.cli import register
 from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
 from coco.agent.tui import ChatUI
+from coco.api.commands import CommandPlugin
 from coco.api.config import AppConfig
 from coco.api.errors import DiscoveryError, ProviderError
 from coco.api.hooks import hookimpl
@@ -44,28 +45,55 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
     files = registry.profile_files()
 
     assert "agent" in files
-    assert registry.plugin_names("agent") == ["tools", "agent-loop", "agent-echo"]
+    assert registry.plugin_names("agent") == [
+        "tools",
+        "agent-loop",
+        "agent-echo",
+        "agent-commands",
+    ]
 
 
 def test_the_provider_profiles_gain_the_tools_plugin(coco_home):
     """The three provider profiles list tools ahead of the loop: tools has no
     requires and keeps its listing slot, and the loop still orders behind its
-    provider (Model before Loop) at solve time."""
-    assert registry.plugin_names("openai") == ["tools", "agent-loop", "openai"]
-    assert registry.plugin_names("openai-responses") == ["tools", "agent-loop", "openai-responses"]
-    assert registry.plugin_names("anthropic") == ["tools", "agent-loop", "anthropic"]
+    provider (Model before Loop) at solve time. The command plugin closes
+    every listing."""
+    assert registry.plugin_names("openai") == [
+        "tools",
+        "agent-loop",
+        "openai",
+        "agent-commands",
+    ]
+    assert registry.plugin_names("openai-responses") == [
+        "tools",
+        "agent-loop",
+        "openai-responses",
+        "agent-commands",
+    ]
+    assert registry.plugin_names("anthropic") == [
+        "tools",
+        "agent-loop",
+        "anthropic",
+        "agent-commands",
+    ]
 
 
 def test_the_provider_plans_order_the_loop_after_the_provider(coco_home):
     """The solved order for a provider profile: tools, then the provider
-    (Model), then the loop (which requires Model)."""
+    (Model), then the loop (which requires Model), then the command plugin,
+    which requires nothing and holds its listing slot at the tail."""
     for profile, provider in (
         ("openai", "openai"),
         ("openai-responses", "openai-responses"),
         ("anthropic", "anthropic"),
     ):
         plan = plan_for(load(), profile=profile)
-        assert [e.key for e in plan.order] == ["tools", provider, "agent-loop"]
+        assert [e.key for e in plan.order] == [
+            "tools",
+            provider,
+            "agent-loop",
+            "agent-commands",
+        ]
 
 
 def test_a_broken_profile_package_is_a_discovery_error(monkeypatch, coco_home):
@@ -94,7 +122,12 @@ def test_the_agent_plan_orders_the_provider_before_the_loop(coco_home):
     the ordering edge is echo -> loop, nothing more."""
     plan = plan_for(load(), profile="agent")
 
-    assert [e.key for e in plan.order] == ["tools", "agent-echo", "agent-loop"]
+    assert [e.key for e in plan.order] == [
+        "tools",
+        "agent-echo",
+        "agent-loop",
+        "agent-commands",
+    ]
     assert plan.selected == {Model: "echo", Loop: "simple"}
 
 
@@ -109,7 +142,13 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
     extra = Discovered(key="chat:Extra", cls=Extra, dist="driver")
     plan = plan_for(load(), profile="agent", extra={"chat:Extra": extra})
 
-    assert [e.key for e in plan.order] == ["tools", "agent-echo", "agent-loop", "chat:Extra"]
+    assert [e.key for e in plan.order] == [
+        "tools",
+        "agent-echo",
+        "agent-loop",
+        "agent-commands",
+        "chat:Extra",
+    ]
     assert plan.order[-1].dist == "driver"
 
 
@@ -317,8 +356,9 @@ def test_a_broken_provider_section_lists_no_rows(coco_home):
 
 
 def test_chat_tools_lists_the_builtins(coco_home):
-    """``/tools`` reports the aggregated toolset -- the agent profile includes
-    the tools dist, so every built-in name shows, read-only ones marked."""
+    """``/tools`` reports the aggregated toolset through the built-in commands
+    plugin -- the agent profile includes the tools dist, so every built-in name
+    shows, read-only ones marked."""
     import typer
 
     chat_app = typer.Typer()
@@ -330,6 +370,107 @@ def test_chat_tools_lists_the_builtins(coco_home):
         assert name in result.output
     assert "read_file  ro" in result.output
     assert "write_file  ro" not in result.output, "write_file mutates: unmarked"
+
+
+def test_chat_unknown_command_names_the_available_commands(coco_home):
+    """The drive's unknown-command line lists the dispatchable set: the three
+    built-ins plus every plugin command (``tools`` is a plugin command)."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+    result = runner.invoke(chat_app, [], input="/nope\n")
+
+    assert result.exit_code == 0, result.output
+    assert "unknown command /nope; commands: menu, model, quit, tools" in result.output
+
+
+class GreetCommand:
+    """A contributed command: answers with its arguments."""
+
+    name = "greet"
+    summary = "greet the operator"
+
+    async def run(self, ctx, arguments):
+        return f"hello {arguments}".strip()
+
+
+class GreetCommands(CommandPlugin):
+    """Contributes the greeting through the commands extension point."""
+
+    provides = ()
+
+    @hookimpl
+    def commands(self):
+        return (GreetCommand(),)
+
+
+class RecordingConsole(Plugin, Console):
+    """Provides ``Console``: replays scripted lines and records what the drive
+    reports, so the dispatch is observable without a front."""
+
+    provides = ((Console, "recording"),)
+    lines: ClassVar[list[str]] = []
+    reports: ClassVar[list[str]] = []
+    models: ClassVar[list[str | None]] = []
+    menus: ClassVar[int] = 0
+
+    async def setup(self, ctx):
+        ctx.provide(Console, "recording", self)
+
+    async def receive(self):
+        return self.lines.pop(0) if self.lines else None
+
+    def request_cancel(self): ...
+
+    async def wait_cancel(self): ...
+
+    def report(self, text):
+        RecordingConsole.reports.append(text)
+
+    def set_model(self, name):
+        RecordingConsole.models.append(name)
+
+    def open_menu(self):
+        RecordingConsole.menus += 1
+
+
+class QuietLoop(Plugin, Loop):
+    """Provides ``Loop``: the drive selects it, but the scripted lines never
+    open a turn."""
+
+    provides = ((Loop, "quiet"),)
+
+    async def setup(self, ctx):
+        ctx.provide(Loop, "quiet", self)
+
+    async def run_turn(self, ctx, session, *, model=None): ...
+
+
+async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home):
+    """The drive aggregates the commands hook, dispatches a contributed name,
+    and reports the returned line; an unknown name lists the whole set."""
+    from coco.agent.cli import _drive
+
+    RecordingConsole.lines = ["/greet there", "/nope"]
+    RecordingConsole.reports = []
+    RecordingConsole.models = []
+    RecordingConsole.menus = 0
+    found = {
+        "greet": entry("greet", GreetCommands),
+        "console": entry("console", RecordingConsole),
+        "quiet-loop": entry("quiet-loop", QuietLoop),
+    }
+    plan = solve(list(found), found, AppConfig(), "p")
+
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+        await _drive([], ctx)
+
+    assert RecordingConsole.reports == [
+        "hello there",
+        "unknown command /nope; commands: greet, menu, model, quit",
+    ]
 
 
 class ScriptedModel(FacadePlugin, Model):

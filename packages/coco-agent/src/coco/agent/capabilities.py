@@ -71,3 +71,8 @@ class Console(Protocol):
         provider's configured default) so the front can show it; rendering is
         the frontend's business."""
         ...
+
+    def open_menu(self) -> None:
+        """Front-only action: open the front's menu. The frontend decides how;
+        the line front explains that the menu is terminal-only."""
+        ...

@@ -727,9 +727,32 @@ async def test_the_anthropic_client_carries_the_agent_and_the_entry_base_url(coc
 # --- profiles -----------------------------------------------------------------
 
 
+def test_the_provider_profile_listings_close_with_the_command_plugin(coco_home):
+    """Every provider listing keeps its original order and appends the command
+    plugin last; no requires, so the listing slot holds."""
+    from coco.core import registry
+
+    for profile, key in (
+        ("openai", "openai"),
+        ("openai-responses", "openai-responses"),
+        ("anthropic", "anthropic"),
+    ):
+        assert registry.plugin_names(profile) == [
+            "tools",
+            "agent-loop",
+            key,
+            "agent-commands",
+        ]
+
+
 def test_the_agent_profile_still_selects_the_echo_model(coco_home):
     plan = plan_for(load(), profile="agent")
-    assert [e.key for e in plan.order] == ["tools", "agent-echo", "agent-loop"]
+    assert [e.key for e in plan.order] == [
+        "tools",
+        "agent-echo",
+        "agent-loop",
+        "agent-commands",
+    ]
     assert plan.selected == {Model: "echo", Loop: "simple"}
 
 
@@ -740,7 +763,12 @@ def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
         ("anthropic", "anthropic"),
     ):
         plan = plan_for(load(), profile=profile)
-        assert [e.key for e in plan.order] == ["tools", key, "agent-loop"]
+        assert [e.key for e in plan.order] == [
+            "tools",
+            key,
+            "agent-loop",
+            "agent-commands",
+        ]
         assert plan.selected == {Model: key, Loop: "simple"}
 
 def test_each_provider_declares_its_preset_catalogue():

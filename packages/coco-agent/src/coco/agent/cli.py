@@ -85,6 +85,8 @@ async def _drive(front: list[ChatUI], ctx: RealContext) -> None:
     front.append(cast(ChatUI, ctx.select(Console)))
     loop = ctx.select(Loop)
     console = ctx.select(Console)
+    caller = getattr(ctx.hook, "commands", None)
+    commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
     model: str | None = None  # the provider's configured default
     session = Session(id="cli")
     while True:
@@ -94,21 +96,28 @@ async def _drive(front: list[ChatUI], ctx: RealContext) -> None:
         text = line.strip()
         if not text:
             continue
-        if text in ("quit", "/quit"):
+        if text == "quit":
             break
-        if text.startswith("/model "):
-            model = text.removeprefix("/model ").strip() or None
-            console.set_model(model)
-            continue
-        if text == "/tools":
-            caller = getattr(ctx.hook, "tools", None)
-            contributed = caller() if caller is not None else ()
-            tools = tuple(tool for batch in contributed for tool in batch)
-            if not tools:
-                console.report("(no tools)")
-            else:
-                for tool in tools:
-                    console.report(f"{tool.name}  ro" if tool.read_only else tool.name)
+        if text.startswith("/"):
+            name, _, args = text[1:].partition(" ")
+            name, args = name.strip(), args.strip()
+            if name == "quit":
+                break
+            if name == "model":
+                model = args or None
+                console.set_model(model)
+                continue
+            if name == "menu":
+                console.open_menu()
+                continue
+            command = commands.get(name)
+            if command is not None:
+                result = await command.run(ctx, args)
+                if isinstance(result, str):
+                    console.report(result)
+                continue
+            available = ", ".join(sorted({*commands, "menu", "model", "quit"}))
+            console.report(f"unknown command /{name}; commands: {available}")
             continue
         session.append(Message.human(text))
         async with anyio.create_task_group() as tg:
