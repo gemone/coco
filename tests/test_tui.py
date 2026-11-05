@@ -97,6 +97,13 @@ def menu_panel(app) -> MenuPanel | None:
     return found[0] if found else None
 
 
+async def open_menu(pilot) -> None:
+    """The unified entry: the /menu line, typed into the prompt."""
+    await pilot.press(*"/menu")
+    await pilot.press("enter")
+    await pilot.pause()
+
+
 async def test_compose_mounts_the_transcript_and_prompt():
     """The screen is the two surfaces that matter: a scrollable transcript to
     render blocks into, an input to type at."""
@@ -574,13 +581,16 @@ async def test_args_summary_takes_the_first_value_and_clips():
 
 
 async def test_tab_opens_the_menu_and_escape_closes_it():
-    """tab docks the inline menu above the editor -- no screen covers the
-    conversation -- and escape takes it down again."""
+    """The /menu line docks the menu above the editor -- no screen covers the
+    conversation -- and escape takes it down again; tab is not an entry."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
         await pilot.press("tab")
         await pilot.pause()
+        assert menu_panel(app) is None
+        assert app.focused is app.query_one(Input), "tab must not steal the prompt"
+        await open_menu(pilot)
         assert menu_panel(app) is not None
         assert not isinstance(app.screen, ModalScreen)
         await pilot.press("escape")
@@ -588,15 +598,15 @@ async def test_tab_opens_the_menu_and_escape_closes_it():
         assert menu_panel(app) is None
 
 
-async def test_a_modal_keeps_tab_from_opening_the_menu():
-    """The tab binding is guarded: with the form (a modal) on screen, tab does
-    not open the panel beneath it."""
+async def test_a_modal_keeps_the_menu_from_opening_beneath_it():
+    """The entry is guarded: with the form (a modal) on screen, nothing opens
+    the panel beneath it."""
     bridge = Bridge()
     app = ChatApp(bridge, provider="openai")
     async with app.run_test() as pilot:
         app.push_screen(AddModelScreen(app, "openai"))
         await pilot.pause()
-        await pilot.press("tab")
+        app.toggle_menu()
         await pilot.pause()
         assert isinstance(app.screen, AddModelScreen)
         assert menu_panel(app) is None
@@ -614,8 +624,7 @@ async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
         configured={"openai-responses", "anthropic"},
     )
     async with app.run_test() as pilot:
-        await pilot.press("tab")
-        await pilot.pause()
+        await open_menu(pilot)
         menu = menu_panel(app)
         assert menu is not None
         options = menu.query_one(OptionList)
@@ -646,8 +655,7 @@ async def test_the_echo_and_provider_rows_ask_for_restarts():
             configured={"openai-responses", "anthropic"},
         )
         async with app.run_test() as pilot:
-            await pilot.press("tab")
-            await pilot.pause()
+            await open_menu(pilot)
             for _ in range(index):
                 await pilot.press("down")
             await pilot.press("enter")
@@ -684,16 +692,14 @@ async def test_the_add_rows_push_the_form():
     bridge = Bridge()
     app = ChatApp(bridge, provider="openai", entries=())
     async with app.run_test() as pilot:
-        await pilot.press("tab")
-        await pilot.pause()
+        await open_menu(pilot)
         await pilot.press("enter")  # row 0 is echo (no model rows without entries)
         await pilot.pause()
         assert bridge.restart_profile == "agent"  # echo on a provider front is a switch
         bridge2 = Bridge()
         app2 = ChatApp(bridge2, provider="openai", entries=())
         async with app2.run_test() as pilot2:
-            await pilot2.press("tab")
-            await pilot2.pause()
+            await open_menu(pilot2)
             await pilot2.press("down")  # past echo, onto "add"
             await pilot2.press("enter")
             await pilot2.pause()
@@ -703,8 +709,7 @@ async def test_the_add_rows_push_the_form():
 
     echo_app = ChatApp(Bridge(), configured={"anthropic"})
     async with echo_app.run_test() as pilot:
-        await pilot.press("tab")
-        await pilot.pause()
+        await open_menu(pilot)
         menu = menu_panel(echo_app)
         assert menu is not None
         options = menu.query_one(OptionList)
@@ -812,8 +817,7 @@ async def test_preset_rows_open_the_form_prefilled():
         has_key={"openai": True},
     )
     async with app.run_test() as pilot:
-        await pilot.press("tab")
-        await pilot.pause()
+        await open_menu(pilot)
         menu = menu_panel(app)
         assert menu is not None
         options = menu.query_one(OptionList)
@@ -954,6 +958,6 @@ async def test_the_menu_line_opens_the_inline_panel_and_tab_toggles_it():
         await pilot.pause()
         assert menu_panel(app) is not None
         assert queued(bridge) == [], "the menu line is the front's own"
-        await pilot.press("tab")
+        app.toggle_menu()
         await pilot.pause()
         assert menu_panel(app) is None

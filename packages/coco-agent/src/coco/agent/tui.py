@@ -330,7 +330,7 @@ class ToolBlock(Static):
 
 class MenuPanel(Container):
     """The unified menu: an inline panel docked above the editor, toggled by
-    tab or the ``/menu`` line -- it never covers the conversation.
+    ``/menu`` line -- it never covers the conversation.
 
     Rows: the active provider's named configs (a selection reuses the drive's
     existing ``/model <name>`` line over the bridge), echo and the add form on
@@ -574,15 +574,17 @@ class ChatApp(App[None]):
     # Priority: the input owns ctrl+c/ctrl+d for copy/delete otherwise. The
     # history keys are the readline pair -- arrows stay with cursor movement
     # inside the input; walking submitted lines rides ctrl+p/ctrl+n instead.
-    # tab rides the priority lane like the other app keys: with the prompt
+    # The app keys ride the priority lane: with the prompt
     # focused it would otherwise land as the screen's focus-next.
     BINDINGS: ClassVar[list[BindingType]] = [
+        # tab is not an entry: swallow it so focus traversal cannot move the
+        # cursor off the prompt mid-typing.
+        Binding("tab", "swallow_tab", "", priority=True, show=False),
         Binding("ctrl+c", "cancel_turn", "cancel", priority=True),
         Binding("ctrl+d", "quit", "quit", priority=True),
         Binding("ctrl+p", "history_prev", "prev", priority=True),
         Binding("ctrl+n", "history_next", "next", priority=True),
         Binding("ctrl+t", "toggle_detail", "expand", priority=True),
-        Binding("tab", "models", "models", priority=True),
     ]
 
     def __init__(
@@ -646,26 +648,25 @@ class ChatApp(App[None]):
             # echo is the active front while real providers sit configured:
             # say so instead of letting the echo reply pass for a model call.
             known = ", ".join(sorted(self.configured))
-            self.show_notice(f"echo model in use — configured: {known}; tab to switch")
+            self.show_notice(f"echo model in use — configured: {known}; /menu to switch")
         self.query_one(Input).focus()
 
     def switch_model(self, name: str) -> None:
         """One same-provider switch: the drive's existing /model line."""
         self._bridge.send(f"/model {name}")
 
+    def action_swallow_tab(self) -> None:
+        """Nothing; the binding exists to keep tab from moving focus."""
+
     def request_restart(self, profile: str) -> None:
         """Close the session asking for the named profile -- the cli loop's
         restart is the provider switch."""
         self._bridge.request_restart(profile)
 
-    def action_models(self) -> None:
-        """tab: toggle the unified menu, unless a modal holds the floor."""
-        self.toggle_menu()
-
     def toggle_menu(self) -> None:
-        """Open or close the inline menu above the editor. A modal (the add
-        form, an approval) owns the floor while it is up, so tab does nothing
-        then."""
+        """Open or close the inline menu above the editor -- the unified entry
+        is the ``/menu`` line. A modal (the add form, an approval) owns the
+        floor while it is up, so the entry does nothing then."""
         if isinstance(self.screen, ModalScreen):
             return
         if self._menu is not None:
