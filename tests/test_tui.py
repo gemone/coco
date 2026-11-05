@@ -84,6 +84,11 @@ def tool_blocks(app: ChatApp) -> list[ToolBlock]:
     return [block for block in blocks(app) if isinstance(block, ToolBlock)]
 
 
+def status_text(app: ChatApp) -> str:
+    """The context line's rendered text: the model label left, turn state right."""
+    return block_text(app.query_one("#status", Static))
+
+
 async def test_compose_mounts_the_transcript_and_prompt():
     """The screen is the two surfaces that matter: a scrollable transcript to
     render blocks into, an input to type at."""
@@ -157,16 +162,16 @@ async def test_ctrl_d_closes_the_bridge_and_exits_cleanly():
 
 async def test_the_approval_modal_answers_through_the_bridge():
     """An ask pushes the modal; y answers True, escape answers False. While the
-    modal holds the floor the status waits; the answer flips it back."""
+    modal holds the floor the ribbon waits; the answer flips it to thinking."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
         app.ask_approval('t {"x": 1}')
         await pilot.pause()
-        assert app.query_one("#status", Static).content == "waiting for approval…"
+        assert "⚠ waiting for approval" in status_text(app)
         await pilot.press("y")
         assert ("answer", True) in queued(bridge)
-        assert app.query_one("#status", Static).content == "thinking…"
+        assert "⠋ thinking" in status_text(app)
 
         app.ask_approval('t {"x": 1}')
         await pilot.pause()
@@ -174,35 +179,85 @@ async def test_the_approval_modal_answers_through_the_bridge():
         assert ("answer", False) in queued(bridge)
 
 
-async def test_the_session_opens_with_the_banner_and_a_ready_status():
-    """Mount writes the app's own key cheatsheet and parks the status at ready."""
+async def test_the_session_opens_with_the_banner_and_a_ready_ribbon():
+    """Mount writes the app's own key cheatsheet and parks the ribbon at ready,
+    labelled with the echo front."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
         banner = transcript(app).children[0]
         assert isinstance(banner, Static) and banner.has_class("banner")
         assert "coco chat" in block_text(banner)
-        assert app.query_one("#status", Static).content == "ready"
+        assert status_text(app).strip().startswith("echo")
+        assert status_text(app).strip().endswith("ready")
 
 
-async def test_status_tracks_the_turns_flow():
-    """The status pairs the trio side will emit: thinking on open, running per
-    tool, thinking between tools, ready on the reply."""
+async def test_the_ribbon_tracks_the_turn_state():
+    """Turn events walk the right side: thinking, the running tool, thinking
+    again, ready on the reply."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
-        status = app.query_one("#status", Static)
-        app.show_status("thinking…")
-        assert status.content == "thinking…"
-        app.show_tool({"tool": "t", "args": "{}"})
-        app.show_status("running t…")
-        assert status.content == "running t…"
-        app.show_tool({"tool": "t", "result": "ok"})
-        app.show_status("thinking…")
-        assert status.content == "thinking…"
-        app.show_assistant("echo: hi")
-        app.show_status("ready")
-        assert status.content == "ready"
+        app.turn_started()
+        assert "⠋ thinking" in status_text(app)
+
+        app.tool_started("x")
+        assert "▸ running x" in status_text(app)
+
+        app.tool_finished()
+        assert "⠋ thinking" in status_text(app)
+
+        app.turn_finished()
+        assert status_text(app).strip().endswith("ready")
+
+
+async def test_the_ribbon_counts_seconds_since_the_turn_started():
+    """The elapsed field is mm:ss from TURN_STARTED -- the first seconds of a
+    turn read 0:0x, and tool states keep the same clock running."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        assert "  0:0" in status_text(app)
+        app.tool_started("x")
+        assert "▸ running x  0:0" in status_text(app)
+
+
+async def test_the_ribbon_names_the_echo_front():
+    """With no provider selected the left half is just ``echo``."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        assert status_text(app).strip().startswith("echo")
+
+
+async def test_the_ribbon_names_the_provider_config_and_wire_model():
+    """A provider front shows provider, config name and its wire model, two
+    spaces between segments."""
+    app = ChatApp(Bridge(), provider="openai", entries=[("deepseek", "deepseek-flash", True)])
+    async with app.run_test():
+        assert status_text(app).strip().startswith("openai  deepseek (deepseek-flash)")
+
+
+async def test_show_model_repaints_the_label_from_the_entries():
+    """The drive's /model choice maps back to the entry's wire model; None
+    returns to the configured default; an unknown name shows verbatim."""
+    app = ChatApp(
+        Bridge(),
+        provider="openai",
+        entries=[("fast", "gpt-4o-mini", True), ("big", "gpt-4o", False)],
+    )
+    async with app.run_test():
+        assert status_text(app).strip().startswith("openai  fast (gpt-4o-mini)")
+
+        app.show_model("big")
+        assert status_text(app).strip().startswith("openai  big (gpt-4o)")
+
+        app.show_model(None)
+        assert status_text(app).strip().startswith("openai  fast (gpt-4o-mini)")
+
+        app.show_model("mystery")
+        label = status_text(app).strip()
+        assert label.startswith("openai  mystery")
+        assert "(" not in label
 
 
 class RecordingApp:
@@ -214,7 +269,13 @@ class RecordingApp:
     def call_from_thread(self, fn: Callable[..., object], *args: object) -> None:
         self.calls.append((getattr(fn, "__name__", "?"), args))
 
-    def show_status(self, text: str) -> None: ...
+    def turn_started(self) -> None: ...
+
+    def tool_started(self, tool: str) -> None: ...
+
+    def tool_finished(self) -> None: ...
+
+    def turn_finished(self) -> None: ...
 
     def show_tool(self, detail: Mapping[str, str]) -> None: ...
 
@@ -222,8 +283,8 @@ class RecordingApp:
 
 
 async def test_render_drives_the_tui_sequence():
-    """``ChatUI._render`` emits the exact show_* sequence the TUI paints -- one
-    status per event, the tool lines, the reply."""
+    """``ChatUI._render`` emits the exact sequence the TUI paints -- the ribbon
+    state per event, the tool lines, the reply."""
     ui = ChatUI()
     app = RecordingApp()
     ui._app = cast(ChatApp, app)
@@ -234,13 +295,13 @@ async def test_render_drives_the_tui_sequence():
     await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
 
     assert app.calls == [
-        ("show_status", ("thinking…",)),
+        ("turn_started", ()),
         ("show_tool", ({"tool": "t", "args": '{"a": 1}'},)),
-        ("show_status", ("running t…",)),
+        ("tool_started", ("t",)),
         ("show_tool", ({"tool": "t", "result": "ok"},)),
-        ("show_status", ("thinking…",)),
+        ("tool_finished", ()),
         ("show_assistant", ("echo: hi",)),
-        ("show_status", ("ready",)),
+        ("turn_finished", ()),
     ]
 
 
@@ -387,6 +448,41 @@ async def test_a_failed_tool_shows_its_reason_on_the_rail():
 
         app.show_tool({"tool": "nope", "result": "(unknown tool: nope)"})
         assert tool_blocks(app)[1].state == "failed"
+
+
+async def test_ctrl_t_folds_the_latest_tool_result():
+    """A completed result folds to one dim summary line; ctrl+t unfolds the
+    stored text, folds it back, and follows the latest completion."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        app.show_tool({"call": "t1", "tool": "run", "args": '{"command": "pytest"}'})
+        app.show_tool(
+            {"call": "t1", "tool": "run", "result": "exit 1\nline two\nline three"}
+        )
+        first = tool_blocks(app)[0]
+        assert not first.expanded
+        assert "3 lines · ctrl+t" in block_text(first)
+        assert "line two" not in block_text(first)
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert first.expanded
+        assert "3 lines · ctrl+t" in block_text(first)
+        assert "  │ line two" in block_text(first)
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert not first.expanded
+        assert "line two" not in block_text(first)
+
+        app.show_tool({"call": "t2", "tool": "read", "result": "alpha\nbeta"})
+        first, second = tool_blocks(app)
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert second.expanded
+        assert not first.expanded
+        assert "  │ alpha" in block_text(second)
 
 
 async def test_args_summary_takes_the_first_value_and_clips():

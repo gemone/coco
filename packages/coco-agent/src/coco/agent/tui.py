@@ -13,6 +13,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -32,6 +33,7 @@ from coco.core.config import load
 from coco.core.credentials import store
 from coco.core.paths import config_file
 from coco.core.toml import read_toml, write_toml
+from rich.console import Group
 from rich.markdown import Markdown
 from rich.table import Table
 from rich.text import Text
@@ -101,6 +103,9 @@ def _suggest_name(model: str, taken: Collection[str]) -> str:
 #: The tool rail's argument summary width, ellipsis included.
 _ARG_SUMMARY = 24
 
+#: The ribbon's spinner frames, one per 0.12s tick while a turn runs.
+_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
 
 def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
     """Clip text to ``width`` characters, marking the cut with an ellipsis."""
@@ -138,6 +143,15 @@ def _tool_meta(state: str, result: str, error: str) -> Text | None:
     return None
 
 
+def _two_column(left: Text, right: Text) -> Table:
+    """One line with the right side against the transcript's trailing edge."""
+    grid = Table.grid(expand=True, padding=(0, 1))
+    grid.add_column(ratio=1)
+    grid.add_column(justify="right")
+    grid.add_row(left, right)
+    return grid
+
+
 def _tool_line(
     tool: str,
     summary: str,
@@ -163,11 +177,7 @@ def _tool_line(
     meta = _tool_meta(state, result, error)
     if meta is None:
         return line
-    grid = Table.grid(expand=True, padding=(0, 1))
-    grid.add_column(ratio=1)
-    grid.add_column(justify="right")
-    grid.add_row(line, meta)
-    return grid
+    return _two_column(line, meta)
 
 
 #: The user rail glyph (U+276F), built from its code point because the lint
@@ -199,8 +209,10 @@ class NoticeBlock(Static):
 class ToolBlock(Static):
     """One tool call; the same widget walks running -> done/failed in place.
 
-    The full result stays on the block for the later fold step; the line shows
-    only the rail, the call and its right-aligned metadata.
+    A completed call with a non-empty result grows one dim detail line under
+    the rail (``n lines · ctrl+t``); ``expanded`` unfolds the stored result
+    beneath it. The loop already bounds results, so the whole text lives on
+    the block and the fold adds no state of its own.
     """
 
     def __init__(
@@ -213,33 +225,26 @@ class ToolBlock(Static):
         accent: str = "cyan",
         ok: str = "green",
         error: str = "red",
+        muted: str = "dim",
     ) -> None:
-        summary = _args_summary(arguments)
-        state = "running" if result is None else _tool_state(result)
-        super().__init__(
-            _tool_line(
-                tool,
-                summary,
-                state,
-                result or "",
-                accent=accent,
-                ok=ok,
-                error=error,
-            )
-        )
         self.tool = tool
         self.call_id = call
-        self.args_summary = summary
-        self.state = state
+        self.args_summary = _args_summary(arguments)
+        self.state = "running" if result is None else _tool_state(result)
         self.result = result or ""
+        #: Whether the stored result is unfolded under the rail.
+        self.expanded = False
         self._accent = accent
         self._ok = ok
         self._error = error
+        self._muted = muted
+        super().__init__(self._content())
 
     def update_running(self) -> None:
         """Back to the running rail for a fresh attempt."""
         self.state = "running"
         self.result = ""
+        self.expanded = False
         self._paint()
 
     def update_finished(self, result: str) -> None:
@@ -248,18 +253,42 @@ class ToolBlock(Static):
         self.state = _tool_state(result)
         self._paint()
 
-    def _paint(self) -> None:
-        self.update(
-            _tool_line(
-                self.tool,
-                self.args_summary,
-                self.state,
-                self.result,
-                accent=self._accent,
-                ok=self._ok,
-                error=self._error,
-            )
+    def toggle(self) -> None:
+        """Fold or unfold the stored result; idle states have nothing to fold."""
+        if not self._has_detail():
+            return
+        self.expanded = not self.expanded
+        self._paint()
+
+    def _has_detail(self) -> bool:
+        """Only a settled call carrying a result has a detail line."""
+        return self.state != "running" and bool(self.result)
+
+    def _content(self) -> Text | Table | Group:
+        """The rail line, plus the fold summary and the result when unfolded."""
+        main = _tool_line(
+            self.tool,
+            self.args_summary,
+            self.state,
+            self.result,
+            accent=self._accent,
+            ok=self._ok,
+            error=self._error,
         )
+        if not self._has_detail():
+            return main
+        count = self.result.count("\n") + 1
+        #: The block's own CSS indent is two columns; two more spaces put the
+        #: detail rail at the design's four-column indent.
+        details = [Text(f"  │ {count} lines · ctrl+t", style=self._muted)]
+        if self.expanded:
+            details.extend(
+                Text(f"  │ {line}", style=self._muted) for line in self.result.split("\n")
+            )
+        return Group(main, *details)
+
+    def _paint(self) -> None:
+        self.update(self._content())
 
 
 class ModelScreen(ModalScreen[None]):
@@ -466,7 +495,7 @@ class AddModelScreen(ModalScreen[None]):
 
 
 class ChatApp(App[None]):
-    """The chat front: transcript, status bar, prompt, approval modal.
+    """The chat front: transcript, context line, prompt, approval modal.
 
     Runs on its own thread under textual's event loop. The trio side never
     touches widgets directly -- every entry point below is either called by
@@ -481,8 +510,8 @@ class ChatApp(App[None]):
     TITLE = "coco chat"
 
     WELCOME = (
-        "coco chat · /model /tools /quit · tab models · ctrl+c cancel · ctrl+d quit"
-        " · ctrl+p/ctrl+n history"
+        "coco chat · /model /tools /quit · tab models · ctrl+t expand · ctrl+c cancel"
+        " · ctrl+d quit · ctrl+p/ctrl+n history"
     )
 
     CSS = """
@@ -492,7 +521,7 @@ class ChatApp(App[None]):
     AgentBlock { padding-left: 2; }
     ToolBlock { padding-left: 2; }
     NoticeBlock { padding-left: 2; }
-    Static#status { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
+    Static#status { height: 1; width: 1fr; background: $panel; color: $text-muted; padding: 0 1; }
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
     #approval { border: round $primary; background: $panel; padding: 1 2; width: auto; max-width: 80; }
@@ -510,6 +539,7 @@ class ChatApp(App[None]):
         Binding("ctrl+d", "quit", "quit", priority=True),
         Binding("ctrl+p", "history_prev", "prev", priority=True),
         Binding("ctrl+n", "history_next", "next", priority=True),
+        Binding("ctrl+t", "toggle_detail", "expand", priority=True),
         Binding("tab", "models", "models", priority=True),
     ]
 
@@ -545,15 +575,26 @@ class ChatApp(App[None]):
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
+        #: The drive's /model choice; None means the provider's default.
+        self._model: str | None = None
+        #: The ribbon's turn state: ready, thinking, running or waiting.
+        self._state = "ready"
+        self._tool = ""
+        self._turn_started: float | None = None
+        self._frame = 0
+        #: ctrl+t's target: the last completed tool block carrying a result.
+        self._last_detail: ToolBlock | None = None
 
     def compose(self) -> ComposeResult:
-        yield VerticalScroll(id="log")
         yield Static("ready", id="status")
+        yield VerticalScroll(id="log")
         yield Input(placeholder="message  (/model, /tools, /quit)")
         yield Footer(show_command_palette=False)  # ctrl+p is history, not the palette
 
     def on_mount(self) -> None:
         self._append(Static(Text(self.WELCOME, style="dim"), classes="banner"))
+        self.set_interval(0.12, self._tick)
+        self._paint_ribbon()
         if self._open_menu:
             self.show_notice("no model provider configured yet — add one from the menu")
             self.push_screen(ModelScreen(self))
@@ -628,11 +669,11 @@ class ChatApp(App[None]):
 
     def ask_approval(self, question: str) -> None:
         """Show the approval modal; its dismissal answers through the bridge."""
-        self.show_status("waiting for approval…")
+        self.approval_waiting()
         self.push_screen(ApprovalScreen(question), callback=self._answer)
 
     def _answer(self, ok: bool | None) -> None:
-        self.show_status("thinking…")
+        self.approval_answered()
         self._bridge.answer(bool(ok))
 
     def show_user(self, text: str) -> None:
@@ -655,16 +696,107 @@ class ChatApp(App[None]):
         if block is None:
             block = self._tool_block(tool, detail.get("args", ""), call, detail["result"])
             self._append(block)
+            self._remember_detail(block)
             return
         block.update_finished(detail["result"])
+        self._remember_detail(block)
         self._transcript().scroll_end(animate=False)
+
+    def _remember_detail(self, block: ToolBlock) -> None:
+        """The latest completed call carrying a result becomes ctrl+t's target."""
+        if block.result:
+            self._last_detail = block
 
     def show_notice(self, text: str) -> None:
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
 
-    def show_status(self, text: str) -> None:
-        """One line of turn state; the trio side drives it from the render flow."""
-        self.query_one("#status", Static).update(text)
+    def show_model(self, name: str | None) -> None:
+        """The drive's /model choice; None returns to the provider's default."""
+        self._model = name
+        self._paint_ribbon()
+
+    def turn_started(self) -> None:
+        """A turn opened: the ribbon starts thinking and the clock runs."""
+        self._turn_started = time.monotonic()
+        self._frame = 0
+        self._state = "thinking"
+        self._paint_ribbon()
+
+    def tool_started(self, tool: str) -> None:
+        """One call began: the ribbon names it; the clock keeps running."""
+        self._state = "running"
+        self._tool = tool
+        self._paint_ribbon()
+
+    def tool_finished(self) -> None:
+        """A call settled: back to thinking until the turn ends."""
+        self._state = "thinking"
+        self._paint_ribbon()
+
+    def turn_finished(self) -> None:
+        """The turn ended: ready, and the clock stops."""
+        self._turn_started = None
+        self._state = "ready"
+        self._paint_ribbon()
+
+    def approval_waiting(self) -> None:
+        """The approval modal holds the floor."""
+        self._state = "waiting"
+        self._paint_ribbon()
+
+    def approval_answered(self) -> None:
+        """The answer landed: the turn is thinking again."""
+        self._state = "thinking"
+        self._paint_ribbon()
+
+    def action_toggle_detail(self) -> None:
+        """ctrl+t: fold or unfold the latest completed tool result."""
+        block = self._last_detail
+        if block is not None:
+            block.toggle()
+
+    def _tick(self) -> None:
+        """Advance the spinner -- ticks no-op unless a turn is running."""
+        if self._turn_started is None:
+            return
+        self._frame = (self._frame + 1) % len(_SPINNER)
+        self._paint_ribbon()
+
+    def _paint_ribbon(self) -> None:
+        """Repaint the context line: the model label left, the turn state right."""
+        self.query_one("#status", Static).update(
+            _two_column(Text(self._model_label()), Text(self._state_text()))
+        )
+
+    def _model_label(self) -> str:
+        """The left half: echo, or provider plus the chosen config and its wire
+        model. An unknown config name shows verbatim, without a wire model."""
+        if self.provider is None:
+            return "echo"
+        name = self._model or next(
+            (name for name, _, default in self.entries if default), None
+        )
+        if name is None:
+            return self.provider
+        wire = next((model for config, model, _ in self.entries if config == name), "")
+        return f"{self.provider}  {name} ({wire})" if wire else f"{self.provider}  {name}"
+
+    def _state_text(self) -> str:
+        """The right half: the turn state, with elapsed seconds while it runs."""
+        if self._state == "ready":
+            return "ready"
+        elapsed = self._elapsed()
+        if self._state == "running":
+            return f"▸ running {self._tool}  {elapsed}"
+        if self._state == "waiting":
+            return "⚠ waiting for approval"
+        return f"{_SPINNER[self._frame]} thinking  {elapsed}"
+
+    def _elapsed(self) -> str:
+        """Seconds since TURN_STARTED as mm:ss; 0:00 before the first turn."""
+        started = self._turn_started
+        seconds = 0 if started is None else int(time.monotonic() - started)
+        return f"{seconds // 60}:{seconds % 60:02d}"
 
     def _tool_block(
         self, tool: str, arguments: str, call: str | None, result: str | None = None
@@ -678,6 +810,7 @@ class ChatApp(App[None]):
             accent=self._token("accent", "cyan"),
             ok=self._token("success", "green"),
             error=self._token("error", "red"),
+            muted=self._token("text-muted", "dim"),
         )
 
     def _running_tool(self, call: str | None, tool: str) -> ToolBlock | None:
@@ -928,22 +1061,22 @@ class ChatUI(Plugin, Gate, Console):
     async def _render(self, event: Event) -> None:
         """Deliver the turn's flow to whichever front is attached: each tool's
         start and result, then the reply -- the drive's old reply echo lives
-        here now. The TUI also gets one status line per event (thinking /
-        running / ready); line mode keeps its plain echo, no status."""
+        here now. The TUI also gets the ribbon's state per event (thinking,
+        running, ready); line mode keeps its plain echo, no state."""
         detail = event.detail or {}
         tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
         if self._app is not None:
             if event.kind is EventKind.TURN_STARTED:
-                self._to_app(self._app.show_status, "thinking…")
+                self._to_app(self._app.turn_started)
             elif tool_line:
                 self._to_app(self._app.show_tool, detail)
                 if event.kind is EventKind.TOOL_STARTED:
-                    self._to_app(self._app.show_status, f"running {detail['tool']}…")
+                    self._to_app(self._app.tool_started, detail["tool"])
                 else:
-                    self._to_app(self._app.show_status, "thinking…")
+                    self._to_app(self._app.tool_finished)
             else:
                 self._to_app(self._app.show_assistant, detail["reply"])
-                self._to_app(self._app.show_status, "ready")
+                self._to_app(self._app.turn_finished)
             return
         if tool_line:
             if event.kind is EventKind.TOOL_STARTED:
@@ -997,6 +1130,13 @@ class ChatUI(Plugin, Gate, Console):
             self._to_app(self._app.show_notice, text)
         else:
             typer.echo(text)
+
+    def set_model(self, name: str | None) -> None:
+        """The drive's active named config; None means the provider default."""
+        if self._app is not None:
+            self._to_app(self._app.show_model, name)
+        else:
+            typer.echo(f"model -> {name or '(provider default)'}")
 
     async def ask(self, tool: str, preview: str) -> bool:
         """One approval. The tty front asks its modal; line mode has no prompt

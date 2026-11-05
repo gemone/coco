@@ -209,7 +209,19 @@ class FakeApp:
     def show_tool(self, detail: Mapping[str, str]) -> None:
         pass
 
-    def show_status(self, text: str) -> None:
+    def show_model(self, name: str | None) -> None:
+        pass
+
+    def turn_started(self) -> None:
+        pass
+
+    def tool_started(self, tool: str) -> None:
+        pass
+
+    def tool_finished(self) -> None:
+        pass
+
+    def turn_finished(self) -> None:
         pass
 
     def show_assistant(self, text: str) -> None:

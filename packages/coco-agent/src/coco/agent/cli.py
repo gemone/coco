@@ -98,7 +98,7 @@ async def _drive(front: list[ChatUI], ctx: RealContext) -> None:
             break
         if text.startswith("/model "):
             model = text.removeprefix("/model ").strip() or None
-            console.report(f"model -> {model or '(provider default)'}")
+            console.set_model(model)
             continue
         if text == "/tools":
             caller = getattr(ctx.hook, "tools", None)

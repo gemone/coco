@@ -65,3 +65,9 @@ class Console(Protocol):
     def report(self, text: str) -> None:
         """Out-of-band line (errors, notices) -- rendering is the frontend's."""
         ...
+
+    def set_model(self, name: str | None) -> None:
+        """The driver reports the active named model config (None = the
+        provider's configured default) so the front can show it; rendering is
+        the frontend's business."""
+        ...
