@@ -7,17 +7,36 @@ handlers). The thread crossing itself lives in ``ChatUI`` and ``Bridge``,
 covered by their own tests.
 """
 
+import io
 from collections.abc import Callable, Mapping
 from typing import cast
 
+#: The user rail glyph (U+276F), built from its code point because the lint
+#: reads the literal as ambiguous.
+USER_GLYPH = chr(0x276F)
+
 import pytest
 from coco.agent.bridge import Bridge
-from coco.agent.tui import AddModelScreen, ChatApp, ChatUI, ModelScreen, _suggest_name
+from coco.agent.tui import (
+    AddModelScreen,
+    AgentBlock,
+    ChatApp,
+    ChatUI,
+    ModelScreen,
+    NoticeBlock,
+    ToolBlock,
+    UserBlock,
+    _args_summary,
+    _suggest_name,
+)
 from coco.api.models import Event, EventKind
 from coco.core.crypto import is_encrypted
 from coco.core.paths import config_file, credentials_file
 from coco.core.toml import read_toml
-from textual.widgets import Input, OptionList, RichLog, Static
+from rich.console import Console
+from rich.text import Text
+from textual.containers import VerticalScroll
+from textual.widgets import Input, OptionList, Static
 
 pytestmark = pytest.mark.anyio
 
@@ -33,13 +52,45 @@ def queued(bridge: Bridge) -> list[tuple[str, object]]:
     return list(bridge._pending)
 
 
+def transcript(app: ChatApp) -> VerticalScroll:
+    """The scrollable transcript container."""
+    return app.query_one("#log", VerticalScroll)
+
+
+def blocks(app: ChatApp) -> list[Static]:
+    """The transcript's blocks in mount order, without the banner."""
+    return [
+        child
+        for child in transcript(app).children
+        if isinstance(child, Static) and not child.has_class("banner")
+    ]
+
+
+def block_text(block: Static) -> str:
+    """One block's rendered text: plain Text renders directly, Markdown and the
+    tool rail's two-column grid through a Rich console."""
+    content = block.content
+    if isinstance(content, Text):
+        return str(content)
+    console = Console(
+        width=120, record=True, file=io.StringIO(), color_system=None, force_terminal=False
+    )
+    console.print(content)
+    return console.export_text()
+
+
+def tool_blocks(app: ChatApp) -> list[ToolBlock]:
+    """Only the tool blocks, in mount order."""
+    return [block for block in blocks(app) if isinstance(block, ToolBlock)]
+
+
 async def test_compose_mounts_the_transcript_and_prompt():
-    """The screen is the two surfaces that matter: a log to render into, an
-    input to type at."""
+    """The screen is the two surfaces that matter: a scrollable transcript to
+    render blocks into, an input to type at."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
-        assert app.query_one(RichLog) is not None
+        assert transcript(app) is not None
         assert app.query_one(Input) is not None
 
 
@@ -62,26 +113,28 @@ async def test_a_submitted_line_echoes_into_the_transcript():
     async with app.run_test() as pilot:
         await pilot.press(*"hi")
         await pilot.press("enter")
-        assert any("you" in line.text and "hi" in line.text for line in app.query_one(RichLog).lines)
+        echoed = blocks(app)[-1]
+        assert isinstance(echoed, UserBlock)
+        assert block_text(echoed) == f"{USER_GLYPH} hi"
         await pilot.press(*"/tools")
         await pilot.press("enter")
-        # the banner legitimately names /tools; the echo (a "you" line) must not exist
-        assert not any("you" in line.text and "/tools" in line.text for line in app.query_one(RichLog).lines)
+        # the banner legitimately names /tools; the echo (a user block) must not exist
+        assert not any(block_text(block) == f"{USER_GLYPH} /tools" for block in blocks(app))
 
 
 async def test_show_methods_append_to_the_transcript():
-    """Every render entry point lands a line in the log."""
+    """Every render entry point lands a block; a tool completion updates its
+    running block instead of appending one."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
-        log = app.query_one(RichLog)
-        before = len(log.lines)
+        before = len(blocks(app))
         app.show_user("hello")
         app.show_assistant("echo: hello")
-        app.show_tool({"tool": "t", "args": '{"a": 1}'})
-        app.show_tool({"tool": "t", "result": "ok"})
+        app.show_tool({"call": "t1", "tool": "t", "args": '{"a": 1}'})
+        app.show_tool({"call": "t1", "tool": "t", "result": "ok"})
         app.show_notice("model -> echo")
-        assert len(log.lines) > before
+        assert len(blocks(app)) == before + 4
 
 
 async def test_ctrl_c_queues_a_cancel():
@@ -126,7 +179,9 @@ async def test_the_session_opens_with_the_banner_and_a_ready_status():
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
-        assert any("coco chat" in line.text for line in app.query_one(RichLog).lines)
+        banner = transcript(app).children[0]
+        assert isinstance(banner, Static) and banner.has_class("banner")
+        assert "coco chat" in block_text(banner)
         assert app.query_one("#status", Static).content == "ready"
 
 
@@ -228,26 +283,121 @@ async def test_adjacent_duplicate_submits_ring_once():
         assert inp.value == "one"
 
 
-async def test_transcript_layering_separates_speakers():
-    """A blank fence opens each user turn; the reply closes with one; tool
-    results indent under their marker."""
+async def test_the_transcript_lays_blocks_in_order():
+    """The user block opens the turn, the tool block follows it, the reply
+    closes -- one widget each, in mount order."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
-        log = app.query_one(RichLog)
-        base = len(log.lines)
         app.show_user("hello")
+        app.show_tool({"call": "t1", "tool": "t", "args": '{"a": 1}'})
+        app.show_tool({"call": "t1", "tool": "t", "result": "ok"})
+        app.show_assistant("echo: hello")
+        assert [type(block) for block in blocks(app)] == [UserBlock, ToolBlock, AgentBlock]
+        assert block_text(blocks(app)[0]) == f"{USER_GLYPH} hello"
+        assert block_text(blocks(app)[1]).startswith("● t  1")
+        assert "echo: hello" in block_text(blocks(app)[2])
+
+
+async def test_the_block_grammar_and_the_in_place_tool_lifecycle():
+    """The five entry points render the rail's block grammar; a completion
+    updates the running block instead of appending a second one."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test():
+        app.show_user("hello")
+        app.show_assistant("echo: hello")
+        app.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "pytest -q"}'})
+        running = tool_blocks(app)[0]
+        assert running.state == "running"
+        assert block_text(running) == "▸ run_command  pytest -q"
+
+        app.show_tool({"call": "t1", "tool": "run_command", "result": "exit 1\nstdout:"})
+        app.show_notice("model -> echo")
+
+        assert [type(block) for block in blocks(app)] == [
+            UserBlock,
+            AgentBlock,
+            ToolBlock,
+            NoticeBlock,
+        ]
+        assert block_text(blocks(app)[0]) == f"{USER_GLYPH} hello"
+        assert "echo: hello" in block_text(blocks(app)[1])
+        tool = blocks(app)[2]
+        assert isinstance(tool, ToolBlock)
+        assert tool is running, "the completion paints the same widget"
+        assert tool.state == "done"
+        assert block_text(tool).startswith("● run_command  pytest -q")
+        assert "exit 1" in block_text(tool)
+        assert block_text(blocks(app)[3]) == "⚠ model -> echo"
+
+
+async def test_results_pair_with_their_call_id_inside_one_batch():
+    """Two starts of the same tool, one finish: only that call's block settles;
+    the other stays running until its own result arrives."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test():
+        app.show_tool({"call": "t1", "tool": "read", "args": '{"path": "one"}'})
+        app.show_tool({"call": "t2", "tool": "read", "args": '{"path": "two"}'})
+        app.show_tool({"call": "t2", "tool": "read", "result": "ok"})
+        first, second = tool_blocks(app)
+        assert first.call_id == "t1"
+        assert first.state == "running"
+        assert first.args_summary == "one"
+        assert second.call_id == "t2"
+        assert second.state == "done"
+        assert second.args_summary == "two"
+        app.show_tool({"call": "t1", "tool": "read", "result": "ok"})
+        assert first.state == "done"
+
+
+async def test_tool_results_without_a_call_pair_by_tool_name():
+    """Line-mode-shaped events still pair: a finish updates the last running
+    block of the same tool; with none, it lands a completed block directly."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test():
         app.show_tool({"tool": "t", "args": '{"a": 1}'})
         app.show_tool({"tool": "t", "result": "ok"})
-        app.show_assistant("echo: hello")
-        texts = [line.text.rstrip() for line in log.lines]
-        assert len(texts) == base + 6
-        assert texts[base] == ""
-        assert texts[base + 1] == "you  hello"
-        assert texts[base + 2] == '● t {"a": 1}'
-        assert texts[base + 3] == "│ ok"
-        assert texts[base + 4] == "echo: hello"
-        assert texts[base + 5] == ""
+        assert len(tool_blocks(app)) == 1
+        assert tool_blocks(app)[0].state == "done"
+
+        app.show_tool({"tool": "u", "result": "exit 0"})
+        assert len(tool_blocks(app)) == 2
+        late = tool_blocks(app)[1]
+        assert late.tool == "u"
+        assert late.state == "done"
+        assert "exit 0" in block_text(late)
+
+
+async def test_a_failed_tool_shows_its_reason_on_the_rail():
+    """An error result flips the rail to failed and surfaces the reason; the
+    unknown-tool refusal is a failure too."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test():
+        app.show_tool({"call": "t1", "tool": "read_file", "args": '{"path": "missing.txt"}'})
+        app.show_tool({"call": "t1", "tool": "read_file", "result": "(error: boom)"})
+        failed = tool_blocks(app)[0]
+        assert failed.state == "failed"
+        assert failed.result == "(error: boom)"
+        assert block_text(failed).startswith("✕ read_file  missing.txt")
+        assert "boom" in block_text(failed)
+
+        app.show_tool({"tool": "nope", "result": "(unknown tool: nope)"})
+        assert tool_blocks(app)[1].state == "failed"
+
+
+async def test_args_summary_takes_the_first_value_and_clips():
+    """The rail's summary is the first key's value, clipped to the rail width;
+    unparsable arguments fall back to their raw text; no arguments is empty."""
+    assert _args_summary('{"x": 1, "y": 2}') == "1"
+    assert _args_summary('{"long": "' + "a" * 30 + '"}') == "a" * 23 + "…"
+    assert _args_summary("not json") == "not json"
+    assert _args_summary("x" * 30) == "x" * 23 + "…"
+    assert _args_summary("{}") == ""
+    assert _args_summary("") == ""
 
 
 # --- the model menu and the add-model form ------------------------------------
@@ -347,8 +497,7 @@ async def test_the_menu_opens_only_on_first_run():
         await pilot.pause()
         assert isinstance(first.screen, ModelScreen)
         assert any(
-            "no model provider configured" in line.text
-            for line in first.query_one(RichLog).lines
+            "no model provider configured" in block_text(block) for block in blocks(first)
         )
         await pilot.press("escape")
         await pilot.pause()
@@ -570,6 +719,6 @@ async def test_the_echo_front_names_the_configured_providers():
     async with app.run_test() as pilot:
         await pilot.pause()
         assert any(
-            "echo model in use" in line.text and "openai" in line.text
-            for line in app.query_one(RichLog).lines
+            "echo model in use" in block_text(block) and "openai" in block_text(block)
+            for block in blocks(app)
         )

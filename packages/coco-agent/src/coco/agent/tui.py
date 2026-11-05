@@ -8,6 +8,7 @@ implementation: stdin lines, typer.echo rendering, no prompts.
 """
 
 import contextlib
+import json
 import re
 import signal
 import sys
@@ -32,12 +33,13 @@ from coco.core.credentials import store
 from coco.core.paths import config_file
 from coco.core.toml import read_toml, write_toml
 from rich.markdown import Markdown
+from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Container
+from textual.containers import Container, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Input, OptionList, RichLog, Static
+from textual.widgets import Footer, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 
@@ -94,6 +96,170 @@ def _suggest_name(model: str, taken: Collection[str]) -> str:
         name = f"{base}-{n}"
         n += 1
     return name
+
+
+#: The tool rail's argument summary width, ellipsis included.
+_ARG_SUMMARY = 24
+
+
+def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
+    """Clip text to ``width`` characters, marking the cut with an ellipsis."""
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _args_summary(arguments: str) -> str:
+    """The rail's argument summary: the first value of the first key, clipped;
+    the raw arguments when they do not parse; empty when there are none."""
+    if not arguments:
+        return ""
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return _clip(arguments)
+    if not isinstance(parsed, dict):
+        return _clip(arguments)
+    if not parsed:
+        return ""
+    return _clip(str(next(iter(parsed.values()))))
+
+
+def _tool_state(result: str) -> str:
+    """The rail state a finished call lands in: failed on a tool error."""
+    return "failed" if result.startswith(("(error:", "(unknown tool:")) else "done"
+
+
+def _tool_meta(state: str, result: str, error: str) -> Text | None:
+    """The right-aligned rail metadata: the failure reason, or the exit code."""
+    first = result.splitlines()[0] if result else ""
+    if state == "failed" and first:
+        return Text(first, style=error)
+    if state == "done" and first.startswith("exit "):
+        return Text(first, style="dim")
+    return None
+
+
+def _tool_line(
+    tool: str,
+    summary: str,
+    state: str,
+    result: str,
+    *,
+    accent: str,
+    ok: str,
+    error: str,
+) -> Text | Table:
+    """One tool rail line; with meta it is a two-column grid so the meta sits
+    against the right edge of the transcript."""
+    glyph, style = {
+        "running": ("▸", accent),
+        "done": ("●", ok),
+        "failed": ("✕", error),
+    }[state]
+    line = Text()
+    line.append(f"{glyph} ", style=style)
+    line.append(tool, style="bold")
+    if summary:
+        line.append(f"  {summary}")
+    meta = _tool_meta(state, result, error)
+    if meta is None:
+        return line
+    grid = Table.grid(expand=True, padding=(0, 1))
+    grid.add_column(ratio=1)
+    grid.add_column(justify="right")
+    grid.add_row(line, meta)
+    return grid
+
+
+#: The user rail glyph (U+276F), built from its code point because the lint
+#: reads the literal as ambiguous.
+_USER_GLYPH = chr(0x276F)
+
+
+class UserBlock(Static):
+    """A user turn: the accent glyph and the plain text, never markup."""
+
+    def __init__(self, text: str, *, accent: str) -> None:
+        super().__init__(Text.assemble(Text(f"{_USER_GLYPH} ", style=accent), Text(text)))
+
+
+class AgentBlock(Static):
+    """An agent reply: rendered Markdown, indented, no glyph."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(Markdown(text))
+
+
+class NoticeBlock(Static):
+    """One notice line: the warning glyph and the plain text, never markup."""
+
+    def __init__(self, text: str, *, warn: str) -> None:
+        super().__init__(Text(f"⚠ {text}", style=warn))
+
+
+class ToolBlock(Static):
+    """One tool call; the same widget walks running -> done/failed in place.
+
+    The full result stays on the block for the later fold step; the line shows
+    only the rail, the call and its right-aligned metadata.
+    """
+
+    def __init__(
+        self,
+        tool: str,
+        arguments: str = "",
+        *,
+        call: str | None = None,
+        result: str | None = None,
+        accent: str = "cyan",
+        ok: str = "green",
+        error: str = "red",
+    ) -> None:
+        summary = _args_summary(arguments)
+        state = "running" if result is None else _tool_state(result)
+        super().__init__(
+            _tool_line(
+                tool,
+                summary,
+                state,
+                result or "",
+                accent=accent,
+                ok=ok,
+                error=error,
+            )
+        )
+        self.tool = tool
+        self.call_id = call
+        self.args_summary = summary
+        self.state = state
+        self.result = result or ""
+        self._accent = accent
+        self._ok = ok
+        self._error = error
+
+    def update_running(self) -> None:
+        """Back to the running rail for a fresh attempt."""
+        self.state = "running"
+        self.result = ""
+        self._paint()
+
+    def update_finished(self, result: str) -> None:
+        """The result settles the rail: failed on a tool error, done otherwise."""
+        self.result = result
+        self.state = _tool_state(result)
+        self._paint()
+
+    def _paint(self) -> None:
+        self.update(
+            _tool_line(
+                self.tool,
+                self.args_summary,
+                self.state,
+                self.result,
+                accent=self._accent,
+                ok=self._ok,
+                error=self._error,
+            )
+        )
 
 
 class ModelScreen(ModalScreen[None]):
@@ -320,7 +486,12 @@ class ChatApp(App[None]):
     )
 
     CSS = """
-    RichLog { height: 1fr; }
+    #log { height: 1fr; }
+    #log Static { width: 1fr; }
+    UserBlock { margin-top: 1; }
+    AgentBlock { padding-left: 2; }
+    ToolBlock { padding-left: 2; }
+    NoticeBlock { padding-left: 2; }
     Static#status { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
@@ -376,13 +547,13 @@ class ChatApp(App[None]):
         self._draft = ""
 
     def compose(self) -> ComposeResult:
-        yield RichLog(markup=False, highlight=False, id="log")
+        yield VerticalScroll(id="log")
         yield Static("ready", id="status")
         yield Input(placeholder="message  (/model, /tools, /quit)")
         yield Footer(show_command_palette=False)  # ctrl+p is history, not the palette
 
     def on_mount(self) -> None:
-        self._transcript().write(Text(self.WELCOME, style="dim"))
+        self._append(Static(Text(self.WELCOME, style="dim"), classes="banner"))
         if self._open_menu:
             self.show_notice("no model provider configured yet — add one from the menu")
             self.push_screen(ModelScreen(self))
@@ -465,33 +636,76 @@ class ChatApp(App[None]):
         self._bridge.answer(bool(ok))
 
     def show_user(self, text: str) -> None:
-        self._transcript().write(Text())
-        self._transcript().write(Text("you", style="bold cyan") + Text("  ") + Text(text))
+        self._append(UserBlock(text, accent=self._token("accent", "cyan")))
 
     def show_assistant(self, text: str) -> None:
-        self._transcript().write(Markdown(text))
-        self._transcript().write(Text())
+        self._append(AgentBlock(text))
 
     def show_tool(self, detail: Mapping[str, str]) -> None:
-        """One tool line: a start (name and arguments) or a result, by key."""
-        if "result" in detail:
-            self._transcript().write(Text(f"│ {detail['result']}", style="dim"))
-        else:
-            self._transcript().write(
-                Text("● ", style="bold")
-                + Text(detail["tool"], style="bold")
-                + Text(f" {detail['args']}", style="dim")
-            )
+        """One tool event: a start mounts a running block; a result updates the
+        block its ``call`` id -- or, without one, the last running block of the
+        same tool -- names, and lands a completed block when no start was seen.
+        """
+        tool = detail["tool"]
+        call = detail.get("call")
+        if "result" not in detail:
+            self._append(self._tool_block(tool, detail.get("args", ""), call))
+            return
+        block = self._running_tool(call, tool)
+        if block is None:
+            block = self._tool_block(tool, detail.get("args", ""), call, detail["result"])
+            self._append(block)
+            return
+        block.update_finished(detail["result"])
+        self._transcript().scroll_end(animate=False)
 
     def show_notice(self, text: str) -> None:
-        self._transcript().write(Text(text, style="yellow italic"))
+        self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
 
     def show_status(self, text: str) -> None:
         """One line of turn state; the trio side drives it from the render flow."""
         self.query_one("#status", Static).update(text)
 
-    def _transcript(self) -> RichLog:
-        return self.query_one(RichLog)
+    def _tool_block(
+        self, tool: str, arguments: str, call: str | None, result: str | None = None
+    ) -> ToolBlock:
+        """One tool block painted with the app's state colours."""
+        return ToolBlock(
+            tool,
+            arguments,
+            call=call,
+            result=result,
+            accent=self._token("accent", "cyan"),
+            ok=self._token("success", "green"),
+            error=self._token("error", "red"),
+        )
+
+    def _running_tool(self, call: str | None, tool: str) -> ToolBlock | None:
+        """The block a result belongs to: its call id when the event carries
+        one, else the last still-running block of the same tool."""
+        for block in reversed(self._transcript().children):
+            if not isinstance(block, ToolBlock):
+                continue
+            if call is not None:
+                if block.call_id == call:
+                    return block
+            elif block.tool == tool and block.state == "running":
+                return block
+        return None
+
+    def _token(self, name: str, fallback: str) -> str:
+        """One theme colour as a Rich style; the fallback covers themes that
+        do not define it."""
+        return self.theme_variables.get(name, fallback)
+
+    def _append(self, block: Static) -> None:
+        """Mount one block at the tail and follow it."""
+        log = self._transcript()
+        log.mount(block)
+        log.scroll_end(animate=False)
+
+    def _transcript(self) -> VerticalScroll:
+        return self.query_one("#log", VerticalScroll)
 
 
 @dataclass(frozen=True, slots=True)
