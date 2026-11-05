@@ -189,8 +189,9 @@ class FakeApp:
     """A ChatApp stand-in: records what crosses ``call_from_thread`` and runs
     a poll loop instead of textual's event loop, so no real TUI is needed."""
 
-    def __init__(self, bridge: Bridge, **_: object) -> None:
+    def __init__(self, bridge: Bridge, **kwargs: object) -> None:
         self.bridge = bridge
+        self.init = kwargs
         self.questions: list[str] = []
         self.log: list[tuple[str, tuple[object, ...]]] = []
 
@@ -236,6 +237,8 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         ui = cast(ChatUI, ctx.select(Console))
         app, bridge = cast(FakeApp, ui._app), ui._bridge
         assert app is not None and bridge is not None
+        # nothing is configured under this home, so the front opens on the menu
+        assert app.init["open_menu"] is True
 
         await ui._render(Event(kind=EventKind.TURN_STARTED))
         await ui._render(

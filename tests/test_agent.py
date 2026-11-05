@@ -164,6 +164,35 @@ def test_chat_replies_through_the_whole_stack(coco_home):
     assert "echo: hi" in result.output
 
 
+def test_line_mode_says_when_no_provider_is_configured(coco_home):
+    """A pipe with nothing configured keeps running on echo, but stderr says
+    so -- the echo stand-in must not pass for a real model choice."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+    result = runner.invoke(chat_app, [], input="hi\n")
+
+    assert result.exit_code == 0, result.output
+    assert "no model provider configured" in (result.stderr + result.output)
+
+
+def test_line_mode_is_quiet_once_a_provider_is_configured(coco_home):
+    """A configured provider section silences the notice: echo is then the
+    operator's choice of profile, not a missing setup."""
+    import typer
+
+    from coco.core.paths import config_file
+
+    config_file().write_text('[openai]\ndefault = "fast"\n\n[openai.models.fast]\nmodel = "x"\n')
+    chat_app = typer.Typer()
+    register(chat_app)
+    result = runner.invoke(chat_app, [], input="hi\n")
+
+    assert result.exit_code == 0, result.output
+    assert "no model provider configured" not in (result.stderr + result.output)
+
+
 def test_chat_exits_cleanly_on_both_quit_spellings(coco_home):
     """``quit`` and ``/quit`` both end the session: the drive breaks out of the
     read loop and the session tears down with exit 0."""

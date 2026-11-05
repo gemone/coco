@@ -333,13 +333,26 @@ async def test_the_echo_and_provider_rows_ask_for_restarts():
             assert bridge.closed()
 
 
-async def test_the_menu_never_opens_by_itself():
-    """The menu is tab's alone: a fresh mount -- even with no provider
-    configured anywhere -- lands on the prompt, not the menu."""
+async def test_the_menu_opens_only_on_first_run():
+    """A normal mount lands on the prompt; with nothing configured the front
+    opens on the menu instead, with a notice saying why, and escape still
+    leaves a working prompt behind."""
     app = ChatApp(Bridge())
     async with app.run_test() as pilot:
         await pilot.pause()
         assert not isinstance(app.screen, ModelScreen)
+
+    first = ChatApp(Bridge(), open_menu=True)
+    async with first.run_test() as pilot:
+        await pilot.pause()
+        assert isinstance(first.screen, ModelScreen)
+        assert any(
+            "no model provider configured" in line.text
+            for line in first.query_one(RichLog).lines
+        )
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(first.screen, ModelScreen)
 
 
 async def test_the_add_rows_push_the_form():
@@ -524,3 +537,26 @@ def test_suggested_names_fold_and_number():
     assert _suggest_name("gpt-4o-mini", frozenset({"gpt-4o-mini", "gpt-4o-mini-2"})) == (
         "gpt-4o-mini-3"
     )
+
+
+async def test_a_broken_credentials_file_keeps_the_form_up(coco_home):
+    """Saving touches two files on the TUI thread; a file error must surface
+    in the form, not kill the front -- a dead TUI thread leaves the trio side
+    waiting on the bridge forever."""
+    (coco_home / "credentials.toml").write_text("this is not toml [")
+    bridge = Bridge()
+    app = ChatApp(bridge, provider="openai")
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, "openai", model="gpt-4o", name="big"))
+        await pilot.pause()
+        await pilot.press("enter")  # name prefilled
+        await pilot.press("enter")  # model prefilled
+        await pilot.press("enter")  # base empty
+        await pilot.press(*"sk-dummy")
+        await pilot.press("enter")
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert "cannot save" in str(form.query_one("#error", Static).content)
+        assert bridge.restart_profile is None
+        assert not bridge.closed()

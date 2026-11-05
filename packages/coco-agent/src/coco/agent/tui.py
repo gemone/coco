@@ -37,7 +37,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Header, Input, OptionList, RichLog, Static
+from textual.widgets import Footer, Input, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
 
@@ -276,6 +276,18 @@ class AddModelScreen(ModalScreen[None]):
         if error is not None:
             self.query_one("#error", Static).update(error)
             return
+        try:
+            self._persist(name, model_id, base, key)
+        except Exception as exc:  # a broken or unwritable file must not kill the front
+            self.query_one("#error", Static).update(f"cannot save: {exc}")
+            return
+        profile = PROVIDERS[self._provider][1]
+        self._chat.show_notice(f"switching to {profile}…")
+        self._chat.request_restart(profile)
+        self.dismiss()
+
+    def _persist(self, name: str, model_id: str, base: str, key: str) -> None:
+        """One merged rewrite of the config, then the credential when given."""
         raw = read_toml(config_file(), what="configuration")
         section = raw.setdefault(self._provider, {})
         models = section.setdefault("models", {})
@@ -285,10 +297,6 @@ class AddModelScreen(ModalScreen[None]):
         write_toml(config_file(), raw)
         if key:  # an empty key keeps the credential the provider already has
             store(PROVIDERS[self._provider][2], key)
-        profile = PROVIDERS[self._provider][1]
-        self._chat.show_notice(f"switching to {profile}…")
-        self._chat.request_restart(profile)
-        self.dismiss()
 
 
 class ChatApp(App[None]):
@@ -303,6 +311,9 @@ class ChatApp(App[None]):
 
     #: One dim banner the app writes for itself on mount; the keys are the
     #: app's, not the model's or the profile's.
+    #: The terminal window title; the app draws no header bar of its own.
+    TITLE = "coco chat"
+
     WELCOME = (
         "coco chat · /model /tools /quit · tab models · ctrl+c cancel · ctrl+d quit"
         " · ctrl+p/ctrl+n history"
@@ -341,6 +352,7 @@ class ChatApp(App[None]):
         names: Mapping[str, frozenset[str]] = {},
         presets: Sequence[tuple[str, str, str]] = (),
         has_key: Mapping[str, bool] = {},
+        open_menu: bool = False,
     ) -> None:
         super().__init__()
         self._bridge = bridge
@@ -356,12 +368,14 @@ class ChatApp(App[None]):
         self.presets: Sequence[tuple[str, str, str]] = presets
         #: Provider -> whether a credential is already stored.
         self.has_key: Mapping[str, bool] = has_key
+        #: First run with nothing configured: the menu is the session's first
+        #: surface, so no silent echo stand-in is mistaken for a real model.
+        self._open_menu = open_menu
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
 
     def compose(self) -> ComposeResult:
-        yield Header()
         yield RichLog(markup=False, highlight=False, id="log")
         yield Static("ready", id="status")
         yield Input(placeholder="message  (/model, /tools, /quit)")
@@ -369,6 +383,9 @@ class ChatApp(App[None]):
 
     def on_mount(self) -> None:
         self._transcript().write(Text(self.WELCOME, style="dim"))
+        if self._open_menu:
+            self.show_notice("no model provider configured yet — add one from the menu")
+            self.push_screen(ModelScreen(self))
         self.query_one(Input).focus()
 
     def switch_model(self, name: str) -> None:
@@ -509,6 +526,8 @@ class ChatUI(Plugin, Gate, Console):
         ctx.provide(Console, "ui", self)
         if sys.stdin.isatty() and sys.stdout.isatty():
             await self._start_tui(ctx)
+        else:
+            self._warn_unconfigured(ctx)
         ctx.subscribe(
             self._render,
             kinds=(
@@ -519,6 +538,20 @@ class ChatUI(Plugin, Gate, Console):
             ),
             name="render",
         )
+
+    def _warn_unconfigured(self, ctx: Context) -> None:
+        """Line mode with nothing configured: say so on stderr. The echo model
+        keeps scripts running, but it must not pass for a real model choice."""
+        model = ctx.try_select(Model)
+        plugin = cast(Plugin, model) if model is not None else None
+        impl = str(plugin.provides[0][1]) if plugin is not None else ""
+        front = self._front(impl, load().plugin_config)
+        if front.provider is None and not front.configured:
+            typer.echo(
+                "coco: no model provider configured; using the echo model —"
+                " add one with `coco chat` in a terminal",
+                err=True,
+            )
 
     async def _start_tui(self, ctx: Context) -> None:
         """The tty branch: build the bridge, start the app on its own thread."""
@@ -537,6 +570,7 @@ class ChatUI(Plugin, Gate, Console):
             names=front.names,
             presets=self._presets(),
             has_key=has_key,
+            open_menu=front.provider is None and not front.configured,
         )
         bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
         self._bridge = bridge

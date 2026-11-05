@@ -22,7 +22,9 @@ the core never imports.
 - Tab opens the model menu: the active provider's named configs (a pick sends
   `/model`), each installed provider's static preset catalogue
   (`FacadePlugin.presets`, read by discovery without setup -- see the provider
-  packages), add-model and provider rows. The add form writes the provider's
+  packages), add-model and provider rows. With nothing configured the menu is
+  the first surface of a chat session, and line mode says the echo model is a
+  stand-in rather than a configured choice. The add form writes the provider's
   config section and the encrypted credential, then ends the session naming
   the profile the CLI restart loop comes back with -- a provider switch is a
   fresh assembly, not a hot swap. Choosing a preset only prefills the form;
