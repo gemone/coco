@@ -39,14 +39,19 @@ from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Container, VerticalScroll
+from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Input, OptionList, Static
+from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 
 class ApprovalScreen(ModalScreen[bool]):
-    """The y/n modal over the transcript; dismissing hands the answer over."""
+    """The y/n modal over the transcript; dismissing hands the answer over.
+
+    The question is the drive's preview line -- tool name plus arguments --
+    so the title repeats only its leading tool name. The body is one wrapped
+    fact line: the preview already carries everything the modal knows.
+    """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "approve", "approve"),
@@ -59,10 +64,11 @@ class ApprovalScreen(ModalScreen[bool]):
         self._question = question
 
     def compose(self) -> ComposeResult:
+        tool = self._question.split(maxsplit=1)[0] if self._question.strip() else ""
         with Container(id="approval") as box:
-            box.border_title = "approve?"
-            yield Static(self._question)
-            yield Static("y approve  ·  n refuse", id="approval-hint")
+            box.border_title = f"approve {tool}" if tool else "approve"
+            yield Static(Text(self._question), id="approval-question")
+            yield Static("y allow    n deny    esc deny", id="approval-hint")
 
     def action_approve(self) -> None:
         self.dismiss(True)
@@ -183,6 +189,27 @@ def _tool_line(
 #: The user rail glyph (U+276F), built from its code point because the lint
 #: reads the literal as ambiguous.
 _USER_GLYPH = chr(0x276F)
+
+#: The transcript's boundary glyph (U+254C). textual's ``Rule`` has no line
+#: style for it, so the rule is a Static repainted at the current width.
+_RULE_GLYPH = "╌"
+
+#: The fixed key hint under the prompt; the design keeps it independent of focus.
+_HINTS = "tab models   ctrl+t expand   ctrl+c cancel   ctrl+d quit   ctrl+p/n history"
+
+
+class RailRule(Static):
+    """The full-width glyph rule between the ribbon and the transcript."""
+
+    def on_mount(self) -> None:
+        self._paint()
+
+    def on_resize(self) -> None:
+        self._paint()
+
+    def _paint(self) -> None:
+        """Fill the current width with the boundary glyph."""
+        self.update(_RULE_GLYPH * (self.size.width or self.app.size.width))
 
 
 class UserBlock(Static):
@@ -515,16 +542,24 @@ class ChatApp(App[None]):
     )
 
     CSS = """
+    Static#status { height: 1; width: 1fr; background: $panel; color: $text-muted; padding: 0 1; }
+    #rule { height: 1; width: 1fr; color: $text-muted; }
     #log { height: 1fr; }
     #log Static { width: 1fr; }
     UserBlock { margin-top: 1; }
     AgentBlock { padding-left: 2; }
     ToolBlock { padding-left: 2; }
     NoticeBlock { padding-left: 2; }
-    Static#status { height: 1; width: 1fr; background: $panel; color: $text-muted; padding: 0 1; }
+    #prompt-row { height: 1; }
+    #prompt { width: 2; height: 1; color: $accent; }
+    #prompt-row Input { border: none; height: 1; padding: 0; width: 1fr; background: transparent; }
+    #hints { height: 1; width: 1fr; color: $text-muted; padding: 0 1; }
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
-    #approval { border: round $primary; background: $panel; padding: 1 2; width: auto; max-width: 80; }
+    ApprovalScreen { align: center bottom; }
+    #approval { width: 70; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
+    #approval-question { width: 1fr; }
+    #approval-hint { height: 1; color: $text-muted; }
     #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
     #add-model { border: round $primary; background: $panel; padding: 1 2; width: 46; }
     """
@@ -587,9 +622,12 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield Static("ready", id="status")
+        yield RailRule("", id="rule")
         yield VerticalScroll(id="log")
-        yield Input(placeholder="message  (/model, /tools, /quit)")
-        yield Footer(show_command_palette=False)  # ctrl+p is history, not the palette
+        with Horizontal(id="prompt-row"):
+            yield Static(f"{_USER_GLYPH} ", id="prompt")
+            yield Input(placeholder="message  (/model, /tools, /quit)")
+        yield Static(_HINTS, id="hints")
 
     def on_mount(self) -> None:
         self._append(Static(Text(self.WELCOME, style="dim"), classes="banner"))
@@ -832,10 +870,14 @@ class ChatApp(App[None]):
         return self.theme_variables.get(name, fallback)
 
     def _append(self, block: Static) -> None:
-        """Mount one block at the tail and follow it."""
+        """Mount one block at the tail and follow it. The prompt's placeholder
+        belongs to an empty session, so the first conversation block clears it;
+        the mount-time banner is not a conversation block."""
         log = self._transcript()
         log.mount(block)
         log.scroll_end(animate=False)
+        if not block.has_class("banner"):
+            self.query_one(Input).placeholder = ""
 
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#log", VerticalScroll)

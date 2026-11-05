@@ -20,10 +20,12 @@ from coco.agent.bridge import Bridge
 from coco.agent.tui import (
     AddModelScreen,
     AgentBlock,
+    ApprovalScreen,
     ChatApp,
     ChatUI,
     ModelScreen,
     NoticeBlock,
+    RailRule,
     ToolBlock,
     UserBlock,
     _args_summary,
@@ -35,7 +37,7 @@ from coco.core.paths import config_file, credentials_file
 from coco.core.toml import read_toml
 from rich.console import Console
 from rich.text import Text
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Input, OptionList, Static
 
 pytestmark = pytest.mark.anyio
@@ -97,6 +99,64 @@ async def test_compose_mounts_the_transcript_and_prompt():
     async with app.run_test():
         assert transcript(app) is not None
         assert app.query_one(Input) is not None
+
+
+async def test_the_layout_stacks_the_design_regions_in_order():
+    """Top to bottom: the ribbon, the glyph rule, the transcript, the prompt
+    row and the fixed hint line -- each region in its design slot."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        children = list(app.screen.children)
+        assert [child.id for child in children] == [
+            "status",
+            "rule",
+            "log",
+            "prompt-row",
+            "hints",
+        ]
+        assert isinstance(children[1], RailRule)
+        assert isinstance(children[2], VerticalScroll)
+        assert isinstance(children[3], Horizontal)
+        rule = app.query_one("#rule", RailRule)
+        assert str(rule.content) == "╌" * app.size.width
+
+
+async def test_the_prompt_is_an_accent_glyph_and_a_borderless_input():
+    """The input line is a two-column rail: the accent glyph then a one-row
+    Input with no border, focused for typing."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", Static)
+        assert str(prompt.content) == f"{USER_GLYPH} "
+        inp = app.query_one(Input)
+        assert not inp.styles.border_top[0]
+        assert inp.size.height == 1
+        assert app.focused is inp
+
+
+async def test_the_prompt_placeholder_belongs_to_an_empty_session():
+    """The design's placeholder shows only until the transcript gets its first
+    conversation block; the mount-time banner does not count."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        inp = app.query_one(Input)
+        assert inp.placeholder
+        app.show_user("hi")
+        assert inp.placeholder == ""
+
+
+async def test_the_hints_line_is_fixed_and_the_footer_is_gone():
+    """A plain dim one-liner replaces the Footer; its text is the design's
+    fixed key list, independent of focus."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        hints = app.query_one("#hints", Static)
+        assert str(hints.content) == (
+            "tab models   ctrl+t expand   ctrl+c cancel   ctrl+d quit   ctrl+p/n history"
+        )
+        assert len(app.query("Footer")) == 0
 
 
 async def test_a_submitted_line_crosses_the_bridge_and_clears_the_input():
@@ -177,6 +237,35 @@ async def test_the_approval_modal_answers_through_the_bridge():
         await pilot.pause()
         await pilot.press("escape")
         assert ("answer", False) in queued(bridge)
+
+        app.ask_approval('t {"x": 1}')
+        await pilot.pause()
+        await pilot.press("n")
+        assert ("answer", False) in queued(bridge)
+
+
+async def test_the_approval_modal_renders_its_question_and_hint():
+    """A long preview must not collapse the modal: the container takes a real
+    width and height, titles the tool, wraps the full question and ends with
+    the muted key hint."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    question = "run_command  " + "x" * 200
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.ask_approval(question)
+        await pilot.pause()
+        assert isinstance(app.screen, ApprovalScreen)
+        box = app.screen.query_one("#approval")
+        assert box.size.height >= 4
+        assert 0 < box.size.width <= 80
+        assert box.border_title == "approve run_command"
+        rendered = app.screen.query_one("#approval-question", Static)
+        assert str(rendered.content) == question
+        assert rendered.size.height > 1, "the long question wraps"
+        hint = app.screen.query_one("#approval-hint", Static)
+        assert str(hint.content) == "y allow    n deny    esc deny"
+        await pilot.press("y")
+        assert ("answer", True) in queued(bridge)
 
 
 async def test_the_session_opens_with_the_banner_and_a_ready_ribbon():
