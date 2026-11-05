@@ -25,7 +25,6 @@ from coco.agent.tui import (
     ChatUI,
     ModelScreen,
     NoticeBlock,
-    RailRule,
     ToolBlock,
     UserBlock,
     _args_summary,
@@ -101,25 +100,17 @@ async def test_compose_mounts_the_transcript_and_prompt():
         assert app.query_one(Input) is not None
 
 
-async def test_the_layout_puts_messages_on_top_and_chrome_at_the_bottom():
-    """Top to bottom: the transcript owns the head, then the rule, the ribbon,
-    the prompt row and the fixed hint line -- the chrome sinks."""
+async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar():
+    """Top to bottom: the conversation owns the head, then the framed editor,
+    then the status bar -- three distinct zones, no rule or hint furniture."""
     app = ChatApp(Bridge())
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         children = list(app.screen.children)
-        assert [child.id for child in children] == [
-            "log",
-            "rule",
-            "status",
-            "prompt-row",
-            "hints",
-        ]
+        assert [child.id for child in children] == ["log", "prompt-row", "status"]
         assert isinstance(children[0], VerticalScroll)
-        assert isinstance(children[1], RailRule)
-        assert isinstance(children[3], Horizontal)
-        rule = app.query_one("#rule", RailRule)
-        assert str(rule.content) == "╌" * app.size.width
+        assert isinstance(children[1], Horizontal)
+        assert not app.query("#hints") and not app.query("Footer")
 
 
 async def test_the_prompt_is_an_accent_glyph_and_a_borderless_input():
@@ -145,18 +136,6 @@ async def test_the_prompt_placeholder_belongs_to_an_empty_session():
         assert inp.placeholder
         app.show_user("hi")
         assert inp.placeholder == ""
-
-
-async def test_the_hints_line_is_fixed_and_the_footer_is_gone():
-    """A plain dim one-liner replaces the Footer; its text is the design's
-    fixed key list, independent of focus."""
-    app = ChatApp(Bridge())
-    async with app.run_test():
-        hints = app.query_one("#hints", Static)
-        assert str(hints.content) == (
-            "tab models   ctrl+t expand   ctrl+c cancel   ctrl+d quit   ctrl+p/n history"
-        )
-        assert len(app.query("Footer")) == 0
 
 
 async def test_a_submitted_line_crosses_the_bridge_and_clears_the_input():
@@ -550,13 +529,13 @@ async def test_ctrl_t_folds_the_latest_tool_result():
         )
         first = tool_blocks(app)[0]
         assert not first.expanded
-        assert "3 lines · ctrl+t" in block_text(first)
+        assert "3 lines" in block_text(first)
         assert "line two" not in block_text(first)
 
         await pilot.press("ctrl+t")
         await pilot.pause()
         assert first.expanded
-        assert "3 lines · ctrl+t" in block_text(first)
+        assert "3 lines" in block_text(first)
         assert "  │ line two" in block_text(first)
 
         await pilot.press("ctrl+t")

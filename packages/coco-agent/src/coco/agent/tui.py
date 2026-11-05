@@ -206,26 +206,6 @@ def _tool_line(
 #: reads the literal as ambiguous.
 _USER_GLYPH = chr(0x276F)
 
-#: The transcript's boundary glyph (U+254C). textual's ``Rule`` has no line
-#: style for it, so the rule is a Static repainted at the current width.
-_RULE_GLYPH = "╌"
-
-#: The fixed key hint under the prompt; the design keeps it independent of focus.
-_HINTS = "tab models   ctrl+t expand   ctrl+c cancel   ctrl+d quit   ctrl+p/n history"
-
-
-class RailRule(Static):
-    """The full-width glyph rule between the ribbon and the transcript."""
-
-    def on_mount(self) -> None:
-        self._paint()
-
-    def on_resize(self) -> None:
-        self._paint()
-
-    def _paint(self) -> None:
-        """Fill the current width with the boundary glyph."""
-        self.update(_RULE_GLYPH * (self.size.width or self.app.size.width))
 
 
 class UserBlock(Static):
@@ -253,7 +233,7 @@ class ToolBlock(Static):
     """One tool call; the same widget walks running -> done/failed in place.
 
     A completed call with a non-empty result grows one dim detail line under
-    the rail (``n lines · ctrl+t``); ``expanded`` unfolds the stored result
+    the rail (``n lines``); ``expanded`` unfolds the stored result
     beneath it. The loop already bounds results, so the whole text lives on
     the block and the fold adds no state of its own.
     """
@@ -337,7 +317,7 @@ class ToolBlock(Static):
         count = self.result.count("\n") + 1
         #: The block's own CSS indent is two columns; two more spaces put the
         #: detail rail at the design's four-column indent.
-        details = [Text(f"  │ {count} lines · ctrl+t", style=self._muted)]
+        details = [Text(f"  │ {count} lines", style=self._muted)]
         if self.expanded:
             details.extend(
                 Text(f"  │ {line}", style=self._muted) for line in self.result.split("\n")
@@ -566,17 +546,16 @@ class ChatApp(App[None]):
 
     CSS = """
     Static#status { height: 1; width: 1fr; background: $panel; color: $text-muted; padding: 0 1; }
-    #rule { height: 1; width: 1fr; color: $text-muted; }
+    #prompt-row { height: 3; width: 1fr; border: round $panel; padding: 0 1; }
+    #prompt-row:focus-within { border: round $primary; }
     #log { height: 1fr; }
     #log Static { width: 1fr; }
     UserBlock { margin-top: 1; }
     AgentBlock { padding-left: 2; }
     ToolBlock { padding-left: 2; }
     NoticeBlock { padding-left: 2; }
-    #prompt-row { height: 1; }
     #prompt { width: 2; height: 1; color: $accent; }
     #prompt-row Input { border: none; height: 1; padding: 0; width: 1fr; background: transparent; }
-    #hints { height: 1; width: 1fr; color: $text-muted; padding: 0 1; }
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
     ApprovalScreen { align: center bottom; }
@@ -645,12 +624,10 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
-        yield RailRule("", id="rule")
-        yield Static("ready", id="status")
         with Horizontal(id="prompt-row"):
             yield Static(f"{_USER_GLYPH} ", id="prompt")
-            yield Input(placeholder="message  (/model, /tools, /quit)")
-        yield Static(_HINTS, id="hints")
+            yield Input(placeholder="message")
+        yield Static("ready", id="status")
 
     def on_mount(self) -> None:
         self.set_interval(0.12, self._tick)
