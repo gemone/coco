@@ -63,7 +63,8 @@ class AgentLoop(Plugin, Loop):
     no I/O; reading the user and printing replies belong to the driver.
 
     ``model`` names one of the provider's configurations for this turn;
-    ``None`` uses the provider's default.
+    ``None`` reaches the provider as-is, and only an implementation that
+    needs no configuration accepts it.
 
     Its ``[agent-loop]`` config section: ``max_rounds`` bounds the tool rounds
     of one turn (default 25), and ``permissions`` maps a tool name to

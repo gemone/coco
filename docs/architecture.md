@@ -140,13 +140,14 @@ packages/
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
     # 实例是配置不是代码：各自配置节里的命名配置池（[openai.models.fast] 等，
-    # default 指名默认），complete(model=名字) 即调用时切换，条目可自带
-    # base_url 与 api_key_secret。密钥经 coco secret set 或 chat 的模型
-    # 菜单写入 credentials.toml，自动加密为 enc:v1 值，ctx.secret 透明解密。
+    # 池里没有默认），complete(model=名字) 即调用时切换，名字由调用方（chat
+    # 驱动）选定，条目可自带 base_url 与 api_key_secret。密钥经 coco secret
+    # set 或 chat 的模型菜单写入 credentials.toml，自动加密为 enc:v1 值，
+    # ctx.secret 透明解密。
   coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / glob / grep）
 ```
 
-真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
+真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。命名配置池没有默认，选哪个配置由调用方（chat 驱动）在会话里决定；provider 拒绝没有选择的调用。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
 
 ## 事件总线的内循环
 

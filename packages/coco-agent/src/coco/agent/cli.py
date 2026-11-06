@@ -50,44 +50,57 @@ def chat(profile: str = PROFILE) -> None:
         raise
 
 
-async def _run(profile: str | None) -> None:
-    """Run chat sessions back to back, restarting into the profile the front
-    asked for.
+async def _run(profile: str | None, model: str | None = None) -> None:
+    """Run chat sessions back to back, restarting into the profile and model
+    config the front asked for.
 
     The loop is the provider switch: one session per provider, and because
     ``run_session`` tears down cleanly, the next iteration re-solves with
     fresh config -- the front wrote a model entry or picked a provider and
-    closed its bridge to ask for exactly this. ``None`` (ctrl+d, /quit, EOF)
-    ends it. ``ChatUI`` is captured through the drive because ``run_session``
-    instantiates its plugins itself; the chat front joins the plan under this
-    caller's key and distribution name.
+    closed its bridge to ask for exactly this. The restart carries the model
+    config too, so the add-model form's save comes back with that config
+    selected. ``None`` (ctrl+d, /quit, EOF) ends it. ``ChatUI`` is captured
+    through the drive because ``run_session`` instantiates its plugins
+    itself; the chat front joins the plan under this caller's key and
+    distribution name.
     """
     current = profile
+    current_model = model
     front: list[ChatUI] = []  # one entry: the session's UI plugin, set by the drive
     key = f"chat:{ChatUI.__name__}"
     plugins = {key: Discovered(key=key, cls=ChatUI, dist="coco-agent")}
     while True:
         config = load()
         front.clear()
-        await run_session(config, profile=current, extra=plugins, drive=partial(_drive, front))
-        nxt = front[0].restart_profile if front else None
-        if nxt is None:
+        await run_session(
+            config,
+            profile=current,
+            extra=plugins,
+            drive=partial(_drive, front, current_model),
+        )
+        ui = front[0] if front else None
+        nxt_profile = ui.restart_profile if ui is not None else None
+        nxt_model = ui.restart_model if ui is not None else None
+        if nxt_profile is None:
             return
-        current = nxt
+        current, current_model = nxt_profile, nxt_model
 
 
-async def _drive(front: list[ChatUI], ctx: RealContext) -> None:
+async def _drive(front: list[ChatUI], initial_model: str | None, ctx: RealContext) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
 
     ``front`` collects the session's UI plugin so the restart loop above can
     read the front's restart request once the session has unwound.
+    ``initial_model`` is the config a restart selected, if any; the drive
+    starts with no selection otherwise and runs no turn until ``/model``
+    names one.
     """
     front.append(cast(ChatUI, ctx.select(Console)))
     loop = ctx.select(Loop)
     console = ctx.select(Console)
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
-    model: str | None = None  # the provider's configured default
+    model = initial_model
     session = Session(id="cli")
     while True:
         line = await console.receive()
@@ -104,7 +117,10 @@ async def _drive(front: list[ChatUI], ctx: RealContext) -> None:
             if name == "quit":
                 break
             if name == "model":
-                model = args or None
+                if not args:
+                    console.report("usage: /model <name> — the menu lists the configured names")
+                    continue
+                model = args
                 console.set_model(model)
                 continue
             if name == "menu":
@@ -118,6 +134,11 @@ async def _drive(front: list[ChatUI], ctx: RealContext) -> None:
                 continue
             available = ", ".join(sorted({*commands, "menu", "model", "quit"}))
             console.report(f"unknown command /{name}; commands: {available}")
+            continue
+        if model is None:
+            console.report(
+                "no model selected — open the menu with /menu or run /model <name>"
+            )
             continue
         session.append(Message.human(text))
         async with anyio.create_task_group() as tg:

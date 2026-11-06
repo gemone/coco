@@ -22,8 +22,9 @@ class Loop(Protocol):
 
     The turn emits its events on one causal chain, calls a ``Model`` and
     appends the reply to the session. ``model`` names one of the provider's
-    configurations for this turn; ``None`` uses the provider's default. I/O
-    -- reading the user, printing -- belongs to the driver, not here.
+    configurations for this turn; ``None`` reaches the provider as-is, and
+    only an implementation that needs no configuration accepts it. I/O --
+    reading the user, printing -- belongs to the driver, not here.
     """
 
     async def run_turn(
@@ -67,9 +68,9 @@ class Console(Protocol):
         ...
 
     def set_model(self, name: str | None) -> None:
-        """The driver reports the active named model config (None = the
-        provider's configured default) so the front can show it; rendering is
-        the frontend's business."""
+        """The driver reports the active named model config (None = no
+        selection) so the front can show it; rendering is the frontend's
+        business."""
         ...
 
     def open_menu(self) -> None:

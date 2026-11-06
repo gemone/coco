@@ -71,17 +71,32 @@ async def test_close_wakes_a_blocked_receive():
 
 
 async def test_a_restart_request_names_the_profile_and_ends_the_session():
-    """``request_restart`` records the profile and closes the bridge: a receive
-    parked before the request drains to ``None`` and the profile survives the
-    unwind -- the cli loop reads it once the session is gone."""
+    """``request_restart`` records the profile and model config and closes the
+    bridge: a receive parked before the request drains to ``None`` and both
+    survive the unwind -- the cli loop reads them once the session is gone."""
     bridge = Bridge()
     await bridge.start()
     assert bridge.restart_profile is None
-    _tui_side(bridge.request_restart, "openai")
+    assert bridge.restart_model is None
+    _tui_side(bridge.request_restart, "openai", "deep")
     while not bridge.closed():
         await anyio.sleep(0.01)
     assert await bridge.receive() is None
     assert bridge.restart_profile == "openai"
+    assert bridge.restart_model == "deep"
+
+
+async def test_a_restart_without_a_model_leaves_the_next_session_unselected():
+    """A provider switch names no config: the restart channel reports the
+    profile and ``None`` for the model, so the next session starts with no
+    selection rather than a remembered default."""
+    bridge = Bridge()
+    await bridge.start()
+    _tui_side(bridge.request_restart, "anthropic")
+    while not bridge.closed():
+        await anyio.sleep(0.01)
+    assert bridge.restart_profile == "anthropic"
+    assert bridge.restart_model is None
 
 
 async def test_cancel_fires_wait_cancel_and_re_arms():

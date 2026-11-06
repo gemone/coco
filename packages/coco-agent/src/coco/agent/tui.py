@@ -338,8 +338,8 @@ class MenuPanel(Container):
     once its section parses, and as an add-model row otherwise. That last rule
     is the trap guard: switching to an unconfigured provider would fail the
     next assembly loudly, so the menu never offers a row that leads there.
-    The marked row is the provider's configured default, not the drive's live
-    /model choice -- drive-side state the front cannot see.
+    No row is marked: no configuration default exists, and the drive's live
+    /model choice is state the front cannot see.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
@@ -353,11 +353,8 @@ class MenuPanel(Container):
     def compose(self) -> ComposeResult:
         app = self._chat
         options: list[Option] = [
-            Option(
-                f"{app.provider} · {name} ({model})" + ("  · default" if default else ""),
-                id=f"model:{name}",
-            )
-            for name, model, default in app.entries
+            Option(f"{app.provider} · {name} ({model})", id=f"model:{name}")
+            for name, model in app.entries
         ]
         if app.provider is not None:
             # echo on a provider front is a real switch (back to the bundled
@@ -466,8 +463,8 @@ class AddModelScreen(ModalScreen[None]):
     entry, deliberately tiny file I/O with no loops, so the front stays
     responsive; handing it to the trio side would need a new bridge kind for
     one file write. The restart request at the end is the switch: the cli loop
-    comes back with the provider's profile and a fresh solve over the
-    just-written config.
+    comes back with the provider's profile, a fresh solve over the just-written
+    config, and the new config selected.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "cancel")]
@@ -554,7 +551,7 @@ class AddModelScreen(ModalScreen[None]):
             return
         profile = PROVIDERS[self._provider][1]
         self._chat.show_notice(f"switching to {profile}…")
-        self._chat.request_restart(profile)
+        self._chat.request_restart(profile, model=name)
         self.dismiss()
 
     def _persist(self, name: str, model_id: str, base: str, key: str) -> None:
@@ -563,8 +560,6 @@ class AddModelScreen(ModalScreen[None]):
         section = raw.setdefault(self._provider, {})
         models = section.setdefault("models", {})
         models[name] = {"model": model_id, **({"base_url": base} if base else {})}
-        if section.get("default") is None and len(models) == 1:
-            section["default"] = name
         write_toml(config_file(), raw)
         if key:  # an empty key keeps the credential the provider already has
             store(PROVIDERS[self._provider][2], key)
@@ -637,7 +632,7 @@ class ChatApp(App[None]):
         bridge: Bridge,
         *,
         provider: str | None = None,
-        entries: Sequence[tuple[str, str, bool]] = (),
+        entries: Sequence[tuple[str, str]] = (),
         configured: Collection[str] = (),
         names: Mapping[str, frozenset[str]] = {},
         presets: Sequence[tuple[str, str, str]] = (),
@@ -649,8 +644,8 @@ class ChatApp(App[None]):
         self._bridge = bridge
         #: The active provider's key ("openai", ...); None on the echo front.
         self.provider: str | None = provider
-        #: The active provider's named configs: (name, model id, is-default).
-        self.entries: Sequence[tuple[str, str, bool]] = entries
+        #: The active provider's named configs: (name, model id).
+        self.entries: Sequence[tuple[str, str]] = entries
         #: Provider keys whose section parses -- the menu's switch targets.
         self.configured: frozenset[str] = frozenset(configured)
         #: Provider -> the config names it already uses, for suggested names.
@@ -667,7 +662,7 @@ class ChatApp(App[None]):
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
-        #: The drive's /model choice; None means the provider's default.
+        #: The drive's /model choice; None means no config is selected.
         self._model: str | None = None
         #: The ribbon's turn state: ready, thinking, running or waiting.
         self._state = "ready"
@@ -710,10 +705,11 @@ class ChatApp(App[None]):
         the completion panel is up, and does nothing otherwise."""
         self._accept_command()
 
-    def request_restart(self, profile: str) -> None:
-        """Close the session asking for the named profile -- the cli loop's
-        restart is the provider switch."""
-        self._bridge.request_restart(profile)
+    def request_restart(self, profile: str, model: str | None = None) -> None:
+        """Close the session asking for the named profile and, when given, the
+        model config to select there -- the cli loop's restart is the provider
+        switch."""
+        self._bridge.request_restart(profile, model)
 
     def toggle_menu(self) -> None:
         """Open or close the inline menu above the editor -- the unified entry
@@ -905,7 +901,7 @@ class ChatApp(App[None]):
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
 
     def show_model(self, name: str | None) -> None:
-        """The drive's /model choice; None returns to the provider's default."""
+        """The drive's /model choice; None clears the selection."""
         self._model = name
         self._paint_ribbon()
 
@@ -967,16 +963,15 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def _model_label(self) -> str:
-        """The left half: echo, or provider plus the chosen config and its wire
-        model. An unknown config name shows verbatim, without a wire model."""
+        """The left half: echo, or provider plus the selected config and its
+        wire model; with no selection it says so. An unknown config name shows
+        verbatim, without a wire model."""
         if self.provider is None:
             return "echo"
-        name = self._model or next(
-            (name for name, _, default in self.entries if default), None
-        )
+        name = self._model
         if name is None:
-            return self.provider
-        wire = next((model for config, model, _ in self.entries if config == name), "")
+            return f"{self.provider}  (no model selected)"
+        wire = next((model for config, model in self.entries if config == name), "")
         return f"{self.provider}  {name} ({wire})" if wire else f"{self.provider}  {name}"
 
     def _state_text(self) -> str:
@@ -1059,7 +1054,7 @@ class Front:
     named configs, the switch targets, and every configured provider's names."""
 
     provider: str | None
-    entries: list[tuple[str, str, bool]]
+    entries: list[tuple[str, str]]
     configured: frozenset[str]
     names: Mapping[str, frozenset[str]]
 
@@ -1193,7 +1188,7 @@ class ChatUI(Plugin, Gate, Console):
         """
         provider = None if impl in ("", "echo") else impl
         configured: set[str] = set()
-        pools: dict[str, tuple[dict[str, Any], str]] = {}
+        pools: dict[str, dict[str, Any]] = {}
         for key, (section_name, _, _) in PROVIDERS.items():
             section = plugin_config.get(section_name, {})
             if not isinstance(section, Mapping):
@@ -1203,11 +1198,9 @@ class ChatUI(Plugin, Gate, Console):
             except ProviderError:
                 continue
             configured.add(key)
-        pool, default = pools.get(provider or "", ({}, ""))
-        entries = [
-            (name, str(entry.get("model", "")), name == default) for name, entry in pool.items()
-        ]
-        names = {key: frozenset(pool) for key, (pool, _) in pools.items()}
+        pool = pools.get(provider or "", {})
+        entries = [(name, str(entry.get("model", ""))) for name, entry in pool.items()]
+        names = {key: frozenset(pool) for key, pool in pools.items()}
         return Front(
             provider=provider,
             entries=entries,
@@ -1327,6 +1320,13 @@ class ChatUI(Plugin, Gate, Console):
         bridge = self._bridge
         return bridge.restart_profile if bridge is not None else None
 
+    @property
+    def restart_model(self) -> str | None:
+        """The model config the restart selected, if any; ``None`` in line mode
+        or when the request named none."""
+        bridge = self._bridge
+        return bridge.restart_model if bridge is not None else None
+
     async def receive(self) -> str | None:
         """The next line, or ``None`` at EOF / a closed front.
 
@@ -1365,11 +1365,11 @@ class ChatUI(Plugin, Gate, Console):
             typer.echo(text)
 
     def set_model(self, name: str | None) -> None:
-        """The drive's active named config; None means the provider default."""
+        """The drive's active named config; None clears the selection."""
         if self._app is not None:
             self._to_app(self._app.show_model, name)
         else:
-            typer.echo(f"model -> {name or '(provider default)'}")
+            typer.echo(f"model -> {name or '(no model selected)'}")
 
     def open_menu(self) -> None:
         """Open the front's menu; line mode has no panel to open, so it says

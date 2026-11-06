@@ -191,8 +191,22 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
 
 def test_chat_replies_through_the_whole_stack(coco_home):
     """`coco chat` assembles the bundled profile with the injected UI plugin,
-    drives one turn per line, and the reply is rendered by the UI's
-    subscription off TURN_FINISHED; EOF closes the session cleanly."""
+    selects a config, drives one turn per line, and the reply is rendered by
+    the UI's subscription off TURN_FINISHED; EOF closes the session cleanly."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+    result = runner.invoke(chat_app, [], input="/model echo\nhi\n")
+
+    assert result.exit_code == 0, result.output
+    assert "model -> echo" in result.output
+    assert "echo: hi" in result.output
+
+
+def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home):
+    """No configuration default exists: with no /model selection the drive
+    reports how to select one and runs nothing -- the echo model included."""
     import typer
 
     chat_app = typer.Typer()
@@ -200,7 +214,21 @@ def test_chat_replies_through_the_whole_stack(coco_home):
     result = runner.invoke(chat_app, [], input="hi\n")
 
     assert result.exit_code == 0, result.output
-    assert "echo: hi" in result.output
+    assert "no model selected — open the menu with /menu or run /model <name>" in result.output
+    assert "echo: hi" not in result.output
+
+
+def test_a_bare_model_command_prints_the_usage_line(coco_home):
+    """`/model` with no name selects nothing and prints the usage line."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+    result = runner.invoke(chat_app, [], input="/model\n")
+
+    assert result.exit_code == 0, result.output
+    assert "usage: /model <name> — the menu lists the configured names" in result.output
+    assert "model ->" not in result.output
 
 
 async def test_a_tool_result_reaches_the_front_whole(coco_home):
@@ -276,12 +304,12 @@ def test_chat_exits_cleanly_on_both_quit_spellings(coco_home):
         assert result.exit_code == 0, result.output
 
 
-async def test_the_chat_loop_restarts_into_the_profile_the_front_asked_for(
+async def test_the_chat_loop_restarts_into_the_profile_and_model_the_front_asked_for(
     coco_home, monkeypatch
 ):
-    """The restart loop is the provider switch: the front's restart profile
-    names the next session's profile, config is re-loaded each iteration, and
-    a session without a request ends the loop."""
+    """The restart loop is the provider switch: the front's restart names the
+    next session's profile and model config, config is re-loaded each
+    iteration, and a session without a request ends the loop."""
     from coco.agent import cli as agent_cli
     from types import SimpleNamespace
 
@@ -289,21 +317,24 @@ async def test_the_chat_loop_restarts_into_the_profile_the_front_asked_for(
         """The front stand-in: each session leaves one scripted restart ask."""
 
         restart_profile: str | None = None
+        restart_model: str | None = None
 
-    restarts = iter(["openai", None])
+    restarts = iter([("openai", "deep"), (None, None)])
     profiles: list[str | None] = []
+    models: list[str | None] = []
     front: list[StubUI] = []
 
     async def fake_run_session(config, *, profile=None, drive=None, extra=None):
         profiles.append(profile)
         ui = StubUI()
-        ui.restart_profile = next(restarts)
+        ui.restart_profile, ui.restart_model = next(restarts)
         front.append(ui)
         if drive is not None:
             await drive(SimpleNamespace(select=lambda cap: ui))
 
-    async def fake_drive(seen, ctx):
+    async def fake_drive(seen, initial_model, ctx):
         seen.append(ctx.select(Console))
+        models.append(initial_model)
 
     monkeypatch.setattr(agent_cli, "run_session", fake_run_session)
     monkeypatch.setattr(agent_cli, "_drive", fake_drive)
@@ -311,13 +342,13 @@ async def test_the_chat_loop_restarts_into_the_profile_the_front_asked_for(
     await agent_cli._run(None)
 
     assert profiles == [None, "openai"]
+    assert models == [None, "deep"], "the restart carries the model into the next session"
 
 
 def test_the_front_config_maps_the_active_provider_to_menu_rows(coco_home):
     """The menu's rows come from the active provider's section: named configs
-    with model ids, the configured default marked; a section that parses puts
-    its provider among the switch targets and its names into the suggestion
-    pool."""
+    with model ids and no default marker; a section that parses puts its
+    provider among the switch targets and its names into the suggestion pool."""
     config = {
         "openai": {
             "default": "fast",
@@ -331,7 +362,7 @@ def test_the_front_config_maps_the_active_provider_to_menu_rows(coco_home):
     front = ChatUI._front("openai", config)
 
     assert front.provider == "openai"
-    assert front.entries == [("fast", "gpt-4o-mini", True), ("big", "gpt-4o", False)]
+    assert front.entries == [("fast", "gpt-4o-mini"), ("big", "gpt-4o")]
     assert front.configured == {"openai", "anthropic"}
     assert front.names == {"openai": {"fast", "big"}, "anthropic": {"claude"}}
 
@@ -341,15 +372,15 @@ def test_the_front_config_offers_only_parsing_providers_as_switch_targets(coco_h
     list -- the menu offers it as an add-model row instead, never a switch
     that would fail the next assembly."""
     assert ChatUI._front("", {}).configured == frozenset()
-    broken = {"openai": {"models": {"a": {"model": "x"}, "b": {"model": "y"}}}}
+    broken = {"openai": {}}
     assert ChatUI._front("echo", broken).configured == frozenset()
     assert ChatUI._front("openai", broken).configured == frozenset()
 
 
 def test_a_broken_provider_section_lists_no_rows(coco_home):
-    """Several configs and no default is a broken section: the menu lists no
-    model rows rather than failing the front."""
-    broken = {"openai": {"models": {"a": {"model": "x"}, "b": {"model": "y"}}}}
+    """An entry without a model breaks the section: the menu lists no model
+    rows rather than failing the front."""
+    broken = {"openai": {"models": {"a": {"model": "x"}, "b": {}}}}
     front = ChatUI._front("openai", broken)
 
     assert (front.provider, front.entries) == ("openai", [])
@@ -465,12 +496,75 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
-        await _drive([], ctx)
+        await _drive([], None, ctx)
 
     assert RecordingConsole.reports == [
         "hello there",
         "unknown command /nope; commands: greet, menu, model, quit",
     ]
+
+
+class RecordingLoop(Plugin, Loop):
+    """Provides ``Loop``: records each turn's session size and model choice,
+    so the drive's gating is observable without a model backend."""
+
+    provides = ((Loop, "recording"),)
+
+    turns: ClassVar[list[tuple[int, str | None]]] = []
+
+    async def setup(self, ctx):
+        ctx.provide(Loop, "recording", self)
+
+    async def run_turn(self, ctx, session, *, model=None):
+        RecordingLoop.turns.append((len(session.messages), model))
+
+
+async def run_drive(lines: list[str], initial_model: str | None) -> None:
+    """One drive over a recording console and loop."""
+    from coco.agent.cli import _drive
+
+    RecordingConsole.lines = lines
+    RecordingConsole.reports = []
+    RecordingConsole.models = []
+    RecordingConsole.menus = 0
+    RecordingLoop.turns = []
+    found = {
+        "console": entry("console", RecordingConsole),
+        "recording-loop": entry("recording-loop", RecordingLoop),
+    }
+    plan = solve(list(found), found, AppConfig(), "p")
+
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+        await _drive([], initial_model, ctx)
+
+
+async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn():
+    """The report is the drive's; nothing is appended to the session and no
+    turn opens -- a provider is never called without a selection."""
+    await run_drive(["hi"], None)
+
+    assert RecordingConsole.reports == [
+        "no model selected — open the menu with /menu or run /model <name>"
+    ]
+    assert RecordingLoop.turns == [], "no session message was appended, no turn ran"
+
+
+async def test_model_selects_the_config_and_the_next_message_uses_it():
+    await run_drive(["/model fast", "hi"], None)
+
+    assert RecordingConsole.models == ["fast"]
+    assert RecordingLoop.turns == [(1, "fast")]
+
+
+async def test_a_bare_model_line_prints_usage_and_selects_nothing():
+    await run_drive(["/model"], None)
+
+    assert RecordingConsole.reports == [
+        "usage: /model <name> — the menu lists the configured names"
+    ]
+    assert RecordingConsole.models == []
+    assert RecordingLoop.turns == []
 
 
 class ScriptedModel(FacadePlugin, Model):

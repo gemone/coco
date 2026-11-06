@@ -40,7 +40,7 @@ Status: 已实现
 |:---|:---|
 | 对话区 | 占满头部，块列表，见「块语言」；新会话从空记录开始，头部直接就是消息 |
 | 编辑框 | 独立成块：圆角边框包住 `❯` 与输入行，聚焦时边框换强调色；占位提示只在空输入时出现 |
-| 状态栏 | 左侧 `provider  model 配置(线格式模型)`，右侧当前状态（`ready` / `⠋ thinking 0:12` / `▸ running <tool>` / `⚠ waiting for approval`）。切换 `/model` 或重启换 provider 后立即更新 |
+| 状态栏 | 左侧 `provider  配置(线格式模型)`，未选择配置时显示 `provider  (no model selected)`；右侧当前状态（`ready` / `⠋ thinking 0:12` / `▸ running <tool>` / `⚠ waiting for approval`）。切换 `/model` 或重启换 provider 后立即更新 |
 
 会话区间空一行；工具事件与所属 agent 回合之间不空行。界面不设规则线、键位提示行或方法注记，快捷键通过文档与 `/model` 等命令发现。
 
@@ -66,8 +66,8 @@ Status: 已实现
 
 | 归属 | 命令 | 说明 |
 |:---|:---|:---|
-| 前端 | `/menu` | 前端拦截，零延迟切换统一菜单；行模式回答菜单是终端功能 |
-| 驱动 | `/model [名称]`、`/quit` | 切换命名配置（省略名称回到 provider 默认）、结束会话 |
+| 前端 | `/menu` | 前端拦截，零延迟切换统一菜单；菜单行 `provider · 配置 (线格式模型)`，不标默认；行模式回答菜单是终端功能 |
+| 驱动 | `/model <名称>`、`/quit` | 切换命名配置（名称必填；省略时只打印用法）、结束会话 |
 | 插件 | `/tools` 与第三方命令 | 经 `coco.api.commands` 扩展点汇聚；驱动派发，前端列出 |
 
 插件命令实现 `Command` 协议：`name`（裸名）、`summary`（补全列表的一行摘要）、`run(ctx, arguments)` 返回一行文本由前端呈现，返回 `None` 表示静默。内置命令插件 `agent-commands` 提供 `/tools` 与会话共用同一扩展点，第三方插件按同一条路径加入。

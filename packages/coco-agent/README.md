@@ -15,14 +15,15 @@ the core never imports.
   `TOOL_STARTED`, `TOOL_FINISHED` and `TURN_FINISHED` on one causal chain.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
   on its own thread, laid out as the Rail design in `docs/tui-design.md`: a
-  context ribbon naming the provider, config and wire model beside the turn
-  state, a block transcript where each tool call is one rail line that
-  settles in place, `ctrl+t` folding the latest result, and a y/n approval
-  overlay. ctrl+c cancels the in-flight turn, ctrl+d quits. Everywhere else
-  it is line mode: stdin lines, no prompt surface, approvals refused. The
-  driver injects it through `run_session`'s `extra` parameter, which
-  registers it under the driver's own key and distribution name.
-- `/menu` opens the unified menu -- an inline panel docked above the editor:
+  context ribbon naming the selected config (or `(no model selected)`) and
+  wire model beside the turn state, a block transcript where each tool call
+  is one rail line that settles in place, `ctrl+t` folding the latest result,
+  and a y/n approval overlay. ctrl+c cancels the in-flight turn, ctrl+d quits.
+  Everywhere else it is line mode: stdin lines, no prompt surface, approvals
+  refused. The driver injects it through `run_session`'s `extra` parameter,
+  which registers it under the driver's own key and distribution name.
+- No configuration default exists: the session selects a config explicitly.
+  `/menu` opens the unified menu -- an inline panel docked above the editor:
   the active provider's named configs (a pick sends `/model`), each installed
   provider's static preset catalogue
   (`FacadePlugin.presets`, read by discovery without setup -- see the provider
@@ -30,9 +31,10 @@ the core never imports.
   the first surface of a chat session, and line mode says the echo model is a
   stand-in rather than a configured choice. The add form writes the provider's
   config section and the encrypted credential, then ends the session naming
-  the profile the CLI restart loop comes back with -- a provider switch is a
-  fresh assembly, not a hot swap. Choosing a preset only prefills the form;
-  the key is optional when the provider already has a stored credential.
+  the profile the CLI restart loop comes back with and the new config it
+  selects -- a provider switch is a fresh assembly, not a hot swap. Choosing
+  a preset only prefills the form; the key is optional when the provider
+  already has a stored credential.
 - Slash commands: the front intercepts `/menu` itself, the drive dispatches
   its own `/model` and `/quit`, and every plugin command contributed through
   the `commands` extension point (`coco.api.commands`, base
@@ -53,7 +55,9 @@ the core never imports.
 
 `coco chat` -- a `coco.commands` entry point the core CLI discovers at
 startup -- drives the session: each line is one turn, `/model <name>`
-switches to one of the provider's named configs, `/tools` (a plugin command)
-lists the aggregated toolset, `/quit` leaves. The bundled `agent` profile
-lists the tools, loop, echo and built-in commands plugins; the provider
-packages bundle profiles of their own (`coco chat -p openai`).
+selects one of the provider's named configs, `/tools` (a plugin command)
+lists the aggregated toolset, `/quit` leaves. A message sent before any
+selection reports that no model is selected and runs no turn; a bare
+`/model` prints the usage line. The bundled `agent` profile lists the tools,
+loop, echo and built-in commands plugins; the provider packages bundle
+profiles of their own (`coco chat -p openai`).

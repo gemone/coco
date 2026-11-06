@@ -335,30 +335,40 @@ async def test_the_ribbon_names_the_echo_front():
         assert status_text(app).strip().startswith("echo")
 
 
-async def test_the_ribbon_names_the_provider_config_and_wire_model():
-    """A provider front shows provider, config name and its wire model, two
-    spaces between segments."""
-    app = ChatApp(Bridge(), provider="openai", entries=[("deepseek", "deepseek-flash", True)])
+async def test_the_ribbon_with_no_selection_says_so():
+    """A provider front starts with no config selected -- no configuration
+    default exists -- and the ribbon says exactly that."""
+    app = ChatApp(Bridge(), provider="openai", entries=[("deepseek", "deepseek-flash")])
     async with app.run_test():
+        assert status_text(app).strip().startswith("openai  (no model selected)")
+
+
+async def test_the_ribbon_names_the_selected_config_and_wire_model():
+    """A provider front shows provider, selected config name and its wire
+    model, two spaces between segments."""
+    app = ChatApp(Bridge(), provider="openai", entries=[("deepseek", "deepseek-flash")])
+    async with app.run_test():
+        app.show_model("deepseek")
         assert status_text(app).strip().startswith("openai  deepseek (deepseek-flash)")
 
 
 async def test_show_model_repaints_the_label_from_the_entries():
     """The drive's /model choice maps back to the entry's wire model; None
-    returns to the configured default; an unknown name shows verbatim."""
+    clears the selection; an unknown name shows verbatim."""
     app = ChatApp(
         Bridge(),
         provider="openai",
-        entries=[("fast", "gpt-4o-mini", True), ("big", "gpt-4o", False)],
+        entries=[("fast", "gpt-4o-mini"), ("big", "gpt-4o")],
     )
     async with app.run_test():
+        app.show_model("fast")
         assert status_text(app).strip().startswith("openai  fast (gpt-4o-mini)")
 
         app.show_model("big")
         assert status_text(app).strip().startswith("openai  big (gpt-4o)")
 
         app.show_model(None)
-        assert status_text(app).strip().startswith("openai  fast (gpt-4o-mini)")
+        assert status_text(app).strip().startswith("openai  (no model selected)")
 
         app.show_model("mystery")
         label = status_text(app).strip()
@@ -638,14 +648,14 @@ async def test_a_modal_keeps_the_menu_from_opening_beneath_it():
 
 
 async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
-    """Rows: the provider's named configs (the default marked), echo, add, then
+    """Rows: the provider's named configs (no default marker), echo, add, then
     the other providers -- configured ones as switch rows, the rest as add
     rows; a model row queues the drive's /model line and closes the menu."""
     bridge = Bridge()
     app = ChatApp(
         bridge,
         provider="openai",
-        entries=[("fast", "gpt-4o-mini", True)],
+        entries=[("fast", "gpt-4o-mini")],
         configured={"openai-responses", "anthropic"},
     )
     async with app.run_test() as pilot:
@@ -661,6 +671,12 @@ async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
             "provider:openai-responses",
             "provider:anthropic",
         ]
+        first = str(options.get_option_at_index(0).prompt)
+        assert first == "openai · fast (gpt-4o-mini)"
+        assert all(
+            "default" not in str(options.get_option_at_index(i).prompt)
+            for i in range(options.option_count)
+        ), "no configuration default exists, so no row is marked"
         await pilot.press("enter")  # the first row, model:fast, is highlighted
         await pilot.pause()
         assert queued(bridge) == [("line", "/model fast")]
@@ -676,7 +692,7 @@ async def test_the_echo_and_provider_rows_ask_for_restarts():
         app = ChatApp(
             bridge,
             provider="openai",
-            entries=[("fast", "gpt-4o-mini", True)],
+            entries=[("fast", "gpt-4o-mini")],
             configured={"openai-responses", "anthropic"},
         )
         async with app.run_test() as pilot:
@@ -686,6 +702,7 @@ async def test_the_echo_and_provider_rows_ask_for_restarts():
             await pilot.press("enter")
             await pilot.pause()
             assert bridge.restart_profile == expected
+            assert bridge.restart_model is None, "a provider switch selects no config"
             assert bridge.closed()
 
 
@@ -721,6 +738,7 @@ async def test_the_add_rows_push_the_form():
         await pilot.press("enter")  # row 0 is echo (no model rows without entries)
         await pilot.pause()
         assert bridge.restart_profile == "agent"  # echo on a provider front is a switch
+        assert bridge.restart_model is None
         bridge2 = Bridge()
         app2 = ChatApp(bridge2, provider="openai", entries=())
         async with app2.run_test() as pilot2:
@@ -752,7 +770,8 @@ async def test_the_add_rows_push_the_form():
 
 async def test_the_form_saves_config_credentials_and_asks_for_the_restart(coco_home):
     """A filled form lands a config entry plus an encrypted credential and asks
-    the cli loop for the provider restart; the first entry becomes the default."""
+    the cli loop for the provider restart with the new config selected; no
+    default is written -- none exists."""
     bridge = Bridge()
     app = ChatApp(bridge, provider="openai")
     async with app.run_test() as pilot:
@@ -772,10 +791,11 @@ async def test_the_form_saves_config_credentials_and_asks_for_the_restart(coco_h
     assert "[openai.models.probe]" in text
     assert 'model = "gpt-4o-mini"' in text
     assert 'base_url = "https://gw.example.com/v1"' in text
-    assert 'default = "probe"' in text, "the first entry becomes the default"
+    assert "default" not in text, "the save writes no default"
     creds = read_toml(credentials_file())
     assert is_encrypted(str(creds["openai_api_key"]))
     assert bridge.restart_profile == "openai"
+    assert bridge.restart_model == "probe", "the new config comes back selected"
 
 
 async def test_the_form_validates_before_writing_anything(coco_home):
@@ -799,6 +819,7 @@ async def test_the_form_validates_before_writing_anything(coco_home):
         assert not (coco_home / "config.toml").exists()
         assert not (coco_home / "credentials.toml").exists()
         assert bridge.restart_profile is None
+        assert bridge.restart_model is None
 
 
 async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
@@ -878,6 +899,7 @@ async def test_a_stored_credential_lets_the_form_skip_the_key(coco_home):
     assert raw["openai"]["models"]["big"] == {"model": "gpt-4o"}
     assert not credentials_file().exists()
     assert bridge.restart_profile == "openai"
+    assert bridge.restart_model == "big"
 
 
 def test_suggested_names_fold_and_number():
@@ -910,6 +932,7 @@ async def test_a_broken_credentials_file_keeps_the_form_up(coco_home):
         assert isinstance(form, AddModelScreen)
         assert "cannot save" in str(form.query_one("#error", Static).content)
         assert bridge.restart_profile is None
+        assert bridge.restart_model is None
         assert not bridge.closed()
 
 
