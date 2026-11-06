@@ -1,6 +1,6 @@
 Title: coco 最小核心
 Author(s): gemo
-Last updated: 2026-10-30
+Last updated: 2026-11-07
 Status: 已实现
 
 本文描述**当前代码**。
@@ -96,7 +96,7 @@ packages/
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
       hooks.py              # 扩展点标记（hookspec / hookimpl），不含任何 hook
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
-      provider.py           # Model 协议、命名配置池
+      provider.py           # Model 协议、ModelSpec、FacadePlugin 基类
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
@@ -131,23 +131,26 @@ packages/
       capabilities.py       # Loop / Gate / Console——应用自己的能力
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
       bridge.py             # trio 宿主与 TUI 线程的交接
-      tui.py                # ChatUI：Rail 布局的 TUI（见 docs/tui-design.md）+ 行模式
-      cli.py                # coco chat 入口（coco.commands 应用命令）
+      catalogue.py          # [provider.*] 配置 → provider/model 选择项与 ModelSpec
+      state.py              # state.toml：记住上次 provider/model 选择
+      tui.py                # ChatUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
+      cli.py                # coco chat 入口：恢复选择、/model、/reload
       commands.py           # agent-commands：内置命令插件
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.toml   # plugins = [tools, agent-loop, agent-echo]
+      profiles/agent.toml   # plugins = [tools, agent-loop, agent-commands]
+      profiles/echo.toml    # 同上，另加 agent-echo（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
-    # 实例是配置不是代码：各自配置节里的命名配置池（[openai.models.fast] 等，
-    # 池里没有默认），complete(model=名字) 即调用时切换，名字由调用方（chat
-    # 驱动）选定，条目可自带 base_url 与 api_key_secret。密钥经 coco secret
-    # set 或 chat 的模型菜单写入 credentials.toml，自动加密为 enc:v1 值，
-    # ctx.secret 透明解密。
+    # provider 实例由配置描述：一个 [provider.<名字>] 表用 type 指定适配器，
+    # url / secret / headers / timeout / extra_body 描述连接，secret 是
+    # credentials.toml 里的条目名。[provider.<名字>.model."<模型名>"] 的
+    # id 是线格式模型 id，其余键作为请求参数透传。选择 id 是 provider/model，
+    # 由 chat 驱动选定；每次调用传一份 ModelSpec，适配器不读配置。
   coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / glob / grep）
 ```
 
-真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。命名配置池没有默认，选哪个配置由调用方（chat 驱动）在会话里决定；provider 拒绝没有选择的调用。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
+真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
 
 ## 事件总线的内循环
 
@@ -253,6 +256,20 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 | `requires` 成环 | `dependency cycle among: …` |
 
 空插件列表不属于任何一类——`Plan(order=())` **是成功的结果**。校验器是用来拦写错的，不是用来拦空集的。
+
+`[select]` 只为一件事兜底：某个能力只有一个实现时自动选中它，因为别无选择。多个实现且没有条目时能力保持未选，调用方按名字选择；`ctx.select(Cap)` 在无默认时抛出 `CapabilityNotFound`，信息列出可用的实现名。
+
+## chat 驱动
+
+`coco chat` 加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配。
+
+模型目录在 `coco.agent.catalogue`：`[provider.*]` 严格解析为 `provider/model` 选择项与对应的 `ModelSpec`，未知 provider 键、缺 `id` 的模型条目都在读取时报错。驱动按选择项的 `type` 取适配器，把 `spec` 传给一次调用。
+
+`/menu` 由前端打开内联菜单：已配置模型逐行列出，当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即向驱动发 `/model provider/model`。添加表单写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.toml`），不写凭据值；`secret` 只是凭据条目名。
+
+`state.toml` 与 `config.toml` 同目录，`[chat] model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。
+
+`/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
 ## Context 与所有权
 

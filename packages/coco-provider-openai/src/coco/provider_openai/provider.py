@@ -1,9 +1,12 @@
 """The OpenAI adapters: Chat Completions and the Responses API as coco ``Model``s.
 
-Each adapter is a plugin providing ``Model`` under its own name; both share
-the setup machinery -- the loud credential check, the named-config pool, one
-SDK client per named config -- in a common base. Wire mapping lives in the
-convert modules so tests pin it without a client or a network.
+Each adapter is a plugin providing ``Model`` under its own name. Both are
+stateless wire interfaces: the caller resolves a
+:class:`coco.api.provider.ModelSpec` for one call and the adapter maps it to the
+SDK -- endpoint, credential, headers, timeout and request parameters all arrive
+with the spec. No configuration is read here, so a model configured after setup
+is callable without a restart. Wire mapping lives in the convert modules so
+tests pin it without a client or a network.
 """
 
 import importlib.metadata
@@ -16,7 +19,7 @@ import openai
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, model_pool
+from coco.api.provider import FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
 from coco.provider_openai.convert import from_chat_completion, to_chat_messages, to_chat_tools
@@ -27,8 +30,13 @@ from coco.provider_openai.convert_responses import (
 )
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_SECRET = "openai_api_key"
 DEFAULT_TIMEOUT = 120.0
+
+#: Request keys the adapter builds itself; a spec's ``params`` may not set them.
+_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream"})
+
+#: The SDK requires a key, but a local endpoint speaks no auth.
+_NO_CREDENTIAL = "not-needed"
 
 
 def _version() -> str:
@@ -43,16 +51,17 @@ _USER_AGENT = f"coco/{_version()}"
 
 
 class _SharedModel(FacadePlugin):
-    """Machinery shared by both adapters: the loud credential check, the
-    named-config pool, and one SDK client per named config, built lazily --
-    each client carries the entry's base URL, key and headers for its whole
-    life, so a config's own key is read only when that config is used."""
+    """The wire-interface machinery both adapters share.
+
+    Setup registers the plugin and keeps the credential reader; everything else
+    is per-call data on the spec. One SDK client is cached per distinct
+    endpoint, credential and header set, because a client binds those for its
+    whole life; a rotated credential rebuilds it.
+    """
 
     def __init__(self) -> None:
         self._secret: Callable[[str], str | None] | None = None
-        self._secret_name = DEFAULT_SECRET
-        self._pool: dict[str, dict[str, Any]] = {}
-        self._clients: dict[str, Any] = {}
+        self._clients: dict[tuple[str, str, str, tuple[tuple[str, str], ...]], Any] = {}
 
     @property
     def _label(self) -> str:
@@ -63,59 +72,66 @@ class _SharedModel(FacadePlugin):
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
         self._secret = ctx.secret
-        self._secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
-        if self._secret(self._secret_name) is None:
-            raise ProviderError(f"{self._label}: no API key; set {self._secret_name} in credentials.toml")
-        self._pool = model_pool(ctx.config(), provider=self._label)
 
-    def _key_for(self, entry: dict[str, Any]) -> str:
-        """The key for one named config: its own ``api_key_secret`` if it
-        names one, else the section default. Entry-specific keys are read
-        lazily -- only the config that uses them is charged for them."""
+    def _key(self, spec: ModelSpec) -> str:
+        """The credential the spec names; a keyless endpoint gets a placeholder."""
+        if not spec.secret:
+            return _NO_CREDENTIAL
         assert self._secret is not None
-        key = self._secret(str(entry.get("api_key_secret", self._secret_name)))
+        key = self._secret(spec.secret)
         if key is None:
-            name = entry.get("api_key_secret", self._secret_name)
-            raise ProviderError(f"{self._label}: no API key; set {name} in credentials.toml")
+            raise ProviderError(
+                f"{self._label}: no credential {spec.secret!r}; set it with coco secret set"
+            )
         return key
 
-    def _model_entry(self, name: str) -> dict[str, Any]:
-        entry = self._pool.get(name)
-        if entry is None:
-            raise ProviderError(
-                f"{self._label}: unknown model config {name!r}; "
-                f"known: {', '.join(sorted(self._pool))}"
-            )
-        return entry
+    def _client_for(self, spec: ModelSpec) -> Any:
+        """One SDK client per endpoint, credential and header set.
 
-    def _headers_for(self, entry: dict[str, Any]) -> dict[str, str]:
-        """The client's default headers: the coco user agent, then the
-        entry's own ``headers`` -- which win."""
-        extra = {str(k): str(v) for k, v in entry.get("headers", {}).items()}
-        return {"User-Agent": _USER_AGENT, **extra}
-
-    def _client_for(self, name: str) -> Any:
-        """One SDK client per named config, cached: the client is built with
-        the entry's base URL, key and headers, so it holds for its whole life."""
-        client = self._clients.get(name)
+        The cache key carries the resolved key itself, so rotating the
+        credential in place rebuilds the client instead of keeping the old one.
+        """
+        key = self._key(spec)
+        cache_key = (
+            spec.url or DEFAULT_BASE_URL,
+            spec.secret,
+            key,
+            tuple(sorted(spec.headers.items())),
+        )
+        client = self._clients.get(cache_key)
         if client is None:
-            entry = self._model_entry(name)
             client = openai.OpenAI(
-                base_url=str(entry.get("base_url", DEFAULT_BASE_URL)),
-                api_key=self._key_for(entry),
-                default_headers=self._headers_for(entry),
+                base_url=cache_key[0],
+                api_key=key,
+                default_headers={"User-Agent": _USER_AGENT, **spec.headers},
             )
-            self._clients[name] = client
+            self._clients[cache_key] = client
         return client
+
+    def _request(self, spec: ModelSpec) -> dict[str, Any]:
+        """The spec as request kwargs: parameters first, then the adapter's own.
+
+        A parameter that names a key the adapter builds would be silently
+        overwritten, so it is refused by name instead.
+        """
+        reserved = sorted(_RESERVED_PARAMS.intersection(spec.params))
+        if reserved:
+            raise ProviderError(
+                f"{self._label}: params may not set {', '.join(reserved)}; the adapter does"
+            )
+        kwargs: dict[str, Any] = dict(spec.params)
+        kwargs["model"] = spec.id
+        kwargs["timeout"] = spec.timeout or DEFAULT_TIMEOUT
+        if spec.extra_body:
+            kwargs["extra_body"] = spec.extra_body
+        return kwargs
 
 
 class OpenAIModel(_SharedModel):
     """Provides ``Model`` as ``"openai"``: the Chat Completions API.
 
-    Everything is deployment configuration, not code: the key is the secret
-    named by ``api_key_secret``, and the section's named model configs are the
-    switchable instances. Missing credentials fail the assembly at setup,
-    loudly.
+    A stateless wire interface: every call carries its own spec, so setup reads
+    no configuration and checks no credential.
     """
 
     provides = ((Model, "openai"),)
@@ -124,25 +140,14 @@ class OpenAIModel(_SharedModel):
         self,
         messages: list[Message],
         *,
-        model: str | None = None,
+        spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
     ) -> Message:
-        if model is None:
-            raise ProviderError(
-                f"{self._label}: no model selected; available: {', '.join(sorted(self._pool))}"
-            )
-        name = model
-        entry = self._model_entry(name)
-        kwargs: dict[str, Any] = {
-            "model": entry["model"],
-            "messages": to_chat_messages(messages),
-            "timeout": float(entry.get("timeout", DEFAULT_TIMEOUT)),
-        }
+        kwargs = self._request(spec)
+        kwargs["messages"] = to_chat_messages(messages)
         if tools:
             kwargs["tools"] = to_chat_tools(tools)
-        if "extra_body" in entry:
-            kwargs["extra_body"] = entry["extra_body"]
-        client = self._client_for(name)
+        client = self._client_for(spec)
         try:
             response = await anyio.to_thread.run_sync(
                 partial(client.chat.completions.create, **kwargs)
@@ -153,8 +158,8 @@ class OpenAIModel(_SharedModel):
 
 
 class OpenAIResponsesModel(_SharedModel):
-    """Provides ``Model`` as ``openai-responses``: the Responses API -- the
-    same config pool, headers and timeouts, the other wire format."""
+    """Provides ``Model`` as ``"openai-responses"``: the Responses API -- the
+    same stateless spec mapping, the other wire format."""
 
     provides = ((Model, "openai-responses"),)
 
@@ -162,25 +167,14 @@ class OpenAIResponsesModel(_SharedModel):
         self,
         messages: list[Message],
         *,
-        model: str | None = None,
+        spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
     ) -> Message:
-        if model is None:
-            raise ProviderError(
-                f"{self._label}: no model selected; available: {', '.join(sorted(self._pool))}"
-            )
-        name = model
-        entry = self._model_entry(name)
-        kwargs: dict[str, Any] = {
-            "model": entry["model"],
-            "input": to_responses_input(messages),
-            "timeout": float(entry.get("timeout", DEFAULT_TIMEOUT)),
-        }
+        kwargs = self._request(spec)
+        kwargs["input"] = to_responses_input(messages)
         if tools:
             kwargs["tools"] = to_responses_tools(tools)
-        if "extra_body" in entry:
-            kwargs["extra_body"] = entry["extra_body"]
-        client = self._client_for(name)
+        client = self._client_for(spec)
         try:
             response = await anyio.to_thread.run_sync(
                 partial(client.responses.create, **kwargs)

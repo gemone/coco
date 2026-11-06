@@ -2,8 +2,8 @@
 point.
 
 The drive dispatches them like any plugin command; only the front's own
-``/menu`` interception and the three drive built-ins (``menu``, ``model``,
-``quit``) live outside this plugin.
+``/menu`` interception and the four drive built-ins (``menu``, ``model``,
+``reload``, ``quit``) live outside this plugin.
 """
 
 from coco.api.commands import CommandPlugin

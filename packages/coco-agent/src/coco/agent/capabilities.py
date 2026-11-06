@@ -15,20 +15,20 @@ from typing import Protocol
 
 from coco.api.context import Context
 from coco.api.models import Session
+from coco.api.provider import Model, ModelSpec
 
 
 class Loop(Protocol):
     """One turn of the agent loop.
 
-    The turn emits its events on one causal chain, calls a ``Model`` and
-    appends the reply to the session. ``model`` names one of the provider's
-    configurations for this turn; ``None`` reaches the provider as-is, and
-    only an implementation that needs no configuration accepts it. I/O --
-    reading the user, printing -- belongs to the driver, not here.
+    The turn emits its events on one causal chain, calls the given ``Model``
+    with the caller-resolved ``spec`` and appends the reply to the session.
+    The driver owns which implementation and which model spec a turn uses;
+    I/O -- reading the user, printing -- belongs to the driver, not here.
     """
 
     async def run_turn(
-        self, ctx: Context, session: Session, *, model: str | None = None
+        self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
     ) -> None: ...
 
 
@@ -67,10 +67,15 @@ class Console(Protocol):
         """Out-of-band line (errors, notices) -- rendering is the frontend's."""
         ...
 
-    def set_model(self, name: str | None) -> None:
-        """The driver reports the active named model config (None = no
-        selection) so the front can show it; rendering is the frontend's
+    def set_model(self, selection: str | None) -> None:
+        """The driver reports the active ``provider/model`` selection (None =
+        no selection) so the front can show it; rendering is the frontend's
         business."""
+        ...
+
+    def refresh_models(self) -> None:
+        """The provider configuration changed: re-read the catalogue for the
+        menu and repaint. Line mode has no panel and does nothing."""
         ...
 
     def open_menu(self) -> None:

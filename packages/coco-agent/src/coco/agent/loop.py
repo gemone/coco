@@ -12,7 +12,7 @@ from coco.api import tracing
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import Model
+from coco.api.provider import Model, ModelSpec
 from coco.api.tools import Tool
 
 #: Subscriber payloads -- event details and gate previews -- are clipped to
@@ -62,9 +62,9 @@ class AgentLoop(Plugin, Loop):
     event -- and anything the provider emits -- join one flow. The loop does
     no I/O; reading the user and printing replies belong to the driver.
 
-    ``model`` names one of the provider's configurations for this turn;
-    ``None`` reaches the provider as-is, and only an implementation that
-    needs no configuration accepts it.
+    The driver owns the model: every turn names the ``Model`` adapter to call
+    and the resolved ``ModelSpec`` to hand it, so a session can switch
+    adapters without being reassembled. The loop stores neither.
 
     Its ``[agent-loop]`` config section: ``max_rounds`` bounds the tool rounds
     of one turn (default 25), and ``permissions`` maps a tool name to
@@ -73,24 +73,24 @@ class AgentLoop(Plugin, Loop):
     """
 
     provides = ((Loop, "simple"),)
-    requires = (Model,)
 
     def __init__(self) -> None:
-        self._model: Model | None = None
         self._max_rounds = 25
         self._permissions: dict[str, str] = {}
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
-        self._model = ctx.select(Model)
         section = ctx.config()
         self._max_rounds = section.get("max_rounds", self._max_rounds)
         self._permissions = dict(section.get("permissions", {}))
 
     async def run_turn(
-        self, ctx: Context, session: Session, *, model: str | None = None
+        self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
     ) -> None:
         """One turn: model calls and tool rounds until a plain reply.
+
+        ``model`` is the adapter the driver selected; ``spec`` is the resolved
+        call handed to it unchanged -- both are per-turn, never stored.
 
         The turn exits with a balanced ledger -- every assistant tool_calls
         segment has its tool replies -- so the next provider call never sees
@@ -99,9 +99,6 @@ class AgentLoop(Plugin, Loop):
         ``(round limit reached)``; an interrupted turn repairs the ledger with
         ``(turn interrupted)``, keeping whatever completed before the break.
         """
-        selected = self._model
-        if selected is None:
-            raise RuntimeError("the loop has not been set up; no model is selected")
         turn = sum(1 for m in session.messages if m.role == "user") + 1
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
         batch = _Batch()
@@ -110,7 +107,7 @@ class AgentLoop(Plugin, Loop):
             rounds = 0
             while True:
                 tools = self._toolset(ctx)
-                reply = await selected.complete(list(session.messages), model=model, tools=tools)
+                reply = await model.complete(list(session.messages), spec=spec, tools=tools)
                 session.append(reply)
                 if not reply.tool_calls:
                     break

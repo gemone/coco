@@ -1,15 +1,14 @@
-"""The provider packages: config pool parsing, wire mapping, offline calls.
+"""The provider packages: spec mapping, wire conversion, offline calls.
 
-No network here. Each plugin's client hook (``_client_for``) is replaced with
-a scripted fake client (conftest's ``capture_client``), so the call-path tests
-drive the whole provider -- config pool, create kwargs, response mapping --
-and pin it without a socket.
+No network here. Each SDK constructor is replaced with a scripted fake, so the
+call-path tests drive the whole adapter -- credential lookup, client caching,
+create kwargs, response mapping -- and pin it without a socket.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import anthropic
 import openai
@@ -17,12 +16,13 @@ import pytest
 from coco.agent.capabilities import Loop
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
-from coco.api.errors import PluginSetupError, ProviderError
+from coco.api.errors import ProviderError
 from coco.api.models import Message, ToolCall
-from coco.api.provider import Model, model_pool
+from coco.api.plugin import Plugin
+from coco.api.provider import Model, ModelSpec
 from coco.core.config import load
 from coco.core.context import RealContext
-from coco.core.plan import Plan, plan_for
+from coco.core.plan import plan_for
 from coco.provider_anthropic.convert import from_messages_response, to_messages, to_tools
 from coco.provider_anthropic.provider import AnthropicModel
 from coco.provider_openai.convert import from_chat_completion, to_chat_messages, to_chat_tools
@@ -33,33 +33,16 @@ from coco.provider_openai.convert_responses import (
 )
 from coco.provider_openai.provider import OpenAIModel, OpenAIResponsesModel
 from coco.runtime.assembly import Assembler
-from conftest import capture_client, discovered, plan_from, write_credentials
+from conftest import discovered, plan_from, write_credentials
 
 pytestmark = pytest.mark.anyio
 
-
-def openai_plan() -> Plan:
-    """The bundled pairing: the openai provider plus the agent loop."""
-    return plan_from(discovered(**{"openai": OpenAIModel, "agent-loop": AgentLoop}))
-
-
-def responses_plan() -> Plan:
-    """The responses pairing: the Responses API adapter plus the agent loop."""
-    return plan_from(
-        discovered(**{"openai-responses": OpenAIResponsesModel, "agent-loop": AgentLoop})
-    )
-
-
-def openai_ctx(section: dict) -> RealContext:
-    return RealContext(
-        plan=openai_plan(), config=AppConfig(plugin_config={"openai": section})
-    )
-
-
-def responses_ctx(section: dict) -> RealContext:
-    return RealContext(
-        plan=responses_plan(), config=AppConfig(plugin_config={"openai-responses": section})
-    )
+#: Every adapter and the SDK constructor it builds its client with.
+_ADAPTERS: dict[type[Plugin], tuple[Any, str]] = {
+    OpenAIModel: (openai, "OpenAI"),
+    OpenAIResponsesModel: (openai, "OpenAI"),
+    AnthropicModel: (anthropic, "Anthropic"),
+}
 
 
 @dataclass
@@ -75,64 +58,51 @@ class StubTool:
         return ""
 
 
-def fake_sdk_client(capture: list[dict[str, Any]]) -> Any:
-    """A stand-in for an SDK client class: records the constructor kwargs."""
+def scripted_sdk(
+    monkeypatch, module: Any, attr: str, response: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Replace an SDK constructor with a fake.
 
-    def fake(**kwargs: Any) -> Any:
-        capture.append(kwargs)
-        return SimpleNamespace()
-
-    return fake
-
-
-# --- the config pool ----------------------------------------------------------
-
-
-def test_openai_pool_without_models_table_is_the_main_config():
-    section = {"model": "gpt-4o-mini", "base_url": "https://x/v1", "default": "old"}
-    pool = model_pool(section, provider="openai")
-    assert pool == {"main": {"model": "gpt-4o-mini", "base_url": "https://x/v1"}}
-
-
-def test_openai_pool_named_configs_have_no_default():
-    section = {
-        "default": "deep",
-        "models": {
-            "fast": {"model": "gpt-4o-mini"},
-            "deep": {"model": "o3", "base_url": "https://gateway/v1"},
-        },
+    ``clients`` records every constructor call's kwargs and ``calls`` every
+    ``create`` call's kwargs. Each constructed client answers with
+    ``response`` -- or a canned shape all three mappers accept -- as its
+    ``model_dump``.
+    """
+    captured: dict[str, Any] = {"clients": [], "calls": []}
+    scripted = response if response is not None else {
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "content": [{"type": "text", "text": "ok"}],
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
     }
-    pool = model_pool(section, provider="openai")
-    assert set(pool) == {"fast", "deep"}
-    assert pool["deep"]["model"] == "o3"
+
+    def create(**kwargs: Any) -> Any:
+        captured["calls"].append(kwargs)
+        return SimpleNamespace(model_dump=lambda: dict(scripted))
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        responses=SimpleNamespace(create=create),
+        messages=SimpleNamespace(create=create),
+    )
+
+    def constructor(**kwargs: Any) -> Any:
+        captured["clients"].append(kwargs)
+        return client
+
+    monkeypatch.setattr(module, attr, constructor)
+    return captured
 
 
-def test_a_default_key_is_ignored():
-    """Older configs keep parsing; the key has no effect and names no config."""
-    section = {"default": "nope", "models": {"fast": {"model": "m"}}}
-    assert model_pool(section, provider="openai") == {"fast": {"model": "m"}}
-    flat = model_pool({"model": "m", "default": "old"}, provider="openai")
-    assert flat == {"main": {"model": "m"}}
-
-
-def test_openai_pool_errors_name_the_problem():
-    with pytest.raises(ProviderError) as exc:
-        model_pool({"models": {"fast": {"base_url": "https://x"}}}, provider="openai")
-    assert "fast" in str(exc.value)
-    assert "no model" in str(exc.value)
-
-    with pytest.raises(ProviderError) as exc:
-        model_pool({}, provider="openai")
-    assert str(exc.value) == "openai: no model configured; declare openai.models entries"
-
-    with pytest.raises(ProviderError) as exc:
-        model_pool({"base_url": "https://x"}, provider="openai")
-    assert str(exc.value) == "openai: no model configured; declare openai.models entries"
-
-
-def test_anthropic_pool_same_rules():
-    pool = model_pool({"models": {"draft": {"model": "claude-haiku"}}}, provider="anthropic")
-    assert pool == {"draft": {"model": "claude-haiku"}}
+async def set_up(
+    plugin_cls: type[Plugin], monkeypatch, response: dict[str, Any] | None = None
+) -> tuple[RealContext, Model, dict[str, Any]]:
+    """Assemble one adapter alone over an empty config: setup reads nothing."""
+    plan = plan_from(discovered(provider=plugin_cls))
+    ctx = RealContext(plan=plan, config=AppConfig())
+    module, attr = _ADAPTERS[plugin_cls]
+    captured = scripted_sdk(monkeypatch, module, attr, response)
+    await Assembler(ctx, plan).setup_all()
+    return ctx, ctx.select(Model), captured
 
 
 # --- the openai chat wire mapping ------------------------------------------------
@@ -326,48 +296,219 @@ def test_anthropic_response_tool_use_yields_tool_calls_and_joined_text():
     )
 
 
+# --- setup: an adapter reads nothing ---------------------------------------------
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_setup_needs_no_configuration_or_credential(plugin_cls, coco_home, monkeypatch):
+    """An adapter is a wire interface: assembly succeeds with no provider
+    config and no credential, because neither is read."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+
+    assert model is not None
+    assert captured["clients"] == [], "setup builds no client"
+
+
 # --- the full call path, offline -------------------------------------------------
 
 
-async def _set_up_openai(
-    section: dict, coco_home, monkeypatch, response: dict[str, Any] | None = None
-):
-    """The openai pairing over the given section, credentials written, and the
-    client hook captured instead of hitting the network. ``response`` scripts
-    the canned reply."""
-    write_credentials(coco_home, openai_api_key="sk-test")
-    captured = capture_client(monkeypatch, OpenAIModel, response=response)
-    ctx = openai_ctx(section)
-    await Assembler(ctx, openai_plan()).setup_all()
-    return ctx.select(Model), captured
+async def test_openai_chat_complete_builds_the_call_from_the_spec(coco_home, monkeypatch):
+    """Every connection setting and request parameter comes from the spec; the
+    adapter adds only the wire mapping and the model id."""
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+    spec = ModelSpec(
+        id="gpt-4o-mini",
+        url="https://gateway/v1",
+        headers={"X-Team": "coco"},
+        timeout=5.0,
+        extra_body={"temperature": 0.5},
+        params={"top_p": 0.9},
+    )
+
+    reply = await model.complete([Message.human("hi")], spec=spec, tools=[StubTool()])
+
+    assert reply == Message.agent("ok")
+    assert captured["calls"][-1] == {
+        "top_p": 0.9,
+        "model": "gpt-4o-mini",
+        "timeout": 5.0,
+        "extra_body": {"temperature": 0.5},
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "find", "description": "Find it", "parameters": {}},
+            }
+        ],
+    }
+    client = captured["clients"][-1]
+    assert client["base_url"] == "https://gateway/v1"
+    assert client["api_key"] == "not-needed", "an empty secret means a keyless endpoint"
+    assert client["default_headers"]["User-Agent"].startswith("coco/")
+    assert client["default_headers"]["X-Team"] == "coco"
 
 
-async def _set_up_responses(
-    section: dict, coco_home, monkeypatch, response: dict[str, Any] | None = None
-):
-    """The responses pairing, credentials written, client hook captured."""
-    write_credentials(coco_home, openai_api_key="sk-test")
-    captured = capture_client(monkeypatch, OpenAIResponsesModel, response=response)
-    ctx = responses_ctx(section)
-    await Assembler(ctx, responses_plan()).setup_all()
-    return ctx.select(Model), captured
+async def test_openai_chat_defaults_the_endpoint_timeout_and_headers(coco_home, monkeypatch):
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert captured["calls"][-1] == {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "timeout": 120.0,
+    }
+    client = captured["clients"][-1]
+    assert client["base_url"] == "https://api.openai.com/v1"
+    assert list(client["default_headers"]) == ["User-Agent"]
+    assert client["default_headers"]["User-Agent"].startswith("coco/")
 
 
-async def _set_up_anthropic(
-    section: dict, coco_home, monkeypatch, response: dict[str, Any] | None = None
-):
-    """The anthropic profile pairing, credentials written, client hook captured."""
-    write_credentials(coco_home, anthropic_api_key="sk-ant-test")
-    captured = capture_client(monkeypatch, AnthropicModel, response=response)
-    plan = plan_for(load(), profile="anthropic")
-    ctx = RealContext(plan=plan, config=AppConfig(plugin_config={"anthropic": section}))
-    await Assembler(ctx, plan).setup_all()
-    return ctx.select(Model), captured
+async def test_a_spec_header_wins_over_the_coco_user_agent(coco_home, monkeypatch):
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+
+    await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m", headers={"User-Agent": "gateway/1"})
+    )
+
+    assert captured["clients"][-1]["default_headers"] == {"User-Agent": "gateway/1"}
 
 
-def failed_client(monkeypatch, plugin_cls) -> None:
-    """Replace the plugin's client hook with a fake whose create raises the
-    plain error an SDK would surface for a bad key or a network blip."""
+async def test_responses_complete_builds_input_items(coco_home, monkeypatch):
+    """The Responses API takes ``input`` items, never a ``messages`` list; the
+    same spec mapping drives it."""
+    response = {
+        "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "using"}]},
+            {"type": "function_call", "call_id": "c1", "name": "find", "arguments": '{"q": "x"}'},
+        ]
+    }
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, response)
+
+    session = [
+        Message.human("find it"),
+        Message.agent("", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)),
+        Message.tool("c1", "found"),
+    ]
+    reply = await model.complete(session, spec=ModelSpec(id="gpt-5-mini"))
+
+    assert reply == Message.agent(
+        "using", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)
+    )
+    call = captured["calls"][-1]
+    assert call["model"] == "gpt-5-mini"
+    assert "messages" not in call
+    assert call["input"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "find it"}]},
+        {"type": "function_call", "call_id": "c1", "name": "find", "arguments": '{"q": "x"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "found"},
+    ]
+    assert call["timeout"] == 120.0
+    assert "tools" not in call
+
+
+async def test_anthropic_complete_defaults_max_tokens(coco_home, monkeypatch):
+    """``max_tokens`` is required by the Messages API: the adapter supplies its
+    default when the spec does not."""
+    _, model, captured = await set_up(AnthropicModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="claude"), tools=[StubTool()])
+
+    assert captured["calls"][-1] == {
+        "model": "claude",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "hi"}],
+        "timeout": 120.0,
+        "tools": [{"name": "find", "description": "Find it", "input_schema": {}}],
+    }
+    client = captured["clients"][-1]
+    assert client["base_url"] == "https://api.anthropic.com"
+    assert client["default_headers"]["User-Agent"].startswith("coco/")
+
+
+async def test_anthropic_keeps_a_max_tokens_from_the_spec(coco_home, monkeypatch):
+    _, model, captured = await set_up(AnthropicModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="claude", params={"max_tokens": 512}))
+
+    assert captured["calls"][-1]["max_tokens"] == 512
+
+
+async def test_the_spec_names_the_credential(coco_home, monkeypatch):
+    write_credentials(coco_home, team_key="sk-team")
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m", secret="team_key"))
+
+    assert captured["clients"][-1]["api_key"] == "sk-team"
+
+
+async def test_a_missing_credential_is_a_provider_error(coco_home, monkeypatch):
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m", secret="absent"))
+
+    assert str(exc.value) == "openai: no credential 'absent'; set it with coco secret set"
+    assert captured["calls"] == []
+
+
+async def test_an_encrypted_credential_decrypts_on_the_path(coco_home, monkeypatch):
+    """An enc:v1 value in credentials.toml reaches the client as the key."""
+    from coco.core.crypto import encrypt, load_or_create_keyfile
+    from coco.core.paths import keyfile
+
+    key = load_or_create_keyfile(keyfile())
+    write_credentials(coco_home, api_key=encrypt("sk-test", key))
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m", secret="api_key"))
+
+    assert captured["clients"][-1]["api_key"] == "sk-test"
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_reserved_params_are_refused_by_name(plugin_cls, coco_home, monkeypatch):
+    """A parameter the adapter builds itself would be silently overwritten, so
+    the spec's parameters may not set it."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    spec = ModelSpec(id="m", params={"model": "other", "messages": [], "timeout": 1})
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=spec)
+
+    message = str(exc.value)
+    assert "model" in message and "messages" in message and "timeout" in message
+    assert captured["calls"] == []
+
+
+async def test_the_client_is_cached_and_rebuilt_when_the_spec_changes(coco_home, monkeypatch):
+    """A client binds its endpoint, credential and headers, so it is cached per
+    those; another endpoint or a rotated credential rebuilds it."""
+    write_credentials(coco_home, key="first")
+    ctx, model, captured = await set_up(OpenAIModel, monkeypatch)
+    spec = ModelSpec(id="m", url="https://x/v1", secret="key")
+
+    await model.complete([Message.human("hi")], spec=spec)
+    await model.complete([Message.human("hi")], spec=spec)
+    assert len(captured["clients"]) == 1, "the same endpoint and credential reuse the client"
+
+    other = ModelSpec(id="m", url="https://y/v1", secret="key")
+    await model.complete([Message.human("hi")], spec=other)
+    assert len(captured["clients"]) == 2, "a different endpoint rebuilds the client"
+
+    write_credentials(coco_home, key="second")
+    ctx.reload()
+    await model.complete([Message.human("hi")], spec=spec)
+    assert len(captured["clients"]) == 3, "a rotated credential rebuilds the client"
+    assert [c["api_key"] for c in captured["clients"]] == ["first", "first", "second"]
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_an_sdk_call_failure_raises_provider_error(plugin_cls, coco_home, monkeypatch):
+    """A failed SDK call (bad key, rate limit, network) surfaces as
+    ProviderError naming the adapter, the original exception chained."""
+    _, model, _ = await set_up(plugin_cls, monkeypatch)
 
     def create(**kwargs: Any) -> Any:
         raise RuntimeError("boom")
@@ -377,373 +518,14 @@ def failed_client(monkeypatch, plugin_cls) -> None:
         responses=SimpleNamespace(create=create),
         messages=SimpleNamespace(create=create),
     )
-    monkeypatch.setattr(plugin_cls, "_client_for", lambda self, name: client)
-
-
-@pytest.mark.parametrize(
-    ("plugin_cls", "set_up", "label"),
-    (
-        (OpenAIModel, _set_up_openai, "openai"),
-        (OpenAIResponsesModel, _set_up_responses, "openai-responses"),
-        (AnthropicModel, _set_up_anthropic, "anthropic"),
-    ),
-    ids=("chat", "responses", "anthropic"),
-)
-async def test_an_sdk_call_failure_raises_provider_error(
-    plugin_cls, set_up, label, coco_home, monkeypatch
-):
-    """A failed SDK call (bad key, rate limit, network) surfaces as
-    ProviderError naming the adapter, the original exception chained."""
-    model, _ = await set_up({"model": "m"}, coco_home, monkeypatch)
-    failed_client(monkeypatch, plugin_cls)
+    monkeypatch.setattr(plugin_cls, "_client_for", lambda self, spec: client)
 
     with pytest.raises(ProviderError) as exc:
-        await model.complete([Message.human("hi")], model="main")
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
 
-    assert str(exc.value).startswith(f"{label}: ")
-    assert "boom" in str(exc.value)
+    label = plugin_cls.provides[0][1]
+    assert str(exc.value) == f"{label}: boom"
     assert isinstance(exc.value.__cause__, RuntimeError)
-
-
-@pytest.mark.parametrize(
-    ("set_up", "label"),
-    (
-        (_set_up_openai, "openai"),
-        (_set_up_responses, "openai-responses"),
-        (_set_up_anthropic, "anthropic"),
-    ),
-    ids=("chat", "responses", "anthropic"),
-)
-async def test_complete_without_a_selection_is_refused(set_up, label, coco_home, monkeypatch):
-    """No configuration default exists: ``model=None`` fails loudly, naming the
-    adapter and the configs the caller may select."""
-    section = {"models": {"fast": {"model": "m"}, "deep": {"model": "m"}}}
-    model, captured = await set_up(section, coco_home, monkeypatch)
-
-    with pytest.raises(ProviderError) as exc:
-        await model.complete([Message.human("hi")])
-
-    assert str(exc.value) == f"{label}: no model selected; available: deep, fast"
-    assert captured["calls"] == [], "nothing reached the client"
-
-
-async def test_complete_uses_the_named_config(coco_home, monkeypatch):
-    """The named config decides the model on the wire; an unknown name is a
-    loud error listing what exists."""
-    section = {
-        "default": "fast",
-        "models": {
-            "fast": {"model": "gpt-4o-mini"},
-            "deep": {"model": "o3"},
-        },
-    }
-    model, captured = await _set_up_openai(section, coco_home, monkeypatch)
-
-    reply = await model.complete([Message.human("hi")], model="fast")
-    assert reply == Message.agent("ok")
-    assert captured["calls"][-1]["model"] == "gpt-4o-mini"
-    assert captured["names"] == ["fast"]
-
-    await model.complete([Message.human("hi")], model="deep")
-    assert captured["calls"][-1]["model"] == "o3"
-
-    with pytest.raises(ProviderError) as exc:
-        await model.complete([Message.human("hi")], model="nope")
-    assert "nope" in str(exc.value)
-    assert "deep, fast" in str(exc.value)
-
-
-async def test_openai_chat_complete_pins_the_kwargs_shape(coco_home, monkeypatch):
-    """No tools and no extra_body in the entry: those keys stay off the call,
-    and the timeout defaults to 120.0."""
-    model, captured = await _set_up_openai({"model": "gpt-4o-mini"}, coco_home, monkeypatch)
-
-    await model.complete([Message.human("hi")], model="main")
-    assert captured["calls"][-1] == {
-        "model": "gpt-4o-mini",
-        "messages": [{"role": "user", "content": "hi"}],
-        "timeout": 120.0,
-    }
-
-
-async def test_openai_chat_complete_passes_extra_body_and_timeout(coco_home, monkeypatch):
-    """An entry's ``extra_body`` rides through to the create call, and its
-    ``timeout`` overrides the default."""
-    section = {"model": "m", "extra_body": {"temperature": 0.5}, "timeout": 5}
-    model, captured = await _set_up_openai(section, coco_home, monkeypatch)
-
-    await model.complete([Message.human("hi")], model="main", tools=[StubTool()])
-    assert captured["calls"][-1] == {
-        "model": "m",
-        "messages": [{"role": "user", "content": "hi"}],
-        "timeout": 5.0,
-        "extra_body": {"temperature": 0.5},
-        "tools": [
-            {
-                "type": "function",
-                "function": {"name": "find", "description": "Find it", "parameters": {}},
-            }
-        ],
-    }
-
-
-async def test_openai_chat_complete_maps_a_tool_session_onto_the_wire(coco_home, monkeypatch):
-    """A session with tool traffic: the assistant turn sends its requests as
-    tool_calls with null content, each result answers as role tool with the
-    call's id."""
-    session = [
-        Message.human("find it"),
-        Message.agent("", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)),
-        Message.tool("c1", "found"),
-        Message.agent("here"),
-    ]
-    model, captured = await _set_up_openai({"model": "gpt-4o-mini"}, coco_home, monkeypatch)
-
-    await model.complete(session, model="main")
-    assert captured["calls"][-1]["messages"] == [
-        {"role": "user", "content": "find it"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "find", "arguments": '{"q": "x"}'}}
-            ],
-        },
-        {"role": "tool", "tool_call_id": "c1", "content": "found"},
-        {"role": "assistant", "content": "here"},
-    ]
-
-
-async def test_openai_chat_complete_returns_the_requested_tool_calls(coco_home, monkeypatch):
-    """A tool-call response becomes an assistant message carrying ToolCalls --
-    the arguments stay the JSON text the model produced."""
-    response = {
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {"name": "find", "arguments": '{"q": "x"}'},
-                        }
-                    ],
-                }
-            }
-        ]
-    }
-    model, captured = await _set_up_openai(
-        {"model": "gpt-4o-mini"}, coco_home, monkeypatch, response=response
-    )
-
-    reply = await model.complete([Message.human("hi")], model="main")
-    assert reply == Message.agent(
-        "", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)
-    )
-    assert captured["calls"][-1]["model"] == "gpt-4o-mini"
-
-
-async def test_responses_complete_round_trips_a_tool_call(coco_home, monkeypatch):
-    """The responses adapter: history becomes input items (the tool request a
-    function_call item, the result a function_call_output item) and a
-    function_call reply becomes ToolCalls."""
-    response = {
-        "output": [
-            {"type": "message", "content": [{"type": "output_text", "text": "using"}]},
-            {"type": "function_call", "call_id": "c1", "name": "find", "arguments": '{"q": "x"}'},
-        ]
-    }
-    section = {"models": {"deep": {"model": "gpt-5-mini"}}}
-    model, captured = await _set_up_responses(section, coco_home, monkeypatch, response=response)
-
-    session = [
-        Message.human("find it"),
-        Message.agent("", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)),
-        Message.tool("c1", "found"),
-    ]
-    reply = await model.complete(session, model="deep")
-    assert reply == Message.agent(
-        "using", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)
-    )
-    assert captured["calls"][-1]["model"] == "gpt-5-mini"
-    assert captured["calls"][-1]["input"] == [
-        {"role": "user", "content": [{"type": "input_text", "text": "find it"}]},
-        {"type": "function_call", "call_id": "c1", "name": "find", "arguments": '{"q": "x"}'},
-        {"type": "function_call_output", "call_id": "c1", "output": "found"},
-    ]
-    assert captured["calls"][-1]["timeout"] == 120.0
-    assert "tools" not in captured["calls"][-1]
-
-
-async def test_a_missing_api_key_fails_the_assembly_loudly(coco_home):
-    """No credentials is a setup-time failure naming the secret -- not a
-    failure of the first turn, after the session has started."""
-    ctx = openai_ctx({})
-
-    with pytest.raises(PluginSetupError) as exc:
-        await Assembler(ctx, openai_plan()).setup_all()
-
-    assert isinstance(exc.value.__cause__, ProviderError)
-    assert "openai_api_key" in str(exc.value.__cause__)
-
-
-async def test_anthropic_complete_carries_max_tokens_and_tools(coco_home, monkeypatch):
-    """The anthropic shape: model and max_tokens on the create call, tools as
-    input schemas."""
-    section = {"models": {"deep": {"model": "claude-sonnet-4-5", "max_tokens": 512}}}
-    model, captured = await _set_up_anthropic(section, coco_home, monkeypatch)
-
-    reply = await model.complete([Message.human("hi")], model="deep", tools=[StubTool()])
-    assert reply == Message.agent("ok")
-    assert captured["calls"][-1] == {
-        "model": "claude-sonnet-4-5",
-        "max_tokens": 512,
-        "messages": [{"role": "user", "content": "hi"}],
-        "timeout": 120.0,
-        "tools": [{"name": "find", "description": "Find it", "input_schema": {}}],
-    }
-
-
-async def test_anthropic_round_trip_merges_consecutive_tool_results(coco_home, monkeypatch):
-    """Two tool_use requests ride out as one assistant message; their results
-    come back as one user message of tool_result blocks, in order. An assistant
-    turn with empty content sends no text block."""
-    session = [
-        Message.human("find it"),
-        Message.agent(
-            "",
-            tool_calls=(
-                ToolCall(id="c1", name="find", arguments='{"q": "x"}'),
-                ToolCall(id="c2", name="read", arguments="{}"),
-            ),
-        ),
-        Message.tool("c1", "one"),
-        Message.tool("c2", "two"),
-    ]
-    section = {"models": {"deep": {"model": "claude-sonnet-4-5"}}}
-    model, captured = await _set_up_anthropic(section, coco_home, monkeypatch)
-
-    await model.complete(session, model="deep")
-    assert captured["calls"][-1]["messages"] == [
-        {"role": "user", "content": "find it"},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "tool_use", "id": "c1", "name": "find", "input": {"q": "x"}},
-                {"type": "tool_use", "id": "c2", "name": "read", "input": {}},
-            ],
-        },
-        {
-            "role": "user",
-            "content": [
-                {"type": "tool_result", "tool_use_id": "c1", "content": "one"},
-                {"type": "tool_result", "tool_use_id": "c2", "content": "two"},
-            ],
-        },
-    ]
-
-
-# --- the SDK clients: agent, headers, keys ---------------------------------------
-
-
-async def test_the_openai_client_carries_the_coco_agent_and_entry_headers(coco_home, monkeypatch):
-    """The SDK client is built with the coco user agent plus the entry's own
-    ``headers`` -- which win, so a gateway can stamp its own agent string."""
-    section = {
-        "default": "fast",
-        "models": {
-            "fast": {"model": "m", "headers": {"X-Team": "coco"}},
-            "spoof": {"model": "m", "headers": {"User-Agent": "gateway/1"}},
-        },
-    }
-    built: list[dict[str, Any]] = []
-    monkeypatch.setattr(openai, "OpenAI", fake_sdk_client(built))
-    write_credentials(coco_home, openai_api_key="sk-test")
-    ctx = openai_ctx(section)
-    await Assembler(ctx, openai_plan()).setup_all()
-    model = ctx.select(Model)
-
-    model = cast(OpenAIModel, ctx.select(Model))
-    model._client_for("fast")
-    model._client_for("spoof")
-    assert built[-2]["base_url"] == "https://api.openai.com/v1"
-    assert built[-2]["api_key"] == "sk-test"
-    assert built[-2]["default_headers"]["User-Agent"].startswith("coco/")
-    assert built[-2]["default_headers"]["X-Team"] == "coco"
-    assert built[-1]["default_headers"] == {"User-Agent": "gateway/1"}
-
-
-async def test_an_entry_can_name_its_own_api_key(coco_home, monkeypatch):
-    """One path, two accounts: each named config may point at its own secret,
-    and the other entries keep the section default's key."""
-    section = {
-        "default": "fast",
-        "models": {
-            "fast": {"model": "m1"},
-            "pro": {"model": "m2", "api_key_secret": "pro_key"},
-        },
-    }
-    built: list[dict[str, Any]] = []
-    monkeypatch.setattr(openai, "OpenAI", fake_sdk_client(built))
-    write_credentials(coco_home, openai_api_key="sk-section", pro_key="sk-pro")
-    ctx = openai_ctx(section)
-    await Assembler(ctx, openai_plan()).setup_all()
-    model = cast(OpenAIModel, ctx.select(Model))
-
-    model._client_for("fast")
-    model._client_for("pro")
-    assert [b["api_key"] for b in built] == ["sk-section", "sk-pro"]
-
-
-async def test_an_entry_without_its_key_falls_back_to_the_section_key(coco_home, monkeypatch):
-    section = {"models": {"only": {"model": "m"}}}
-    built: list[dict[str, Any]] = []
-    monkeypatch.setattr(openai, "OpenAI", fake_sdk_client(built))
-    write_credentials(coco_home, openai_api_key="sk-section")
-    ctx = openai_ctx(section)
-    await Assembler(ctx, openai_plan()).setup_all()
-
-    cast(OpenAIModel, ctx.select(Model))._client_for("only")
-    assert built[-1]["api_key"] == "sk-section"
-
-
-async def test_an_encrypted_credential_decrypts_on_the_path(coco_home, monkeypatch):
-    """An enc:v1 value in credentials.toml reaches the client as the key."""
-    from coco.core.crypto import encrypt, load_or_create_keyfile
-    from coco.core.paths import keyfile
-
-    key = load_or_create_keyfile(keyfile())
-    built: list[dict[str, Any]] = []
-    monkeypatch.setattr(openai, "OpenAI", fake_sdk_client(built))
-    write_credentials(coco_home, openai_api_key=encrypt("sk-test", key))
-    ctx = openai_ctx({"model": "gpt-4o-mini"})
-    await Assembler(ctx, openai_plan()).setup_all()
-
-    cast(OpenAIModel, ctx.select(Model))._client_for("main")
-    assert built[-1]["api_key"] == "sk-test"
-
-
-async def test_the_anthropic_client_carries_the_agent_and_the_entry_base_url(coco_home, monkeypatch):
-    """The anthropic SDK client: the coco agent plus entry headers, the key,
-    and a per-entry base_url moving the endpoint."""
-    section = {
-        "default": "deep",
-        "models": {"deep": {"model": "claude", "base_url": "https://gw.internal", "headers": {"X-Team": "coco"}}},
-    }
-    built: list[dict[str, Any]] = []
-    monkeypatch.setattr(anthropic, "Anthropic", fake_sdk_client(built))
-    write_credentials(coco_home, anthropic_api_key="sk-ant")
-    plan = plan_for(load(), profile="anthropic")
-    ctx = RealContext(plan=plan, config=AppConfig(plugin_config={"anthropic": section}))
-    await Assembler(ctx, plan).setup_all()
-
-    cast(AnthropicModel, ctx.select(Model))._client_for("deep")
-    assert built[-1]["base_url"] == "https://gw.internal"
-    assert built[-1]["api_key"] == "sk-ant"
-    assert built[-1]["default_headers"]["User-Agent"].startswith("coco/")
-    assert built[-1]["default_headers"]["X-Team"] == "coco"
 
 
 # --- profiles -----------------------------------------------------------------
@@ -767,18 +549,23 @@ def test_the_provider_profile_listings_close_with_the_command_plugin(coco_home):
         ]
 
 
-def test_the_agent_profile_still_selects_the_echo_model(coco_home):
-    plan = plan_for(load(), profile="agent")
+def test_the_echo_profile_still_selects_the_echo_model(coco_home):
+    """The loop no longer requires a model statically -- the driver hands it
+    one per turn -- but a profile with a single Model provider still has it
+    auto-selected."""
+    plan = plan_for(load(), profile="echo")
     assert [e.key for e in plan.order] == [
         "tools",
-        "agent-echo",
         "agent-loop",
+        "agent-echo",
         "agent-commands",
     ]
     assert plan.selected == {Model: "echo", Loop: "simple"}
 
 
 def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
+    """A single provider per capability is still auto-selected, so a profile
+    that pairs one model with one loop needs no `[select]` entry."""
     for profile, key in (
         ("openai", "openai"),
         ("openai-responses", "openai-responses"),
@@ -787,9 +574,8 @@ def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
         plan = plan_for(load(), profile=profile)
         assert [e.key for e in plan.order] == [
             "tools",
-            key,
             "agent-loop",
+            key,
             "agent-commands",
         ]
         assert plan.selected == {Model: key, Loop: "simple"}
-

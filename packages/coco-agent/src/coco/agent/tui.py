@@ -9,29 +9,32 @@ implementation: stdin lines, typer.echo rendering, no prompts.
 
 import contextlib
 import json
+import math
 import os
-import re
 import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import anyio
 import typer
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
+from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
+from coco.agent.provider import ECHO_IMPL
+from coco.agent.state import read_selection
 from coco.api.context import Context
-from coco.api.errors import ProviderError
+from coco.api.errors import CocoError, DiscoveryError
 from coco.api.models import Event, EventKind
 from coco.api.plugin import Plugin
-from coco.api.provider import Model, model_pool
+from coco.api.provider import Model
 from coco.core.config import load
-from coco.core.credentials import store
-from coco.core.paths import config_file
+from coco.core.discovery import plugins
+from coco.core.paths import config_file, project_config_file
 from coco.core.toml import read_toml, write_toml
 from rich.console import Group
 from rich.markdown import Markdown
@@ -75,23 +78,6 @@ class ApprovalScreen(ModalScreen[bool]):
 
     def action_refuse(self) -> None:
         self.dismiss(False)
-
-
-#: The model menu's provider catalogue: provider key -> (config section, profile
-#: name, default credential name). openai-responses shares the openai adapter's
-#: credential -- one ``DEFAULT_SECRET`` covers both adapters of a distribution --
-#: so the credential name is not derived from the key.
-PROVIDERS: dict[str, tuple[str, str, str]] = {
-    "openai": ("openai", "openai", "openai_api_key"),
-    "openai-responses": ("openai-responses", "openai-responses", "openai_api_key"),
-    "anthropic": ("anthropic", "anthropic", "anthropic_api_key"),
-}
-
-#: The bundled echo profile the menu restarts into when the user picks echo.
-ECHO_PROFILE = "agent"
-
-#: The add-model form's config-name rule.
-_NAME = re.compile(r"[a-z0-9_-]+")
 
 
 #: The tool rail's argument summary width, ellipsis included.
@@ -187,6 +173,55 @@ def _tool_line(
     if meta is None or narrow:
         return line
     return _two_column(line, meta)
+
+
+def _provider_entry(raw: Any, provider: str) -> Any:
+    """The provider table one configuration layer holds, or None."""
+    if not isinstance(raw, dict):
+        return None
+    section = raw.get("provider")
+    if not isinstance(section, dict):
+        return None
+    return section.get(provider)
+
+
+def _parse_params(text: str) -> dict[str, Any]:
+    """Parse the form's ``key=value,...`` field into request parameters.
+
+    Values read by their TOML spelling -- integers, floats and booleans -- and
+    everything else stays a string. Empty entries and entries without a key are
+    rejected: they are typos, not parameters.
+    """
+    params: dict[str, Any] = {}
+    if not text.strip():
+        return params
+    for segment in text.split(","):
+        segment = segment.strip()
+        if not segment:
+            raise ValueError("params: empty entry")
+        key, separator, value = segment.partition("=")
+        key = key.strip()
+        if not separator or not key:
+            raise ValueError(f"params: expected key=value, got {segment!r}")
+        if key == "id":
+            raise ValueError("params: 'id' is set by the model id field")
+        params[key] = _parse_value(value.strip())
+    return params
+
+
+def _parse_value(value: str) -> Any:
+    """One parameter value: boolean, integer or float when it reads as one."""
+    if value in ("true", "false"):
+        return value == "true"
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        number = float(value)
+    except ValueError:
+        return value
+    return number if math.isfinite(number) else value
 
 
 #: The user rail glyph (U+276F), built from its code point because the lint
@@ -319,14 +354,11 @@ class MenuPanel(Container):
     """The unified menu: an inline panel docked above the editor, toggled by
     ``/menu`` line -- it never covers the conversation.
 
-    Rows: the active provider's named configs (a selection reuses the drive's
-    existing ``/model <name>`` line over the bridge), echo and the add form on
-    provider fronts, then every other provider -- offered as a switch row only
-    once its section parses, and as an add-model row otherwise. That last rule
-    is the trap guard: switching to an unconfigured provider would fail the
-    next assembly loudly, so the menu never offers a row that leads there.
-    No row is marked: no configuration default exists, and the drive's live
-    /model choice is state the front cannot see.
+    Rows: every configured model, the active one marked as such (a selection
+    reuses the drive's ``/model <provider>/<model>`` line over the bridge),
+    then one add-model row per configured provider and a final row that adds a
+    whole new provider. A provider with no models is exactly what its add row
+    is for, so no provider is ever offered as an unreachable switch.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
@@ -339,22 +371,22 @@ class MenuPanel(Container):
 
     def compose(self) -> ComposeResult:
         app = self._chat
+        # Echo is a development adapter: a hand-written provider using it stays
+        # callable through /model, but it is never offered by the menu.
+        selectable = [choice for choice in app.choices if choice.type != ECHO_IMPL]
+        configurable = [provider for provider in app.providers if provider.type != ECHO_IMPL]
         options: list[Option] = [
-            Option(f"{app.provider} · {name} ({model})", id=f"model:{name}")
-            for name, model in app.entries
+            Option(
+                choice.label + ("  ← current" if choice.selection == app.selection else ""),
+                id=f"model:{choice.selection}",
+            )
+            for choice in selectable
         ]
-        if app.provider is not None:
-            # echo on a provider front is a real switch (back to the bundled
-            # profile); on the echo front it would restart into itself.
-            options.append(Option("echo · built-in", id="echo"))
-            options.append(Option("add model…", id="add"))
-        for key in PROVIDERS:
-            if key == app.provider:
-                continue
-            if key in app.configured:
-                options.append(Option(f"switch provider · {key}", id=f"provider:{key}"))
-            else:
-                options.append(Option(f"add model · {key}", id=f"add:{key}"))
+        options.extend(
+            Option(f"add model · {provider.name}", id=f"add:{provider.name}")
+            for provider in configurable
+        )
+        options.append(Option("add provider…", id="add"))
         yield OptionList(*options, id="menu", markup=False)
 
     def on_mount(self) -> None:
@@ -365,32 +397,18 @@ class MenuPanel(Container):
         self._chat.close_menu()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Dispatch one row: send the /model line, push the form, or ask for the
-        restart; the menu closes unless the form takes over the floor."""
+        """Dispatch one row: send the /model line or push the form; the menu
+        closes unless the form takes over the floor."""
         option_id = event.option.id or ""
         self._chat.close_menu()
-        if option_id == "echo":
-            self._chat.show_notice(f"switching to {ECHO_PROFILE}…")
-            self._chat.request_restart(ECHO_PROFILE)
-        elif option_id == "add":
-            provider = self._chat.provider
-            if provider is not None:  # the row only exists when a provider is active
-                saved = self._chat.has_key.get(provider, False)
-                self._chat.push_screen(
-                    AddModelScreen(self._chat, provider, key_saved=saved)
-                )
+        if option_id == "add":
+            self._chat.push_screen(AddModelScreen(self._chat))
         elif option_id.startswith("add:"):
-            provider = option_id.removeprefix("add:")
-            saved = self._chat.has_key.get(provider, False)
             self._chat.push_screen(
-                AddModelScreen(self._chat, provider, key_saved=saved)
+                AddModelScreen(self._chat, option_id.removeprefix("add:"))
             )
         elif option_id.startswith("model:"):
             self._chat.switch_model(option_id.removeprefix("model:"))
-        elif option_id.startswith("provider:"):
-            profile = PROVIDERS[option_id.removeprefix("provider:")][1]
-            self._chat.show_notice(f"switching to {profile}…")
-            self._chat.request_restart(profile)
 
 
 class CommandPanel(Container):
@@ -431,15 +449,16 @@ class CommandPanel(Container):
 
 
 class AddModelScreen(ModalScreen[None]):
-    """The add-model form: one provider's new named config plus its credential.
+    """The add-model form: one model under an existing provider, or a whole new
+    provider with its first model.
 
-    The provider is named by the menu row that pushed the form. Saving happens
-    here, on the TUI thread -- one small config rewrite plus one credential
-    entry, deliberately tiny file I/O with no loops, so the front stays
-    responsive; handing it to the trio side would need a new bridge kind for
-    one file write. The restart request at the end is the switch: the cli loop
-    comes back with the provider's profile, a fresh solve over the just-written
-    config, and the new config selected.
+    The provider mode comes from the menu row that pushed the form; ``None``
+    asks for the provider's connection fields too. Saving writes config.toml
+    only -- the form never sees a credential, ``secret`` is the name of one --
+    then reloads the front's catalogue and asks the drive for the new
+    ``provider/model`` selection. The write happens here, on the TUI thread:
+    one small file rewrite, deliberately tiny I/O with no loops; handing it to
+    the trio side would need a new bridge kind for one write.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "cancel")]
@@ -447,97 +466,188 @@ class AddModelScreen(ModalScreen[None]):
     def __init__(
         self,
         chat: ChatApp,
-        provider: str,
+        provider: str | None = None,
         *,
         model: str = "",
         name: str = "",
-        key_saved: bool = False,
     ) -> None:
         super().__init__()
         self._chat = chat
         self._provider = provider
-        self._model = model
+        self._model_id = model
         self._name = name
-        #: The provider already has a stored credential: an empty key keeps it.
-        self._key_saved = key_saved
 
     def compose(self) -> ComposeResult:
-        key_hint = "(already stored — leave empty to keep)" if self._key_saved else "(required)"
+        new_provider = self._provider is None
         with Container(id="add-model") as box:
-            box.border_title = f"add model · {self._provider}"
-            yield Static("name")
-            yield Input(id="name", value=self._name, placeholder="fast")
+            box.border_title = "add provider" if new_provider else f"add model · {self._provider}"
+            if new_provider:
+                types = ", ".join(self._chat.types) or "(no adapters discovered)"
+                yield Static("provider")
+                yield Input(id="provider", placeholder="glm")
+                yield Static("type")
+                yield Input(id="type", placeholder=types)
+                yield Static("base url (optional)")
+                yield Input(id="url", placeholder="(adapter default)")
+                yield Static("secret name (optional)")
+                yield Input(id="secret", placeholder="glm_api_key")
+            yield Static("model name")
+            yield Input(id="name", value=self._name, placeholder="glm-5.3")
             yield Static("model id")
-            yield Input(id="model", value=self._model, placeholder="gpt-4o-mini")
-            yield Static("base url (optional)")
-            yield Input(id="base", placeholder="(provider default)")
-            yield Static("api key (stored encrypted)")
-            yield Input(id="key", placeholder=key_hint)
+            yield Input(id="model-id", value=self._model_id, placeholder="glm-4.5")
+            yield Static("params (optional, key=value,...)")
+            yield Input(id="params", placeholder="max_tokens=8192, temperature=0.7")
             yield Static("", id="error")
 
     def on_mount(self) -> None:
-        self.query_one("#name", Input).focus()
+        self.query_one(f"#{self._fields()[0]}", Input).focus()
+
+    def _fields(self) -> tuple[str, ...]:
+        """The input ids in compose order; enter walks them and the last saves."""
+        if self._provider is None:
+            return ("provider", "type", "url", "secret", "name", "model-id", "params")
+        return ("name", "model-id", "params")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """Enter walks the fields in order; the last one submits the form.
         Stopped here so the app's own submitted-line handler never treats a
         form field as a chat line."""
         event.stop()
-        if event.input.id == "key":
+        fields = self._fields()
+        field_id = event.input.id or ""
+        index = fields.index(field_id) if field_id in fields else len(fields) - 1
+        if index + 1 >= len(fields):
             self._save()
-        elif event.input.id == "name":
-            self.query_one("#model", Input).focus()
-        elif event.input.id == "model":
-            self.query_one("#base", Input).focus()
-        elif event.input.id == "base":
-            self.query_one("#key", Input).focus()
+        else:
+            self.query_one(f"#{fields[index + 1]}", Input).focus()
 
     def action_cancel(self) -> None:
         """escape: leave the form, saving nothing."""
         self.dismiss(None)
 
     def _save(self) -> None:
-        """Validate, persist one merged rewrite of both files, then ask for the
-        restart that switches provider; the form stays up over any problem.
+        """Validate, write config.toml, then select the new model; the form
+        stays up over any problem.
 
-        The config is re-read whole and re-written whole, so sections the front
-        knows nothing about survive. The key is stored through the credential
-        facade, so its encryption and the 0600 mode stay in one place.
+        The config is re-read whole and re-written whole, so sections the form
+        knows nothing about survive.
         """
+        provider = self._provider
+        type_name = ""
+        url = ""
+        secret = ""
+        if provider is None:
+            provider = self.query_one("#provider", Input).value.strip()
+            type_name = self.query_one("#type", Input).value.strip()
+            url = self.query_one("#url", Input).value.strip()
+            secret = self.query_one("#secret", Input).value.strip()
         name = self.query_one("#name", Input).value.strip()
-        model_id = self.query_one("#model", Input).value.strip()
-        base = self.query_one("#base", Input).value.strip()
-        key = self.query_one("#key", Input).value.strip()
-        if not name or not _NAME.fullmatch(name):
-            error = "name: lowercase letters, digits, - and _ only"
-        elif not model_id:
-            error = "model id is required"
-        elif not key and not self._key_saved:
-            error = "api key is required"
-        else:
-            error = None
+        model_id = self.query_one("#model-id", Input).value.strip()
+        raw_params = self.query_one("#params", Input).value.strip()
+        error = self._reject(provider, type_name, name, model_id)
+        params: dict[str, Any] = {}
+        if error is None:
+            try:
+                params = _parse_params(raw_params)
+            except ValueError as exc:
+                error = str(exc)
         if error is not None:
             self.query_one("#error", Static).update(error)
             return
         try:
-            self._persist(name, model_id, base, key)
+            selection = self._persist(
+                provider,
+                name,
+                model_id,
+                type_name=type_name,
+                url=url,
+                secret=secret,
+                params=params,
+            )
         except Exception as exc:  # a broken or unwritable file must not kill the front
             self.query_one("#error", Static).update(f"cannot save: {exc}")
             return
-        profile = PROVIDERS[self._provider][1]
-        self._chat.show_notice(f"switching to {profile}…")
-        self._chat.request_restart(profile, model=name)
+        self._chat.refresh_catalogue()
+        self._chat.switch_model(selection)
+        self._chat.show_notice(f"selected {selection}")
         self.dismiss()
 
-    def _persist(self, name: str, model_id: str, base: str, key: str) -> None:
-        """One merged rewrite of the config, then the credential when given."""
-        raw = read_toml(config_file(), what="configuration")
-        section = raw.setdefault(self._provider, {})
-        models = section.setdefault("models", {})
-        models[name] = {"model": model_id, **({"base_url": base} if base else {})}
-        write_toml(config_file(), raw)
-        if key:  # an empty key keeps the credential the provider already has
-            store(PROVIDERS[self._provider][2], key)
+    def _reject(self, provider: str, type_name: str, name: str, model_id: str) -> str | None:
+        """The first problem with the form's fields, or None when it can save."""
+        if self._provider is None:
+            if not provider:
+                return "provider: required"
+            if "/" in provider:
+                return "provider: must not contain '/'"
+            if any(info.name == provider for info in self._chat.providers):
+                return f"provider {provider!r} already exists"
+            if not type_name:
+                return "type: required"
+            if type_name not in self._chat.types:
+                known = ", ".join(self._chat.types) or "none"
+                return f"type: unknown adapter {type_name!r}; available: {known}"
+        if not name:
+            return "model name: required"
+        if "/" in name:
+            return "model name: must not contain '/'"
+        if any(choice.provider == provider and choice.name == name for choice in self._chat.choices):
+            return f"{provider}/{name} already exists"
+        if not model_id:
+            return "model id: required"
+        return None
+
+    def _persist(
+        self,
+        provider: str,
+        name: str,
+        model_id: str,
+        *,
+        type_name: str,
+        url: str,
+        secret: str,
+        params: dict[str, Any],
+    ) -> str:
+        """One merged rewrite of the configuration layer that owns the provider.
+
+        The layers merge one level deep, so the project layer's provider table
+        replaces the user layer's whole table. A model added to the shadowed
+        user table would never be read; the form therefore writes wherever the
+        provider already lives, and puts a new provider in the user file. The
+        form writes no credential: ``secret`` is only a credential's name.
+        """
+        project_path = project_config_file()
+        project_raw = read_toml(project_path, what="project configuration")
+        user_path = config_file()
+        user_raw = read_toml(user_path, what="configuration")
+        if _provider_entry(project_raw, provider) is not None:
+            path, raw = project_path, project_raw
+        else:
+            path, raw = user_path, user_raw
+        section = raw.setdefault("provider", {})
+        if not isinstance(section, dict):
+            raise ValueError("provider: not a table")
+        if self._provider is None:
+            if (
+                _provider_entry(project_raw, provider) is not None
+                or _provider_entry(user_raw, provider) is not None
+            ):
+                raise ValueError(f"provider {provider!r} already exists")
+            section[provider] = {
+                "type": type_name,
+                **({"url": url} if url else {}),
+                **({"secret": secret} if secret else {}),
+            }
+        provider_table = section.get(provider)
+        if not isinstance(provider_table, dict):
+            raise ValueError(f"provider {provider!r} is no longer configured")
+        models = provider_table.setdefault("model", {})
+        if not isinstance(models, dict):
+            raise ValueError(f"provider.{provider}.model: not a table")
+        if name in models:
+            raise ValueError(f"{provider}/{name} already exists")
+        models[name] = {"id": model_id, **params}
+        write_toml(path, raw)
+        return f"{provider}/{name}"
 
 
 class ChatApp(App[None]):
@@ -606,36 +716,34 @@ class ChatApp(App[None]):
         self,
         bridge: Bridge,
         *,
-        provider: str | None = None,
-        entries: Sequence[tuple[str, str]] = (),
-        configured: Collection[str] = (),
-        names: Mapping[str, frozenset[str]] = {},
-        has_key: Mapping[str, bool] = {},
+        choices: Sequence[ModelChoice] = (),
+        providers: Sequence[ProviderInfo] = (),
+        types: Sequence[str] = (),
+        selection: str | None = None,
         open_menu: bool = False,
         commands: Sequence[tuple[str, str]] = (),
+        notice: str | None = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
-        #: The active provider's key ("openai", ...); None on the echo front.
-        self.provider: str | None = provider
-        #: The active provider's named configs: (name, model id).
-        self.entries: Sequence[tuple[str, str]] = entries
-        #: Provider keys whose section parses -- the menu's switch targets.
-        self.configured: frozenset[str] = frozenset(configured)
-        #: Provider -> the config names it already uses, for suggested names.
-        self.names: Mapping[str, frozenset[str]] = names
-        #: Provider -> whether a credential is already stored.
-        self.has_key: Mapping[str, bool] = has_key
-        #: First run with nothing configured: the menu is the session's first
-        #: surface, so no silent echo stand-in is mistaken for a real model.
+        #: Every selectable model, in configuration order.
+        self.choices: tuple[ModelChoice, ...] = tuple(choices)
+        #: Every configured provider; each gets an add-model row.
+        self.providers: tuple[ProviderInfo, ...] = tuple(providers)
+        #: The adapter names a new provider may use.
+        self.types: tuple[str, ...] = tuple(types)
+        #: No model selected: the menu is the session's first surface, so a
+        #: session never runs with an implied model.
         self._open_menu = open_menu
+        #: A setup-time problem to report once the front is mounted.
+        self._notice = notice
         #: The completion catalogue: (bare name, one-line summary) pairs.
         self.commands: Sequence[tuple[str, str]] = commands
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
-        #: The drive's /model choice; None means no config is selected.
-        self._model: str | None = None
+        #: The drive's active selection; None means nothing is selected.
+        self._selection: str | None = selection
         #: The ribbon's turn state: ready, thinking, running or waiting.
         self._state = "ready"
         self._tool = ""
@@ -658,30 +766,40 @@ class ChatApp(App[None]):
     def on_mount(self) -> None:
         self.set_interval(0.12, self._tick)
         self._paint_ribbon()
+        if self._notice:
+            self.show_notice(self._notice)
         if self._open_menu:
-            self.show_notice("no model provider configured yet — add one from the menu")
+            self.show_notice("no model selected — choose one from the menu")
             self.toggle_menu()
-        elif self.provider is None and self.configured:
-            # echo is the active front while real providers sit configured:
-            # say so instead of letting the echo reply pass for a model call.
-            known = ", ".join(sorted(self.configured))
-            self.show_notice(f"echo model in use — configured: {known}; /menu to switch")
         self.query_one(Input).focus()
 
-    def switch_model(self, name: str) -> None:
-        """One same-provider switch: the drive's existing /model line."""
-        self._bridge.send(f"/model {name}")
+    @property
+    def selection(self) -> str | None:
+        """The active ``provider/model`` selection, or None."""
+        return self._selection
+
+    def switch_model(self, selection: str) -> None:
+        """Select one model: the drive's ``/model provider/model`` line."""
+        self._bridge.send(f"/model {selection}")
+
+    def refresh_catalogue(self) -> None:
+        """Re-read the provider configuration after the form wrote it; a broken
+        catalogue keeps the old data and says why."""
+        try:
+            config = load()
+            found_choices = choices(config.plugin_config)
+            found_providers = providers(config.plugin_config)
+        except (CatalogueError, CocoError) as exc:
+            self.show_notice(f"cannot reload models: {exc}")
+            return
+        self.choices = found_choices
+        self.providers = found_providers
+        self._paint_ribbon()
 
     def action_swallow_tab(self) -> None:
         """Keep tab from moving focus: it accepts the highlighted command while
         the completion panel is up, and does nothing otherwise."""
         self._accept_command()
-
-    def request_restart(self, profile: str, model: str | None = None) -> None:
-        """Close the session asking for the named profile and, when given, the
-        model config to select there -- the cli loop's restart is the provider
-        switch."""
-        self._bridge.request_restart(profile, model)
 
     def toggle_menu(self) -> None:
         """Open or close the inline menu above the editor -- the unified entry
@@ -874,9 +992,9 @@ class ChatApp(App[None]):
     def show_notice(self, text: str) -> None:
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
 
-    def show_model(self, name: str | None) -> None:
-        """The drive's /model choice; None clears the selection."""
-        self._model = name
+    def show_model(self, selection: str | None) -> None:
+        """The drive's active ``provider/model`` selection; None clears it."""
+        self._selection = selection
         self._paint_ribbon()
 
     def turn_started(self) -> None:
@@ -951,16 +1069,14 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def _model_label(self) -> str:
-        """The left half: echo, or provider plus the selected config and its
-        wire model; with no selection it says so. An unknown config name shows
-        verbatim, without a wire model."""
-        if self.provider is None:
-            return "echo"
-        name = self._model
-        if name is None:
-            return f"{self.provider}  (no model selected)"
-        wire = next((model for config, model in self.entries if config == name), "")
-        return f"{self.provider}  {name} ({wire})" if wire else f"{self.provider}  {name}"
+        """The left half: the selected choice's label -- provider, model name
+        and wire id; with no selection it says so, and a selection the catalogue
+        no longer knows shows verbatim."""
+        selection = self._selection
+        if selection is None:
+            return "no model selected"
+        choice = next((found for found in self.choices if found.selection == selection), None)
+        return choice.label if choice is not None else selection
 
     def _state_text(self) -> str:
         """The right half: the turn state, with elapsed seconds while it runs."""
@@ -1038,13 +1154,23 @@ class ChatApp(App[None]):
 
 @dataclass(frozen=True, slots=True)
 class Front:
-    """What the menu knows before the app starts: the active provider, its
-    named configs, the switch targets, and every configured provider's names."""
+    """What the front knows before the app starts: every selectable model, the
+    configured providers, the adapter types a new provider may name, the
+    remembered selection, and whether the menu takes the first surface.
 
-    provider: str | None
-    entries: list[tuple[str, str]]
-    configured: frozenset[str]
-    names: Mapping[str, frozenset[str]]
+    ``error`` carries a catalogue that failed to parse: the front still starts
+    -- with no choices -- and reports why instead of dying at setup. ``notice``
+    carries a remembered selection that no longer resolves, so it is shown at
+    mount instead of racing the app loop.
+    """
+
+    choices: tuple[ModelChoice, ...]
+    providers: tuple[ProviderInfo, ...]
+    types: tuple[str, ...]
+    selection: str | None
+    open_menu: bool
+    error: str | None = None
+    notice: str | None = None
 
 
 class ChatUI(Plugin, Gate, Console):
@@ -1071,10 +1197,11 @@ class ChatUI(Plugin, Gate, Console):
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Gate, "ui", self)
         ctx.provide(Console, "ui", self)
+        front = self._front(self._types())
         if sys.stdin.isatty() and sys.stdout.isatty():
-            await self._start_tui(ctx)
+            await self._start_tui(ctx, front)
         else:
-            self._warn_unconfigured(ctx)
+            self._line_notice(front)
         ctx.subscribe(
             self._render,
             kinds=(
@@ -1086,46 +1213,34 @@ class ChatUI(Plugin, Gate, Console):
             name="render",
         )
 
-    def _warn_unconfigured(self, ctx: Context) -> None:
-        """Line mode with nothing configured: say so on stderr. The echo model
-        keeps scripts running, but it must not pass for a real model choice."""
-        model = ctx.try_select(Model)
-        plugin = cast(Plugin, model) if model is not None else None
-        impl = str(plugin.provides[0][1]) if plugin is not None else ""
-        front = self._front(impl, load().plugin_config)
-        if front.provider is None:
-            known = ", ".join(sorted(front.configured))
-            if known:
-                typer.echo(
-                    f"coco: echo model in use; configured providers: {known} —"
-                    f" run `coco chat -p {min(front.configured)}` to use one",
-                    err=True,
-                )
-            else:
-                typer.echo(
-                    "coco: no model provider configured; using the echo model —"
-                    " add one with `coco chat` in a terminal",
-                    err=True,
-                )
+    @staticmethod
+    def _line_notice(front: Front) -> None:
+        """Line mode has no menu: name the selection command, or why the
+        catalogue could not be read. The menu itself stays terminal-only."""
+        if front.notice is not None:
+            typer.echo(f"coco: {front.notice}", err=True)
+        elif front.error is not None:
+            typer.echo(f"coco: {front.error}", err=True)
+        elif front.selection is None:
+            typer.echo(
+                "coco: no model selected; use `/model <provider>/<model>`"
+                " (the menu needs a terminal)",
+                err=True,
+            )
 
-    async def _start_tui(self, ctx: Context) -> None:
+    async def _start_tui(self, ctx: Context, front: Front) -> None:
         """The tty branch: build the bridge, start the app on its own thread."""
         bridge = Bridge()
         await bridge.start()
-        model = ctx.try_select(Model)
-        plugin = cast(Plugin, model) if model is not None else None
-        impl = str(plugin.provides[0][1]) if plugin is not None else ""
-        front = self._front(impl, load().plugin_config)
-        has_key = {key: ctx.secret(PROVIDERS[key][2]) is not None for key in PROVIDERS}
         app = ChatApp(
             bridge,
-            provider=front.provider,
-            entries=front.entries,
-            configured=front.configured,
-            names=front.names,
-            has_key=has_key,
-            open_menu=front.provider is None and not front.configured,
+            choices=front.choices,
+            providers=front.providers,
+            types=front.types,
+            selection=front.selection,
+            open_menu=front.open_menu,
             commands=self._commands(ctx),
+            notice=front.notice or front.error,
         )
         bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
         self._bridge = bridge
@@ -1143,7 +1258,8 @@ class ChatUI(Plugin, Gate, Console):
         own -- built-ins win, so a plugin can never shadow them."""
         commands = [
             ("menu", "open the menu"),
-            ("model", "switch the model config"),
+            ("model", "switch the selected model"),
+            ("reload", "reload config and credentials"),
             ("quit", "leave the session"),
         ]
         caller = getattr(ctx.hook, "commands", None)
@@ -1157,43 +1273,63 @@ class ChatUI(Plugin, Gate, Console):
         return commands
 
     @staticmethod
-    def _front(impl: str, plugin_config: Mapping[str, Any]) -> Front:
-        """What the menu needs from the session and the config, before the app
-        starts: the provider key, the active provider's named configs, the
-        switch targets, and each configured provider's existing config names.
+    def _front(types: Sequence[str]) -> Front:
+        """What the front needs before the app starts: the catalogue read from
+        configuration, the adapter types a new provider may name, and the
+        remembered selection when the catalogue still resolves it.
 
-        The provider key is read off the assembled ``Model`` implementation's
-        ``provides`` declaration -- the Context contract exposes no profile
-        name to a plugin, and that declaration IS the profile's selection
-        (``echo``/empty maps to the echo front's ``None``). The pools come
-        from each provider's section, parsed by the same ``model_pool`` the
-        providers themselves use; a section that is missing or does not
-        parse leaves that provider out of ``configured`` -- the menu offers
-        it as an add-model row instead of a switch that would fail the next
-        assembly. A broken active section lists no model rows rather than
-        killing the front.
+        A catalogue that does not parse empties the menu and carries its error
+        instead of killing setup. A stale remembered selection is dropped and
+        carried as a notice; a missing or malformed state file is simply no
+        selection. No selection opens the menu as the session's first surface.
         """
-        provider = None if impl in ("", "echo") else impl
-        configured: set[str] = set()
-        pools: dict[str, dict[str, Any]] = {}
-        for key, (section_name, _, _) in PROVIDERS.items():
-            section = plugin_config.get(section_name, {})
-            if not isinstance(section, Mapping):
-                continue
-            try:
-                pools[key] = model_pool(section, provider=key)
-            except ProviderError:
-                continue
-            configured.add(key)
-        pool = pools.get(provider or "", {})
-        entries = [(name, str(entry.get("model", ""))) for name, entry in pool.items()]
-        names = {key: frozenset(pool) for key, pool in pools.items()}
+        error = None
+        try:
+            config = load()
+            found_choices = choices(config.plugin_config)
+            found_providers = providers(config.plugin_config)
+        except CatalogueError as exc:
+            error = f"cannot read the model catalogue: {exc}"
+            found_choices, found_providers = (), ()
+        selection = read_selection()
+        notice = None
+        if error is not None:
+            # The catalogue is unreadable: show the error and the add path,
+            # and leave the remembered selection for the drive to keep.
+            selection = None
+        elif selection is not None and all(
+            choice.selection != selection for choice in found_choices
+        ):
+            notice = (
+                f"last model {selection!r} is not configured; "
+                "open /menu or run /model provider/model"
+            )
+            selection = None
         return Front(
-            provider=provider,
-            entries=entries,
-            configured=frozenset(configured),
-            names=names,
+            choices=found_choices,
+            providers=found_providers,
+            types=tuple(types),
+            selection=selection,
+            open_menu=selection is None,
+            error=error,
+            notice=notice,
         )
+
+    @staticmethod
+    def _types() -> tuple[str, ...]:
+        """The adapter names a new provider may use: every discovered plugin
+        that provides ``Model``, by implementation name, sorted for display."""
+        try:
+            found = plugins()
+        except DiscoveryError:
+            return ()
+        names = {
+            impl
+            for discovered in found.values()
+            for capability, impl in discovered.cls.provides
+            if capability is Model and impl != ECHO_IMPL
+        }
+        return tuple(sorted(names))
 
     @staticmethod
     def _run_app(app: ChatApp, bridge: Bridge) -> None:
@@ -1273,21 +1409,6 @@ class ChatUI(Plugin, Gate, Console):
         elif event.kind is EventKind.TURN_FINISHED:
             typer.echo(detail["reply"])
 
-    @property
-    def restart_profile(self) -> str | None:
-        """The profile the cli restart loop should come back with: the bridge's
-        value, read after the session has unwound; ``None`` in line mode, where
-        no restart channel exists."""
-        bridge = self._bridge
-        return bridge.restart_profile if bridge is not None else None
-
-    @property
-    def restart_model(self) -> str | None:
-        """The model config the restart selected, if any; ``None`` in line mode
-        or when the request named none."""
-        bridge = self._bridge
-        return bridge.restart_model if bridge is not None else None
-
     async def receive(self) -> str | None:
         """The next line, or ``None`` at EOF / a closed front.
 
@@ -1325,12 +1446,20 @@ class ChatUI(Plugin, Gate, Console):
         else:
             typer.echo(text)
 
-    def set_model(self, name: str | None) -> None:
-        """The drive's active named config; None clears the selection."""
+    def set_model(self, selection: str | None) -> None:
+        """The drive's active ``provider/model`` selection; None clears it."""
         if self._app is not None:
-            self._to_app(self._app.show_model, name)
+            self._to_app(self._app.show_model, selection)
+        elif selection is None:
+            typer.echo("(no model selected)")
         else:
-            typer.echo(f"model -> {name or '(no model selected)'}")
+            typer.echo(f"model -> {selection}")
+
+    def refresh_models(self) -> None:
+        """The drive's configuration changed: re-read the catalogue on the app
+        thread. Line mode has no menu and does nothing."""
+        if self._app is not None:
+            self._to_app(self._app.refresh_catalogue)
 
     def open_menu(self) -> None:
         """Open the front's menu; line mode has no panel to open, so it says

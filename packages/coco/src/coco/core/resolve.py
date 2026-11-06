@@ -84,12 +84,15 @@ def _selected(
     config: AppConfig,
     universe: set[str],
 ) -> dict[type, str]:
-    """Fix one implementation per capability.
+    """Resolve each capability's implementation.
 
     The core knows no capability names of its own: the set comes from what the
     assembled plugins declare in ``provides``, and ``[select]`` keys are the
-    protocol class names those plugins used. A capability with a single provider
-    needs no entry; several require one, because "which one" has no safe default.
+    protocol class names those plugins used. Named selection is the normal
+    path: a capability with several implementations and no entry stays
+    unselected, and its callers name one per use. Only a single provider is
+    auto-selected, because there is nothing to choose; no other default is
+    forced.
 
     ``universe`` is every capability any discovered plugin provides. A ``[select]``
     key outside this profile but inside the universe is left alone -- the config
@@ -125,15 +128,8 @@ def _selected(
         chosen[cap] = impl
 
     for cap, available in providers.items():
-        if cap in chosen:
-            continue
-        if len(available) == 1:
+        if cap not in chosen and len(available) == 1:
             chosen[cap] = next(iter(available))
-        else:
-            raise CapabilityNotFound(
-                f"[select] must name {cap.__name__}: several implementations exist "
-                f"({names(available)})"
-            )
     return chosen
 
 

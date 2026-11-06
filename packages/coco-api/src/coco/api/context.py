@@ -69,8 +69,10 @@ class Context(Protocol):
     def select(self, cap: type[T], name: str | None = None) -> T:
         """Resolve an implementation.
 
-        ``None`` honours the operator's ``[select]``; an explicit ``name``
-        bypasses it, which is a plugin overriding a deployment decision.
+        ``None`` honours the operator's ``[select]``. Several implementations
+        with no ``[select]`` entry leave the capability without a default;
+        this then raises ``CapabilityNotFound`` naming the registered
+        implementations. An explicit ``name`` always bypasses the default.
         """
         ...
 

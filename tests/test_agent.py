@@ -7,6 +7,7 @@ bus -- and the tests pin that the wiring holds end to end.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Any, ClassVar
 
@@ -16,14 +17,14 @@ from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
 from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
-from coco.agent.tui import ChatUI
+from coco.agent.state import read_selection, write_selection
 from coco.api.commands import CommandPlugin
 from coco.api.config import AppConfig
-from coco.api.errors import DiscoveryError, ProviderError
+from coco.api.errors import ConfigError, DiscoveryError, ProviderError
 from coco.api.hooks import hookimpl
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import FacadePlugin, Model
+from coco.api.provider import FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool, ToolPlugin
 from coco.core import registry
 from coco.core.bus import EventBus
@@ -41,11 +42,19 @@ runner = CliRunner()
 
 def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
     """Bundled profile packages are discovered like plugins: the agent
-    distribution's listing is visible without any user-level profile file."""
+    distribution's listing is visible without any user-level profile file.
+    ``agent`` is the chat default and ships no model: every installed adapter
+    is injected by the driver. ``echo`` keeps the reference model for
+    development and tests."""
     files = registry.profile_files()
 
     assert "agent" in files
     assert registry.plugin_names("agent") == [
+        "tools",
+        "agent-loop",
+        "agent-commands",
+    ]
+    assert registry.plugin_names("echo") == [
         "tools",
         "agent-loop",
         "agent-echo",
@@ -53,11 +62,10 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
     ]
 
 
-def test_the_provider_profiles_gain_the_tools_plugin(coco_home):
-    """The three provider profiles list tools ahead of the loop: tools has no
-    requires and keeps its listing slot, and the loop still orders behind its
-    provider (Model before Loop) at solve time. The command plugin closes
-    every listing."""
+def test_the_provider_profiles_keep_their_listing(coco_home):
+    """Provider profiles still name tools, the loop and their adapter: a chat
+    session may start from one, and provider injection skips the adapter the
+    profile already lists."""
     assert registry.plugin_names("openai") == [
         "tools",
         "agent-loop",
@@ -78,10 +86,9 @@ def test_the_provider_profiles_gain_the_tools_plugin(coco_home):
     ]
 
 
-def test_the_provider_plans_order_the_loop_after_the_provider(coco_home):
-    """The solved order for a provider profile: tools, then the provider
-    (Model), then the loop (which requires Model), then the command plugin,
-    which requires nothing and holds its listing slot at the tail."""
+def test_the_provider_plans_keep_the_listing_order(coco_home):
+    """The loop no longer requires ``Model``: nothing orders the provider
+    before it, so the solved order is the profile's listing order."""
     for profile, provider in (
         ("openai", "openai"),
         ("openai-responses", "openai-responses"),
@@ -90,8 +97,8 @@ def test_the_provider_plans_order_the_loop_after_the_provider(coco_home):
         plan = plan_for(load(), profile=profile)
         assert [e.key for e in plan.order] == [
             "tools",
-            provider,
             "agent-loop",
+            provider,
             "agent-commands",
         ]
 
@@ -115,20 +122,18 @@ def test_a_broken_profile_package_is_a_discovery_error(monkeypatch, coco_home):
     assert "boom" in str(exc.value)
 
 
-def test_the_agent_plan_orders_the_provider_before_the_loop(coco_home):
-    """`Loop` hard-requires `Model`, so the echo provider sets up before the
-    loop, and both capabilities end up selected without an explicit `[select]`.
-    `tools` has no requires, so it keeps its profile-list slot at the front;
-    the ordering edge is echo -> loop, nothing more."""
+def test_the_agent_profile_assembles_without_a_model(coco_home):
+    """The loop no longer requires `Model`, so the chat default profile needs
+    no provider: its solved plan is the three listed plugins, and only `Loop`
+    is selected."""
     plan = plan_for(load(), profile="agent")
 
     assert [e.key for e in plan.order] == [
         "tools",
-        "agent-echo",
         "agent-loop",
         "agent-commands",
     ]
-    assert plan.selected == {Model: "echo", Loop: "simple"}
+    assert plan.selected == {Loop: "simple"}
 
 
 def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
@@ -144,7 +149,6 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
 
     assert [e.key for e in plan.order] == [
         "tools",
-        "agent-echo",
         "agent-loop",
         "agent-commands",
         "chat:Extra",
@@ -180,7 +184,7 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
         loop = ctx.select(Loop)
         session = Session(id="t")
         session.append(Message.human("hi"))
-        await loop.run_turn(ctx, session, model=None)
+        await loop.run_turn(ctx, session, model=ctx.select(Model), spec=ModelSpec(id="echo"))
         await bus.drain()
 
     assert [m.role for m in session.messages] == ["user", "assistant"]
@@ -190,23 +194,30 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
 
 
 def test_chat_replies_through_the_whole_stack(coco_home):
-    """`coco chat` assembles the bundled profile with the injected UI plugin,
-    selects a config, drives one turn per line, and the reply is rendered by
-    the UI's subscription off TURN_FINISHED; EOF closes the session cleanly."""
+    """`coco chat` assembles the default profile with the injected UI plugin
+    and every installed model adapter, resolves a ``provider/model`` selection,
+    drives one turn per line, and the reply is rendered by the UI's
+    subscription off TURN_FINISHED; EOF closes the session cleanly."""
     import typer
 
+    from coco.core.paths import config_file
+
+    config_file().write_text(
+        '[provider.local]\ntype = "echo"\n\n[provider.local.model."fast"]\nid = "echo-1"\n'
+    )
     chat_app = typer.Typer()
     register(chat_app)
-    result = runner.invoke(chat_app, [], input="/model echo\nhi\n")
+    result = runner.invoke(chat_app, [], input="/model local/fast\nhi\n")
 
     assert result.exit_code == 0, result.output
-    assert "model -> echo" in result.output
+    assert "model -> local/fast" in result.output
     assert "echo: hi" in result.output
 
 
 def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home):
-    """No configuration default exists: with no /model selection the drive
-    reports how to select one and runs nothing -- the echo model included."""
+    """No configuration default exists: with no remembered selection the drive
+    reports how to select one and runs nothing -- an injected echo adapter
+    included, because nothing names it."""
     import typer
 
     chat_app = typer.Typer()
@@ -214,12 +225,15 @@ def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home):
     result = runner.invoke(chat_app, [], input="hi\n")
 
     assert result.exit_code == 0, result.output
-    assert "no model selected — open the menu with /menu or run /model <name>" in result.output
+    assert (
+        "no model selected — open the menu with /menu or run /model <provider>/<model>"
+        in result.output
+    )
     assert "echo: hi" not in result.output
 
 
 def test_a_bare_model_command_prints_the_usage_line(coco_home):
-    """`/model` with no name selects nothing and prints the usage line."""
+    """`/model` with no argument selects nothing and prints the usage line."""
     import typer
 
     chat_app = typer.Typer()
@@ -227,7 +241,7 @@ def test_a_bare_model_command_prints_the_usage_line(coco_home):
     result = runner.invoke(chat_app, [], input="/model\n")
 
     assert result.exit_code == 0, result.output
-    assert "usage: /model <name> — the menu lists the configured names" in result.output
+    assert "usage: /model <provider>/<model>" in result.output
     assert "model ->" not in result.output
 
 
@@ -260,37 +274,6 @@ async def test_a_tool_result_reaches_the_front_whole(coco_home):
     assert len(finished[0].detail["result"]) == 1000
 
 
-def test_line_mode_says_when_no_provider_is_configured(coco_home):
-    """A pipe with nothing configured keeps running on echo, but stderr says
-    so -- the echo stand-in must not pass for a real model choice."""
-    import typer
-
-    chat_app = typer.Typer()
-    register(chat_app)
-    result = runner.invoke(chat_app, [], input="hi\n")
-
-    assert result.exit_code == 0, result.output
-    assert "no model provider configured" in (result.stderr + result.output)
-
-
-def test_line_mode_names_the_configured_provider_while_echo_runs(coco_home):
-    """With a real provider configured, a line-mode session still runs on the
-    echo profile the default names -- so stderr says echo is in use and how
-    to reach the configured provider instead."""
-    import typer
-
-    from coco.core.paths import config_file
-
-    config_file().write_text('[openai]\ndefault = "fast"\n\n[openai.models.fast]\nmodel = "x"\n')
-    chat_app = typer.Typer()
-    register(chat_app)
-    result = runner.invoke(chat_app, [], input="hi\n")
-
-    assert result.exit_code == 0, result.output
-    assert "echo model in use; configured providers: openai" in (result.stderr + result.output)
-    assert "coco chat -p openai" in result.stderr + result.output
-
-
 def test_chat_exits_cleanly_on_both_quit_spellings(coco_home):
     """``quit`` and ``/quit`` both end the session: the drive breaks out of the
     read loop and the session tears down with exit 0."""
@@ -304,86 +287,62 @@ def test_chat_exits_cleanly_on_both_quit_spellings(coco_home):
         assert result.exit_code == 0, result.output
 
 
-async def test_the_chat_loop_restarts_into_the_profile_and_model_the_front_asked_for(
-    coco_home, monkeypatch
-):
-    """The restart loop is the provider switch: the front's restart names the
-    next session's profile and model config, config is re-loaded each
-    iteration, and a session without a request ends the loop."""
+async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home, monkeypatch):
+    """`_run` loads the config once, injects the UI plugin and every installed
+    model adapter the profile does not already list, and runs a single
+    session: a model switch never restarts the assembly."""
     from coco.agent import cli as agent_cli
-    from types import SimpleNamespace
 
-    class StubUI:
-        """The front stand-in: each session leaves one scripted restart ask."""
+    class Adapter(Plugin):
+        provides = ((Model, "adapter"),)
 
-        restart_profile: str | None = None
-        restart_model: str | None = None
+    class Shadowed(Plugin):
+        provides = ((Model, "shadowed"),)
 
-    restarts = iter([("openai", "deep"), (None, None)])
-    profiles: list[str | None] = []
-    models: list[str | None] = []
-    front: list[StubUI] = []
+    class Unrelated(Plugin):
+        provides = ()
+
+    installed = {
+        "adapter": entry("adapter", Adapter),
+        "shadowed": entry("shadowed", Shadowed),
+        "unrelated": entry("unrelated", Unrelated),
+    }
+    sessions: list[dict[str, Any]] = []
 
     async def fake_run_session(config, *, profile=None, drive=None, extra=None):
-        profiles.append(profile)
-        ui = StubUI()
-        ui.restart_profile, ui.restart_model = next(restarts)
-        front.append(ui)
-        if drive is not None:
-            await drive(SimpleNamespace(select=lambda cap: ui))
+        sessions.append({"profile": profile, "drive": drive, "extra": dict(extra or {})})
 
-    async def fake_drive(seen, initial_model, ctx):
-        seen.append(ctx.select(Console))
-        models.append(initial_model)
-
+    monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: ["shadowed"])
     monkeypatch.setattr(agent_cli, "run_session", fake_run_session)
-    monkeypatch.setattr(agent_cli, "_drive", fake_drive)
 
-    await agent_cli._run(None)
+    await agent_cli._run("agent")
 
-    assert profiles == [None, "openai"]
-    assert models == [None, "deep"], "the restart carries the model into the next session"
-
-
-def test_the_front_config_maps_the_active_provider_to_menu_rows(coco_home):
-    """The menu's rows come from the active provider's section: named configs
-    with model ids and no default marker; a section that parses puts its
-    provider among the switch targets and its names into the suggestion pool."""
-    config = {
-        "openai": {
-            "default": "fast",
-            "models": {
-                "fast": {"model": "gpt-4o-mini"},
-                "big": {"model": "gpt-4o"},
-            },
-        },
-        "anthropic": {"models": {"claude": {"model": "claude-sonnet-4"}}},
-    }
-    front = ChatUI._front("openai", config)
-
-    assert front.provider == "openai"
-    assert front.entries == [("fast", "gpt-4o-mini"), ("big", "gpt-4o")]
-    assert front.configured == {"openai", "anthropic"}
-    assert front.names == {"openai": {"fast", "big"}, "anthropic": {"claude"}}
+    assert len(sessions) == 1, "the session runs once; a switch never restarts it"
+    session = sessions[0]
+    assert session["profile"] == "agent"
+    assert session["drive"] is agent_cli._drive
+    assert {"adapter", "chat:ChatUI"} <= set(session["extra"])
+    assert "shadowed" not in session["extra"], "the profile's own adapter is not re-added"
+    assert "unrelated" not in session["extra"], "only Model adapters are injected"
 
 
-def test_the_front_config_offers_only_parsing_providers_as_switch_targets(coco_home):
-    """A missing, empty or broken section keeps its provider off the switch
-    list -- the menu offers it as an add-model row instead, never a switch
-    that would fail the next assembly."""
-    assert ChatUI._front("", {}).configured == frozenset()
-    broken = {"openai": {}}
-    assert ChatUI._front("echo", broken).configured == frozenset()
-    assert ChatUI._front("openai", broken).configured == frozenset()
+def test_provider_injection_falls_back_to_the_config_default_profile(coco_home, monkeypatch):
+    """No ``-p`` flag: the profile is ``config.core.profile``, and the
+    injection rule is the same."""
+    from coco.agent import cli as agent_cli
 
+    asked: list[str] = []
 
-def test_a_broken_provider_section_lists_no_rows(coco_home):
-    """An entry without a model breaks the section: the menu lists no model
-    rows rather than failing the front."""
-    broken = {"openai": {"models": {"a": {"model": "x"}, "b": {}}}}
-    front = ChatUI._front("openai", broken)
+    def names(name):
+        asked.append(name)
+        return []
 
-    assert (front.provider, front.entries) == ("openai", [])
+    monkeypatch.setattr(agent_cli.discovery, "plugins", dict)
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", names)
+
+    assert agent_cli._provider_plugins(AppConfig(), None) == {}
+    assert asked == ["default"]
 
 
 def test_chat_tools_lists_the_builtins(coco_home):
@@ -404,7 +363,7 @@ def test_chat_tools_lists_the_builtins(coco_home):
 
 
 def test_chat_unknown_command_names_the_available_commands(coco_home):
-    """The drive's unknown-command line lists the dispatchable set: the three
+    """The drive's unknown-command line lists the dispatchable set: the four
     built-ins plus every plugin command (``tools`` is a plugin command)."""
     import typer
 
@@ -413,7 +372,7 @@ def test_chat_unknown_command_names_the_available_commands(coco_home):
     result = runner.invoke(chat_app, [], input="/nope\n")
 
     assert result.exit_code == 0, result.output
-    assert "unknown command /nope; commands: menu, model, quit, tools" in result.output
+    assert "unknown command /nope; commands: menu, model, quit, reload, tools" in result.output
 
 
 class GreetCommand:
@@ -445,6 +404,7 @@ class RecordingConsole(Plugin, Console):
     reports: ClassVar[list[str]] = []
     models: ClassVar[list[str | None]] = []
     menus: ClassVar[int] = 0
+    refreshes: ClassVar[int] = 0
 
     async def setup(self, ctx):
         ctx.provide(Console, "recording", self)
@@ -459,8 +419,11 @@ class RecordingConsole(Plugin, Console):
     def report(self, text):
         RecordingConsole.reports.append(text)
 
-    def set_model(self, name):
-        RecordingConsole.models.append(name)
+    def set_model(self, selection):
+        RecordingConsole.models.append(selection)
+
+    def refresh_models(self):
+        RecordingConsole.refreshes += 1
 
     def open_menu(self):
         RecordingConsole.menus += 1
@@ -475,7 +438,7 @@ class QuietLoop(Plugin, Loop):
     async def setup(self, ctx):
         ctx.provide(Loop, "quiet", self)
 
-    async def run_turn(self, ctx, session, *, model=None): ...
+    async def run_turn(self, ctx, session, *, model, spec): ...
 
 
 async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home):
@@ -487,6 +450,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
     RecordingConsole.reports = []
     RecordingConsole.models = []
     RecordingConsole.menus = 0
+    RecordingConsole.refreshes = 0
     found = {
         "greet": entry("greet", GreetCommands),
         "console": entry("console", RecordingConsole),
@@ -496,94 +460,341 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
-        await _drive([], None, ctx)
+        await _drive(ctx)
 
     assert RecordingConsole.reports == [
         "hello there",
-        "unknown command /nope; commands: greet, menu, model, quit",
+        "unknown command /nope; commands: greet, menu, model, quit, reload",
     ]
 
 
 class RecordingLoop(Plugin, Loop):
-    """Provides ``Loop``: records each turn's session size and model choice,
-    so the drive's gating is observable without a model backend."""
+    """Provides ``Loop``: records each turn's session identity, size and spec,
+    so the drive's gating and the session's persistence are observable
+    without a model backend."""
 
     provides = ((Loop, "recording"),)
 
-    turns: ClassVar[list[tuple[int, str | None]]] = []
+    turns: ClassVar[list[tuple[int, int, str]]] = []
 
     async def setup(self, ctx):
         ctx.provide(Loop, "recording", self)
 
-    async def run_turn(self, ctx, session, *, model=None):
-        RecordingLoop.turns.append((len(session.messages), model))
+    async def run_turn(self, ctx, session, *, model, spec):
+        RecordingLoop.turns.append((id(session), len(session.messages), spec.id))
 
 
-async def run_drive(lines: list[str], initial_model: str | None) -> None:
-    """One drive over a recording console and loop."""
-    from coco.agent.cli import _drive
+def model_config(*models: tuple[str, str, str, str]) -> AppConfig:
+    """An app config whose ``[provider.*]`` tables name models:
+    ``(provider, model, type, wire id)``."""
+    providers: dict[str, dict[str, Any]] = {}
+    for provider, name, type_, wire in models:
+        section = providers.setdefault(provider, {"type": type_, "model": {}})
+        section["model"][name] = {"id": wire}
+    return AppConfig(plugin_config={"provider": providers})
+
+
+def remember(coco_home, selection: str) -> None:
+    """Write the chat state file the drive reads on startup."""
+    (coco_home / "state.toml").write_text(f'[chat]\nmodel = "{selection}"\n')
+
+
+def test_state_writing_preserves_unrelated_sections(coco_home):
+    """state.toml is shared with future front state: a write keeps what it does
+    not own."""
+    from coco.core.toml import read_toml
+
+    (coco_home / "state.toml").write_text('[other]\nx = 1\n\n[chat]\nmodel = "local/fast"\n')
+    write_selection("local/slow")
+    raw = read_toml(coco_home / "state.toml")
+    assert raw["other"]["x"] == 1
+    assert raw["chat"]["model"] == "local/slow"
+
+
+async def run_drive(
+    lines: list[str],
+    *,
+    config: AppConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    more_configs: Sequence[AppConfig | Exception] = (),
+) -> None:
+    """One drive over a recording console and an echo adapter.
+
+    ``config`` is what the drive's ``load()`` answers; ``more_configs``
+    scripts later answers in order (the drive reads the config again on
+    ``/model`` and ``/reload``), and an exception entry is raised. ``load``
+    is patched on ``cli`` because that is where the drive reads it.
+    """
+    from coco.agent import cli as agent_cli
+
+    answers = iter((config, *more_configs))
+
+    def scripted_load() -> AppConfig:
+        step = next(answers)
+        if isinstance(step, Exception):
+            raise step
+        return step
 
     RecordingConsole.lines = lines
     RecordingConsole.reports = []
     RecordingConsole.models = []
     RecordingConsole.menus = 0
+    RecordingConsole.refreshes = 0
     RecordingLoop.turns = []
+    monkeypatch.setattr(agent_cli, "load", scripted_load)
     found = {
         "console": entry("console", RecordingConsole),
         "recording-loop": entry("recording-loop", RecordingLoop),
+        "echo": entry("echo", EchoModel),
     }
     plan = solve(list(found), found, AppConfig(), "p")
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
-        await _drive([], initial_model, ctx)
+        await agent_cli._drive(ctx)
 
 
-async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn():
+async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(
+    coco_home, monkeypatch
+):
     """The report is the drive's; nothing is appended to the session and no
     turn opens -- a provider is never called without a selection."""
-    await run_drive(["hi"], None)
+    await run_drive(
+        ["hi"], config=model_config(("local", "fast", "echo", "wire-fast")), monkeypatch=monkeypatch
+    )
 
     assert RecordingConsole.reports == [
-        "no model selected — open the menu with /menu or run /model <name>"
+        "no model selected — open the menu with /menu or run /model <provider>/<model>"
     ]
     assert RecordingLoop.turns == [], "no session message was appended, no turn ran"
 
 
-async def test_model_selects_the_config_and_the_next_message_uses_it():
-    await run_drive(["/model fast", "hi"], None)
+async def test_the_remembered_selection_is_restored_and_used(coco_home, monkeypatch):
+    """The state file is the session's starting selection: it is validated
+    against the catalogue and reported to the front before any line is read."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
 
-    assert RecordingConsole.models == ["fast"]
-    assert RecordingLoop.turns == [(1, "fast")]
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch)
+
+    assert RecordingConsole.models == ["local/fast"]
+    [(_, messages, wire)] = RecordingLoop.turns
+    assert (messages, wire) == (1, "wire-fast")
 
 
-async def test_a_bare_model_line_prints_usage_and_selects_nothing():
-    await run_drive(["/model"], None)
+async def test_an_unknown_remembered_selection_is_cleared(coco_home, monkeypatch):
+    """A remembered model that no longer resolves is dropped from state and
+    runs nothing; the front reports it at setup, so the drive stays silent."""
+    remember(coco_home, "ghost/x")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
 
-    assert RecordingConsole.reports == [
-        "usage: /model <name> — the menu lists the configured names"
-    ]
+    await run_drive([], config=config, monkeypatch=monkeypatch)
+
+    assert RecordingConsole.reports == []
+    assert RecordingConsole.models == []
+    assert read_selection() is None
+
+
+async def test_a_broken_catalogue_keeps_the_remembered_selection(coco_home, monkeypatch):
+    """An unreadable catalogue is not a stale selection: the drive leaves the
+    remembered value in state so fixing the configuration can bring it back."""
+    remember(coco_home, "local/fast")
+    broken = AppConfig(plugin_config={"provider": {"local": {"type": "echo", "oops": True}}})
+
+    await run_drive([], config=broken, monkeypatch=monkeypatch)
+
+    assert RecordingConsole.reports == []
+    assert RecordingConsole.models == []
+    assert read_selection() == "local/fast"
+
+
+async def test_reload_reports_a_broken_catalogue_and_keeps_the_selection(coco_home, monkeypatch):
+    """A reload whose catalogue no longer parses reports the parse error and
+    keeps both the selection and its remembered value."""
+    remember(coco_home, "local/fast")
+    before = model_config(("local", "fast", "echo", "wire-fast"))
+    broken = AppConfig(plugin_config={"provider": {"local": {"type": "echo", "oops": True}}})
+
+    await run_drive(["/reload"], config=before, more_configs=[broken], monkeypatch=monkeypatch)
+
+    assert len(RecordingConsole.reports) == 1
+    assert "cannot read the model catalogue" in RecordingConsole.reports[0]
+    assert read_selection() == "local/fast"
+    assert RecordingConsole.models == ["local/fast"]
+    assert RecordingConsole.refreshes >= 1
+
+
+async def test_model_switches_without_ending_the_session(coco_home, monkeypatch):
+    """A ``/model`` switch resolves another provider/model from the catalogue
+    and carries on in the same session; the new selection is remembered."""
+    remember(coco_home, "local/fast")
+    config = model_config(
+        ("local", "fast", "echo", "wire-fast"),
+        ("local", "slow", "echo", "wire-slow"),
+    )
+
+    await run_drive(
+        ["/model local/slow", "one", "two"],
+        config=config,
+        more_configs=[config],  # the switch re-reads the configuration
+        monkeypatch=monkeypatch,
+    )
+
+    assert RecordingConsole.models == ["local/fast", "local/slow"]
+    assert RecordingConsole.refreshes >= 1
+    [(session, first, wire_first), (same_session, second, wire_second)] = RecordingLoop.turns
+    assert session == same_session, "a switch never replaces the session"
+    assert (first, wire_first) == (1, "wire-slow")
+    assert (second, wire_second) == (2, "wire-slow")
+    assert read_selection() == "local/slow"
+
+
+async def test_an_invalid_model_switch_keeps_the_old_selection(coco_home, monkeypatch):
+    """A ``/model`` naming an unknown provider/model is reported; the old
+    selection and its remembered value survive."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(
+        ["/model ghost/x", "hi"],
+        config=config,
+        more_configs=[config],  # the switch re-reads the configuration
+        monkeypatch=monkeypatch,
+    )
+
+    assert len(RecordingConsole.reports) == 1
+    assert "unknown model 'ghost/x'" in RecordingConsole.reports[0]
+    assert RecordingConsole.models == ["local/fast"]
+    assert [wire for _, _, wire in RecordingLoop.turns] == ["wire-fast"]
+    assert read_selection() == "local/fast"
+
+
+async def test_a_model_type_that_is_not_installed_is_reported(coco_home, monkeypatch):
+    """The catalogue can name a provider type no installed adapter provides:
+    the drive says so and runs no turn rather than failing the session."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "nowhere", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch)
+
+    assert RecordingConsole.reports == ["provider type 'nowhere' is not installed"]
+    assert RecordingConsole.models == ["local/fast"]
+    assert RecordingLoop.turns == []
+
+
+async def test_a_bare_model_line_prints_usage_and_selects_nothing(coco_home, monkeypatch):
+    await run_drive(
+        ["/model"], config=model_config(("local", "fast", "echo", "wire-fast")), monkeypatch=monkeypatch
+    )
+
+    assert RecordingConsole.reports == ["usage: /model <provider>/<model>"]
     assert RecordingConsole.models == []
     assert RecordingLoop.turns == []
 
 
+async def test_reload_reresolves_the_current_selection(coco_home, monkeypatch):
+    """``/reload`` re-reads the configuration and keeps a selection that still
+    resolves -- the next turn uses the refreshed wire id."""
+    remember(coco_home, "local/fast")
+    before = model_config(("local", "fast", "echo", "wire-fast"))
+    after = model_config(("local", "fast", "echo", "wire-new"))
+
+    await run_drive(
+        ["/reload", "hi"], config=before, more_configs=[after], monkeypatch=monkeypatch
+    )
+
+    assert RecordingConsole.reports == ["reloaded; model local/fast is configured"]
+    assert [wire for _, _, wire in RecordingLoop.turns] == ["wire-new"]
+    assert read_selection() == "local/fast"
+
+
+async def test_reload_drops_a_selection_that_no_longer_resolves(coco_home, monkeypatch):
+    """A reload that removes the selected model clears selection and state and
+    says how to choose another."""
+    remember(coco_home, "local/fast")
+    before = model_config(("local", "fast", "echo", "wire-fast"))
+    after = model_config(("other", "big", "echo", "wire-big"))
+
+    await run_drive(["/reload"], config=before, more_configs=[after], monkeypatch=monkeypatch)
+
+    assert RecordingConsole.reports == [
+        "model 'local/fast' is no longer configured; "
+        "open /menu or run /model provider/model"
+    ]
+    assert RecordingConsole.models == ["local/fast", None]
+    assert RecordingConsole.refreshes >= 1
+    assert read_selection() is None
+    assert RecordingLoop.turns == []
+
+
+async def test_reload_reports_a_config_error_and_keeps_the_selection(coco_home, monkeypatch):
+    """A reload that cannot read the configuration is a report: the current
+    selection and state stay as they were."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(
+        ["/reload"],
+        config=config,
+        more_configs=[ConfigError("config went boom")],
+        monkeypatch=monkeypatch,
+    )
+
+    assert RecordingConsole.reports == ["(config went boom)"]
+    assert read_selection() == "local/fast"
+
+
+async def test_reload_without_a_selection_says_so(coco_home, monkeypatch):
+    """Nothing is selected: a reload has nothing to re-resolve and says so."""
+    await run_drive(
+        ["/reload"],
+        config=model_config(("local", "fast", "echo", "wire-fast")),
+        monkeypatch=monkeypatch,
+    )
+
+    assert RecordingConsole.reports == ["reloaded; no model selected"]
+    assert RecordingConsole.models == []
+    assert RecordingLoop.turns == []
+
+
+def test_provider_injection_skips_a_profile_listed_adapter(coco_home, monkeypatch):
+    """The helper's rule, on its own: installed adapters are injected except
+    the one the profile already lists -- adding it again would fail the plan's
+    duplicate-name check."""
+    from coco.agent import cli as agent_cli
+
+    class Local(Plugin):
+        provides = ((Model, "local"),)
+
+    class Other(Plugin):
+        provides = ((Model, "other"),)
+
+    installed = {"local": entry("local", Local), "other": entry("other", Other)}
+    monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: ["local"])
+
+    assert set(agent_cli._provider_plugins(AppConfig(), "agent")) == {"other"}
+
+
 class ScriptedModel(FacadePlugin, Model):
     """Provides ``Model``: pops the next scripted entry per call -- an
-    exception entry is raised instead of replied -- and records the ``tools``
-    kwarg it was called with."""
+    exception entry is raised instead of replied -- and records the ``spec``
+    and ``tools`` kwargs it was called with."""
 
     provides = ((Model, "scripted"),)
 
     script: ClassVar[list[Any]] = []
+    specs_seen: ClassVar[list[ModelSpec]] = []
     tools_seen: ClassVar[list[Sequence[Tool] | None]] = []
 
     async def complete(
         self,
         messages: list[Message],
         *,
-        model: str | None = None,
+        spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
     ) -> Message:
+        ScriptedModel.specs_seen.append(spec)
         ScriptedModel.tools_seen.append(tools)
         step = ScriptedModel.script.pop(0)
         if isinstance(step, Exception):
@@ -766,11 +977,13 @@ async def scripted_turn(
     tool_raises: type[BaseException] | None = None,
     tool_plugin: type[ToolPlugin] = ThingTools,
 ) -> TurnOutcome:
-    """Assemble the scripted model, the loop and the tool stubs -- plus the
-    gate when ``gate``; ``tool_plugin`` swaps the stub toolset for a custom
-    one. The knobs reset per call, so the tests stay independent of each other
-    and of file order."""
+    """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
+    ``tool_plugin`` swaps the stub toolset for a custom one. The model is not
+    assembled: the driver hands the loop an adapter per turn, so a bare
+    instance proves the loop holds none. The knobs reset per call, so the
+    tests stay independent of each other and of file order."""
     ScriptedModel.script = list(replies)
+    ScriptedModel.specs_seen = []
     ScriptedModel.tools_seen = []
     ThingTool.ran_with = []
     WriteTool.ran_with = []
@@ -790,7 +1003,6 @@ async def scripted_turn(
             ctx.subscribe(handler, name="audit")
 
     found = {
-        "agent-model": entry("agent-model", ScriptedModel),
         "agent-loop": entry("agent-loop", AgentLoop),
         "agent-audit": entry("agent-audit", Audit),
         "thing-tools": entry("thing-tools", tool_plugin),
@@ -807,7 +1019,9 @@ async def scripted_turn(
         await asm.setup_all()
         loop = ctx.select(Loop)
         try:
-            await loop.run_turn(ctx, outcome.session, model=None)
+            await loop.run_turn(
+                ctx, outcome.session, model=ScriptedModel(), spec=ModelSpec(id="scripted")
+            )
         except Exception as exc:
             outcome.failure = exc
         await bus.drain()
@@ -832,6 +1046,9 @@ async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
         (ThingTools.read_thing, ThingTools.write_thing),
         (ThingTools.read_thing, ThingTools.write_thing),
     ]
+    assert ScriptedModel.specs_seen == [ModelSpec(id="scripted")] * 2, (
+        "the driver's spec reaches every model call unchanged"
+    )
     assert ThingTool.ran_with == [{"x": 1}]
     assert [(e.kind, e.detail) for e in outcome.events] == [
         (EventKind.TURN_STARTED, None),
@@ -1160,7 +1377,6 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
             ctx.subscribe(handler, name="audit")
 
     found = {
-        "agent-model": entry("agent-model", ScriptedModel),
         "agent-loop": entry("agent-loop", AgentLoop),
         "agent-audit": entry("agent-audit", Audit),
         "thing-tools": entry("thing-tools", ParkTools),
@@ -1174,8 +1390,11 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
         await asm.setup_all()
         loop = ctx.select(Loop)
+        turn = partial(
+            loop.run_turn, ctx, outcome.session, model=ScriptedModel(), spec=ModelSpec(id="scripted")
+        )
         async with anyio.create_task_group() as tg:
-            tg.start_soon(loop.run_turn, ctx, outcome.session)
+            tg.start_soon(turn)
             started = anyio.Event()
             ParkTool.started = started
             await started.wait()

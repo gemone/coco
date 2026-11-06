@@ -9,8 +9,7 @@ edit, not seventeen.
 
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
-from typing import Any, Protocol
+from typing import Protocol
 
 import anyio
 import pytest
@@ -114,40 +113,6 @@ async def assembly(plan, *, bus=None, config=None):
                     yield ctx, asm
         finally:
             tg.cancel_scope.cancel()
-
-
-def capture_client(monkeypatch, plugin_cls, response: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Replace the plugin's client hook (``_client_for``) with a fake: it
-    hands out one scripted client whose ``create`` records every call's
-    kwargs, and whose reply's ``model_dump`` is ``response`` -- or a canned
-    shape all three mappers accept when no script is given.
-
-    The captured dict carries ``calls`` (the create kwargs, last call last)
-    and ``names`` (the model configs the hook was asked for, in order).
-    """
-    captured: dict[str, Any] = {"calls": [], "names": []}
-    scripted = response if response is not None else {
-        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-        "content": [{"type": "text", "text": "ok"}],
-        "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
-    }
-
-    def create(**kwargs: Any) -> Any:
-        captured["calls"].append(kwargs)
-        return SimpleNamespace(model_dump=lambda: dict(scripted))
-
-    client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
-        responses=SimpleNamespace(create=create),
-        messages=SimpleNamespace(create=create),
-    )
-
-    def fake_client_for(self, name: str) -> Any:
-        captured["names"].append(name)
-        return client
-
-    monkeypatch.setattr(plugin_cls, "_client_for", fake_client_for)
-    return captured
 
 
 def write_credentials(coco_home, **pairs: str) -> None:

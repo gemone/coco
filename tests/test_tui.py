@@ -9,7 +9,8 @@ covered by their own tests.
 
 import io
 from collections.abc import Callable, Mapping
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 
 #: The user rail glyph (U+276F), built from its code point because the lint
 #: reads the literal as ambiguous.
@@ -17,6 +18,7 @@ USER_GLYPH = chr(0x276F)
 
 import pytest
 from coco.agent.bridge import Bridge
+from coco.agent.catalogue import choices, providers
 from coco.agent.tui import (
     AddModelScreen,
     AgentBlock,
@@ -29,11 +31,11 @@ from coco.agent.tui import (
     ToolBlock,
     UserBlock,
     _args_summary,
+    _parse_params,
 )
 from coco.api.models import Event, EventKind
-from coco.core.crypto import is_encrypted
 from coco.core.paths import config_file, credentials_file
-from coco.core.toml import read_toml
+from coco.core.toml import read_toml, write_toml
 from rich.console import Console
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
@@ -47,6 +49,49 @@ pytestmark = pytest.mark.anyio
 def anyio_backend():
     """textual runs on asyncio; the pilot needs the same backend."""
     return "asyncio"
+
+
+#: The provider configuration the tests feed the catalogue and seed into
+#: config.toml; the dotted model name is deliberate.
+CATALOGUE: dict[str, Any] = {
+    "provider": {
+        "glm": {
+            "type": "openai",
+            "url": "https://gw.example.com/v1",
+            "secret": "glm_api_key",
+            "model": {
+                "glm-5.3": {"id": "glm-4.5", "max_tokens": 8192},
+                "fast": {"id": "glm-4.5-flash"},
+            },
+        },
+        "anthropic": {
+            "type": "anthropic",
+            "model": {"big": {"id": "claude-opus-5-5"}},
+        },
+    }
+}
+
+#: The adapters a test front offers the add-provider form.
+TYPES = ("anthropic", "openai")
+
+
+def model_args() -> dict[str, Any]:
+    """The catalogue-derived ``ChatApp`` keyword arguments."""
+    return {
+        "choices": choices(CATALOGUE),
+        "providers": providers(CATALOGUE),
+        "types": TYPES,
+    }
+
+
+def chat(bridge: Bridge | None = None, **kwargs: Any) -> ChatApp:
+    """A ``ChatApp`` over the test catalogue."""
+    return ChatApp(bridge or Bridge(), **{**model_args(), **kwargs})
+
+
+def seed_config(coco_home) -> None:
+    """Write the catalogue to the user config, where the form reads it."""
+    write_toml(coco_home / "config.toml", CATALOGUE)
 
 
 def queued(bridge: Bridge) -> list[tuple[str, object]]:
@@ -97,6 +142,25 @@ def menu_panel(app) -> MenuPanel | None:
     return found[0] if found else None
 
 
+def menu_options(app) -> OptionList:
+    """The menu's option list; the panel must be mounted."""
+    panel = menu_panel(app)
+    assert panel is not None
+    return panel.query_one(OptionList)
+
+
+def option_ids(app) -> list[str]:
+    """The menu rows' ids, in list order."""
+    options = menu_options(app)
+    return [str(options.get_option_at_index(i).id) for i in range(options.option_count)]
+
+
+def option_prompts(app) -> list[str]:
+    """The menu rows' labels, in list order."""
+    options = menu_options(app)
+    return [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
+
+
 def command_panel(app) -> CommandPanel | None:
     """The slash completion panel while it is mounted; None when docked away."""
     found = list(app.query(CommandPanel))
@@ -115,7 +179,8 @@ def command_names(app) -> list[str]:
 #: built-ins, then plugin commands.
 COMMANDS = [
     ("menu", "open the menu"),
-    ("model", "switch the model config"),
+    ("model", "switch the selected model"),
+    ("reload", "reload config and credentials"),
     ("quit", "leave the session"),
     ("tools", "list the aggregated toolset"),
 ]
@@ -215,7 +280,7 @@ async def test_show_methods_append_to_the_transcript():
         app.show_assistant("echo: hello")
         app.show_tool({"call": "t1", "tool": "t", "args": '{"a": 1}'})
         app.show_tool({"call": "t1", "tool": "t", "result": "ok"})
-        app.show_notice("model -> echo")
+        app.show_notice("notice")
         assert len(blocks(app)) == before + 4
 
 
@@ -287,13 +352,13 @@ async def test_the_approval_modal_renders_its_question_and_hint():
 
 async def test_the_session_opens_empty_with_a_ready_ribbon():
     """The head of the screen belongs to the conversation, so a fresh session
-    starts with no blocks at all; the ribbon sinks to the bottom at ready,
-    labelled with the echo front."""
+    starts with no blocks at all; the ribbon sinks to the bottom at ready and
+    says nothing is selected."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
         assert not transcript(app).children
-        assert status_text(app).strip().startswith("echo")
+        assert status_text(app).strip().startswith("no model selected")
         assert status_text(app).strip().endswith("ready")
 
 
@@ -327,52 +392,33 @@ async def test_the_ribbon_counts_seconds_since_the_turn_started():
         assert "▸ running x  0:0" in status_text(app)
 
 
-async def test_the_ribbon_names_the_echo_front():
-    """With no provider selected the left half is just ``echo``."""
-    app = ChatApp(Bridge())
+async def test_the_ribbon_names_the_selection_or_its_absence():
+    """The left half is the selected choice's label -- provider / name (wire
+    id); None says so; a selection the catalogue does not know shows raw."""
+    app = chat()
     async with app.run_test():
-        assert status_text(app).strip().startswith("echo")
+        assert status_text(app).strip().startswith("no model selected")
 
+        app.show_model("glm/fast")
+        assert status_text(app).strip().startswith("glm / fast (glm-4.5-flash)")
 
-async def test_the_ribbon_with_no_selection_says_so():
-    """A provider front starts with no config selected -- no configuration
-    default exists -- and the ribbon says exactly that."""
-    app = ChatApp(Bridge(), provider="openai", entries=[("deepseek", "deepseek-flash")])
-    async with app.run_test():
-        assert status_text(app).strip().startswith("openai  (no model selected)")
-
-
-async def test_the_ribbon_names_the_selected_config_and_wire_model():
-    """A provider front shows provider, selected config name and its wire
-    model, two spaces between segments."""
-    app = ChatApp(Bridge(), provider="openai", entries=[("deepseek", "deepseek-flash")])
-    async with app.run_test():
-        app.show_model("deepseek")
-        assert status_text(app).strip().startswith("openai  deepseek (deepseek-flash)")
-
-
-async def test_show_model_repaints_the_label_from_the_entries():
-    """The drive's /model choice maps back to the entry's wire model; None
-    clears the selection; an unknown name shows verbatim."""
-    app = ChatApp(
-        Bridge(),
-        provider="openai",
-        entries=[("fast", "gpt-4o-mini"), ("big", "gpt-4o")],
-    )
-    async with app.run_test():
-        app.show_model("fast")
-        assert status_text(app).strip().startswith("openai  fast (gpt-4o-mini)")
-
-        app.show_model("big")
-        assert status_text(app).strip().startswith("openai  big (gpt-4o)")
+        app.show_model("glm/glm-5.3")
+        assert status_text(app).strip().startswith("glm / glm-5.3 (glm-4.5)")
 
         app.show_model(None)
-        assert status_text(app).strip().startswith("openai  (no model selected)")
+        assert status_text(app).strip().startswith("no model selected")
 
         app.show_model("mystery")
         label = status_text(app).strip()
-        assert label.startswith("openai  mystery")
+        assert label.startswith("mystery")
         assert "(" not in label
+
+
+async def test_a_selection_passed_at_construction_paints_the_ribbon():
+    """The setup-time selection is the ribbon's first label, no show_model due."""
+    app = chat(selection="glm/glm-5.3")
+    async with app.run_test():
+        assert status_text(app).strip().startswith("glm / glm-5.3 (glm-4.5)")
 
 
 class RecordingApp:
@@ -489,7 +535,7 @@ async def test_the_block_grammar_and_the_in_place_tool_lifecycle():
         assert block_text(running) == "▸ run_command  pytest -q"
 
         app.show_tool({"call": "t1", "tool": "run_command", "result": "exit 1\nstdout:"})
-        app.show_notice("model -> echo")
+        app.show_notice("notice")
 
         assert [type(block) for block in blocks(app)] == [
             UserBlock,
@@ -505,7 +551,7 @@ async def test_the_block_grammar_and_the_in_place_tool_lifecycle():
         assert tool.state == "done"
         assert block_text(tool).startswith("● run_command  pytest -q")
         assert "exit 1" in block_text(tool)
-        assert block_text(blocks(app)[3]) == "⚠ model -> echo"
+        assert block_text(blocks(app)[3]) == "⚠ notice"
 
 
 async def test_results_pair_with_their_call_id_inside_one_batch():
@@ -611,6 +657,29 @@ async def test_args_summary_takes_the_first_value_and_clips():
     assert _args_summary("") == ""
 
 
+def test_the_params_parser_reads_typed_values():
+    """The form's params field reads integers, floats and booleans by their TOML
+    spelling; everything else stays a string."""
+    assert _parse_params("") == {}
+    assert _parse_params("   ") == {}
+    assert _parse_params(
+        "max_tokens=8192, temperature=0.2, stream=true, cache=false, tag=chat-1"
+    ) == {
+        "max_tokens": 8192,
+        "temperature": 0.2,
+        "stream": True,
+        "cache": False,
+        "tag": "chat-1",
+    }
+
+
+@pytest.mark.parametrize("text", ["max_tokens", "=8192", "a=1,,b=2", "a=1, ,b=2"])
+def test_the_params_parser_rejects_malformed_entries(text):
+    """A segment without a key or a value is a typo, not a parameter."""
+    with pytest.raises(ValueError):
+        _parse_params(text)
+
+
 # --- the model menu and the add-model form ------------------------------------
 
 
@@ -636,9 +705,9 @@ async def test_a_modal_keeps_the_menu_from_opening_beneath_it():
     """The entry is guarded: with the form (a modal) on screen, nothing opens
     the panel beneath it."""
     bridge = Bridge()
-    app = ChatApp(bridge, provider="openai")
+    app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, "openai"))
+        app.push_screen(AddModelScreen(app, provider="glm"))
         await pilot.pause()
         app.toggle_menu()
         await pilot.pause()
@@ -646,67 +715,68 @@ async def test_a_modal_keeps_the_menu_from_opening_beneath_it():
         assert menu_panel(app) is None
 
 
-async def test_the_menu_lists_rows_and_a_model_row_sends_the_slash_line():
-    """Rows: the provider's named configs (no default marker), echo, add, then
-    the other providers -- configured ones as switch rows, the rest as add
-    rows; a model row queues the drive's /model line and closes the menu."""
+async def test_the_menu_lists_every_choice_and_marks_the_current_one():
+    """Rows: every configured model as ``provider / name (id)`` with the active
+    one marked, then one add-model row per provider, then add-provider."""
     bridge = Bridge()
+    app = chat(bridge, selection="glm/fast")
+    async with app.run_test() as pilot:
+        await open_menu(pilot)
+        assert option_ids(app) == [
+            "model:glm/glm-5.3",
+            "model:glm/fast",
+            "model:anthropic/big",
+            "add:glm",
+            "add:anthropic",
+            "add",
+        ]
+        assert option_prompts(app) == [
+            "glm / glm-5.3 (glm-4.5)",
+            "glm / fast (glm-4.5-flash)  ← current",
+            "anthropic / big (claude-opus-5-5)",
+            "add model · glm",
+            "add model · anthropic",
+            "add provider…",
+        ]
+        assert sum("← current" in prompt for prompt in option_prompts(app)) == 1
+
+
+async def test_the_menu_hides_echo_typed_providers():
+    """Echo is a development adapter: a hand-written provider using it stays
+    callable through /model but is never offered by the menu."""
+    config = {
+        "provider": {
+            "dev": {"type": "echo", "model": {"e": {"id": "echo"}}},
+            "glm": CATALOGUE["provider"]["glm"],
+        }
+    }
     app = ChatApp(
-        bridge,
-        provider="openai",
-        entries=[("fast", "gpt-4o-mini")],
-        configured={"openai-responses", "anthropic"},
+        Bridge(),
+        choices=choices(config),
+        providers=providers(config),
+        types=("openai",),
     )
     async with app.run_test() as pilot:
         await open_menu(pilot)
-        menu = menu_panel(app)
-        assert menu is not None
-        options = menu.query_one(OptionList)
-        ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
-        assert ids == [
-            "model:fast",
-            "echo",
-            "add",
-            "provider:openai-responses",
-            "provider:anthropic",
-        ]
-        first = str(options.get_option_at_index(0).prompt)
-        assert first == "openai · fast (gpt-4o-mini)"
-        assert all(
-            "default" not in str(options.get_option_at_index(i).prompt)
-            for i in range(options.option_count)
-        ), "no configuration default exists, so no row is marked"
-        await pilot.press("enter")  # the first row, model:fast, is highlighted
+        assert option_ids(app) == ["model:glm/glm-5.3", "model:glm/fast", "add:glm", "add"]
+        assert all("dev" not in prompt for prompt in option_prompts(app))
+
+
+async def test_a_model_row_sends_the_drive_the_new_selection():
+    """Choosing a model queues ``/model provider/model`` and closes the menu."""
+    bridge = Bridge()
+    app = chat(bridge, selection="glm/glm-5.3")
+    async with app.run_test() as pilot:
+        await open_menu(pilot)
+        await pilot.press("down")  # from glm/glm-5.3 onto glm/fast
+        await pilot.press("enter")
         await pilot.pause()
-        assert queued(bridge) == [("line", "/model fast")]
+        assert queued(bridge) == [("line", "/model glm/fast")]
         assert menu_panel(app) is None
 
 
-async def test_the_echo_and_provider_rows_ask_for_restarts():
-    """echo restarts into the bundled agent profile; a provider row restarts
-    into that provider's profile -- both through the bridge's restart channel,
-    which closes the bridge the receive loop reads."""
-    for index, expected in ((1, "agent"), (4, "anthropic")):
-        bridge = Bridge()
-        app = ChatApp(
-            bridge,
-            provider="openai",
-            entries=[("fast", "gpt-4o-mini")],
-            configured={"openai-responses", "anthropic"},
-        )
-        async with app.run_test() as pilot:
-            await open_menu(pilot)
-            for _ in range(index):
-                await pilot.press("down")
-            await pilot.press("enter")
-            await pilot.pause()
-            assert bridge.restart_profile == expected
-            assert bridge.restart_model is None, "a provider switch selects no config"
-            assert bridge.closed()
-
-
-async def test_the_menu_opens_only_on_first_run():
-    """A normal mount lands on the prompt; with nothing configured the front
+async def test_the_menu_opens_on_first_run_and_offers_a_provider():
+    """A normal mount lands on the prompt; with nothing selected the front
     opens on the menu instead, with a notice saying why, and escape still
     leaves a working prompt behind."""
     app = ChatApp(Bridge())
@@ -718,203 +788,375 @@ async def test_the_menu_opens_only_on_first_run():
     async with first.run_test() as pilot:
         await pilot.pause()
         assert menu_panel(first) is not None
-        assert any(
-            "no model provider configured" in block_text(block) for block in blocks(first)
-        )
+        assert option_ids(first) == ["add"]
+        assert any("no model selected" in block_text(block) for block in blocks(first))
         await pilot.press("escape")
         await pilot.pause()
         assert menu_panel(first) is None
 
 
-async def test_the_add_rows_push_the_form():
-    """On a provider front the add row opens the form for the active provider;
-    on the echo front there is no echo row to restart into itself, and every
-    other provider shows up as an add row until its section parses."""
-    bridge = Bridge()
-    app = ChatApp(bridge, provider="openai", entries=())
+async def test_the_add_rows_push_the_form_for_that_provider_or_a_new_one():
+    """An ``add model`` row opens the form for its provider; the last row opens
+    the form that adds a provider first."""
+    app = chat()
     async with app.run_test() as pilot:
         await open_menu(pilot)
-        await pilot.press("enter")  # row 0 is echo (no model rows without entries)
-        await pilot.pause()
-        assert bridge.restart_profile == "agent"  # echo on a provider front is a switch
-        assert bridge.restart_model is None
-        bridge2 = Bridge()
-        app2 = ChatApp(bridge2, provider="openai", entries=())
-        async with app2.run_test() as pilot2:
-            await open_menu(pilot2)
-            await pilot2.press("down")  # past echo, onto "add"
-            await pilot2.press("enter")
-            await pilot2.pause()
-            form = app2.screen
-            assert isinstance(form, AddModelScreen)
-            assert form._provider == "openai"
-
-    echo_app = ChatApp(Bridge(), configured={"anthropic"})
-    async with echo_app.run_test() as pilot:
-        await open_menu(pilot)
-        menu = menu_panel(echo_app)
-        assert menu is not None
-        options = menu.query_one(OptionList)
-        ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
-        assert ids == [
-            "add:openai",
-            "add:openai-responses",
-            "provider:anthropic",
-        ]
-        await pilot.press("enter")  # row 0 is add:openai
-        await pilot.pause()
-        assert isinstance(echo_app.screen, AddModelScreen)
-        assert echo_app.screen._provider == "openai"
-
-
-async def test_the_form_saves_config_credentials_and_asks_for_the_restart(coco_home):
-    """A filled form lands a config entry plus an encrypted credential and asks
-    the cli loop for the provider restart with the new config selected; no
-    default is written -- none exists."""
-    bridge = Bridge()
-    app = ChatApp(bridge, provider="openai")
-    async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, "openai"))
-        await pilot.pause()
-        await pilot.press(*"probe")
-        await pilot.press("enter")  # name -> model id
-        await pilot.press(*"gpt-4o-mini")
-        await pilot.press("enter")  # model id -> base url
-        await pilot.press(*"https://gw.example.com/v1")
-        await pilot.press("enter")  # base url -> api key
-        await pilot.press(*"sk-dummy")
-        await pilot.press("enter")  # the last field submits
-        await pilot.pause()
-
-    text = (coco_home / "config.toml").read_text()
-    assert "[openai.models.probe]" in text
-    assert 'model = "gpt-4o-mini"' in text
-    assert 'base_url = "https://gw.example.com/v1"' in text
-    assert "default" not in text, "the save writes no default"
-    creds = read_toml(credentials_file())
-    assert is_encrypted(str(creds["openai_api_key"]))
-    assert bridge.restart_profile == "openai"
-    assert bridge.restart_model == "probe", "the new config comes back selected"
-
-
-async def test_the_form_validates_before_writing_anything(coco_home):
-    """An empty model id keeps the form up with the reason shown; no config, no
-    credential, no restart."""
-    bridge = Bridge()
-    app = ChatApp(bridge, provider="openai")
-    async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, "openai"))
-        await pilot.pause()
-        await pilot.press(*"probe")
+        for _ in range(3):  # onto add:glm
+            await pilot.press("down")
         await pilot.press("enter")
-        await pilot.press("enter")  # model id left empty
-        await pilot.press("enter")  # base url left empty
-        await pilot.press(*"sk-dummy")
-        await pilot.press("enter")  # submit with no model id
         await pilot.pause()
         form = app.screen
         assert isinstance(form, AddModelScreen)
-        assert form.query_one("#error", Static).content != ""
-        assert not (coco_home / "config.toml").exists()
-        assert not (coco_home / "credentials.toml").exists()
-        assert bridge.restart_profile is None
-        assert bridge.restart_model is None
+        assert form._provider == "glm"
+
+    app = chat()
+    async with app.run_test() as pilot:
+        await open_menu(pilot)
+        for _ in range(5):  # onto the last row, add provider
+            await pilot.press("down")
+        await pilot.press("enter")
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert form._provider is None
+
+
+async def test_the_existing_provider_form_writes_one_model_and_selects_it(coco_home):
+    """A filled form lands a nested ``[provider.*.model.*]`` entry, preserves
+    the provider's connection and every other model, writes no credential, and
+    asks the drive for the new selection."""
+    seed_config(coco_home)
+    bridge = Bridge()
+    app = chat(bridge)
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
+        await pilot.pause()
+        await pilot.press("enter")  # prefilled model name -> id
+        await pilot.press("enter")  # prefilled id -> params
+        await pilot.press(*"max_tokens=4096, temperature=0.2")
+        await pilot.press("enter")  # params: save
+        await pilot.pause()
+        assert any(choice.selection == "glm/probe" for choice in app.choices), "refreshed"
+        assert any("selected glm/probe" in block_text(block) for block in blocks(app))
+
+    raw = read_toml(config_file())
+    glm = raw["provider"]["glm"]
+    assert glm["type"] == "openai"
+    assert glm["url"] == "https://gw.example.com/v1"
+    assert glm["secret"] == "glm_api_key"
+    assert set(glm["model"]) == {"glm-5.3", "fast", "probe"}
+    assert glm["model"]["probe"] == {"id": "glm-4.6", "max_tokens": 4096, "temperature": 0.2}
+    assert not credentials_file().exists()
+    assert queued(bridge) == [("line", "/model glm/probe")]
+
+
+async def test_the_new_provider_form_writes_the_connection_and_first_model(coco_home):
+    """The provider form writes type, url, the secret's name and one nested
+    model; no credential value is ever written, and the new selection is sent."""
+    bridge = Bridge()
+    app = chat(bridge)
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app))
+        await pilot.pause()
+        await pilot.press(*"deepseek")
+        await pilot.press("enter")  # provider -> type
+        await pilot.press(*"openai")
+        await pilot.press("enter")  # type -> url
+        await pilot.press(*"https://api.deepseek.com/v1")
+        await pilot.press("enter")  # url -> secret
+        await pilot.press(*"deepseek_api_key")
+        await pilot.press("enter")  # secret -> model name
+        await pilot.press(*"chat")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"deepseek-chat")
+        await pilot.press("enter")  # id -> params
+        await pilot.press(*"max_tokens=8192")
+        await pilot.press("enter")  # params: save
+        await pilot.pause()
+
+    raw = read_toml(config_file())
+    assert raw["provider"]["deepseek"] == {
+        "type": "openai",
+        "url": "https://api.deepseek.com/v1",
+        "secret": "deepseek_api_key",
+        "model": {"chat": {"id": "deepseek-chat", "max_tokens": 8192}},
+    }
+    assert not credentials_file().exists()
+    assert queued(bridge) == [("line", "/model deepseek/chat")]
+    assert any(choice.selection == "deepseek/chat" for choice in app.choices)
+
+
+async def test_the_new_provider_form_allows_an_empty_url_and_secret(coco_home):
+    """Both connection fields are optional: an adapter default endpoint and a
+    keyless local service are valid configurations."""
+    bridge = Bridge()
+    app = chat(bridge)
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app))
+        await pilot.pause()
+        await pilot.press(*"local")
+        await pilot.press("enter")  # provider -> type
+        await pilot.press(*"openai")
+        await pilot.press("enter")  # type -> url
+        await pilot.press("enter")  # empty url -> secret
+        await pilot.press("enter")  # empty secret -> name
+        await pilot.press(*"m")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"wire")
+        await pilot.press("enter")  # id -> params
+        await pilot.press("enter")  # params: save
+        await pilot.pause()
+
+    raw = read_toml(config_file())
+    assert raw["provider"]["local"] == {"type": "openai", "model": {"m": {"id": "wire"}}}
+    assert queued(bridge) == [("line", "/model local/m")]
+
+
+async def test_the_form_validates_before_writing_anything(coco_home):
+    """An empty model id keeps the form up with the reason shown; the config
+    is untouched and nothing is sent."""
+    seed_config(coco_home)
+    before = (coco_home / "config.toml").read_text()
+    bridge = Bridge()
+    app = chat(bridge)
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, provider="glm", name="probe"))
+        await pilot.pause()
+        await pilot.press("enter")  # prefilled name -> empty id
+        await pilot.press("enter")  # empty id -> params
+        await pilot.press("enter")  # params: save, no id
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert "model id" in str(form.query_one("#error", Static).content)
+
+    assert (coco_home / "config.toml").read_text() == before
+    assert queued(bridge) == []
+
+
+async def test_the_form_rejects_a_model_that_already_exists(coco_home):
+    """A duplicate model name keeps the form up and writes nothing."""
+    seed_config(coco_home)
+    bridge = Bridge()
+    app = chat(bridge)
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, provider="glm", name="glm-5.3", model="other"))
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.press("enter")
+        await pilot.press("enter")
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert "already exists" in str(form.query_one("#error", Static).content)
+
+    raw = read_toml(config_file())
+    assert raw["provider"]["glm"]["model"]["glm-5.3"] == {"id": "glm-4.5", "max_tokens": 8192}
+    assert queued(bridge) == []
+
+
+async def test_the_form_rejects_a_params_id_override(coco_home):
+    """``id`` is the model's wire id field; a params entry may not shadow it."""
+    seed_config(coco_home)
+    before = (coco_home / "config.toml").read_text()
+    app = chat()
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
+        await pilot.pause()
+        await pilot.press("enter")  # name prefilled
+        await pilot.press("enter")  # id prefilled
+        await pilot.press(*"id=evil")
+        await pilot.press("enter")
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert "model id field" in str(form.query_one("#error", Static).content)
+
+    assert (coco_home / "config.toml").read_text() == before
+
+
+async def test_the_form_writes_a_project_layer_provider_into_that_layer(
+    coco_home, tmp_path, monkeypatch
+):
+    """A provider defined in .coco/config.toml wins the merge; the form must
+    add the model there, not to a shadowed user table."""
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / ".coco" / "config.toml"
+    write_toml(
+        project,
+        {"provider": {"glm": {"type": "openai", "model": {"glm-5.3": {"id": "glm-4.5"}}}}},
+    )
+    app = chat()
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
+        await pilot.pause()
+        await pilot.press("enter")  # name prefilled
+        await pilot.press("enter")  # id prefilled
+        await pilot.press("enter")  # params empty: save
+        await pilot.pause()
+
+    assert read_toml(project)["provider"]["glm"]["model"]["probe"] == {"id": "glm-4.6"}
+    assert not (coco_home / "config.toml").exists()
+    assert any(choice.selection == "glm/probe" for choice in app.choices)
+
+
+async def test_the_new_provider_form_rejects_an_existing_provider(coco_home):
+    """A provider name already in the catalogue keeps the form up."""
+    seed_config(coco_home)
+    app = chat()
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, name="chat", model="x"))
+        await pilot.pause()
+        await pilot.press(*"glm")
+        await pilot.press("enter")  # provider -> type
+        await pilot.press(*"openai")
+        await pilot.press("enter")  # type -> url
+        await pilot.press("enter")  # empty url -> secret
+        await pilot.press("enter")  # empty secret -> name
+        await pilot.press("enter")  # prefilled name -> id
+        await pilot.press("enter")  # prefilled id -> params
+        await pilot.press("enter")  # save
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert "already exists" in str(form.query_one("#error", Static).content)
+
+
+async def test_the_new_provider_form_rejects_an_unknown_type(coco_home):
+    """The type is an adapter name the plugins actually provide."""
+    app = chat()
+    async with app.run_test() as pilot:
+        app.push_screen(AddModelScreen(app, name="chat", model="x"))
+        await pilot.pause()
+        await pilot.press(*"acme")
+        await pilot.press("enter")
+        await pilot.press(*"mystery")
+        await pilot.press("enter")  # type -> url
+        await pilot.press("enter")  # empty url -> secret
+        await pilot.press("enter")  # empty secret -> name
+        await pilot.press("enter")  # prefilled name -> id
+        await pilot.press("enter")  # prefilled id -> params
+        await pilot.press("enter")  # save
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        error = str(form.query_one("#error", Static).content)
+        assert "unknown adapter" in error
+        assert "openai" in error, "the message lists the known types"
 
 
 async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
     """The save rewrites the whole user config, so what it does not know about
-    survives: an unrelated section, another provider's model, and the set
-    default stay exactly as they were."""
+    survives: an unrelated section, another model, the provider's connection."""
     (coco_home / "config.toml").write_text(
-        '[unrelated]\nx = 1\n\n[openai]\ndefault = "old"\n\n'
-        '[openai.models.old]\nmodel = "gpt-3.5-turbo"\n'
+        '[unrelated]\nx = 1\n\n'
+        '[provider.glm]\ntype = "openai"\nurl = "https://gw.example.com/v1"\n\n'
+        '[provider.glm.model."glm-5.3"]\nid = "glm-4.5"\n'
     )
-    bridge = Bridge()
-    app = ChatApp(bridge, provider="openai")
+    app = chat()
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, "openai"))
+        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
         await pilot.pause()
-        await pilot.press(*"probe")
-        await pilot.press("enter")
-        await pilot.press(*"gpt-4o-mini")
-        await pilot.press("enter")
-        await pilot.press("enter")  # no base url
-        await pilot.press(*"sk-dummy")
-        await pilot.press("enter")
+        await pilot.press("enter")  # name prefilled
+        await pilot.press("enter")  # id prefilled
+        await pilot.press("enter")  # params empty: save
         await pilot.pause()
 
     raw = read_toml(config_file())
-    assert set(raw) == {"unrelated", "openai"}
-    assert raw["openai"]["default"] == "old"
-    assert set(raw["openai"]["models"]) == {"old", "probe"}
-    assert raw["openai"]["models"]["probe"] == {"model": "gpt-4o-mini"}
+    assert set(raw) == {"unrelated", "provider"}
+    assert raw["unrelated"]["x"] == 1
+    assert raw["provider"]["glm"]["model"]["glm-5.3"] == {"id": "glm-4.5"}
+    assert raw["provider"]["glm"]["model"]["probe"] == {"id": "glm-4.6"}
 
 
-async def test_a_stored_credential_lets_the_form_skip_the_key(coco_home):
-    """With key_saved the empty key is legal and nothing is written to the
-    credentials file -- the provider keeps the credential it already has."""
+async def test_a_broken_config_keeps_the_form_up(coco_home):
+    """The save is one file write; a file error must surface in the form, not
+    kill the front -- a dead TUI thread leaves the trio side waiting on the
+    bridge forever."""
+    (coco_home / "config.toml").write_text("this is not toml [")
     bridge = Bridge()
-    app = ChatApp(bridge, provider="openai")
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(
-            AddModelScreen(app, "openai", model="gpt-4o", name="big", key_saved=True)
-        )
+        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
         await pilot.pause()
         await pilot.press("enter")  # name prefilled
-        await pilot.press("enter")  # model prefilled
-        await pilot.press("enter")  # base empty
-        await pilot.press("enter")  # key empty, allowed
-        await pilot.pause()
-
-    raw = read_toml(config_file())
-    assert raw["openai"]["models"]["big"] == {"model": "gpt-4o"}
-    assert not credentials_file().exists()
-    assert bridge.restart_profile == "openai"
-    assert bridge.restart_model == "big"
-
-
-
-async def test_a_broken_credentials_file_keeps_the_form_up(coco_home):
-    """Saving touches two files on the TUI thread; a file error must surface
-    in the form, not kill the front -- a dead TUI thread leaves the trio side
-    waiting on the bridge forever."""
-    (coco_home / "credentials.toml").write_text("this is not toml [")
-    bridge = Bridge()
-    app = ChatApp(bridge, provider="openai")
-    async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, "openai", model="gpt-4o", name="big"))
-        await pilot.pause()
-        await pilot.press("enter")  # name prefilled
-        await pilot.press("enter")  # model prefilled
-        await pilot.press("enter")  # base empty
-        await pilot.press(*"sk-dummy")
-        await pilot.press("enter")
+        await pilot.press("enter")  # id prefilled
+        await pilot.press("enter")  # params: save
         await pilot.pause()
         form = app.screen
         assert isinstance(form, AddModelScreen)
         assert "cannot save" in str(form.query_one("#error", Static).content)
-        assert bridge.restart_profile is None
-        assert bridge.restart_model is None
-        assert not bridge.closed()
+    assert not bridge.closed()
+    assert queued(bridge) == []
 
 
-async def test_the_echo_front_names_the_configured_providers():
-    """Echo stays the front when no profile selects a provider, even with one
-    configured; the transcript says so instead of passing echo off as the
-    configured model."""
-    app = ChatApp(Bridge(), configured={"openai"})
+async def test_refresh_keeps_the_old_catalogue_when_the_config_breaks(coco_home):
+    """A catalogue that no longer parses after a refresh keeps the menu's old
+    data and reports why."""
+    app = chat()
+    before = app.choices
+    (coco_home / "config.toml").write_text('[provider.glm]\ntype = "openai"\noops = true\n')
+    async with app.run_test():
+        app.refresh_catalogue()
+        assert app.choices == before
+        assert any("cannot reload models" in block_text(block) for block in blocks(app))
+
+
+async def test_refresh_updates_the_menu_and_the_ribbon(coco_home):
+    """A refresh after an external edit updates both the menu rows and the
+    status band's wire id."""
+    seed_config(coco_home)
+    app = chat(selection="glm/fast")
+    updated = {
+        "provider": {
+            **CATALOGUE["provider"],
+            "glm": {
+                **CATALOGUE["provider"]["glm"],
+                "model": {
+                    **CATALOGUE["provider"]["glm"]["model"],
+                    "fast": {"id": "glm-4.5-flash-v2"},
+                },
+            },
+        }
+    }
+    write_toml(coco_home / "config.toml", updated)
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert any(
-            "echo model in use" in block_text(block) and "openai" in block_text(block)
-            for block in blocks(app)
-        )
+        assert "glm-4.5-flash" in status_text(app)
+        app.refresh_catalogue()
+        await pilot.pause()
+        assert "glm-4.5-flash-v2" in status_text(app)
+        assert any(choice.spec.id == "glm-4.5-flash-v2" for choice in app.choices)
+
+
+async def test_a_broken_catalogue_keeps_the_front_alive(coco_home):
+    """Setup's catalogue read is not fatal: the front starts empty and says why
+    instead of leaving the drive without a UI."""
+    (coco_home / "config.toml").write_text('[provider.glm]\ntype = "openai"\noops = true\n')
+    front = ChatUI._front(TYPES)
+    assert front.choices == ()
+    assert front.providers == ()
+    assert front.selection is None
+    assert front.error is not None
+    app = ChatApp(
+        Bridge(),
+        choices=front.choices,
+        providers=front.providers,
+        types=front.types,
+        selection=front.selection,
+        open_menu=front.open_menu,
+        notice=front.error,
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert any("unknown keys" in block_text(block) for block in blocks(app))
+        assert app.query_one(Input) is not None
 
 
 async def test_a_denied_call_shows_as_a_failed_rail_block():
     """A refusal is a finished-with-result event like any other: the rail
     shows the attempted call and the reason it never ran."""
-    app = ChatApp(Bridge(), provider="openai")
+    app = ChatApp(Bridge())
     async with app.run_test() as pilot:
         app.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "rm -rf /"}'})
         app.show_tool({"call": "t1", "tool": "run_command", "result": "(denied by operator)"})
@@ -927,7 +1169,7 @@ async def test_a_denied_call_shows_as_a_failed_rail_block():
 async def test_a_narrow_terminal_drops_the_right_aligned_meta():
     """Under the width threshold the rail keeps glyph and text; exit codes and
     the ribbon's state give way to width instead of wrapping."""
-    narrow = ChatApp(Bridge(), provider="openai")
+    narrow = ChatApp(Bridge())
     async with narrow.run_test(size=(50, 20)) as pilot:
         narrow.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "x"}'})
         narrow.show_tool({"call": "t1", "tool": "run_command", "result": "exit 0"})
@@ -936,7 +1178,7 @@ async def test_a_narrow_terminal_drops_the_right_aligned_meta():
         assert "run_command" in text and "exit 0" not in text
         assert "ready" not in block_text(narrow.query_one("#status", Static))
 
-    wide = ChatApp(Bridge(), provider="openai")
+    wide = ChatApp(Bridge())
     async with wide.run_test(size=(100, 30)) as pilot:
         wide.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "x"}'})
         wide.show_tool({"call": "t1", "tool": "run_command", "result": "exit 0"})
@@ -973,7 +1215,95 @@ async def test_the_menu_line_opens_the_inline_panel_and_tab_toggles_it():
         assert menu_panel(app) is None
 
 
+# --- setup and line mode ------------------------------------------------------
+
+
+def test_the_remembered_selection_opens_the_session_on_it(coco_home):
+    """state.toml's validated selection reaches the front; the menu stays shut."""
+    seed_config(coco_home)
+    write_toml(coco_home / "state.toml", {"chat": {"model": "glm/fast"}})
+    front = ChatUI._front(TYPES)
+    assert front.selection == "glm/fast"
+    assert front.open_menu is False
+    assert front.error is None
+
+
+def test_a_stale_selection_is_dropped_and_opens_the_menu(coco_home):
+    """A state file naming a model the catalogue no longer has is no selection;
+    the front carries the notice so the report does not race the app loop."""
+    seed_config(coco_home)
+    write_toml(coco_home / "state.toml", {"chat": {"model": "glm/gone"}})
+    front = ChatUI._front(TYPES)
+    assert front.selection is None
+    assert front.open_menu is True
+    assert front.error is None
+    assert front.notice is not None
+    assert "last model 'glm/gone' is not configured" in front.notice
+
+
+def test_line_mode_reports_a_stale_selection(coco_home, capsys):
+    """Line mode prints the same stale-selection notice before the drive runs."""
+    seed_config(coco_home)
+    write_toml(coco_home / "state.toml", {"chat": {"model": "glm/gone"}})
+    ChatUI._line_notice(ChatUI._front(TYPES))
+    err = capsys.readouterr().err
+    assert "last model 'glm/gone' is not configured" in err
+
+
+def test_line_mode_names_the_selection_command(coco_home, capsys):
+    """Line mode has no menu: it says how to select a model instead."""
+    seed_config(coco_home)
+    ChatUI._line_notice(ChatUI._front(TYPES))
+    err = capsys.readouterr().err
+    assert "no model selected" in err
+    assert "/model <provider>/<model>" in err
+    assert "echo" not in err
+
+
+def test_line_mode_reports_a_broken_catalogue(coco_home, capsys):
+    """A catalogue that does not parse is reported, not swallowed."""
+    (coco_home / "config.toml").write_text('[provider.glm]\ntype = "openai"\noops = true\n')
+    ChatUI._line_notice(ChatUI._front(TYPES))
+    err = capsys.readouterr().err
+    assert "catalogue" in err
+    assert "oops" in err
+
+
+def test_line_mode_echoes_the_selection(capsys):
+    """``Console.set_model`` in line mode is one plain line, clearing included."""
+    ui = ChatUI()
+    ui.set_model("glm/fast")
+    assert capsys.readouterr().out.strip() == "model -> glm/fast"
+    ui.set_model(None)
+    assert capsys.readouterr().out.strip() == "(no model selected)"
+
+
 # --- slash completion ---------------------------------------------------------
+
+
+class _PluginHook:
+    """A plugin command source that tries to shadow the built-in reload."""
+
+    def commands(self):
+        return [
+            [
+                SimpleNamespace(name="reload", summary="shadowed"),
+                SimpleNamespace(name="tools", summary="list the aggregated toolset"),
+            ]
+        ]
+
+
+def test_the_completion_catalogue_keeps_builtins_ahead_of_plugin_commands():
+    """The built-in reload is listed once, with the front's summary; a plugin
+    command of the same name never shadows it, and new plugin names join."""
+    ctx = cast(Any, SimpleNamespace(hook=_PluginHook()))
+    assert ChatUI._commands(ctx) == [
+        ("menu", "open the menu"),
+        ("model", "switch the selected model"),
+        ("reload", "reload config and credentials"),
+        ("quit", "leave the session"),
+        ("tools", "list the aggregated toolset"),
+    ]
 
 
 async def test_a_slash_shows_every_command_and_the_word_narrows_it():
@@ -984,7 +1314,7 @@ async def test_a_slash_shows_every_command_and_the_word_narrows_it():
         await pilot.press("/")
         await pilot.pause()
         assert command_panel(app) is not None
-        assert command_names(app) == ["menu", "model", "quit", "tools"]
+        assert command_names(app) == ["menu", "model", "reload", "quit", "tools"]
 
         await pilot.press("t", "o")
         await pilot.pause()
@@ -1102,7 +1432,7 @@ async def test_the_layout_aligns_chrome_with_the_editors_inner_column():
     """The kimi-style gutter: transcript and status sit two columns in, the
     same column the editor's text starts at inside its border; the editor box
     itself spans the full width."""
-    app = ChatApp(Bridge(), provider="openai")
+    app = ChatApp(Bridge())
     async with app.run_test(size=(100, 30)) as pilot:
         app.show_user("hi")
         await pilot.pause()
@@ -1115,7 +1445,7 @@ async def test_the_layout_aligns_chrome_with_the_editors_inner_column():
 async def test_the_status_fold_hint_appears_only_with_a_result_to_fold():
     """A second status line carries ctrl+t only while a completed result can
     be folded or unfolded; with nothing to fold the line does not exist."""
-    app = ChatApp(Bridge(), provider="openai")
+    app = ChatApp(Bridge())
     async with app.run_test(size=(100, 30)) as pilot:
         assert "ctrl+t" not in status_text(app)
         app.show_tool({"call": "t1", "tool": "read_file", "args": '{"path": "x"}'})
@@ -1125,18 +1455,3 @@ async def test_the_status_fold_hint_appears_only_with_a_result_to_fold():
         app.action_toggle_detail()
         await pilot.pause()
         assert "ctrl+t collapse" in status_text(app)
-
-
-async def test_an_add_row_on_a_credentialed_provider_makes_the_key_optional():
-    """Choosing add model on a provider that already holds a credential lands
-    in the form with the key optional; a fresh provider still requires it."""
-    bridge = Bridge()
-    app = ChatApp(bridge, provider="openai", has_key={"openai": True})
-    async with app.run_test() as pilot:
-        await open_menu(pilot)
-        await pilot.press("down")  # past echo, onto "add"
-        await pilot.press("enter")
-        await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert form._key_saved is True

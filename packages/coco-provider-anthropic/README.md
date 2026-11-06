@@ -1,9 +1,11 @@
 # coco-provider-anthropic
 
-The Anthropic Messages API as a coco `Model` provider, over the official
-`anthropic` SDK; the wire mapping lives in `convert.py` so tests pin it
-without a client or a network. Depends only on `coco-api` -- the provider
-facade contract -- never on the application or the core.
+The Anthropic Messages API as a coco `Model` adapter, over the official
+`anthropic` SDK; the wire mapping lives in `convert.py` so tests pin it without
+a client or a network. It is a stateless wire interface: the caller resolves one
+`coco.api.provider.ModelSpec` per call, and the adapter maps it to the SDK. The
+package depends only on `coco-api` -- the provider facade contract -- never on
+the application or the core.
 
 Setup:
 
@@ -13,30 +15,63 @@ Setup:
    coco secret set anthropic_api_key
    ```
 
-2. Optional per-deployment settings under the plugin's own section of
-   `config.toml`. `max_tokens` is the API's one required generation
-   parameter; an entry may carry `base_url` (proxies), its own
-   `api_key_secret`, `headers`, `extra_body` and `timeout`:
+2. Configure a provider instance per endpoint under `[provider.<name>]` in
+   `config.toml`. `type` names the adapter; `secret` names a credential, not
+   the key itself. A provider holds any number of models, each a nested
+   `[provider.<name>.model."<model name>"]` table whose `id` is the wire model
+   id and whose other keys become request parameters:
 
    ```toml
-   [anthropic.models.deep]
-   model = "claude-sonnet-4-5"
+   [provider.anthropic]
+   type = "anthropic"
+   secret = "anthropic_api_key"
+
+   [provider.anthropic.model."claude-sonnet-4-5"]
+   id = "claude-sonnet-4-5"
    max_tokens = 1024
-   base_url = "https://proxy.example.com/v1"
+
+   [provider.proxy]
+   type = "anthropic"
+   url = "https://proxy.example.com"
+   secret = "proxy_key"
+
+   [provider.proxy.model."claude-opus-5-5"]
+   id = "claude-opus-5-5"
    ```
 
-   There is no configuration default: the caller selects a config for the
-   session, and inside chat `/model <name>` does it. A flat section
-   (`[anthropic]` with a top-level `model`) is one config named `main`; a
-   `default` key in the section is ignored.
+   `url` defaults to `https://api.anthropic.com`, `timeout` to 120 seconds, and
+   an empty `secret` means a keyless endpoint (the SDK receives a placeholder
+   key). `max_tokens` is required by the API: the adapter supplies 1024 when
+   the model entry does not set it. The parser is strict: an unknown provider
+   key and a model entry without `id` fail when the catalogue is read. The
+   adapter refuses request parameters that collide with the keys it builds
+   itself (`model`, `messages`, `input`, `tools`, `timeout`, `extra_body`,
+   `stream`).
 
-3. Use the bundled profile, which pairs this provider with the agent loop:
+3. Select a model by `provider/model`. `coco chat` injects every installed
+   adapter the profile does not already list, so the bundled `agent` profile
+   reaches this adapter. The bundled `anthropic` profile lists it alongside the
+   agent loop:
 
    ```bash
    coco chat -p anthropic
    ```
 
-Inside a session, `/model <name>` selects a named config; a call with no
-selection is refused with the available names. The client sends the default
-user agent `coco/<version>`; an entry's `headers` override it. Errors raise
-`coco.api.errors.ProviderError`, naming the provider.
+   Inside the session:
+
+   ```
+   /model anthropic/claude-sonnet-4-5
+   ```
+
+   The chat front remembers a selection in `state.toml`; with configured models
+   and no selection it opens the menu.
+
+The add-model form writes these tables and asks only for the credential name;
+the value is stored separately with `coco secret set`. Every call carries its
+own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
+`params`), so a model configured after assembly is callable without a restart.
+A missing credential raises `coco.api.errors.ProviderError` naming
+`coco secret set`; the adapter reads no configuration at setup. One SDK client
+is cached per endpoint, credential and header set, and a rotated credential
+rebuilds it. The client sends the default user agent `coco/<version>`; a spec's
+`headers` override it. Errors raise `ProviderError`, naming the adapter.

@@ -1,0 +1,231 @@
+"""The model catalogue: ``[provider.*]`` configuration as selectable models.
+
+Provider configuration is app policy, not a provider's concern:
+
+    [provider.glm]
+    type = "openai"
+    secret = "glm_api_key"
+    url = "https://open.bigmodel.cn/api/paas/v4"
+
+    [provider.glm.model."glm-5.3"]
+    id = "glm-4.5"
+    max_tokens = 8192
+
+``type`` names the ``Model`` implementation; ``secret`` names a credential,
+not the key itself. A model's selection id is ``provider/model``; ``id`` is the
+wire model id. :func:`choices` builds the fully resolved
+:class:`coco.api.provider.ModelSpec`, so the drive hands a provider a call, not
+a configuration name, and the provider never reads configuration.
+
+The parser is deliberately strict: an unknown provider key is a typo, and a
+model entry without an ``id`` could never be called.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from coco.api.provider import ModelSpec
+
+#: The top-level config section. The core keeps it verbatim in ``plugin_config``.
+PROVIDER_SECTION = "provider"
+
+#: The per-provider table holding its models, keyed by model name.
+MODEL_TABLE = "model"
+
+#: The keys a provider table may carry; everything else is a typo.
+_PROVIDER_KEYS = frozenset(
+    {"type", "url", "secret", "headers", "timeout", "extra_body", MODEL_TABLE}
+)
+
+
+class CatalogueError(ValueError):
+    """The provider configuration cannot be read as a model catalogue."""
+
+
+class SelectionError(CatalogueError):
+    """The selection is malformed or names no configured model.
+
+    Distinct from a catalogue that cannot be parsed: a stale selection is
+    cleared, while an unreadable catalogue must leave the remembered
+    selection alone so fixing the configuration can bring it back.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class ModelInfo:
+    """One configured model: its name, wire id and request parameters."""
+
+    name: str
+    id: str
+    params: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderInfo:
+    """One configured provider: the interface it uses and its models."""
+
+    name: str
+    type: str
+    url: str
+    secret: str
+    headers: dict[str, str]
+    timeout: float | None
+    extra_body: dict[str, Any]
+    models: tuple[ModelInfo, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelChoice:
+    """One selectable model, resolved to the spec a provider call takes."""
+
+    provider: str
+    name: str
+    type: str
+    spec: ModelSpec
+
+    @property
+    def selection(self) -> str:
+        """The canonical selection id, ``provider/model``."""
+        return f"{self.provider}/{self.name}"
+
+    @property
+    def label(self) -> str:
+        """The menu row: provider, model name and wire id."""
+        return f"{self.provider} / {self.name} ({self.spec.id})"
+
+
+def providers(plugin_config: Mapping[str, Any]) -> tuple[ProviderInfo, ...]:
+    """Every configured provider, in configuration order.
+
+    A provider with no models is kept: the menu offers it an add-model row.
+    """
+    section = plugin_config.get(PROVIDER_SECTION, {})
+    if not isinstance(section, Mapping):
+        raise CatalogueError(f"{PROVIDER_SECTION}: must be a table")
+    found: list[ProviderInfo] = []
+    for name, raw in section.items():
+        path = f"{PROVIDER_SECTION}.{name}"
+        _check_name(name, path)
+        if not isinstance(raw, Mapping):
+            raise CatalogueError(f"{path}: must be a table")
+        unknown = sorted(set(raw) - _PROVIDER_KEYS)
+        if unknown:
+            raise CatalogueError(f"{path}: unknown keys: {', '.join(unknown)}")
+        found.append(
+            ProviderInfo(
+                name=str(name),
+                type=_str(raw, "type", path, required=True),
+                url=_str(raw, "url", path),
+                secret=_str(raw, "secret", path),
+                headers=_headers(raw.get("headers"), path),
+                timeout=_timeout(raw.get("timeout"), path),
+                extra_body=_table(raw.get("extra_body"), f"{path}.extra_body"),
+                models=_models(raw.get(MODEL_TABLE), path),
+            )
+        )
+    return tuple(found)
+
+
+def choices(plugin_config: Mapping[str, Any]) -> tuple[ModelChoice, ...]:
+    """Every configured model as a selectable choice, in configuration order."""
+    return tuple(
+        ModelChoice(
+            provider=provider.name,
+            name=model.name,
+            type=provider.type,
+            spec=ModelSpec(
+                id=model.id,
+                url=provider.url,
+                secret=provider.secret,
+                headers=dict(provider.headers),
+                timeout=provider.timeout,
+                extra_body=dict(provider.extra_body),
+                params=dict(model.params),
+            ),
+        )
+        for provider in providers(plugin_config)
+        for model in provider.models
+    )
+
+
+def resolve(plugin_config: Mapping[str, Any], selection: str) -> ModelChoice:
+    """The choice named by ``provider/model``; a loud error when it is absent."""
+    provider, separator, model = selection.partition("/")
+    if not separator or not provider or not model:
+        raise SelectionError(f"selection must be provider/model: {selection!r}")
+    available = choices(plugin_config)
+    for choice in available:
+        if choice.provider == provider and choice.name == model:
+            return choice
+    known = ", ".join(choice.selection for choice in available) or "none"
+    raise SelectionError(f"unknown model {selection!r}; configured: {known}")
+
+
+def _models(raw: Any, path: str) -> tuple[ModelInfo, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, Mapping):
+        raise CatalogueError(f"{path}.{MODEL_TABLE}: must be a table")
+    found: list[ModelInfo] = []
+    for name, entry in raw.items():
+        model_path = f'{path}.{MODEL_TABLE}."{name}"'
+        _check_name(name, model_path)
+        if not isinstance(entry, Mapping):
+            raise CatalogueError(f"{model_path}: must be a table")
+        params = {str(key): value for key, value in entry.items() if key != "id"}
+        found.append(
+            ModelInfo(name=str(name), id=_str(entry, "id", model_path, required=True), params=params)
+        )
+    return tuple(found)
+
+
+def _check_name(name: Any, path: str) -> None:
+    if not isinstance(name, str) or not name:
+        raise CatalogueError(f"{path}: name must be a non-empty string")
+    if "/" in name:
+        raise CatalogueError(f"{path}: names may not contain '/'")
+
+
+def _str(raw: Mapping[str, Any], key: str, path: str, *, required: bool = False) -> str:
+    value = raw.get(key)
+    if value is None:
+        if required:
+            raise CatalogueError(f"{path}: {key} is required")
+        return ""
+    if not isinstance(value, str):
+        raise CatalogueError(f"{path}.{key}: must be a string")
+    if required and not value:
+        raise CatalogueError(f"{path}: {key} is required")
+    return value
+
+
+def _headers(raw: Any, path: str) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise CatalogueError(f"{path}.headers: must be a table")
+    headers: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(value, str):
+            raise CatalogueError(f"{path}.headers.{key}: must be a string")
+        headers[str(key)] = value
+    return headers
+
+
+def _timeout(raw: Any, path: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise CatalogueError(f"{path}.timeout: must be a number")
+    return float(raw)
+
+
+def _table(raw: Any, path: str) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise CatalogueError(f"{path}: must be a table")
+    return dict(raw)

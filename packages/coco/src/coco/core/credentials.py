@@ -1,8 +1,8 @@
 """Credential writing: the one place a secret lands in credentials.toml.
 
-Both writers of credentials -- `coco secret set` and the chat front's
-add-model form -- go through here, so encryption, the merged rewrite and
-the 0600 mode cannot drift apart.
+``coco secret set`` goes through here, so encryption, the merged rewrite and
+the 0600 mode live in one place. The chat add-model form writes configuration
+only: the user stores the key with ``coco secret set``.
 """
 
 from coco.core.crypto import encrypt, load_or_create_keyfile

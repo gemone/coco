@@ -1,8 +1,12 @@
 """The Anthropic Messages API adapter.
 
-One plugin: setup checks the credential loudly, parses the named-config pool,
-and builds one SDK client per named config lazily. Wire mapping lives in the
-convert module so tests pin it without a client or a network.
+One plugin providing ``Model`` under its own name. It is a stateless wire
+interface: the caller resolves a :class:`coco.api.provider.ModelSpec` for one
+call and the adapter maps it to the SDK -- endpoint, credential, headers,
+timeout and request parameters all arrive with the spec. No configuration is
+read here, so a model configured after setup is callable without a restart.
+Wire mapping lives in the convert module so tests pin it without a client or a
+network.
 """
 
 import importlib.metadata
@@ -15,15 +19,20 @@ import anyio
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, model_pool
+from coco.api.provider import FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
 from coco.provider_anthropic.convert import from_messages_response, to_messages, to_tools
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 DEFAULT_MAX_TOKENS = 1024
-DEFAULT_SECRET = "anthropic_api_key"
 DEFAULT_TIMEOUT = 120.0
+
+#: Request keys the adapter builds itself; a spec's ``params`` may not set them.
+_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream"})
+
+#: The SDK requires a key, but a local endpoint speaks no auth.
+_NO_CREDENTIAL = "not-needed"
 
 
 def _version() -> str:
@@ -40,96 +49,89 @@ _USER_AGENT = f"coco/{_version()}"
 class AnthropicModel(FacadePlugin, Model):
     """Provides ``Model`` as ``"anthropic"``: the Messages API.
 
-    Everything is deployment configuration, not code: the key is the secret
-    named by ``api_key_secret``, and the section's named model configs are the
-    switchable instances. Missing credentials fail the assembly at setup,
-    loudly.
+    A stateless wire interface: every call carries its own spec, so setup reads
+    no configuration and checks no credential. ``max_tokens`` is required by
+    the API, so the adapter supplies its default when the spec's parameters do
+    not.
     """
 
     provides = ((Model, "anthropic"),)
 
     def __init__(self) -> None:
         self._secret: Callable[[str], str | None] | None = None
-        self._secret_name = DEFAULT_SECRET
-        self._pool: dict[str, dict[str, Any]] = {}
-        self._clients: dict[str, Any] = {}
+        self._clients: dict[tuple[str, str, str, tuple[tuple[str, str], ...]], Any] = {}
+
+    @property
+    def _label(self) -> str:
+        """The plugin's own name (its error-message prefix): the second half
+        of its ``provides`` declaration."""
+        return str(type(self).provides[0][1])
 
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
         self._secret = ctx.secret
-        self._secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
-        if self._secret(self._secret_name) is None:
-            raise ProviderError(f"anthropic: no API key; set {self._secret_name} in credentials.toml")
-        self._pool = model_pool(ctx.config(), provider="anthropic")
 
-    def _key_for(self, entry: dict[str, Any]) -> str:
-        """The key for one named config: its own ``api_key_secret`` if it
-        names one, else the section default. Entry-specific keys are read
-        lazily -- only the config that uses them is charged for them."""
+    def _key(self, spec: ModelSpec) -> str:
+        """The credential the spec names; a keyless endpoint gets a placeholder."""
+        if not spec.secret:
+            return _NO_CREDENTIAL
         assert self._secret is not None
-        key = self._secret(str(entry.get("api_key_secret", self._secret_name)))
+        key = self._secret(spec.secret)
         if key is None:
-            name = entry.get("api_key_secret", self._secret_name)
-            raise ProviderError(f"anthropic: no API key; set {name} in credentials.toml")
+            raise ProviderError(
+                f"{self._label}: no credential {spec.secret!r}; set it with coco secret set"
+            )
         return key
 
-    def _model_entry(self, name: str) -> dict[str, Any]:
-        entry = self._pool.get(name)
-        if entry is None:
-            raise ProviderError(
-                f"anthropic: unknown model config {name!r}; "
-                f"known: {', '.join(sorted(self._pool))}"
-            )
-        return entry
+    def _client_for(self, spec: ModelSpec) -> Any:
+        """One SDK client per endpoint, credential and header set.
 
-    def _headers_for(self, entry: dict[str, Any]) -> dict[str, str]:
-        """The client's default headers: the coco user agent, then the
-        entry's own ``headers`` -- which win."""
-        extra = {str(k): str(v) for k, v in entry.get("headers", {}).items()}
-        return {"User-Agent": _USER_AGENT, **extra}
-
-    def _client_for(self, name: str) -> Any:
-        """One SDK client per named config, cached: the client is built with
-        the entry's base URL, key and headers, so it holds for its whole life."""
-        client = self._clients.get(name)
+        The cache key carries the resolved key itself, so rotating the
+        credential in place rebuilds the client instead of keeping the old one.
+        """
+        key = self._key(spec)
+        cache_key = (
+            spec.url or DEFAULT_BASE_URL,
+            spec.secret,
+            key,
+            tuple(sorted(spec.headers.items())),
+        )
+        client = self._clients.get(cache_key)
         if client is None:
-            entry = self._model_entry(name)
             client = anthropic.Anthropic(
-                base_url=str(entry.get("base_url", DEFAULT_BASE_URL)),
-                api_key=self._key_for(entry),
-                default_headers=self._headers_for(entry),
+                base_url=cache_key[0],
+                api_key=key,
+                default_headers={"User-Agent": _USER_AGENT, **spec.headers},
             )
-            self._clients[name] = client
+            self._clients[cache_key] = client
         return client
 
     async def complete(
         self,
         messages: list[Message],
         *,
-        model: str | None = None,
+        spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
     ) -> Message:
-        if model is None:
+        reserved = sorted(_RESERVED_PARAMS.intersection(spec.params))
+        if reserved:
             raise ProviderError(
-                f"anthropic: no model selected; available: {', '.join(sorted(self._pool))}"
+                f"{self._label}: params may not set {', '.join(reserved)}; the adapter does"
             )
-        name = model
-        entry = self._model_entry(name)
-        kwargs: dict[str, Any] = {
-            "model": entry["model"],
-            "max_tokens": int(entry.get("max_tokens", DEFAULT_MAX_TOKENS)),
-            "messages": to_messages(messages),
-            "timeout": float(entry.get("timeout", DEFAULT_TIMEOUT)),
-        }
+        kwargs: dict[str, Any] = dict(spec.params)
+        kwargs["model"] = spec.id
+        kwargs.setdefault("max_tokens", DEFAULT_MAX_TOKENS)
+        kwargs["messages"] = to_messages(messages)
+        kwargs["timeout"] = spec.timeout or DEFAULT_TIMEOUT
         if tools:
             kwargs["tools"] = to_tools(tools)
-        if "extra_body" in entry:
-            kwargs["extra_body"] = entry["extra_body"]
-        client = self._client_for(name)
+        if spec.extra_body:
+            kwargs["extra_body"] = spec.extra_body
+        client = self._client_for(spec)
         try:
             response = await anyio.to_thread.run_sync(
                 partial(client.messages.create, **kwargs)
             )
         except Exception as exc:
-            raise ProviderError(f"anthropic: {exc}") from exc
+            raise ProviderError(f"{self._label}: {exc}") from exc
         return from_messages_response(response.model_dump())

@@ -1,11 +1,11 @@
 # coco-provider-openai
 
-The official OpenAI SDK as coco `Model` providers: two adapters -- Chat
-Completions (`openai`, wire mapping in `convert.py`) and the Responses API
-(`openai-responses`, `convert_responses.py`) -- sharing the credential check,
-the named-config pool and one SDK client per named config. Depends only on
-`coco-api` -- the provider facade contract -- never on the application or
-the core.
+The official OpenAI SDK as coco `Model` adapters: Chat Completions (`openai`,
+wire mapping in `convert.py`) and the Responses API (`openai-responses`,
+`convert_responses.py`). Both are stateless wire interfaces: the caller resolves
+one `coco.api.provider.ModelSpec` per call, and the adapter maps it to the SDK.
+The package depends only on `coco-api` -- the provider facade contract -- never
+on the application or the core.
 
 Setup:
 
@@ -15,37 +15,76 @@ Setup:
    coco secret set openai_api_key
    ```
 
-2. Optional per-deployment settings under the plugin's own section of
-   `config.toml`. Named configs are the switchable instances; an entry may
-   carry `base_url` (any OpenAI-compatible endpoint: vLLM, gateways), its own
-   `api_key_secret`, `headers`, `extra_body` and `timeout`:
+2. Configure a provider instance per endpoint under `[provider.<name>]` in
+   `config.toml`. `type` names the adapter; `secret` names a credential, not
+   the key itself. A provider holds any number of models, each a nested
+   `[provider.<name>.model."<model name>"]` table whose `id` is the wire model
+   id and whose other keys become request parameters:
 
    ```toml
-   [openai.models.fast]
-   model = "gpt-4o-mini"
+   [provider.openai]
+   type = "openai"
+   secret = "openai_api_key"
 
-   [openai.models.deep]
-   model = "o3"
-   base_url = "https://gateway/v1"
-   api_key_secret = "openai_gateway_key"
+   [provider.openai.model."gpt-4o-mini"]
+   id = "gpt-4o-mini"
+
+   [provider.gateway]
+   type = "openai"
+   url = "https://gateway.example.com/v1"
+   secret = "gateway_key"
+   headers = { X-Team = "coco" }
+   timeout = 30.0
+
+   [provider.gateway.model."o3"]
+   id = "o3"
+   max_tokens = 8192
    ```
 
-   There is no configuration default: the caller selects a config for the
-   session, and inside chat `/model <name>` does it. A flat section
-   (`[openai]` with a top-level `model`) is one config named `main`; a
-   `default` key in the section is ignored.
+   `url` defaults to `https://api.openai.com/v1`, `timeout` to 120 seconds, and
+   an empty `secret` means a keyless endpoint (the SDK receives a placeholder
+   key). The parser is strict: an unknown provider key and a model entry
+   without `id` fail when the catalogue is read. The adapter refuses request
+   parameters that collide with the keys it builds itself (`model`,
+   `messages`, `input`, `tools`, `timeout`, `extra_body`, `stream`).
 
-   The Responses adapter reads the same shape from its own
-   `[openai-responses]` section.
+   The Responses adapter uses the same shape with
+   `type = "openai-responses"`:
 
-3. The bundled profiles pair the agent loop with each adapter:
+   ```toml
+   [provider.responses]
+   type = "openai-responses"
+   secret = "openai_api_key"
+
+   [provider.responses.model."gpt-5-mini"]
+   id = "gpt-5-mini"
+   ```
+
+3. Select a model by `provider/model`. `coco chat` injects every installed
+   adapter the profile does not already list, so the bundled `agent` profile
+   reaches both types. The bundled `openai` and `openai-responses` profiles
+   list one adapter each alongside the agent loop:
 
    ```bash
    coco chat -p openai
    coco chat -p openai-responses
    ```
 
-Inside a session, `/model <name>` selects a named config; a call with no
-selection is refused with the available names. Clients send the default
-user agent `coco/<version>`; an entry's `headers` override it. Errors raise
-`coco.api.errors.ProviderError`, naming the adapter.
+   Inside the session:
+
+   ```
+   /model openai/gpt-4o-mini
+   ```
+
+   The chat front remembers a selection in `state.toml`; with configured models
+   and no selection it opens the menu.
+
+The add-model form writes these tables and asks only for the credential name;
+the value is stored separately with `coco secret set`. Every call carries its
+own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
+`params`), so a model configured after assembly is callable without a restart.
+A missing credential raises `coco.api.errors.ProviderError` naming
+`coco secret set`; the adapter reads no configuration at setup. One SDK client
+is cached per endpoint, credential and header set, and a rotated credential
+rebuilds it. Clients send the default user agent `coco/<version>`; a spec's
+`headers` override it. Errors raise `ProviderError`, naming the adapter.

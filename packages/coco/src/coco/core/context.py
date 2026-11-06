@@ -220,14 +220,19 @@ class RealContext(Context):
     def select(self, cap: type[T], name: str | None = None) -> T:
         impl = name if name is not None else self._plan.selected.get(cap)
         found = self._caps.get((cap, impl)) if impl is not None else None
-        if found is None:
-            if impl is not None:
-                registered = names(key[1] for key in self._caps if key[0] is cap)
-                raise CapabilityNotFound(
-                    f"no implementation {impl!r} of {cap.__name__}; registered: {registered}"
-                )
+        if found is not None:
+            return cast(T, found[1])
+        if impl is not None:
+            registered = names(key[1] for key in self._caps if key[0] is cap)
+            raise CapabilityNotFound(
+                f"no implementation {impl!r} of {cap.__name__}; registered: {registered}"
+            )
+        registered_names = [key[1] for key in self._caps if key[0] is cap]
+        if not registered_names:
             raise CapabilityNotFound(f"nothing registered for {cap.__name__} in this profile")
-        return cast(T, found[1])
+        raise CapabilityNotFound(
+            f"no default {cap.__name__} selected; name one of: {names(registered_names)}"
+        )
 
     def try_select(self, cap: type[T], name: str | None = None) -> T | None:
         try:
@@ -244,6 +249,19 @@ class RealContext(Context):
         if self._bus is None:
             raise ContractViolation("no event bus: core does not own one, a driver must supply it")
         return self._bus
+
+    def reload(self) -> None:
+        """Re-read the data the assembly reads, without re-solving it.
+
+        The plan and the capability table stay as they are. The app config is
+        re-read from disk and the decoded credentials are dropped, so the next
+        ``secret`` call sees the file as it is now. Re-resolving the assembly
+        is a restart, not a reload.
+        """
+        from coco.core.config import load
+
+        self._app_config = load()
+        self._secrets = None
 
     def secret(self, name: str) -> str | None:
         """Read a secret, decoding the credential file once.

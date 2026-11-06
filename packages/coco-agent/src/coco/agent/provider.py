@@ -3,8 +3,12 @@
 from collections.abc import Sequence
 
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model
+from coco.api.provider import FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
+
+#: The development adapter's implementation name. It is never offered by the
+#: chat menu or the add-provider form; the echo profile assembles it for tests.
+ECHO_IMPL = "echo"
 
 
 class EchoModel(FacadePlugin, Model):
@@ -12,16 +16,16 @@ class EchoModel(FacadePlugin, Model):
 
     Zero dependencies, so the whole loop closes without any external service.
     Real providers arrive as their own packages implementing ``Model`` under
-    other names; the profile's ``[select]`` switches between them.
+    their own interface names; the spec is ignored here.
     """
 
-    provides = ((Model, "echo"),)
+    provides = ((Model, ECHO_IMPL),)
 
     async def complete(
         self,
         messages: list[Message],
         *,
-        model: str | None = None,
+        spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
     ) -> Message:
         last = next((m for m in reversed(messages) if m.role == "user"), None)

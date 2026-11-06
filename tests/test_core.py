@@ -104,14 +104,25 @@ def test_select_for_a_capability_this_profile_does_not_use_is_ignored():
     assert plan.selected == {ChatTransport: "t"}
 
 
-def test_two_implementations_without_a_select_is_ambiguous():
+def test_two_implementations_without_a_select_stay_unselected():
+    """Several implementations and no `[select]`: the capability has no
+    default. Named selection is the normal path, so nothing is forced; the
+    single-provider capability is still auto-selected."""
     class Alt(Plugin):
         provides = ((Loop, "other"),)
 
-    with pytest.raises(CapabilityNotFound) as exc:
-        plan_from(discovered(a=NeedsTransport, b=Transport, c=Alt))
-    assert "must name Loop" in str(exc.value)
-    assert "other" in str(exc.value), "the error must list the candidates"
+    plan = plan_from(discovered(a=NeedsTransport, b=Transport, c=Alt))
+
+    assert plan.selected == {ChatTransport: "t"}
+
+
+def test_a_select_still_chooses_among_several_implementations():
+    class Alt(Plugin):
+        provides = ((Loop, "other"),)
+
+    plan = plan_from(discovered(a=NeedsTransport, b=Transport, c=Alt), select={"Loop": "other"})
+
+    assert plan.selected == {ChatTransport: "t", Loop: "other"}
 
 
 def test_two_capabilities_with_the_same_name_are_rejected():
@@ -207,6 +218,36 @@ def test_try_select_returns_none_before_the_provider_is_set_up():
 
     assert ctx.try_select(ChatTransport) is None
     assert ctx.try_select(ChatTransport, "t") is None
+
+
+def test_select_without_a_default_names_the_registered_implementations():
+    """No `[select]` and several implementations: the nameless form has no
+    answer, and the error says so instead of guessing."""
+    class A(Plugin):
+        provides = ((Loop, "a"),)
+
+    class B(Plugin):
+        provides = ((Loop, "b"),)
+
+    ctx = RealContext(plan=plan_from(discovered(a=A, b=B)), config=AppConfig())
+    with ctx.installing("a"):
+        ctx.provide(Loop, "a", object())
+    with ctx.installing("b"):
+        ctx.provide(Loop, "b", object())
+
+    with pytest.raises(CapabilityNotFound) as exc:
+        ctx.select(Loop)
+
+    assert str(exc.value) == "no default Loop selected; name one of: a, b"
+
+
+def test_select_with_nothing_registered_keeps_the_old_message():
+    ctx = real_ctx()
+
+    with pytest.raises(CapabilityNotFound) as exc:
+        ctx.select(ChatTransport)
+
+    assert str(exc.value) == "nothing registered for ChatTransport in this profile"
 
 
 # --- ownership: the part core cannot delegate -------------------------------
@@ -495,6 +536,26 @@ def test_a_malformed_credentials_file_raises(coco_home):
 
     with pytest.raises(ConfigError):
         ctx.secret("key")
+
+
+def test_reload_re_reads_the_config_and_drops_cached_credentials(coco_home):
+    """Reload refreshes data only: the same context picks up a rewritten
+    config and credentials, while its plan and registrations stay in place."""
+    (coco_home / "config.toml").write_text("[one]\nvalue = 1\n")
+    (coco_home / "credentials.toml").write_text('key = "first"\n')
+    ctx = real_ctx()
+    ctx.reload()
+    with ctx.installing("one"):
+        assert ctx.config() == {"value": 1}
+    assert ctx.secret("key") == "first"
+
+    (coco_home / "config.toml").write_text("[two]\nvalue = 2\n")
+    (coco_home / "credentials.toml").write_text('key = "second"\n')
+    ctx.reload()
+
+    with ctx.installing("two"):
+        assert ctx.config() == {"value": 2}
+    assert ctx.secret("key") == "second"
 
 
 # --- discovery ---------------------------------------------------------------

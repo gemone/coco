@@ -2,36 +2,52 @@
 
 A provider is its own distribution and depends only on ``coco-api``: it
 implements this protocol and registers as a plugin providing ``Model`` under
-its own name. The profile's ``[select]`` says which implementation a
-deployment uses as the default; consumers never import a provider -- they
-``ctx.select(Model)``, optionally naming an implementation. Packages adapt to
-each other here, at the contract layer.
-
-Instances are configuration, not code: a provider's own config section may
-declare any number of named model configs (see :func:`model_pool`), without a
-default -- the caller (the drive) owns the selection, and :attr:`Model.complete`
-takes the name it chose for one call.
+its own name. That name is a wire interface (``openai``, ``anthropic``), not a
+vendor or a model: one interface serves any endpoint that speaks it. Consumers
+choose an implementation by name -- never through a configuration default --
+and pass a fully resolved :class:`ModelSpec` for one call. The provider does no
+configuration lookup, so a model configured after the assembly started is
+callable without a restart.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any, Protocol
 
+import msgspec
+
 from coco.api.context import Context
-from coco.api.errors import ProviderError
 from coco.api.models import Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
 
 
-class Model(Protocol):
-    """One model backend, one shape: conversation in, one reply out.
+class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """One fully resolved model call.
 
-    ``model`` names one of the provider's declared configurations for this
-    call. ``None`` is for implementations that need no configuration (echo);
-    real providers refuse it with a ``ProviderError`` listing the available
-    names. It is a configuration name, not a backend model string. Appending
-    the reply to the session is the caller's job (the loop's), not the
-    provider's.
+    ``id`` is the wire model id. An empty ``url`` means the adapter's own
+    default endpoint; an empty ``secret`` means no credential. ``headers`` and
+    ``timeout`` are connection settings. ``extra_body`` goes to the SDK's
+    provider-specific request body; ``params`` are request parameters such as
+    ``max_tokens`` or ``temperature``, forwarded under the names the wire API
+    uses.
+    """
+
+    id: str
+    url: str = ""
+    secret: str = ""
+    headers: dict[str, str] = {}
+    timeout: float | None = None
+    extra_body: dict[str, Any] = {}
+    params: dict[str, Any] = {}
+
+
+class Model(Protocol):
+    """One wire interface, one shape: conversation in, one reply out.
+
+    ``spec`` is the resolved call, not a configuration name: the caller owns
+    selection and configuration, the provider maps the spec and messages to its
+    wire format. Appending the reply to the session is the caller's job (the
+    loop's), not the provider's.
 
     ``tools`` is the aggregated toolset the loop collected for the turn; the
     provider serializes it to its wire format. ``None`` or empty means the
@@ -42,7 +58,7 @@ class Model(Protocol):
         self,
         messages: list[Message],
         *,
-        model: str | None = None,
+        spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
     ) -> Message: ...
 
@@ -52,37 +68,11 @@ class FacadePlugin(Plugin):
 
     ``provides`` must be exactly one ``(capability, name)`` pair; ``setup``
     registers the plugin itself under that name, so subclasses that add their
-    own ``setup`` must call ``super().setup(ctx)``.
+    own ``setup`` must call ``super().setup(ctx)``. Setup reads no model
+    configuration and checks no credential: an adapter is a wire interface, and
+    a session may assemble several before any of them is selected.
     """
 
     async def setup(self, ctx: Context) -> None:
         capability, impl = type(self).provides[0]
         ctx.provide(capability, impl, self)
-
-
-def model_pool(section: Mapping[str, Any], *, provider: str) -> dict[str, dict[str, Any]]:
-    """Parse a provider's config section into its named model configs.
-
-    A ``models`` table holds the named configs; without it, a flat section
-    carrying a top-level ``model`` key becomes one config named ``"main"``.
-    A ``default`` key is ignored -- older configs keep parsing, but no
-    configuration default exists; the caller selects a config for the session.
-    Errors name what is missing and what is available. This shape is the
-    cross-provider convention -- every provider parses its section with this
-    one function.
-    """
-    models = section.get("models")
-    if not isinstance(models, Mapping) or not models:
-        entry = {
-            k: v for k, v in section.items() if k not in ("api_key_secret", "default", "models")
-        }
-        if "model" not in entry:
-            raise ProviderError(
-                f"{provider}: no model configured; declare {provider}.models entries"
-            )
-        return {"main": entry}
-
-    for name, entry in models.items():
-        if not isinstance(entry, Mapping) or "model" not in entry:
-            raise ProviderError(f"{provider}: model config {name!r} has no model")
-    return dict(models)
