@@ -52,7 +52,6 @@ class _SharedModel(FacadePlugin):
         self._secret: Callable[[str], str | None] | None = None
         self._secret_name = DEFAULT_SECRET
         self._pool: dict[str, dict[str, Any]] = {}
-        self._default = "default"
         self._clients: dict[str, Any] = {}
 
     @property
@@ -67,7 +66,7 @@ class _SharedModel(FacadePlugin):
         self._secret_name = str(ctx.config().get("api_key_secret", DEFAULT_SECRET))
         if self._secret(self._secret_name) is None:
             raise ProviderError(f"{self._label}: no API key; set {self._secret_name} in credentials.toml")
-        self._pool, self._default = model_pool(ctx.config(), provider=self._label)
+        self._pool = model_pool(ctx.config(), provider=self._label)
 
     def _key_for(self, entry: dict[str, Any]) -> str:
         """The key for one named config: its own ``api_key_secret`` if it
@@ -134,7 +133,11 @@ class OpenAIModel(_SharedModel):
         model: str | None = None,
         tools: Sequence[Tool] | None = None,
     ) -> Message:
-        name = model or self._default
+        if model is None:
+            raise ProviderError(
+                f"{self._label}: no model selected; available: {', '.join(sorted(self._pool))}"
+            )
+        name = model
         entry = self._model_entry(name)
         kwargs: dict[str, Any] = {
             "model": entry["model"],
@@ -169,7 +172,11 @@ class OpenAIResponsesModel(_SharedModel):
         model: str | None = None,
         tools: Sequence[Tool] | None = None,
     ) -> Message:
-        name = model or self._default
+        if model is None:
+            raise ProviderError(
+                f"{self._label}: no model selected; available: {', '.join(sorted(self._pool))}"
+            )
+        name = model
         entry = self._model_entry(name)
         kwargs: dict[str, Any] = {
             "model": entry["model"],

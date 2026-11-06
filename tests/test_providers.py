@@ -88,14 +88,13 @@ def fake_sdk_client(capture: list[dict[str, Any]]) -> Any:
 # --- the config pool ----------------------------------------------------------
 
 
-def test_openai_pool_without_models_table_is_an_implicit_default():
-    pool, default = model_pool({"model": "gpt-4o-mini", "base_url": "https://x/v1"}, provider="openai")
-    assert default == "default"
-    assert pool["default"]["model"] == "gpt-4o-mini"
-    assert pool["default"]["base_url"] == "https://x/v1"
+def test_openai_pool_without_models_table_is_the_main_config():
+    section = {"model": "gpt-4o-mini", "base_url": "https://x/v1", "default": "old"}
+    pool = model_pool(section, provider="openai")
+    assert pool == {"main": {"model": "gpt-4o-mini", "base_url": "https://x/v1"}}
 
 
-def test_openai_pool_named_configs_with_explicit_default():
+def test_openai_pool_named_configs_have_no_default():
     section = {
         "default": "deep",
         "models": {
@@ -103,36 +102,37 @@ def test_openai_pool_named_configs_with_explicit_default():
             "deep": {"model": "o3", "base_url": "https://gateway/v1"},
         },
     }
-    pool, default = model_pool(section, provider="openai")
-    assert default == "deep"
+    pool = model_pool(section, provider="openai")
+    assert set(pool) == {"fast", "deep"}
     assert pool["deep"]["model"] == "o3"
+
+
+def test_a_default_key_is_ignored():
+    """Older configs keep parsing; the key has no effect and names no config."""
+    section = {"default": "nope", "models": {"fast": {"model": "m"}}}
+    assert model_pool(section, provider="openai") == {"fast": {"model": "m"}}
+    flat = model_pool({"model": "m", "default": "old"}, provider="openai")
+    assert flat == {"main": {"model": "m"}}
 
 
 def test_openai_pool_errors_name_the_problem():
     with pytest.raises(ProviderError) as exc:
-        model_pool({"models": {"fast": {"model": "m"}, "deep": {"model": "m"}}}, provider="openai")
-    assert "set default" in str(exc.value)
-    assert "deep, fast" in str(exc.value)
-
-    with pytest.raises(ProviderError) as exc:
-        model_pool({"default": "nope", "models": {"fast": {"model": "m"}}}, provider="openai")
-    assert "nope" in str(exc.value)
-    assert "fast" in str(exc.value)
-
-    with pytest.raises(ProviderError) as exc:
-        model_pool({"default": "fast", "models": {"fast": {"base_url": "https://x"}}}, provider="openai")
+        model_pool({"models": {"fast": {"base_url": "https://x"}}}, provider="openai")
     assert "fast" in str(exc.value)
     assert "no model" in str(exc.value)
 
     with pytest.raises(ProviderError) as exc:
         model_pool({}, provider="openai")
-    assert "no model configured" in str(exc.value)
+    assert str(exc.value) == "openai: no model configured; declare openai.models entries"
+
+    with pytest.raises(ProviderError) as exc:
+        model_pool({"base_url": "https://x"}, provider="openai")
+    assert str(exc.value) == "openai: no model configured; declare openai.models entries"
 
 
 def test_anthropic_pool_same_rules():
-    pool, default = model_pool({"models": {"draft": {"model": "claude-haiku"}}}, provider="anthropic")
-    assert default == "draft"
-    assert pool["draft"]["model"] == "claude-haiku"
+    pool = model_pool({"models": {"draft": {"model": "claude-haiku"}}}, provider="anthropic")
+    assert pool == {"draft": {"model": "claude-haiku"}}
 
 
 # --- the openai chat wire mapping ------------------------------------------------
@@ -398,11 +398,33 @@ async def test_an_sdk_call_failure_raises_provider_error(
     failed_client(monkeypatch, plugin_cls)
 
     with pytest.raises(ProviderError) as exc:
-        await model.complete([Message.human("hi")])
+        await model.complete([Message.human("hi")], model="main")
 
     assert str(exc.value).startswith(f"{label}: ")
     assert "boom" in str(exc.value)
     assert isinstance(exc.value.__cause__, RuntimeError)
+
+
+@pytest.mark.parametrize(
+    ("set_up", "label"),
+    (
+        (_set_up_openai, "openai"),
+        (_set_up_responses, "openai-responses"),
+        (_set_up_anthropic, "anthropic"),
+    ),
+    ids=("chat", "responses", "anthropic"),
+)
+async def test_complete_without_a_selection_is_refused(set_up, label, coco_home, monkeypatch):
+    """No configuration default exists: ``model=None`` fails loudly, naming the
+    adapter and the configs the caller may select."""
+    section = {"models": {"fast": {"model": "m"}, "deep": {"model": "m"}}}
+    model, captured = await set_up(section, coco_home, monkeypatch)
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")])
+
+    assert str(exc.value) == f"{label}: no model selected; available: deep, fast"
+    assert captured["calls"] == [], "nothing reached the client"
 
 
 async def test_complete_uses_the_named_config(coco_home, monkeypatch):
@@ -417,7 +439,7 @@ async def test_complete_uses_the_named_config(coco_home, monkeypatch):
     }
     model, captured = await _set_up_openai(section, coco_home, monkeypatch)
 
-    reply = await model.complete([Message.human("hi")])
+    reply = await model.complete([Message.human("hi")], model="fast")
     assert reply == Message.agent("ok")
     assert captured["calls"][-1]["model"] == "gpt-4o-mini"
     assert captured["names"] == ["fast"]
@@ -436,7 +458,7 @@ async def test_openai_chat_complete_pins_the_kwargs_shape(coco_home, monkeypatch
     and the timeout defaults to 120.0."""
     model, captured = await _set_up_openai({"model": "gpt-4o-mini"}, coco_home, monkeypatch)
 
-    await model.complete([Message.human("hi")])
+    await model.complete([Message.human("hi")], model="main")
     assert captured["calls"][-1] == {
         "model": "gpt-4o-mini",
         "messages": [{"role": "user", "content": "hi"}],
@@ -450,7 +472,7 @@ async def test_openai_chat_complete_passes_extra_body_and_timeout(coco_home, mon
     section = {"model": "m", "extra_body": {"temperature": 0.5}, "timeout": 5}
     model, captured = await _set_up_openai(section, coco_home, monkeypatch)
 
-    await model.complete([Message.human("hi")], tools=[StubTool()])
+    await model.complete([Message.human("hi")], model="main", tools=[StubTool()])
     assert captured["calls"][-1] == {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -477,7 +499,7 @@ async def test_openai_chat_complete_maps_a_tool_session_onto_the_wire(coco_home,
     ]
     model, captured = await _set_up_openai({"model": "gpt-4o-mini"}, coco_home, monkeypatch)
 
-    await model.complete(session)
+    await model.complete(session, model="main")
     assert captured["calls"][-1]["messages"] == [
         {"role": "user", "content": "find it"},
         {
@@ -516,7 +538,7 @@ async def test_openai_chat_complete_returns_the_requested_tool_calls(coco_home, 
         {"model": "gpt-4o-mini"}, coco_home, monkeypatch, response=response
     )
 
-    reply = await model.complete([Message.human("hi")])
+    reply = await model.complete([Message.human("hi")], model="main")
     assert reply == Message.agent(
         "", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)
     )
@@ -573,7 +595,7 @@ async def test_anthropic_complete_carries_max_tokens_and_tools(coco_home, monkey
     section = {"models": {"deep": {"model": "claude-sonnet-4-5", "max_tokens": 512}}}
     model, captured = await _set_up_anthropic(section, coco_home, monkeypatch)
 
-    reply = await model.complete([Message.human("hi")], tools=[StubTool()])
+    reply = await model.complete([Message.human("hi")], model="deep", tools=[StubTool()])
     assert reply == Message.agent("ok")
     assert captured["calls"][-1] == {
         "model": "claude-sonnet-4-5",
@@ -603,7 +625,7 @@ async def test_anthropic_round_trip_merges_consecutive_tool_results(coco_home, m
     section = {"models": {"deep": {"model": "claude-sonnet-4-5"}}}
     model, captured = await _set_up_anthropic(section, coco_home, monkeypatch)
 
-    await model.complete(session)
+    await model.complete(session, model="deep")
     assert captured["calls"][-1]["messages"] == [
         {"role": "user", "content": "find it"},
         {
@@ -699,7 +721,7 @@ async def test_an_encrypted_credential_decrypts_on_the_path(coco_home, monkeypat
     ctx = openai_ctx({"model": "gpt-4o-mini"})
     await Assembler(ctx, openai_plan()).setup_all()
 
-    cast(OpenAIModel, ctx.select(Model))._client_for("default")
+    cast(OpenAIModel, ctx.select(Model))._client_for("main")
     assert built[-1]["api_key"] == "sk-test"
 
 

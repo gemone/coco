@@ -21,9 +21,6 @@ Setup:
    `api_key_secret`, `headers`, `extra_body` and `timeout`:
 
    ```toml
-   [openai]
-   default = "fast"
-
    [openai.models.fast]
    model = "gpt-4o-mini"
 
@@ -32,6 +29,11 @@ Setup:
    base_url = "https://gateway/v1"
    api_key_secret = "openai_gateway_key"
    ```
+
+   There is no configuration default: the caller selects a config for the
+   session, and inside chat `/model <name>` does it. A flat section
+   (`[openai]` with a top-level `model`) is one config named `main`; a
+   `default` key in the section is ignored.
 
    The Responses adapter reads the same shape from its own
    `[openai-responses]` section.
@@ -43,9 +45,10 @@ Setup:
    coco chat -p openai-responses
    ```
 
-Inside a session, `/model <name>` switches to a named config. Clients send
-the default user agent `coco/<version>`; an entry's `headers` override it.
-Errors raise `coco.api.errors.ProviderError`, naming the adapter.
+Inside a session, `/model <name>` selects a named config; a call with no
+selection is refused with the available names. Clients send the default
+user agent `coco/<version>`; an entry's `headers` override it. Errors raise
+`coco.api.errors.ProviderError`, naming the adapter.
 
 ## Presets
 

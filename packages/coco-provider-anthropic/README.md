@@ -19,14 +19,16 @@ Setup:
    `api_key_secret`, `headers`, `extra_body` and `timeout`:
 
    ```toml
-   [anthropic]
-   default = "deep"
-
    [anthropic.models.deep]
    model = "claude-sonnet-4-5"
    max_tokens = 1024
    base_url = "https://proxy.example.com/v1"
    ```
+
+   There is no configuration default: the caller selects a config for the
+   session, and inside chat `/model <name>` does it. A flat section
+   (`[anthropic]` with a top-level `model`) is one config named `main`; a
+   `default` key in the section is ignored.
 
 3. Use the bundled profile, which pairs this provider with the agent loop:
 
@@ -34,9 +36,10 @@ Setup:
    coco chat -p anthropic
    ```
 
-Inside a session, `/model <name>` switches to a named config. The client
-sends the default user agent `coco/<version>`; an entry's `headers` override
-it. Errors raise `coco.api.errors.ProviderError`, naming the provider.
+Inside a session, `/model <name>` selects a named config; a call with no
+selection is refused with the available names. The client sends the default
+user agent `coco/<version>`; an entry's `headers` override it. Errors raise
+`coco.api.errors.ProviderError`, naming the provider.
 
 ## Presets
 

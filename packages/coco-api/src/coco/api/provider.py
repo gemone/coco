@@ -8,10 +8,11 @@ deployment uses as the default; consumers never import a provider -- they
 each other here, at the contract layer.
 
 Instances are configuration, not code: a provider's own config section may
-declare any number of named model configs (see :func:`model_pool`), and
-:attr:`Model.complete` takes the name to use for one call. A provider also
-publishes a static :class:`ModelPreset` catalogue on its plugin class, so a
-chat front can offer fresh-install choices before anything is configured.
+declare any number of named model configs (see :func:`model_pool`), without a
+default -- the caller (the drive) owns the selection, and :attr:`Model.complete`
+takes the name it chose for one call. A provider also publishes a static
+:class:`ModelPreset` catalogue on its plugin class, so a chat front can offer
+fresh-install choices before anything is configured.
 """
 
 from collections.abc import Mapping, Sequence
@@ -43,9 +44,11 @@ class Model(Protocol):
     """One model backend, one shape: conversation in, one reply out.
 
     ``model`` names one of the provider's declared configurations for this
-    call; ``None`` uses the provider's configured default. It is a
-    configuration name, not a backend model string. Appending the reply to
-    the session is the caller's job (the loop's), not the provider's.
+    call. ``None`` is for implementations that need no configuration (echo);
+    real providers refuse it with a ``ProviderError`` listing the available
+    names. It is a configuration name, not a backend model string. Appending
+    the reply to the session is the caller's job (the loop's), not the
+    provider's.
 
     ``tools`` is the aggregated toolset the loop collected for the turn; the
     provider serializes it to its wire format. ``None`` or empty means the
@@ -80,42 +83,29 @@ class FacadePlugin(Plugin):
         ctx.provide(capability, impl, self)
 
 
-def model_pool(
-    section: Mapping[str, Any], *, provider: str
-) -> tuple[dict[str, dict[str, Any]], str]:
-    """Parse a provider's config section into ``(pool, default)``.
+def model_pool(section: Mapping[str, Any], *, provider: str) -> dict[str, dict[str, Any]]:
+    """Parse a provider's config section into its named model configs.
 
-    A ``models`` table holds the named configs and ``default`` names the
-    default; without it, the section's own keys form an implicit single
-    config named ``"default"``. Errors name what is missing and what is
-    available. This shape is the cross-provider convention -- every provider
-    parses its section with this one function.
+    A ``models`` table holds the named configs; without it, a flat section
+    carrying a top-level ``model`` key becomes one config named ``"main"``.
+    A ``default`` key is ignored -- older configs keep parsing, but no
+    configuration default exists; the caller selects a config for the session.
+    Errors name what is missing and what is available. This shape is the
+    cross-provider convention -- every provider parses its section with this
+    one function.
     """
     models = section.get("models")
     if not isinstance(models, Mapping) or not models:
-        entry = {k: v for k, v in section.items() if k != "api_key_secret"}
+        entry = {
+            k: v for k, v in section.items() if k not in ("api_key_secret", "default", "models")
+        }
         if "model" not in entry:
             raise ProviderError(
-                f"{provider}: no model configured; set model in the {provider} "
-                f"section or declare {provider}.models entries"
+                f"{provider}: no model configured; declare {provider}.models entries"
             )
-        return {"default": entry}, "default"
+        return {"main": entry}
 
-    default = section.get("default")
-    if default is None:
-        if len(models) == 1:
-            default = next(iter(models))
-        else:
-            raise ProviderError(
-                f"{provider}: several model configs exist "
-                f"({', '.join(sorted(models))}); set default in the {provider} section"
-            )
-    if default not in models:
-        raise ProviderError(
-            f"{provider}: default {default!r} names no model config; "
-            f"known: {', '.join(sorted(models))}"
-        )
     for name, entry in models.items():
         if not isinstance(entry, Mapping) or "model" not in entry:
             raise ProviderError(f"{provider}: model config {name!r} has no model")
-    return dict(models), str(default)
+    return dict(models)
