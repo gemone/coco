@@ -40,7 +40,3 @@ Inside a session, `/model <name>` selects a named config; a call with no
 selection is refused with the available names. The client sends the default
 user agent `coco/<version>`; an entry's `headers` override it. Errors raise
 `coco.api.errors.ProviderError`, naming the provider.
-
-## Presets
-
-A static catalogue on the plugin class (`presets`) lists the models a chat front offers on a fresh install: `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`. It is read without any setup and maintained next to the adapter -- update it with the vendor's model directory.

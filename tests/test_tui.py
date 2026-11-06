@@ -29,7 +29,6 @@ from coco.agent.tui import (
     ToolBlock,
     UserBlock,
     _args_summary,
-    _suggest_name,
 )
 from coco.api.models import Event, EventKind
 from coco.core.crypto import is_encrypted
@@ -851,34 +850,6 @@ async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
     assert raw["openai"]["models"]["probe"] == {"model": "gpt-4o-mini"}
 
 
-async def test_preset_rows_open_the_form_prefilled():
-    """A preset row carries provider and model into the form, suggests a config
-    name (numbered past taken names) and marks the key optional when the
-    provider already has a stored credential."""
-    bridge = Bridge()
-    app = ChatApp(
-        bridge,
-        presets=[("openai", "gpt-4o-mini", "fast and cheap"), ("anthropic", "claude-sonnet-5-5", "")],
-        names={"openai": frozenset({"gpt-4o-mini"})},
-        has_key={"openai": True},
-    )
-    async with app.run_test() as pilot:
-        await open_menu(pilot)
-        menu = menu_panel(app)
-        assert menu is not None
-        options = menu.query_one(OptionList)
-        ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
-        assert ids[:2] == ["preset:openai:gpt-4o-mini", "preset:anthropic:claude-sonnet-5-5"]
-        await pilot.press("enter")  # the first preset row
-        await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert form._provider == "openai"
-        assert form.query_one("#model", Input).value == "gpt-4o-mini"
-        assert form.query_one("#name", Input).value == "gpt-4o-mini-2"  # deduped
-        assert "stored" in str(form.query_one("#key", Input).placeholder)
-
-
 async def test_a_stored_credential_lets_the_form_skip_the_key(coco_home):
     """With key_saved the empty key is legal and nothing is written to the
     credentials file -- the provider keeps the credential it already has."""
@@ -901,15 +872,6 @@ async def test_a_stored_credential_lets_the_form_skip_the_key(coco_home):
     assert bridge.restart_profile == "openai"
     assert bridge.restart_model == "big"
 
-
-def test_suggested_names_fold_and_number():
-    """model ids become config names: lowercase, foreign characters to dashes,
-    numbered past collisions."""
-    assert _suggest_name("GPT-4o.Mini", frozenset()) == "gpt-4o-mini"
-    assert _suggest_name("gpt-4o-mini", frozenset({"gpt-4o-mini"})) == "gpt-4o-mini-2"
-    assert _suggest_name("gpt-4o-mini", frozenset({"gpt-4o-mini", "gpt-4o-mini-2"})) == (
-        "gpt-4o-mini-3"
-    )
 
 
 async def test_a_broken_credentials_file_keeps_the_form_up(coco_home):
@@ -1163,3 +1125,18 @@ async def test_the_status_fold_hint_appears_only_with_a_result_to_fold():
         app.action_toggle_detail()
         await pilot.pause()
         assert "ctrl+t collapse" in status_text(app)
+
+
+async def test_an_add_row_on_a_credentialed_provider_makes_the_key_optional():
+    """Choosing add model on a provider that already holds a credential lands
+    in the form with the key optional; a fresh provider still requires it."""
+    bridge = Bridge()
+    app = ChatApp(bridge, provider="openai", has_key={"openai": True})
+    async with app.run_test() as pilot:
+        await open_menu(pilot)
+        await pilot.press("down")  # past echo, onto "add"
+        await pilot.press("enter")
+        await pilot.pause()
+        form = app.screen
+        assert isinstance(form, AddModelScreen)
+        assert form._key_saved is True

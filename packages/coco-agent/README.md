@@ -25,17 +25,14 @@ the core never imports.
   which registers it under the driver's own key and distribution name.
 - No configuration default exists: the session selects a config explicitly.
   `/menu` opens the unified menu -- an inline panel docked above the editor:
-  the active provider's named configs (a pick sends `/model`), each installed
-  provider's static preset catalogue
-  (`FacadePlugin.presets`, read by discovery without setup -- see the provider
-  packages), add-model and provider rows. With nothing configured the menu is
-  the first surface of a chat session, and line mode says the echo model is a
-  stand-in rather than a configured choice. The add form writes the provider's
-  config section and the encrypted credential, then ends the session naming
-  the profile the CLI restart loop comes back with and the new config it
-  selects -- a provider switch is a fresh assembly, not a hot swap. Choosing
-  a preset only prefills the form; the key is optional when the provider
-  already has a stored credential.
+  the active provider's named configs (a pick sends `/model`), add-model and
+  provider rows. With nothing configured the menu is the first surface of a
+  chat session, and line mode says the echo model is a stand-in rather than a
+  configured choice. The add form writes the provider's config section and the
+  encrypted credential, then ends the session naming the profile the CLI
+  restart loop comes back with and the new config it selects -- a provider
+  switch is a fresh assembly, not a hot swap. The key is optional when the
+  provider already has a stored credential.
 - Slash commands: the front intercepts `/menu` itself, the drive dispatches
   its own `/model` and `/quit`, and every plugin command contributed through
   the `commands` extension point (`coco.api.commands`, base

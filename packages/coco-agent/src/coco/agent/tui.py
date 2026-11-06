@@ -25,11 +25,10 @@ import typer
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
 from coco.api.context import Context
-from coco.api.errors import CocoError, ProviderError
+from coco.api.errors import ProviderError
 from coco.api.models import Event, EventKind
 from coco.api.plugin import Plugin
-from coco.api.provider import FacadePlugin, Model, model_pool
-from coco.core import discovery
+from coco.api.provider import Model, model_pool
 from coco.core.config import load
 from coco.core.credentials import store
 from coco.core.paths import config_file
@@ -93,18 +92,6 @@ ECHO_PROFILE = "agent"
 
 #: The add-model form's config-name rule.
 _NAME = re.compile(r"[a-z0-9_-]+")
-
-
-def _suggest_name(model: str, taken: Collection[str]) -> str:
-    """A config name derived from a model id: lowercased, foreign characters
-    folded to dashes, and numbered past names the provider already uses."""
-    base = re.sub(r"[^a-z0-9_-]+", "-", model.lower()).strip("-") or "model"
-    name = base
-    n = 2
-    while name in taken:
-        name = f"{base}-{n}"
-        n += 1
-    return name
 
 
 #: The tool rail's argument summary width, ellipsis included.
@@ -361,13 +348,6 @@ class MenuPanel(Container):
             # profile); on the echo front it would restart into itself.
             options.append(Option("echo · built-in", id="echo"))
             options.append(Option("add model…", id="add"))
-        options.extend(
-            Option(
-                f"{provider} · {model}  · preset" + (f"  · {note}" if note else ""),
-                id=f"preset:{provider}:{model}",
-            )
-            for provider, model, note in app.presets
-        )
         for key in PROVIDERS:
             if key == app.provider:
                 continue
@@ -395,20 +375,15 @@ class MenuPanel(Container):
         elif option_id == "add":
             provider = self._chat.provider
             if provider is not None:  # the row only exists when a provider is active
-                self._chat.push_screen(AddModelScreen(self._chat, provider))
-        elif option_id.startswith("add:"):
-            self._chat.push_screen(AddModelScreen(self._chat, option_id.removeprefix("add:")))
-        elif option_id.startswith("preset:"):
-            _, provider, model = option_id.split(":", 2)
-            known = self._chat.names.get(provider, frozenset())
-            self._chat.push_screen(
-                AddModelScreen(
-                    self._chat,
-                    provider,
-                    model=model,
-                    name=_suggest_name(model, known),
-                    key_saved=self._chat.has_key.get(provider, False),
+                saved = self._chat.has_key.get(provider, False)
+                self._chat.push_screen(
+                    AddModelScreen(self._chat, provider, key_saved=saved)
                 )
+        elif option_id.startswith("add:"):
+            provider = option_id.removeprefix("add:")
+            saved = self._chat.has_key.get(provider, False)
+            self._chat.push_screen(
+                AddModelScreen(self._chat, provider, key_saved=saved)
             )
         elif option_id.startswith("model:"):
             self._chat.switch_model(option_id.removeprefix("model:"))
@@ -635,7 +610,6 @@ class ChatApp(App[None]):
         entries: Sequence[tuple[str, str]] = (),
         configured: Collection[str] = (),
         names: Mapping[str, frozenset[str]] = {},
-        presets: Sequence[tuple[str, str, str]] = (),
         has_key: Mapping[str, bool] = {},
         open_menu: bool = False,
         commands: Sequence[tuple[str, str]] = (),
@@ -650,8 +624,6 @@ class ChatApp(App[None]):
         self.configured: frozenset[str] = frozenset(configured)
         #: Provider -> the config names it already uses, for suggested names.
         self.names: Mapping[str, frozenset[str]] = names
-        #: The providers' static catalogues: (provider, model id, note).
-        self.presets: Sequence[tuple[str, str, str]] = presets
         #: Provider -> whether a credential is already stored.
         self.has_key: Mapping[str, bool] = has_key
         #: First run with nothing configured: the menu is the session's first
@@ -1151,7 +1123,6 @@ class ChatUI(Plugin, Gate, Console):
             entries=front.entries,
             configured=front.configured,
             names=front.names,
-            presets=self._presets(),
             has_key=has_key,
             open_menu=front.provider is None and not front.configured,
             commands=self._commands(ctx),
@@ -1223,32 +1194,6 @@ class ChatUI(Plugin, Gate, Console):
             configured=frozenset(configured),
             names=names,
         )
-
-    @staticmethod
-    def _presets() -> list[tuple[str, str, str]]:
-        """The providers' static catalogues, read off the discovered plugin
-        classes -- discovery imports them without any setup, so a provider that
-        is installed but not assembled still lists its models. A catalogue is
-        only offered for providers this front knows how to configure
-        (``PROVIDERS``); a broken discovery lists none rather than killing the
-        front.
-        """
-        try:
-            found = discovery.plugins()
-        except CocoError:
-            return []
-        grouped: dict[str, list[tuple[str, str, str]]] = {}
-        for item in found.values():
-            cls = item.cls
-            if not issubclass(cls, FacadePlugin) or not cls.provides:
-                continue
-            key = str(cls.provides[0][1])
-            if key not in PROVIDERS:
-                continue
-            grouped.setdefault(key, []).extend(
-                (key, preset.model, preset.note) for preset in cls.presets
-            )
-        return [row for key in sorted(grouped) for row in grouped[key]]
 
     @staticmethod
     def _run_app(app: ChatApp, bridge: Bridge) -> None:
