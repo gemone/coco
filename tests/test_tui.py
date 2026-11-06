@@ -1134,3 +1134,32 @@ async def test_an_accepted_command_line_still_reaches_the_drive():
         assert app.query_one(Input).value == "/tools "
         await pilot.press("enter")  # submit
         assert queued(bridge) == [("line", "/tools ")]
+
+
+async def test_the_layout_aligns_chrome_with_the_editors_inner_column():
+    """The kimi-style gutter: transcript and status sit two columns in, the
+    same column the editor's text starts at inside its border; the editor box
+    itself spans the full width."""
+    app = ChatApp(Bridge(), provider="openai")
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_user("hi")
+        await pilot.pause()
+        block = blocks(app)[0]
+        assert block.region.x == 2
+        assert app.query_one("#status", Static).content_region.x == 2
+        assert app.query_one("#prompt-row", Horizontal).region.x == 0
+
+
+async def test_the_status_fold_hint_appears_only_with_a_result_to_fold():
+    """A second status line carries ctrl+t only while a completed result can
+    be folded or unfolded; with nothing to fold the line does not exist."""
+    app = ChatApp(Bridge(), provider="openai")
+    async with app.run_test(size=(100, 30)) as pilot:
+        assert "ctrl+t" not in status_text(app)
+        app.show_tool({"call": "t1", "tool": "read_file", "args": '{"path": "x"}'})
+        app.show_tool({"call": "t1", "tool": "read_file", "result": "line"})
+        await pilot.pause()
+        assert "ctrl+t expand" in status_text(app)
+        app.action_toggle_detail()
+        await pilot.pause()
+        assert "ctrl+t collapse" in status_text(app)

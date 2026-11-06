@@ -579,15 +579,15 @@ class ChatApp(App[None]):
     TITLE = "coco chat"
 
     CSS = """
-    Static#status { height: 1; width: 1fr; background: $panel; color: $text-muted; padding: 0 1; }
+    Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
     #prompt-row { height: 3; width: 1fr; border: round $panel; padding: 0 1; }
-    MenuPanel { height: auto; max-height: 14; border: round $panel; padding: 0 1; }
+    MenuPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; background: transparent; }
     MenuPanel #menu:focus { border: none; }
-    CommandPanel { height: auto; max-height: 8; border: round $panel; padding: 0 1; }
+    CommandPanel { height: auto; max-height: 8; margin: 0 2; border: round $panel; padding: 0 1; }
     CommandPanel #menu { border: none; width: 1fr; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
-    #log { height: 1fr; }
+    #log { height: 1fr; padding: 0 2; }
     #log Static { width: 1fr; }
     UserBlock { margin-top: 1; }
     AgentBlock { padding-left: 2; }
@@ -893,9 +893,11 @@ class ChatApp(App[None]):
         self._transcript().scroll_end(animate=False)
 
     def _remember_detail(self, block: ToolBlock) -> None:
-        """The latest completed call carrying a result becomes ctrl+t's target."""
+        """The latest completed call carrying a result becomes ctrl+t's target;
+        the status block's fold hint follows it."""
         if block.result:
             self._last_detail = block
+            self._paint_ribbon()
 
     def show_notice(self, text: str) -> None:
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
@@ -944,6 +946,7 @@ class ChatApp(App[None]):
         block = self._last_detail
         if block is not None:
             block.toggle()
+            self._paint_ribbon()
 
     def _tick(self) -> None:
         """Advance the spinner -- ticks no-op unless a turn is running."""
@@ -953,10 +956,23 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def _paint_ribbon(self) -> None:
-        """Repaint the context line: the model label left, the turn state right
-        -- the state gives way first on a narrow terminal."""
+        """Repaint the status block under the editor, kimi-style: the slots
+        line (model left, turn state right) and, only while one applies, a
+        contextual hint line -- the fold hint appears when there is a result
+        to fold, and retires with it."""
         right = Text("" if _is_narrow(self.size.width) else self._state_text())
-        self.query_one("#status", Static).update(_two_column(Text(self._model_label()), right))
+        slots = _two_column(Text(self._model_label()), right)
+        hint = self._fold_hint()
+        content: Table | Group = slots if hint is None else Group(slots, Text(hint, style="dim"))
+        self.query_one("#status", Static).update(content)
+
+    def _fold_hint(self) -> str | None:
+        """The ctrl+t hint, only while a completed result can be folded or
+        unfolded; nothing else is ever hinted at."""
+        block = self._last_detail
+        if block is None or not block.result:
+            return None
+        return "ctrl+t collapse" if block.expanded else "ctrl+t expand"
 
     def on_resize(self, _event: object) -> None:
         """The ribbon's right side depends on the width; repaint when it changes."""

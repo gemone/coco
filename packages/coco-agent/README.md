@@ -14,11 +14,12 @@ the core never imports.
   as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
   `TOOL_STARTED`, `TOOL_FINISHED` and `TURN_FINISHED` on one causal chain.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
-  on its own thread, laid out as the Rail design in `docs/tui-design.md`: a
-  context ribbon naming the selected config (or `(no model selected)`) and
-  wire model beside the turn state, a block transcript where each tool call
-  is one rail line that settles in place, `ctrl+t` folding the latest result,
-  and a y/n approval overlay. ctrl+c cancels the in-flight turn, ctrl+d quits.
+  on its own thread, laid out as the Rail design in `docs/tui-design.md`:
+  gutter-aligned blocks, the framed editor, and a two-line status block under
+  it naming the selected config (or `(no model selected)`) and wire model
+  beside the turn state -- the second line carries a fold hint only while one
+  applies. Each tool call is one rail line that settles in place, `ctrl+t`
+  folds the latest result, and approvals appear in a y/n overlay. ctrl+c cancels the in-flight turn, ctrl+d quits.
   Everywhere else it is line mode: stdin lines, no prompt surface, approvals
   refused. The driver injects it through `run_session`'s `extra` parameter,
   which registers it under the driver's own key and distribution name.
