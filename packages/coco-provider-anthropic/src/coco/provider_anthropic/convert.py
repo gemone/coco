@@ -74,3 +74,95 @@ def from_messages_response(response: dict[str, Any]) -> Message:
     if not text and not calls:
         raise ProviderError(f"anthropic: unexpected response shape: {response!r}")
     return Message.agent(text, tool_calls=calls)
+
+
+class MessagesStreamAccumulator:
+    """Assemble one streamed Messages reply from its event dicts.
+
+    Feed each event's ``model_dump``: ``content_block_start`` opens a slot for
+    each text or tool-use block by ``index`` (a text block may start late --
+    a bare ``text_delta`` still accumulates), ``text_delta`` answers with the
+    text it carried, and ``input_json_delta`` appends to its tool-use block's
+    argument text. Thinking and other block types are not part of the reply
+    body and are ignored.
+
+    ``message()`` rebuilds the content blocks -- parsing the tool arguments as
+    JSON, ``{}`` when a no-argument tool streamed none -- and hands them to
+    :func:`from_messages_response`.
+    """
+
+    def __init__(self) -> None:
+        self._blocks: dict[int, dict[str, Any]] = {}
+
+    def feed(self, event: dict[str, Any]) -> str:
+        """Accumulate one event; return the non-empty body fragment it carried."""
+        kind = event.get("type")
+        if kind == "content_block_start":
+            self._start(event)
+        elif kind == "content_block_delta":
+            return self._delta(event)
+        return ""
+
+    def _start(self, event: dict[str, Any]) -> None:
+        try:
+            index = event["index"]
+            block = event["content_block"]
+            block_type = block["type"]
+        except (KeyError, TypeError) as exc:
+            raise ProviderError(f"anthropic: unexpected stream event: {event!r}") from exc
+        if block_type == "text":
+            slot = self._blocks.get(index)
+            if slot is not None and slot["type"] == "text":
+                # A bare text_delta may have opened the slot first; the late
+                # start adds to it instead of dropping what already arrived.
+                slot["text"] += block.get("text") or ""
+            else:
+                self._blocks[index] = {"type": "text", "text": block.get("text") or ""}
+        elif block_type == "tool_use":
+            self._blocks[index] = {
+                "type": "tool_use",
+                "id": block.get("id") or "",
+                "name": block.get("name") or "",
+                "json": "",
+            }
+
+    def _delta(self, event: dict[str, Any]) -> str:
+        try:
+            index = event["index"]
+            delta = event["delta"]
+            delta_type = delta["type"]
+        except (KeyError, TypeError) as exc:
+            raise ProviderError(f"anthropic: unexpected stream event: {event!r}") from exc
+        if delta_type == "text_delta":
+            text = delta.get("text") or ""
+            if not text:
+                return ""
+            slot = self._blocks.get(index)
+            if slot is None:
+                slot = self._blocks[index] = {"type": "text", "text": ""}
+            if slot["type"] != "text":
+                return ""
+            slot["text"] += text
+            return text
+        if delta_type == "input_json_delta":
+            slot = self._blocks.get(index)
+            if slot is not None and slot["type"] == "tool_use":
+                slot["json"] += delta.get("partial_json") or ""
+        return ""
+
+    def message(self) -> Message:
+        """The authoritative reply the accumulated events spell out."""
+        content: list[dict[str, Any]] = []
+        for index in sorted(self._blocks):
+            slot = self._blocks[index]
+            if slot["type"] == "text":
+                content.append({"type": "text", "text": slot["text"]})
+                continue
+            try:
+                arguments = json.loads(slot["json"] or "{}")
+            except json.JSONDecodeError as exc:
+                raise ProviderError(
+                    f"anthropic: tool call {slot['name']!r} carries malformed JSON: {slot['json']!r}"
+                ) from exc
+            content.append({"type": "tool_use", "id": slot["id"], "name": slot["name"], "input": arguments})
+        return from_messages_response({"content": content})

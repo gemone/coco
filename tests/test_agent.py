@@ -9,22 +9,23 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import anyio
 import pytest
 from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
-from coco.agent.loop import AgentLoop
+from coco.agent.loop import AgentLoop, _DeltaSink
+from coco.api.context import Context
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.api.commands import CommandPlugin
 from coco.api.config import AppConfig
-from coco.api.errors import ConfigError, DiscoveryError, ProviderError
+from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderError
 from coco.api.hooks import hookimpl
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import FacadePlugin, Model, ModelSpec
+from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool, ToolPlugin
 from coco.core import registry
 from coco.core.bus import EventBus
@@ -158,8 +159,9 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
 
 
 async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
-    """One turn: the reply lands in the session, both events are delivered to
-    a subscriber, and both carry the same trace -- the turn is one chain."""
+    """One turn: the reply lands in the session, the streamed text and the
+    authoritative reply are delivered to a subscriber, and every event carries
+    the same trace -- the turn is one chain."""
     seen = []
     events = []
 
@@ -190,7 +192,12 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
 
     assert [m.role for m in session.messages] == ["user", "assistant"]
     assert session.messages[-1].content == "echo: hi"
-    assert [e.kind for e in events] == [EventKind.TURN_STARTED, EventKind.TURN_FINISHED]
+    assert [(e.kind, e.detail) for e in events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_DELTA, {"text": "echo: hi"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "echo: hi"}),
+        (EventKind.TURN_FINISHED, {"reply": "echo: hi"}),
+    ]
     assert len({e.trace_id for e in events}) == 1, "the turn is one causal chain"
 
 
@@ -783,8 +790,19 @@ def test_provider_injection_skips_a_profile_listed_adapter(coco_home, monkeypatc
     assert set(agent_cli._provider_plugins(AppConfig(), "agent")) == {"other"}
 
 
+@dataclass(frozen=True)
+class Streamed:
+    """A scripted reply that streams: ``chunks`` reach ``on_delta`` in order,
+    then ``message`` resolves -- returned as the reply, or raised when it is
+    an exception (``Exception``, or a cancellation-shaped ``BaseException``)."""
+
+    message: Message | BaseException
+    chunks: tuple[str, ...]
+
+
 class ScriptedModel(FacadePlugin, Model):
-    """Provides ``Model``: pops the next scripted entry per call -- an
+    """Provides ``Model``: pops the next scripted entry per call -- a
+    ``Streamed`` entry feeds its chunks to ``on_delta`` before resolving, an
     exception entry is raised instead of replied -- and records the ``spec``
     and ``tools`` kwargs it was called with."""
 
@@ -793,6 +811,7 @@ class ScriptedModel(FacadePlugin, Model):
     script: ClassVar[list[Any]] = []
     specs_seen: ClassVar[list[ModelSpec]] = []
     tools_seen: ClassVar[list[Sequence[Tool] | None]] = []
+    on_delta_seen: ClassVar[list[bool]] = []
 
     async def complete(
         self,
@@ -800,10 +819,19 @@ class ScriptedModel(FacadePlugin, Model):
         *,
         spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
+        on_delta: DeltaSink | None = None,
     ) -> Message:
         ScriptedModel.specs_seen.append(spec)
         ScriptedModel.tools_seen.append(tools)
+        ScriptedModel.on_delta_seen.append(on_delta is not None)
         step = ScriptedModel.script.pop(0)
+        if isinstance(step, Streamed):
+            if on_delta is not None:
+                for chunk in step.chunks:
+                    on_delta(chunk)
+            if isinstance(step.message, BaseException):
+                raise step.message
+            return step.message
         if isinstance(step, Exception):
             raise step
         return step
@@ -968,30 +996,34 @@ class ParkTools(ToolPlugin):
 @dataclass
 class TurnOutcome:
     """What one scripted turn produced. A raised exception is recorded rather
-    than propagated, so the repaired ledger stays inspectable."""
+    than propagated, so the repaired ledger stays inspectable. Real backend
+    cancellation is re-raised, not recorded."""
 
     session: Session
     events: list[Event]
-    failure: Exception | None
+    failure: BaseException | None
 
 
 async def scripted_turn(
-    *replies: Message | Exception,
+    *replies: Message | Streamed | Exception,
     loop_config: Mapping[str, Any] | None = None,
     gate: bool = False,
     gate_answer: bool = True,
     gate_raises: bool = False,
     tool_raises: type[BaseException] | None = None,
     tool_plugin: type[ToolPlugin] = ThingTools,
+    bus: EventBus | None = None,
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
-    ``tool_plugin`` swaps the stub toolset for a custom one. The model is not
-    assembled: the driver hands the loop an adapter per turn, so a bare
-    instance proves the loop holds none. The knobs reset per call, so the
-    tests stay independent of each other and of file order."""
+    ``tool_plugin`` swaps the stub toolset for a custom one and ``bus`` swaps
+    the event bus. The model is not assembled: the driver hands the loop an
+    adapter per turn, so a bare instance proves the loop holds none. The knobs
+    reset per call, so the tests stay independent of each other and of file
+    order."""
     ScriptedModel.script = list(replies)
     ScriptedModel.specs_seen = []
     ScriptedModel.tools_seen = []
+    ScriptedModel.on_delta_seen = []
     ThingTool.ran_with = []
     WriteTool.ran_with = []
     ThingTool.raises = tool_raises
@@ -1020,7 +1052,7 @@ async def scripted_turn(
     plan = solve(list(found), found, app, "p")
     outcome = TurnOutcome(Session(id="t"), events, None)
     outcome.session.append(Message.human("hi"))
-    bus = EventBus()
+    bus = bus if bus is not None else EventBus()
 
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
         await asm.setup_all()
@@ -1029,7 +1061,9 @@ async def scripted_turn(
             await loop.run_turn(
                 ctx, outcome.session, model=ScriptedModel(), spec=ModelSpec(id="scripted")
             )
-        except Exception as exc:
+        except anyio.get_cancelled_exc_class():
+            raise
+        except BaseException as exc:
             outcome.failure = exc
         await bus.drain()
     return outcome
@@ -1059,10 +1093,14 @@ async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
     assert ThingTool.ran_with == [{"x": 1}]
     assert [(e.kind, e.detail) for e in outcome.events] == [
         (EventKind.TURN_STARTED, None),
+        # The tool-only round finishes before the call it belongs to starts.
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
         (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": '{"x": 1}'}),
         (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "read_thing", "result": "the content"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
+    assert ScriptedModel.on_delta_seen == [True, True], "every model call gets a sink"
     assert len({e.trace_id for e in outcome.events}) == 1, "the turn is one causal chain"
 
 
@@ -1089,8 +1127,10 @@ async def test_a_deny_policy_answers_the_call_without_running_the_tool():
     )
     assert [e.kind for e in outcome.events] == [
         EventKind.TURN_STARTED,
+        EventKind.ASSISTANT_FINISHED,
         EventKind.TOOL_STARTED,
         EventKind.TOOL_FINISHED,
+        EventKind.ASSISTANT_FINISHED,
         EventKind.TURN_FINISHED,
     ]
     assert outcome.failure is None
@@ -1188,7 +1228,7 @@ async def test_a_raising_tool_reports_the_error_and_the_loop_continues():
     )
 
     assert outcome.session.messages[2].content == "(error: boom)"
-    assert [(e.kind, e.detail) for e in outcome.events][1:3] == [
+    assert [(e.kind, e.detail) for e in outcome.events][2:4] == [
         (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": "{}"}),
         (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "read_thing", "result": "(error: boom)"}),
     ]
@@ -1230,6 +1270,184 @@ async def test_a_provider_failure_interrupts_the_turn_without_finishing_it():
     asked = {c.id for m in outcome.session.messages if m.role == "assistant" for c in m.tool_calls}
     answered = {m.tool_call_id for m in outcome.session.messages if m.role == "tool"}
     assert asked == answered, "the ledger stays balanced"
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": ""}, (
+        "the failed call still closes the live block"
+    )
+
+
+async def test_deltas_coalesce_and_the_reply_is_authoritative(monkeypatch):
+    """The first fragment flushes at once -- a fast first token followed by a
+    stall still shows. Under a frozen clock the rest coalesce: 30/30/30
+    characters emit 30 and then the remaining 60 before the finish. The finish
+    carries the returned message's content, which stays authoritative over the
+    accumulated fragments."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    text = "x" * 90
+
+    outcome = await scripted_turn(Streamed(Message.agent(text), ("x" * 30,) * 3))
+
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_DELTA, {"text": "x" * 30}),
+        (EventKind.ASSISTANT_DELTA, {"text": "x" * 60}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": text}),
+        (EventKind.TURN_FINISHED, {"reply": text}),
+    ]
+    assert ScriptedModel.on_delta_seen == [True]
+    assert outcome.session.messages[-1].content == text
+    assert outcome.failure is None
+
+
+def test_the_interval_threshold_flushes_a_slow_stream(monkeypatch):
+    """The time threshold stands on its own: the first fragment flushes at
+    t=0.0, 10 characters at t=0.05 stay buffered, and the next feed at t=0.11
+    emits both -- far below 64 characters."""
+
+    class Recorder:
+        """The sink's only requirement on a context: emit."""
+
+        def __init__(self) -> None:
+            self.events: list[Event] = []
+
+        def emit(self, event: Event) -> None:
+            self.events.append(event)
+
+    clock = iter([0.0, 0.05, 0.11])
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: next(clock, 1e9))
+    recorder = Recorder()
+    sink = _DeltaSink(cast(Context, recorder))
+
+    sink.feed("a" * 10)
+    assert [e.detail["text"] for e in recorder.events if e.detail is not None] == ["a" * 10]
+    sink.feed("b" * 10)
+    assert len(recorder.events) == 1, "below both thresholds: held"
+    sink.feed("c" * 10)
+    assert [e.detail["text"] for e in recorder.events if e.detail is not None] == [
+        "a" * 10,
+        "b" * 10 + "c" * 10,
+    ]
+
+
+async def test_the_character_threshold_flushes_without_the_clock(monkeypatch):
+    """With the clock frozen, the 64-character threshold is what flushes: 50
+    then 70 characters emit as two deltas, and only the trailing 10 wait for
+    the call to return."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+
+    outcome = await scripted_turn(
+        Streamed(Message.agent("done"), ("a" * 50, "b" * 50, "c" * 20, "d" * 10))
+    )
+
+    deltas = [
+        e.detail["text"]
+        for e in outcome.events
+        if e.kind is EventKind.ASSISTANT_DELTA and e.detail is not None
+    ]
+    assert deltas == ["a" * 50, "b" * 50 + "c" * 20, "d" * 10]
+
+
+async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
+    """A call that dies mid-stream still closes the front's live block: the
+    text it streamed is flushed, one ASSISTANT_FINISHED carries an empty
+    reply, and the original exception propagates without a TURN_FINISHED."""
+    outcome = await scripted_turn(Streamed(ProviderError("boom"), ("partial",)))
+
+    assert isinstance(outcome.failure, ProviderError)
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_DELTA, {"text": "partial"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ]
+    assert outcome.session.messages[-1].content == "hi", "the failed reply never lands"
+
+
+class RefusingDeltaBus(EventBus):
+    """Allows the live stream's first delta and refuses later ones: the failure
+    path's flush is best-effort and must not replace the model's exception."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._deltas = 0
+
+    def emit(self, event: Event) -> None:
+        if event.kind is EventKind.ASSISTANT_DELTA:
+            self._deltas += 1
+            if self._deltas > 1:
+                raise BusOverflow("the bus is full")
+        super().emit(event)
+
+
+async def test_a_refused_flush_does_not_mask_the_model_exception(monkeypatch):
+    """The failed call's flush is best-effort: a bus that refuses the streamed
+    text must not replace the provider's own exception. The finish is still
+    attempted, so the front can close its live block."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    outcome = await scripted_turn(
+        Streamed(ProviderError("boom"), ("first", "second")),
+        bus=RefusingDeltaBus(),
+    )
+
+    assert isinstance(outcome.failure, ProviderError)
+    assert str(outcome.failure) == "boom"
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_DELTA, {"text": "first"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ]
+
+
+async def test_a_streamed_tool_round_keeps_its_explanatory_text(monkeypatch):
+    """A tool-calling round streams its explanation first: the finish closes it
+    before the tool events, then the round runs, then the final reply streams
+    and closes before TURN_FINISHED."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    first = Message.agent("Let me look", tool_calls=(ToolCall(id="t1", name="read_thing"),))
+
+    outcome = await scripted_turn(
+        Streamed(first, ("Let me look",)),
+        Streamed(Message.agent("done"), ("do", "ne")),
+    )
+
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_DELTA, {"text": "Let me look"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "Let me look"}),
+        (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": "{}"}),
+        (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "read_thing", "result": "the content"}),
+        (EventKind.ASSISTANT_DELTA, {"text": "do"}),
+        (EventKind.ASSISTANT_DELTA, {"text": "ne"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.TURN_FINISHED, {"reply": "done"}),
+    ]
+    assert [m.content for m in outcome.session.messages] == [
+        "hi",
+        "Let me look",
+        "the content",
+        "done",
+    ]
+    assert outcome.failure is None
+
+
+class Cancelled(BaseException):
+    """Stands in for the backend's cancellation: trio's ``Cancelled`` has no
+    public constructor outside a real cancel scope, and the loop treats every
+    ``BaseException`` the same way."""
+
+
+async def test_a_cancelled_model_call_flushes_and_closes_with_an_empty_reply():
+    """Cancellation is a BaseException, not an Exception: the failure path
+    still flushes the streamed text, emits one empty finish, and the original
+    cancellation propagates unmasked."""
+    outcome = await scripted_turn(Streamed(Cancelled("cancelled"), ("partial",)))
+
+    assert isinstance(outcome.failure, Cancelled)
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_DELTA, {"text": "partial"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ]
+    assert outcome.session.messages[-1].content == "hi", "the cancelled reply never lands"
 
 
 async def test_an_interrupt_mid_round_fills_the_open_call_and_skips_the_finish():

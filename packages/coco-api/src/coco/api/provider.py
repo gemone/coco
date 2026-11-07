@@ -10,7 +10,7 @@ configuration lookup, so a model configured after the assembly started is
 callable without a restart.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 import msgspec
@@ -19,6 +19,10 @@ from coco.api.context import Context
 from coco.api.models import Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
+
+#: Receives one streamed fragment of the reply body at a time. A provider
+#: given one calls it synchronously on the caller's task; see :class:`Model`.
+DeltaSink = Callable[[str], None]
 
 
 class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -52,6 +56,15 @@ class Model(Protocol):
     ``tools`` is the aggregated toolset the loop collected for the turn; the
     provider serializes it to its wire format. ``None`` or empty means the
     provider sends none.
+
+    ``on_delta`` opts into streaming: with a sink the adapter sends a streaming
+    request and calls it once per non-empty fragment of the reply body, in
+    order, on the caller's task -- the event-loop thread -- so the sink must
+    return quickly. An exception the sink raises propagates unchanged, never
+    wrapped as ``ProviderError``. With ``None`` the request is the plain
+    non-streaming one. Only the body is streamed: reasoning is not. The
+    returned ``Message`` is authoritative either way -- it carries the complete
+    reply, which the caller should prefer over the accumulated fragments.
     """
 
     async def complete(
@@ -60,6 +73,7 @@ class Model(Protocol):
         *,
         spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
+        on_delta: DeltaSink | None = None,
     ) -> Message: ...
 
 

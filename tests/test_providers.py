@@ -2,13 +2,14 @@
 
 No network here. Each SDK constructor is replaced with a scripted fake, so the
 call-path tests drive the whole adapter -- credential lookup, client caching,
-create kwargs, response mapping -- and pin it without a socket.
+create kwargs, response mapping, streamed fragments -- and pin it without a
+socket.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anthropic
 import openai
@@ -37,11 +38,11 @@ from conftest import discovered, plan_from, write_credentials
 
 pytestmark = pytest.mark.anyio
 
-#: Every adapter and the SDK constructor it builds its client with.
+#: Every adapter and the async SDK client class it builds.
 _ADAPTERS: dict[type[Plugin], tuple[Any, str]] = {
-    OpenAIModel: (openai, "OpenAI"),
-    OpenAIResponsesModel: (openai, "OpenAI"),
-    AnthropicModel: (anthropic, "Anthropic"),
+    OpenAIModel: (openai, "AsyncOpenAI"),
+    OpenAIResponsesModel: (openai, "AsyncOpenAI"),
+    AnthropicModel: (anthropic, "AsyncAnthropic"),
 }
 
 
@@ -58,26 +59,71 @@ class StubTool:
         return ""
 
 
-def scripted_sdk(
-    monkeypatch, module: Any, attr: str, response: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Replace an SDK constructor with a fake.
+def sdk_item(payload: dict[str, Any]) -> SimpleNamespace:
+    """An SDK model stand-in whose ``model_dump`` answers the scripted dict."""
+    return SimpleNamespace(model_dump=lambda: dict(payload))
 
-    ``clients`` records every constructor call's kwargs and ``calls`` every
-    ``create`` call's kwargs. Each constructed client answers with
-    ``response`` -- or a canned shape all three mappers accept -- as its
-    ``model_dump``.
+
+class FakeStream:
+    """A scripted async response stream.
+
+    Yields the scripted payloads in order and records that it was closed; an
+    item that is an exception is raised instead, scripting an iteration
+    failure.
     """
-    captured: dict[str, Any] = {"clients": [], "calls": []}
+
+    def __init__(self, items: Sequence[Any]) -> None:
+        self._items = list(items)
+        self.closed = False
+
+    def __aiter__(self) -> FakeStream:
+        return self
+
+    async def __anext__(self) -> Any:
+        if not self._items:
+            raise StopAsyncIteration
+        item = self._items.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def scripted_sdk(
+    monkeypatch,
+    module: Any,
+    attr: str,
+    response: dict[str, Any] | None = None,
+    stream_items: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Replace an SDK client class with a fake.
+
+    ``clients`` records every constructor call's kwargs, ``calls`` every
+    ``create`` call's kwargs and ``streams`` every fake stream handed out. A
+    ``stream=True`` request answers with a :class:`FakeStream` over
+    ``stream_items``; any other request answers with ``response`` -- or a
+    canned shape all three mappers accept -- as its ``model_dump``.
+    """
+    captured: dict[str, Any] = {"clients": [], "calls": [], "streams": []}
     scripted = response if response is not None else {
         "choices": [{"message": {"role": "assistant", "content": "ok"}}],
         "content": [{"type": "text", "text": "ok"}],
         "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
     }
 
-    def create(**kwargs: Any) -> Any:
+    async def create(**kwargs: Any) -> Any:
         captured["calls"].append(kwargs)
-        return SimpleNamespace(model_dump=lambda: dict(scripted))
+        if kwargs.get("stream"):
+            assert stream_items is not None, "a streamed request needs scripted items"
+            stream = FakeStream([
+                item if isinstance(item, Exception) else sdk_item(item)
+                for item in stream_items
+            ])
+            captured["streams"].append(stream)
+            return stream
+        return sdk_item(scripted)
 
     client = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
@@ -94,13 +140,16 @@ def scripted_sdk(
 
 
 async def set_up(
-    plugin_cls: type[Plugin], monkeypatch, response: dict[str, Any] | None = None
+    plugin_cls: type[Plugin],
+    monkeypatch,
+    response: dict[str, Any] | None = None,
+    stream_items: Sequence[Any] | None = None,
 ) -> tuple[RealContext, Model, dict[str, Any]]:
     """Assemble one adapter alone over an empty config: setup reads nothing."""
     plan = plan_from(discovered(provider=plugin_cls))
     ctx = RealContext(plan=plan, config=AppConfig())
     module, attr = _ADAPTERS[plugin_cls]
-    captured = scripted_sdk(monkeypatch, module, attr, response)
+    captured = scripted_sdk(monkeypatch, module, attr, response, stream_items)
     await Assembler(ctx, plan).setup_all()
     return ctx, ctx.select(Model), captured
 
@@ -510,7 +559,7 @@ async def test_an_sdk_call_failure_raises_provider_error(plugin_cls, coco_home, 
     ProviderError naming the adapter, the original exception chained."""
     _, model, _ = await set_up(plugin_cls, monkeypatch)
 
-    def create(**kwargs: Any) -> Any:
+    async def create(**kwargs: Any) -> Any:
         raise RuntimeError("boom")
 
     client = SimpleNamespace(
@@ -526,6 +575,450 @@ async def test_an_sdk_call_failure_raises_provider_error(plugin_cls, coco_home, 
     label = plugin_cls.provides[0][1]
     assert str(exc.value) == f"{label}: boom"
     assert isinstance(exc.value.__cause__, RuntimeError)
+
+
+# --- streaming -----------------------------------------------------------------
+
+
+async def test_openai_chat_streams_text_fragments_in_order(coco_home, monkeypatch):
+    """Each chunk's body fragment reaches the sink as it arrives, and the
+    accumulated text is the authoritative reply."""
+    chunks = [
+        {"choices": [{"delta": {"role": "assistant", "content": "Hel"}}]},
+        {"choices": [{"delta": {"content": "lo"}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    _, model, captured = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["Hel", "lo"]
+    assert reply == Message.agent("Hello")
+    assert captured["calls"][-1]["stream"] is True
+    assert captured["streams"][-1].closed
+
+
+async def test_openai_chat_tolerates_a_usage_only_chunk(coco_home, monkeypatch):
+    """A usage-only chunk carries no choices: it neither reaches the sink nor
+    disturbs the accumulated text."""
+    chunks = [
+        {"choices": [{"delta": {"content": "a"}}]},
+        {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}},
+        {"choices": [{"delta": {"content": "b"}}]},
+    ]
+    _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["a", "b"]
+    assert reply == Message.agent("ab")
+
+
+async def test_openai_chat_gives_a_no_argument_tool_empty_json(coco_home, monkeypatch):
+    """A zero-argument call streams no argument fragments; the assembled reply
+    carries ``{}``, which the loop can parse, not an empty string."""
+    chunks = [
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "ping"}}
+        ]}}]},
+    ]
+    _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+
+    assert reply == Message.agent("", tool_calls=(ToolCall(id="c1", name="ping", arguments="{}"),))
+
+
+async def test_openai_chat_assembles_fragmented_tool_calls(coco_home, monkeypatch):
+    """A tool call's id, name and arguments arrive across chunks; they are
+    joined per index, and a tool-only reply streams no body."""
+    chunks = [
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "", "type": "function", "function": {"name": "fi", "arguments": '{"q":'}}
+        ]}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "nd", "arguments": ' "x"}'}}
+        ]}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 1, "id": "c2", "function": {"name": "read", "arguments": "{}"}}
+        ]}}]},
+    ]
+    _, model, captured = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == []
+    assert reply == Message.agent(
+        "",
+        tool_calls=(
+            ToolCall(id="c1", name="find", arguments='{"q": "x"}'),
+            ToolCall(id="c2", name="read", arguments="{}"),
+        ),
+    )
+    assert captured["streams"][-1].closed
+
+
+async def test_responses_stream_forwards_deltas_and_finalizes_on_completed(coco_home, monkeypatch):
+    """``response.output_text.delta`` events feed the sink verbatim; the
+    ``response.completed`` event carries the authoritative reply."""
+    events = [
+        {"type": "response.output_text.delta", "delta": "lo"},
+        {"type": "response.output_text.delta", "delta": "ok"},
+        {"type": "response.output_text.delta", "delta": ""},
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "look"}]}]
+            },
+        },
+    ]
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["lo", "ok"]
+    assert reply == Message.agent("look")
+    assert captured["calls"][-1]["stream"] is True
+    assert captured["streams"][-1].closed
+
+
+async def test_responses_stream_treats_incomplete_output_as_a_reply(coco_home, monkeypatch):
+    """A truncated response (``response.incomplete``) is a normal reply on the
+    buffered path too, so streaming must map it rather than fail."""
+    events = [
+        {"type": "response.output_text.delta", "delta": "trun"},
+        {
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "truncated"}]}],
+            },
+        },
+    ]
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["trun"]
+    assert reply == Message.agent("truncated")
+    assert captured["streams"][-1].closed
+
+
+async def test_responses_stream_completed_response_carries_tool_calls(coco_home, monkeypatch):
+    """``function_call`` output items on the terminal response become
+    ToolCalls, exactly as on the buffered path."""
+    events = [
+        {"type": "response.output_text.delta", "delta": "using"},
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "using"}]},
+                    {"type": "function_call", "call_id": "c1", "name": "find", "arguments": '{"q": "x"}'},
+                ]
+            },
+        },
+    ]
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+
+    assert reply == Message.agent(
+        "using", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)
+    )
+
+
+async def test_responses_stream_without_a_completed_response_is_an_error(coco_home, monkeypatch):
+    events = [{"type": "response.output_text.delta", "delta": "partial"}]
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append)
+
+    assert "completed" in str(exc.value)
+    assert fragments == ["partial"]
+    assert captured["streams"][-1].closed
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"type": "error", "code": "server_error", "message": "boom"},
+        {"type": "response.failed", "response": {"error": {"message": "boom"}}},
+    ],
+)
+async def test_responses_stream_failure_events_are_provider_errors(event, coco_home, monkeypatch):
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=[event])
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+
+    assert "openai-responses" in str(exc.value)
+    assert "boom" in str(exc.value)
+    assert captured["streams"][-1].closed
+
+
+async def test_anthropic_stream_forwards_text_and_assembles_the_reply(coco_home, monkeypatch):
+    events = [
+        {"type": "message_start", "message": {"id": "m1", "role": "assistant", "content": []}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hey"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " there"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_stop"},
+    ]
+    _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["Hey", " there"]
+    assert reply == Message.agent("Hey there")
+    assert captured["calls"][-1]["stream"] is True
+    assert captured["streams"][-1].closed
+
+
+async def test_anthropic_stream_ignores_thinking_blocks(coco_home, monkeypatch):
+    """Thinking is not reply body: it neither reaches the sink nor the
+    authoritative Message."""
+    events = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "hmm"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "answer"}},
+        {"type": "message_stop"},
+    ]
+    _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["answer"]
+    assert reply == Message.agent("answer")
+
+
+async def test_anthropic_stream_accumulates_a_text_delta_without_a_start(coco_home, monkeypatch):
+    events = [
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "abc"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "def"}},
+    ]
+    _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["abc", "def"]
+    assert reply == Message.agent("abcdef")
+
+
+async def test_anthropic_stream_merges_a_late_text_block_start(coco_home, monkeypatch):
+    """A start that arrives after its deltas adds to the slot instead of
+    replacing it, so the earlier text survives in the reply."""
+    events = [
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "abc"}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "def"}},
+    ]
+    _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["abc", "def"]
+    assert reply == Message.agent("abcdef")
+
+
+async def test_anthropic_stream_assembles_fragmented_tool_input(coco_home, monkeypatch):
+    events = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "look"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "find", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"q":'},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": ' "x"}'},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_stop"},
+    ]
+    _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+    fragments: list[str] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert fragments == ["look"], "tool input is not body text"
+    assert reply == Message.agent(
+        "look", tool_calls=(ToolCall(id="t1", name="find", arguments='{"q": "x"}'),)
+    )
+    assert captured["streams"][-1].closed
+
+
+async def test_anthropic_stream_gives_a_no_argument_tool_an_empty_input(coco_home, monkeypatch):
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "ping", "input": {}},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_stop"},
+    ]
+    _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+
+    assert reply == Message.agent("", tool_calls=(ToolCall(id="t1", name="ping", arguments="{}"),))
+
+
+async def test_anthropic_stream_rejects_malformed_tool_json(coco_home, monkeypatch):
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "find", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "not json"},
+        },
+        {"type": "message_stop"},
+    ]
+    _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+
+    assert "find" in str(exc.value)
+    assert captured["streams"][-1].closed
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_without_a_sink_the_request_is_not_streamed(plugin_cls, coco_home, monkeypatch):
+    """``on_delta`` is the opt-in: without it the buffered call path is the
+    original one, with no ``stream`` key on the request."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert reply == Message.agent("ok")
+    assert "stream" not in captured["calls"][-1]
+    assert captured["streams"] == []
+
+
+async def test_a_sink_exception_propagates_unwrapped_and_closes_the_stream(coco_home, monkeypatch):
+    chunks = [
+        {"choices": [{"delta": {"content": "a"}}]},
+        {"choices": [{"delta": {"content": "b"}}]},
+    ]
+    _, model, captured = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+
+    def sink(text: str) -> None:
+        raise RuntimeError("sink failed")
+
+    with pytest.raises(RuntimeError, match="sink failed"):
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=sink)
+
+    assert captured["streams"][-1].closed
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_a_stream_iteration_failure_is_a_provider_error(plugin_cls, coco_home, monkeypatch):
+    _, model, captured = await set_up(plugin_cls, monkeypatch, stream_items=[RuntimeError("boom")])
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+
+    label = plugin_cls.provides[0][1]
+    assert str(exc.value) == f"{label}: boom"
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    assert captured["streams"][-1].closed
+
+
+async def test_shutdown_closes_cached_clients_and_tolerates_failures(coco_home, monkeypatch):
+    """Closing is best-effort: a client that closes, one whose close raises and
+    one without close all leave the cache empty and report nothing."""
+    _, model, _ = await set_up(OpenAIModel, monkeypatch)
+    closed: list[str] = []
+
+    class Closable:
+        def __init__(self, name: str, *, fail: bool = False) -> None:
+            self.name = name
+            self.fail = fail
+
+        async def close(self) -> None:
+            if self.fail:
+                raise RuntimeError("close failed")
+            closed.append(self.name)
+
+    adapter = cast(Any, model)
+    adapter._clients = {("a",): Closable("a"), ("b",): Closable("b", fail=True), ("c",): SimpleNamespace()}
+
+    await adapter._close_clients()
+
+    assert closed == ["a"]
+    assert adapter._clients == {}
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_disposal_closes_the_cached_clients(plugin_cls, coco_home, monkeypatch):
+    """Setup registers the close callback: disposing the plugin closes what the
+    adapter cached."""
+    ctx, model, _ = await set_up(plugin_cls, monkeypatch)
+    closed: list[str] = []
+
+    class Closable:
+        async def close(self) -> None:
+            closed.append("closed")
+
+    adapter = cast(Any, model)
+    adapter._clients = {("a",): Closable()}
+
+    assert await ctx.dispose("provider") == []
+    assert closed == ["closed"]
+    assert adapter._clients == {}
 
 
 # --- profiles -----------------------------------------------------------------

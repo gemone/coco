@@ -13,6 +13,15 @@ It defines the capability protocols plugins adapt to (`Model`, `Tool`,
 name under `select`; any class of `@hookspec` methods is an extension point,
 registered with `ctx.register_hookspecs`.
 
+`Model` is one wire interface: `complete(messages, *, spec, tools=None,
+on_delta=None)` returns one authoritative `Message`. `on_delta` opts into
+streaming -- the adapter calls the sink once per non-empty fragment of the
+reply body, synchronously on the caller's task, and the returned message stays
+authoritative. Without a sink the request is non-streaming. The keyword is a
+breaking change for existing implementations: every `Model` must accept
+`on_delta` in `complete`; the in-tree adapters are updated. `DeltaSink` is
+exported from `coco.api`.
+
 Third-party plugins declare a dependency on this distribution:
 
 ```toml

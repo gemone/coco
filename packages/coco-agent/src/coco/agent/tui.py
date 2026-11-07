@@ -86,6 +86,11 @@ _ARG_SUMMARY = 24
 #: The ribbon's spinner frames, one per 0.12s tick while a turn runs.
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
+#: A streamed fragment carrying one of these repaints at once: a fence,
+#: heading, table, quote or line break changes the Markdown layout mid-stream.
+#: Anything else only marks the live block dirty and waits for the next tick.
+_STRUCTURAL = ("`", "#", "|", ">", "\n")
+
 
 def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
     """Clip text to ``width`` characters, marking the cut with an ellipsis."""
@@ -238,10 +243,32 @@ class UserBlock(Static):
 
 
 class AgentBlock(Static):
-    """An agent reply: rendered Markdown, indented, no glyph."""
+    """An agent reply: rendered Markdown, indented, no glyph.
 
-    def __init__(self, text: str) -> None:
-        super().__init__(Markdown(text))
+    A block built with text is a finished reply and renders once. A block
+    built empty is the live reply: :meth:`feed` accumulates streamed fragments
+    and repaints the buffer as Markdown, and :meth:`finalize` pins the
+    authoritative reply as the block's last render.
+    """
+
+    def __init__(self, text: str = "") -> None:
+        self._buffer = text
+        super().__init__(Markdown(text) if text else Text())
+
+    @property
+    def text(self) -> str:
+        """The text the block currently renders."""
+        return self._buffer
+
+    def feed(self, chunk: str) -> None:
+        """Append one streamed fragment and repaint the whole buffer."""
+        self._buffer += chunk
+        self.update(Markdown(self._buffer))
+
+    def finalize(self, text: str) -> None:
+        """Replace the streamed buffer with the authoritative reply."""
+        self._buffer = text
+        self.update(Markdown(text) if text else Text())
 
 
 class NoticeBlock(Static):
@@ -758,6 +785,12 @@ class ChatApp(App[None]):
         self._menu: MenuPanel | None = None
         #: The slash completion panel while it is up; None when docked away.
         self._command_panel: CommandPanel | None = None
+        #: The live reply block while model text streams; None between calls.
+        self._live: AgentBlock | None = None
+        #: Everything streamed into the live block so far.
+        self._live_text = ""
+        #: Whether unpainted streamed text waits for the next spinner tick.
+        self._live_dirty = False
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
@@ -965,6 +998,51 @@ class ChatApp(App[None]):
     def show_assistant(self, text: str) -> None:
         self._append(AgentBlock(text))
 
+    def show_delta(self, text: str) -> None:
+        """Append one streamed fragment to the live reply block.
+
+        The first fragment mounts the block. A fragment carrying a structural
+        marker repaints at once -- the Markdown layout can change mid-stream --
+        while a plain fragment only marks the block dirty and lets the spinner
+        tick repaint it, keeping the re-parse off the event path.
+        """
+        block = self._live
+        if block is None:
+            block = AgentBlock()
+            self._live = block
+            self._live_text = ""
+            self._append(block)
+        self._live_text += text
+        self._live_dirty = True
+        if any(marker in text for marker in _STRUCTURAL):
+            self._paint_live()
+
+    def finish_assistant(self, reply: str) -> None:
+        """Close the live block with the authoritative reply.
+
+        The reply wins when non-empty; an empty one (failure or cancel) keeps
+        what the block streamed. With no live block -- the call never streamed
+        -- a non-empty reply lands as a finished block, and an empty one adds
+        nothing.
+        """
+        block, self._live = self._live, None
+        accumulated, self._live_text = self._live_text, ""
+        self._live_dirty = False
+        if block is not None:
+            block.finalize(reply or accumulated)
+            self._transcript().scroll_end(animate=False)
+        elif reply:
+            self.show_assistant(reply)
+
+    def _paint_live(self) -> None:
+        """Feed the unpainted text to the live block and follow it."""
+        block = self._live
+        if block is None or not self._live_dirty:
+            return
+        block.feed(self._live_text[len(block.text) :])
+        self._live_dirty = False
+        self._transcript().scroll_end(animate=False)
+
     def show_tool(self, detail: Mapping[str, str]) -> None:
         """One tool event: a start mounts a running block; a result updates the
         block its ``call`` id -- or, without one, the last running block of the
@@ -1001,7 +1079,13 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def turn_started(self) -> None:
-        """A turn opened: the ribbon starts thinking and the clock runs."""
+        """A turn opened: the ribbon starts thinking and the clock runs.
+
+        A live block still standing belongs to a cancelled turn whose finish
+        never came, so it is finalized from what it streamed first.
+        """
+        if self._live is not None:
+            self.finish_assistant("")
         self._turn_started = time.monotonic()
         self._frame = 0
         self._state = "thinking"
@@ -1042,7 +1126,10 @@ class ChatApp(App[None]):
             self._paint_ribbon()
 
     def _tick(self) -> None:
-        """Advance the spinner -- ticks no-op unless a turn is running."""
+        """Advance the spinner, repainting a dirty live reply first; the
+        ribbon itself stays put unless a turn is running."""
+        if self._live_dirty:
+            self._paint_live()
         if self._turn_started is None:
             return
         self._frame = (self._frame + 1) % len(_SPINNER)
@@ -1196,6 +1283,8 @@ class ChatUI(Plugin, Gate, Console):
         self._bridge: Bridge | None = None
         self._app: ChatApp | None = None
         self._thread: threading.Thread | None = None
+        #: Whether the current model call has streamed in line mode.
+        self._streamed = False
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Gate, "ui", self)
@@ -1209,10 +1298,15 @@ class ChatUI(Plugin, Gate, Console):
             self._render,
             kinds=(
                 EventKind.TURN_STARTED,
+                EventKind.ASSISTANT_DELTA,
+                EventKind.ASSISTANT_FINISHED,
                 EventKind.TOOL_STARTED,
                 EventKind.TOOL_FINISHED,
                 EventKind.TURN_FINISHED,
             ),
+            # Streaming multiplies the per-turn event count; the mailbox bound
+            # leaves room for a burst without ever filling.
+            capacity=1024,
             name="render",
         )
 
@@ -1385,15 +1479,22 @@ class ChatUI(Plugin, Gate, Console):
             app.call_from_thread(method, *args)
 
     async def _render(self, event: Event) -> None:
-        """Deliver the turn's flow to whichever front is attached: each tool's
-        start and result, then the reply -- the drive's old reply echo lives
-        here now. The TUI also gets the ribbon's state per event (thinking,
-        running, ready); line mode keeps its plain echo, no state."""
+        """Deliver the turn's flow to whichever front is attached: streamed
+        text fragments, each model call's finish, tool starts and results,
+        and the turn boundaries. The reply arrives as deltas and is pinned by
+        ``ASSISTANT_FINISHED``; ``TURN_FINISHED`` only stops the ribbon. The
+        TUI takes the ribbon's state per event (thinking, running, ready);
+        line mode streams the deltas to stdout and closes the line once per
+        model call."""
         detail = event.detail or {}
         tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
         if self._app is not None:
             if event.kind is EventKind.TURN_STARTED:
                 self._to_app(self._app.turn_started)
+            elif event.kind is EventKind.ASSISTANT_DELTA:
+                self._to_app(self._app.show_delta, detail["text"])
+            elif event.kind is EventKind.ASSISTANT_FINISHED:
+                self._to_app(self._app.finish_assistant, detail["reply"])
             elif tool_line:
                 self._to_app(self._app.show_tool, detail)
                 if event.kind is EventKind.TOOL_STARTED:
@@ -1401,16 +1502,25 @@ class ChatUI(Plugin, Gate, Console):
                 else:
                     self._to_app(self._app.tool_finished)
             else:
-                self._to_app(self._app.show_assistant, detail["reply"])
                 self._to_app(self._app.turn_finished)
             return
-        if tool_line:
+        if event.kind is EventKind.TURN_STARTED:
+            self._streamed = False
+        elif event.kind is EventKind.ASSISTANT_DELTA:
+            typer.echo(detail["text"], nl=False)
+            self._streamed = True
+        elif event.kind is EventKind.ASSISTANT_FINISHED:
+            if self._streamed:
+                typer.echo()
+            elif detail["reply"]:
+                typer.echo(detail["reply"])
+            self._streamed = False
+        elif tool_line:
             if event.kind is EventKind.TOOL_STARTED:
                 typer.echo(f"● {detail['tool']} {detail['args']}")
             else:
                 typer.echo(f"  └ {detail['result']}")
-        elif event.kind is EventKind.TURN_FINISHED:
-            typer.echo(detail["reply"])
+        # TURN_FINISHED prints nothing: the reply already streamed or landed.
 
     async def receive(self) -> str | None:
         """The next line, or ``None`` at EOF / a closed front.

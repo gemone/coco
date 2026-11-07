@@ -37,6 +37,7 @@ from coco.api.models import Event, EventKind
 from coco.core.paths import config_file, credentials_file
 from coco.core.yaml import read_yaml, write_yaml
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
@@ -440,30 +441,134 @@ class RecordingApp:
 
     def show_tool(self, detail: Mapping[str, str]) -> None: ...
 
-    def show_assistant(self, text: str) -> None: ...
+    def show_delta(self, text: str) -> None: ...
+
+    def finish_assistant(self, reply: str) -> None: ...
 
 
 async def test_render_drives_the_tui_sequence():
     """``ChatUI._render`` emits the exact sequence the TUI paints -- the ribbon
-    state per event, the tool lines, the reply."""
+    state per event, the streamed text and each call's finish, the tool lines;
+    TURN_FINISHED only stops the ribbon."""
     ui = ChatUI()
     app = RecordingApp()
     ui._app = cast(ChatApp, app)
 
     await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "echo"}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))
     await ui._render(Event(kind=EventKind.TOOL_STARTED, detail={"tool": "t", "args": '{"a": 1}'}))
     await ui._render(Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "t", "result": "ok"}))
     await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
 
     assert app.calls == [
         ("turn_started", ()),
+        ("show_delta", ("echo",)),
+        ("finish_assistant", ("echo: hi",)),
         ("show_tool", ({"tool": "t", "args": '{"a": 1}'},)),
         ("tool_started", ("t",)),
         ("show_tool", ({"tool": "t", "result": "ok"},)),
         ("tool_finished", ()),
-        ("show_assistant", ("echo: hi",)),
         ("turn_finished", ()),
     ]
+
+
+async def test_a_streamed_reply_shows_in_one_live_block_before_the_finish():
+    """Deltas accumulate into a single live block: a structural fragment
+    repaints at once, a plain one waits for the spinner tick."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_delta("Hello ")
+        app.show_delta("`world`")
+        assert len(blocks(app)) == 1
+        live = blocks(app)[0]
+        assert isinstance(live, AgentBlock)
+        assert "Hello" in block_text(live)
+        assert "world" in block_text(live)
+
+        app.show_delta(" plain")
+        assert "plain" not in block_text(live), "a plain fragment waits for the tick"
+        app._tick()
+        assert "Hello world plain" in block_text(live)
+
+
+async def test_the_finish_pins_the_authoritative_reply_as_markdown():
+    """The streamed draft gives way to the authoritative reply; a reply that
+    adds formatting renders as Markdown in the same block."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_delta("plain draft")
+        app._tick()
+        app.finish_assistant("**bold** reply")
+        block = blocks(app)[-1]
+        assert isinstance(block, AgentBlock)
+        assert isinstance(block.content, Markdown)
+        assert "bold reply" in block_text(block)
+        assert "plain draft" not in block_text(block)
+        assert len(blocks(app)) == 1
+
+
+async def test_a_call_that_never_streamed_lands_its_reply_once():
+    """No deltas: the finish appends one finished block; an empty reply (a
+    failed or cancelled call) appends nothing."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.finish_assistant("echo: hi")
+        app.turn_finished()
+        assert [type(block) for block in blocks(app)] == [AgentBlock]
+        assert "echo: hi" in block_text(blocks(app)[0])
+
+        app.turn_started()
+        app.finish_assistant("")
+        app.turn_finished()
+        assert len(blocks(app)) == 1
+
+
+async def test_an_empty_finish_keeps_the_streamed_text_and_clears_the_state():
+    """A failed or cancelled call finishes with an empty reply: the live block
+    is finalized from what it streamed instead of erased, its state is cleared,
+    and the next turn starts clean."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_delta("partial answer")
+        app._tick()
+        app.finish_assistant("")
+        block = blocks(app)[-1]
+        assert isinstance(block, AgentBlock)
+        assert isinstance(block.content, Markdown), "finalized, not left live"
+        assert "partial answer" in block_text(block)
+        assert len(blocks(app)) == 1
+        assert app._live is None
+        assert app._live_text == ""
+        assert app._live_dirty is False
+
+        app.turn_started()
+        assert len(blocks(app)) == 1, "no dangling block to finalize again"
+        app.show_delta("# next")
+        app.finish_assistant("next reply")
+        assert len(blocks(app)) == 2
+        assert "partial answer" in block_text(blocks(app)[0])
+        assert "next reply" in block_text(blocks(app)[1])
+
+
+async def test_a_cancelled_turns_live_block_is_finalized_by_the_next_turn():
+    """A turn cancelled mid-stream never sends its finish; the next
+    TURN_STARTED pins what the live block streamed and clears the state."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_delta("# half an answer")
+        assert app._live is not None
+        app.turn_started()
+        assert app._live is None
+        assert len(blocks(app)) == 1
+        assert "half an answer" in block_text(blocks(app)[0])
+        app.finish_assistant("")
+        assert len(blocks(app)) == 1, "no live block: a late finish adds nothing"
 
 
 async def test_history_walks_submitted_lines():
@@ -1290,6 +1395,42 @@ def test_line_mode_echoes_the_selection(capsys):
     assert capsys.readouterr().out.strip() == "model -> glm/fast"
     ui.set_model(None)
     assert capsys.readouterr().out.strip() == "(no model selected)"
+
+
+async def test_line_mode_streams_deltas_and_closes_the_line_once(capsys):
+    """Line mode echoes each delta without a newline, so the authoritative
+    reply is never repeated; the finish closes the line once and the turn end
+    prints nothing."""
+    ui = ChatUI()
+    await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "echo: "}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "hi"}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))
+    await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
+    assert capsys.readouterr().out == "echo: hi\n"
+
+
+async def test_line_mode_prints_a_reply_that_never_streamed(capsys):
+    """A call with no deltas prints its reply at the finish; an empty reply
+    (failure or cancel) prints nothing."""
+    ui = ChatUI()
+    await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "done"}))
+    await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "done"}))
+    await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
+    await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": ""}))
+    assert capsys.readouterr().out == "done\n"
+
+
+async def test_line_mode_closes_a_streamed_line_when_the_call_fails(capsys):
+    """A failed call's finish carries an empty reply; the line still ends
+    once, keeping what was already printed."""
+    ui = ChatUI()
+    await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "partial"}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
+    assert capsys.readouterr().out == "partial\n"
 
 
 # --- slash completion ---------------------------------------------------------

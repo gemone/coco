@@ -58,3 +58,73 @@ def from_chat_completion(response: dict[str, Any]) -> Message:
     except (KeyError, IndexError, TypeError) as exc:
         raise ProviderError(f"openai: unexpected response shape: {response!r}") from exc
     return Message.agent(content or "", tool_calls=calls)
+
+
+class ChatStreamAccumulator:
+    """Assemble one streamed Chat Completions reply from its chunk dicts.
+
+    Pure dicts in, like the rest of the module: feed each chunk's
+    ``model_dump`` and each call answers with the fragment of reply body it
+    carried -- an empty string when it carried none. ``tool_calls`` arrive
+    fragmented across chunks and are keyed by ``index``: ``id`` is overwritten
+    when a chunk carries one, names and arguments are concatenated.
+
+    ``message()`` rebuilds the non-streaming response shape and hands it to
+    :func:`from_chat_completion`, so the authoritative reply is mapped exactly
+    once, by the same function.
+    """
+
+    def __init__(self) -> None:
+        self._content: list[str] = []
+        self._calls: dict[int, dict[str, str]] = {}
+
+    def feed(self, chunk: dict[str, Any]) -> str:
+        """Accumulate one chunk; return the non-empty body fragment it carried."""
+        try:
+            choices = chunk.get("choices") or ()
+            if not choices:
+                return ""  # a usage-only chunk carries no reply body
+            delta = choices[0].get("delta") or {}
+            text = delta.get("content") or ""
+            calls = delta.get("tool_calls") or ()
+        except (AttributeError, TypeError) as exc:
+            raise ProviderError(f"openai: unexpected stream chunk: {chunk!r}") from exc
+        if text:
+            self._content.append(text)
+        for call in calls:
+            self._add_call(call)
+        return text
+
+    def _add_call(self, call: Any) -> None:
+        try:
+            index = call["index"]
+            function = call.get("function") or {}
+        except (KeyError, AttributeError, TypeError) as exc:
+            raise ProviderError(f"openai: unexpected stream tool call: {call!r}") from exc
+        slot = self._calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        if call.get("id"):
+            slot["id"] = call["id"]
+        if function.get("name"):
+            slot["name"] += function["name"]
+        if function.get("arguments"):
+            slot["arguments"] += function["arguments"]
+
+    def message(self) -> Message:
+        """The authoritative reply the accumulated fragments spell out."""
+        calls = [
+            {
+                "id": self._calls[index]["id"],
+                "type": "function",
+                "function": {
+                    "name": self._calls[index]["name"],
+                    # A no-argument call streams no fragments; an empty string
+                    # would not parse as JSON, so mirror the anthropic mapper.
+                    "arguments": self._calls[index]["arguments"] or "{}",
+                },
+            }
+            for index in sorted(self._calls)
+        ]
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(self._content)}
+        if calls:
+            message["tool_calls"] = calls
+        return from_chat_completion({"choices": [{"message": message}]})

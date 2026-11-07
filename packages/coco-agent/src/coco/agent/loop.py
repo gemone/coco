@@ -1,6 +1,8 @@
 """The agent loop: one turn from the user's message to the assistant's reply."""
 
+import contextlib
 import json
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -22,12 +24,64 @@ from coco.api.tools import Tool
 _CLIP = 200
 _RESULT_CLIP = 4000
 
+#: Streaming text coalesces before it reaches the bus. A fragment is emitted
+#: once the buffer holds this many characters...
+_DELTA_FLUSH = 64
+#: ...or once this much time has passed since the previous emission. Together
+#: the two thresholds cap the stream at roughly ten events per second -- far
+#: below the bus's per-turn delivery budget. The first fragment is exempt: it
+#: is always emitted at once, so a fast first token followed by a stall still
+#: shows text.
+_DELTA_INTERVAL = 0.1
+
 
 def _clip(text: str, limit: int = _CLIP) -> str:
     """``text``, head-clipped for subscriber payloads when it runs long."""
     if len(text) <= limit:
         return text
     return text[:limit] + "…(clipped)"
+
+
+class _DeltaSink:
+    """Coalesces streamed fragments into ``ASSISTANT_DELTA`` events.
+
+    A provider calls :meth:`feed` synchronously on the caller's task with each
+    non-empty fragment of the reply body. The first fragment is emitted at
+    once, so the first token shows even if the stream then stalls; afterwards
+    the sink emits when the buffer reaches ``_DELTA_FLUSH`` characters or
+    ``_DELTA_INTERVAL`` seconds have passed since the previous emission, so a
+    burst of fragments becomes one event. The loop flushes the remainder when
+    the model call returns; the authoritative text travels separately in
+    ``ASSISTANT_FINISHED``.
+    """
+
+    def __init__(self, ctx: Context) -> None:
+        self._ctx = ctx
+        self._buffer = ""
+        self._first = True
+        self._last_flush = 0.0
+
+    def feed(self, text: str) -> None:
+        """Accept one fragment; emit when a threshold is met."""
+        if not text:
+            return
+        self._buffer += text
+        now = time.monotonic()
+        if (
+            self._first
+            or len(self._buffer) >= _DELTA_FLUSH
+            or now - self._last_flush >= _DELTA_INTERVAL
+        ):
+            self.flush(now)
+
+    def flush(self, now: float | None = None) -> None:
+        """Emit whatever is buffered; a no-op on an empty buffer."""
+        if not self._buffer:
+            return
+        text, self._buffer = self._buffer, ""
+        self._first = False
+        self._last_flush = time.monotonic() if now is None else now
+        self._ctx.emit(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": text}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +152,13 @@ class AgentLoop(Plugin, Loop):
         though approved calls execute concurrently. The round limit fills
         ``(round limit reached)``; an interrupted turn repairs the ledger with
         ``(turn interrupted)``, keeping whatever completed before the break.
+
+        Every model call streams: its text fragments arrive as
+        ``ASSISTANT_DELTA`` events, coalesced by the sink, and the call closes
+        with one ``ASSISTANT_FINISHED`` carrying the authoritative
+        ``reply.content``. A call that raises or is cancelled flushes what it
+        streamed, emits the finish with an empty reply so the front can close
+        its live block, and re-raises.
         """
         turn = sum(1 for m in session.messages if m.role == "user") + 1
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
@@ -107,8 +168,26 @@ class AgentLoop(Plugin, Loop):
             rounds = 0
             while True:
                 tools = self._toolset(ctx)
-                reply = await model.complete(list(session.messages), spec=spec, tools=tools)
+                sink = _DeltaSink(ctx)
+                try:
+                    reply = await model.complete(
+                        list(session.messages), spec=spec, tools=tools, on_delta=sink.feed
+                    )
+                except BaseException:
+                    # Best-effort: events the bus refuses must never replace
+                    # the exception being unwound.
+                    with contextlib.suppress(Exception):
+                        sink.flush()
+                    with contextlib.suppress(Exception):
+                        ctx.emit(
+                            Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""})
+                        )
+                    raise
+                sink.flush()
                 session.append(reply)
+                ctx.emit(
+                    Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.content})
+                )
                 if not reply.tool_calls:
                     break
                 if rounds >= self._max_rounds:

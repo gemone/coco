@@ -9,9 +9,9 @@ is callable without a restart. Wire mapping lives in the convert modules so
 tests pin it without a client or a network.
 """
 
+import contextlib
 import importlib.metadata
-from collections.abc import Callable, Sequence
-from functools import partial
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
 import anyio
@@ -19,11 +19,17 @@ import openai
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, ModelSpec
+from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
-from coco.provider_openai.convert import from_chat_completion, to_chat_messages, to_chat_tools
+from coco.provider_openai.convert import (
+    ChatStreamAccumulator,
+    from_chat_completion,
+    to_chat_messages,
+    to_chat_tools,
+)
 from coco.provider_openai.convert_responses import (
+    ResponsesStreamAccumulator,
     from_responses_response,
     to_responses_input,
     to_responses_tools,
@@ -50,13 +56,33 @@ def _version() -> str:
 _USER_AGENT = f"coco/{_version()}"
 
 
+async def _close(stream: Any) -> None:
+    """Close a response stream, shielded from the cancellation it may face."""
+    with anyio.CancelScope(shield=True):
+        with contextlib.suppress(Exception):
+            await stream.close()
+
+
+async def _chunks(stream: Any, label: str) -> AsyncIterator[Any]:
+    """Iterate a response stream, naming the adapter in iteration failures.
+
+    ``Cancelled`` is a :class:`BaseException`, not an :class:`Exception`, so a
+    cancelled turn passes through instead of turning into a provider error.
+    """
+    try:
+        async for item in stream:
+            yield item
+    except Exception as exc:
+        raise ProviderError(f"{label}: {exc}") from exc
+
+
 class _SharedModel(FacadePlugin):
     """The wire-interface machinery both adapters share.
 
     Setup registers the plugin and keeps the credential reader; everything else
-    is per-call data on the spec. One SDK client is cached per distinct
+    is per-call data on the spec. One async SDK client is cached per distinct
     endpoint, credential and header set, because a client binds those for its
-    whole life; a rotated credential rebuilds it.
+    whole life; a rotated credential rebuilds it. Shutdown closes them all.
     """
 
     def __init__(self) -> None:
@@ -72,6 +98,19 @@ class _SharedModel(FacadePlugin):
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
         self._secret = ctx.secret
+        ctx.on_shutdown(self._close_clients)
+
+    async def _close_clients(self) -> None:
+        """Close every cached client and empty the cache.
+
+        A client without ``close``, or one that fails to close, is ignored:
+        shutdown has nothing left to report to.
+        """
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            with contextlib.suppress(Exception):
+                await client.close()
 
     def _key(self, spec: ModelSpec) -> str:
         """The credential the spec names; a keyless endpoint gets a placeholder."""
@@ -100,13 +139,29 @@ class _SharedModel(FacadePlugin):
         )
         client = self._clients.get(cache_key)
         if client is None:
-            client = openai.OpenAI(
+            client = openai.AsyncOpenAI(
                 base_url=cache_key[0],
                 api_key=key,
                 default_headers={"User-Agent": _USER_AGENT, **spec.headers},
             )
             self._clients[cache_key] = client
         return client
+
+    async def _consume(self, stream: Any, accumulator: Any, on_delta: DeltaSink) -> Message:
+        """Feed a response stream to its accumulator, answering the sink per
+        fragment; the stream is closed before the authoritative reply is built.
+
+        Sink exceptions propagate unchanged -- only SDK and wire-shape failures
+        become ``ProviderError``.
+        """
+        try:
+            async for item in _chunks(stream, self._label):
+                text = accumulator.feed(item.model_dump())
+                if text:
+                    on_delta(text)
+        finally:
+            await _close(stream)
+        return accumulator.message()
 
     def _request(self, spec: ModelSpec) -> dict[str, Any]:
         """The spec as request kwargs: parameters first, then the adapter's own.
@@ -142,19 +197,24 @@ class OpenAIModel(_SharedModel):
         *,
         spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
+        on_delta: DeltaSink | None = None,
     ) -> Message:
         kwargs = self._request(spec)
         kwargs["messages"] = to_chat_messages(messages)
         if tools:
             kwargs["tools"] = to_chat_tools(tools)
         client = self._client_for(spec)
+        if on_delta is None:
+            try:
+                response = await client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                raise ProviderError(f"{self._label}: {exc}") from exc
+            return from_chat_completion(response.model_dump())
         try:
-            response = await anyio.to_thread.run_sync(
-                partial(client.chat.completions.create, **kwargs)
-            )
+            stream = await client.chat.completions.create(**kwargs, stream=True)
         except Exception as exc:
             raise ProviderError(f"{self._label}: {exc}") from exc
-        return from_chat_completion(response.model_dump())
+        return await self._consume(stream, ChatStreamAccumulator(), on_delta)
 
 
 class OpenAIResponsesModel(_SharedModel):
@@ -169,16 +229,21 @@ class OpenAIResponsesModel(_SharedModel):
         *,
         spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
+        on_delta: DeltaSink | None = None,
     ) -> Message:
         kwargs = self._request(spec)
         kwargs["input"] = to_responses_input(messages)
         if tools:
             kwargs["tools"] = to_responses_tools(tools)
         client = self._client_for(spec)
+        if on_delta is None:
+            try:
+                response = await client.responses.create(**kwargs)
+            except Exception as exc:
+                raise ProviderError(f"{self._label}: {exc}") from exc
+            return from_responses_response(response.model_dump())
         try:
-            response = await anyio.to_thread.run_sync(
-                partial(client.responses.create, **kwargs)
-            )
+            stream = await client.responses.create(**kwargs, stream=True)
         except Exception as exc:
             raise ProviderError(f"{self._label}: {exc}") from exc
-        return from_responses_response(response.model_dump())
+        return await self._consume(stream, ResponsesStreamAccumulator(), on_delta)

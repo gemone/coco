@@ -23,8 +23,14 @@ class Loop(Protocol):
 
     The turn emits its events on one causal chain, calls the given ``Model``
     with the caller-resolved ``spec`` and appends the reply to the session.
-    The driver owns which implementation and which model spec a turn uses;
-    I/O -- reading the user, printing -- belongs to the driver, not here.
+    Every model call must stream ``ASSISTANT_DELTA`` events -- coalesced
+    fragments of the reply body -- and end with one ``ASSISTANT_FINISHED``
+    carrying the authoritative reply, empty when the call failed or was
+    cancelled. That pair is the front's rendering contract: the shipped front
+    draws the reply from it, so ``TURN_FINISHED`` alone no longer renders
+    anything. The driver owns which implementation and which model spec a turn
+    uses; I/O -- reading the user, printing -- belongs to the driver, not
+    here.
     """
 
     async def run_turn(

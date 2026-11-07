@@ -210,7 +210,10 @@ class FakeApp:
     def turn_finished(self) -> None:
         pass
 
-    def show_assistant(self, text: str) -> None:
+    def show_delta(self, text: str) -> None:
+        pass
+
+    def finish_assistant(self, reply: str) -> None:
         pass
 
     def show_notice(self, text: str) -> None:
@@ -239,12 +242,20 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         assert app.init["open_menu"] is True
 
         await ui._render(Event(kind=EventKind.TURN_STARTED))
+        await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "echo"}))
+        await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))
         await ui._render(
             Event(kind=EventKind.TOOL_STARTED, detail={"tool": "t", "args": '{"a": 1}'})
         )
         await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
-        crossed = [name for name, _ in app.log]
-        assert "show_tool" in crossed and "show_assistant" in crossed
+        assert [name for name, _ in app.log] == [
+            "turn_started",
+            "show_delta",
+            "finish_assistant",
+            "show_tool",
+            "tool_started",
+            "turn_finished",
+        ]
 
         answers: list[bool] = []
 

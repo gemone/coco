@@ -180,7 +180,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 **交付永不内联。** 处理器里的那次 `emit` 只追加到全局队列，不重新进入派发。新事件排在当前事件之后，于是栈深恒定，无论级联多深。
 
-事件种类是封闭集：`TURN_STARTED` / `TOOL_STARTED` / `TOOL_FINISHED` / `TURN_FINISHED`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring。
+事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `TURN_FINISHED`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 也带 `{"reply"}`，本回合的最终回复。
 
 ## 优先级
 
@@ -260,6 +260,10 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 
 `select` 只为一件事兜底：某个能力只有一个实现时自动选中它，因为别无选择。多个实现且没有条目时能力保持未选，调用方按名字选择；`ctx.select(Cap)` 在无默认时抛出 `CapabilityNotFound`，信息列出可用的实现名。
 
+## provider 契约
+
+`Model.complete(..., on_delta=...)` 的流式由调用方开启：传入 sink 时适配器发流式请求，每段非空正文按序调用一次；回调在调用方的任务上同步执行（事件循环线程），必须快速返回，它抛出的异常原样上抛、不包装成 `ProviderError`。只流正文文本，reasoning 不流；返回的 `Message` 始终是权威回复。不传 sink 时走非流式请求，回复整段返回。新增的关键字参数对现有 `Model` 实现是破坏性变更：`complete` 必须接受 `on_delta`，仓库内适配器已同步更新。适配器使用异步 SDK 客户端（`AsyncOpenAI` / `AsyncAnthropic`）。
+
 ## chat 驱动
 
 `coco chat` 加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配。
@@ -288,6 +292,8 @@ provider:
 `state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。
 
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
+
+一次回合里每次模型调用都流式：循环把 `complete` 收到的正文分片按 64 字符或 100ms 合并成 `ASSISTANT_DELTA` 事件，调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 仍带本回合的 `{"reply"}`。TUI 在 delta 到达时实时重渲染 Markdown、完成时用权威文本定稿；行模式逐段写出正文，在每次调用结束时换行。
 
 ## Context 与所有权
 

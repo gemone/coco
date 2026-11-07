@@ -68,3 +68,41 @@ def from_responses_response(response: dict[str, Any]) -> Message:
     if not text_parts and not calls:
         raise ProviderError(f"openai-responses: unexpected response shape: {response!r}")
     return Message.agent("\n".join(text_parts), tool_calls=tuple(calls))
+
+
+class ResponsesStreamAccumulator:
+    """Assemble one streamed Responses reply from its event dicts.
+
+    Feed each event's ``model_dump``: ``response.output_text.delta`` events
+    answer with their text as it arrives, and ``response.completed`` or
+    ``response.incomplete`` records the final response object -- a truncated
+    reply is still a reply, as on the buffered path -- which ``message()`` maps
+    through :func:`from_responses_response`. An ``error`` or ``response.failed``
+    event fails the stream, and so does a stream that ends without either
+    terminal event.
+    """
+
+    def __init__(self) -> None:
+        self._response: dict[str, Any] | None = None
+
+    def feed(self, event: dict[str, Any]) -> str:
+        """Accumulate one event; return the non-empty body fragment it carried."""
+        kind = event.get("type")
+        if kind == "response.output_text.delta":
+            return event.get("delta") or ""
+        if kind in {"response.completed", "response.incomplete"}:
+            try:
+                self._response = event["response"]
+            except (KeyError, TypeError) as exc:
+                raise ProviderError(f"openai-responses: unexpected stream event: {event!r}") from exc
+        elif kind in {"error", "response.failed"}:
+            raise ProviderError(f"openai-responses: stream failed: {event!r}")
+        return ""
+
+    def message(self) -> Message:
+        """The authoritative reply the terminal event carried."""
+        if self._response is None:
+            raise ProviderError(
+                "openai-responses: stream ended without a completed or incomplete response"
+            )
+        return from_responses_response(self._response)

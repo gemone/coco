@@ -9,9 +9,9 @@ Wire mapping lives in the convert module so tests pin it without a client or a
 network.
 """
 
+import contextlib
 import importlib.metadata
-from collections.abc import Callable, Sequence
-from functools import partial
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
 import anthropic
@@ -19,10 +19,15 @@ import anyio
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, ModelSpec
+from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
-from coco.provider_anthropic.convert import from_messages_response, to_messages, to_tools
+from coco.provider_anthropic.convert import (
+    MessagesStreamAccumulator,
+    from_messages_response,
+    to_messages,
+    to_tools,
+)
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 DEFAULT_MAX_TOKENS = 1024
@@ -44,6 +49,26 @@ def _version() -> str:
 
 
 _USER_AGENT = f"coco/{_version()}"
+
+
+async def _close(stream: Any) -> None:
+    """Close a response stream, shielded from the cancellation it may face."""
+    with anyio.CancelScope(shield=True):
+        with contextlib.suppress(Exception):
+            await stream.close()
+
+
+async def _chunks(stream: Any, label: str) -> AsyncIterator[Any]:
+    """Iterate a response stream, naming the adapter in iteration failures.
+
+    ``Cancelled`` is a :class:`BaseException`, not an :class:`Exception`, so a
+    cancelled turn passes through instead of turning into a provider error.
+    """
+    try:
+        async for item in stream:
+            yield item
+    except Exception as exc:
+        raise ProviderError(f"{label}: {exc}") from exc
 
 
 class AnthropicModel(FacadePlugin, Model):
@@ -70,6 +95,19 @@ class AnthropicModel(FacadePlugin, Model):
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
         self._secret = ctx.secret
+        ctx.on_shutdown(self._close_clients)
+
+    async def _close_clients(self) -> None:
+        """Close every cached client and empty the cache.
+
+        A client without ``close``, or one that fails to close, is ignored:
+        shutdown has nothing left to report to.
+        """
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            with contextlib.suppress(Exception):
+                await client.close()
 
     def _key(self, spec: ModelSpec) -> str:
         """The credential the spec names; a keyless endpoint gets a placeholder."""
@@ -98,7 +136,7 @@ class AnthropicModel(FacadePlugin, Model):
         )
         client = self._clients.get(cache_key)
         if client is None:
-            client = anthropic.Anthropic(
+            client = anthropic.AsyncAnthropic(
                 base_url=cache_key[0],
                 api_key=key,
                 default_headers={"User-Agent": _USER_AGENT, **spec.headers},
@@ -112,6 +150,7 @@ class AnthropicModel(FacadePlugin, Model):
         *,
         spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
+        on_delta: DeltaSink | None = None,
     ) -> Message:
         reserved = sorted(_RESERVED_PARAMS.intersection(spec.params))
         if reserved:
@@ -128,10 +167,22 @@ class AnthropicModel(FacadePlugin, Model):
         if spec.extra_body:
             kwargs["extra_body"] = spec.extra_body
         client = self._client_for(spec)
+        if on_delta is None:
+            try:
+                response = await client.messages.create(**kwargs)
+            except Exception as exc:
+                raise ProviderError(f"{self._label}: {exc}") from exc
+            return from_messages_response(response.model_dump())
+        accumulator = MessagesStreamAccumulator()
         try:
-            response = await anyio.to_thread.run_sync(
-                partial(client.messages.create, **kwargs)
-            )
+            stream = await client.messages.create(**kwargs, stream=True)
         except Exception as exc:
             raise ProviderError(f"{self._label}: {exc}") from exc
-        return from_messages_response(response.model_dump())
+        try:
+            async for event in _chunks(stream, self._label):
+                text = accumulator.feed(event.model_dump())
+                if text:
+                    on_delta(text)
+        finally:
+            await _close(stream)
+        return accumulator.message()

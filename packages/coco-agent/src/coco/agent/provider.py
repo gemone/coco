@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 
 from coco.api.models import Message
-from coco.api.provider import FacadePlugin, Model, ModelSpec
+from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
 #: The development adapter's implementation name. It is never offered by the
@@ -27,7 +27,10 @@ class EchoModel(FacadePlugin, Model):
         *,
         spec: ModelSpec,
         tools: Sequence[Tool] | None = None,
+        on_delta: DeltaSink | None = None,
     ) -> Message:
         last = next((m for m in reversed(messages) if m.role == "user"), None)
         text = f"echo: {last.content}" if last is not None else "echo: (nothing to echo)"
+        if on_delta is not None:
+            on_delta(text)
         return Message.agent(text)
