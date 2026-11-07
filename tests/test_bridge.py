@@ -8,9 +8,8 @@ nothing about the wake.
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 
 import anyio
 import pytest
@@ -21,7 +20,7 @@ from coco.agent.capabilities import Console
 from coco.agent.tui import ChatUI
 from coco.api.models import Event, EventKind
 from coco.core.bus import EventBus
-from conftest import assembly, plan_of
+from conftest import RecordingFront, assembly, plan_of
 
 pytestmark = pytest.mark.anyio
 
@@ -171,19 +170,15 @@ async def test_close_resolves_a_parked_ask_as_refusal(monkeypatch):
     assert answers == [False]
 
 
-class FakeApp:
-    """A ChatApp stand-in: records what crosses ``call_from_thread`` and runs
-    a poll loop instead of textual's event loop, so no real TUI is needed."""
+class FakeApp(RecordingFront):
+    """The ChatApp stand-in the tty-branch test runs on a real thread: the
+    shared recording front plus the poll loop and the question list the bridge
+    wiring needs."""
 
     def __init__(self, bridge: Bridge, **kwargs: object) -> None:
+        super().__init__(**kwargs)
         self.bridge = bridge
-        self.init = kwargs
         self.questions: list[str] = []
-        self.log: list[tuple[str, tuple[object, ...]]] = []
-
-    def call_from_thread(self, fn: Callable[..., Any], *args: object) -> None:
-        self.log.append((getattr(fn, "__name__", "?"), args))
-        fn(*args)
 
     def run(self) -> None:
         while not self.bridge.closed():
@@ -191,39 +186,6 @@ class FakeApp:
 
     def ask_approval(self, question: str) -> None:
         self.questions.append(question)
-
-    def show_tool(self, detail: Mapping[str, str]) -> None:
-        pass
-
-    def show_model(self, name: str | None) -> None:
-        pass
-
-    def turn_started(self) -> None:
-        pass
-
-    def tool_started(self, tool: str) -> None:
-        pass
-
-    def tool_finished(self) -> None:
-        pass
-
-    def turn_finished(self) -> None:
-        pass
-
-    def show_reasoning(self, text: str) -> None:
-        pass
-
-    def show_delta(self, text: str) -> None:
-        pass
-
-    def finish_assistant(self, reply: str) -> None:
-        pass
-
-    def show_notice(self, text: str) -> None:
-        pass
-
-    def exit(self) -> None:
-        pass
 
 
 async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monkeypatch):

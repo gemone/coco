@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 import anyio
 import typer
@@ -36,10 +36,10 @@ from coco.core.config import load
 from coco.core.discovery import plugins
 from coco.core.paths import config_file, project_config_file
 from coco.core.yaml import read_yaml, write_yaml
-from rich.color import Color as RichColor
-from rich.color import ColorParseError as RichColorError
 from rich.console import Group
+from rich.errors import StyleSyntaxError
 from rich.markdown import Markdown
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -87,11 +87,6 @@ _ARG_SUMMARY = 24
 
 #: The ribbon's spinner frames, one per 0.12s tick while a turn runs.
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-#: A streamed fragment carrying one of these repaints at once: a fence,
-#: heading, table, quote or line break changes the Markdown layout mid-stream.
-#: Anything else only marks the live block dirty and waits for the next tick.
-_STRUCTURAL = ("`", "#", "|", ">", "\n")
 
 
 def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
@@ -253,9 +248,9 @@ class AgentBlock(Static):
     """An agent reply: rendered Markdown, indented, no glyph.
 
     A block built with text is a finished reply and renders once. A block
-    built empty is the live reply: :meth:`feed` accumulates streamed fragments
-    and repaints the buffer as Markdown, and :meth:`finalize` pins the
-    authoritative reply as the block's last render.
+    built empty is the live reply: :meth:`extend` accumulates painted
+    fragments and :meth:`repaint` re-renders the buffer as Markdown, and
+    :meth:`finalize` pins the authoritative reply as the block's last render.
     """
 
     def __init__(self, text: str = "") -> None:
@@ -267,9 +262,12 @@ class AgentBlock(Static):
         """The text the block currently renders."""
         return self._buffer
 
-    def feed(self, chunk: str) -> None:
-        """Append one streamed fragment and repaint the whole buffer."""
+    def extend(self, chunk: str) -> None:
+        """Append one painted fragment to the buffer, without repainting."""
         self._buffer += chunk
+
+    def repaint(self) -> None:
+        """Re-render the buffer as Markdown."""
         self.update(Markdown(self._buffer))
 
     def finalize(self, text: str) -> None:
@@ -294,21 +292,20 @@ class ReasoningBlock(Static):
         self._muted = muted
         super().__init__(self._content())
 
-    def feed(self, chunk: str) -> None:
-        """Accumulate one reasoning fragment and repaint."""
+    def extend(self, chunk: str) -> None:
+        """Accumulate one reasoning fragment without repainting."""
         self.result += chunk
-        self._paint()
 
     def collapse(self) -> None:
         """Fold to the one-line summary; an already folded block stays folded."""
         if self.expanded:
             self.expanded = False
-            self._paint()
+            self.repaint()
 
     def toggle(self) -> None:
         """Expand or fold the reasoning text."""
         self.expanded = not self.expanded
-        self._paint()
+        self.repaint()
 
     def _content(self) -> Group:
         """The header and text while expanded, the summary line when folded."""
@@ -321,7 +318,8 @@ class ReasoningBlock(Static):
             Text(f"thinking · {_char_count(len(self.result))} chars", style=self._muted)
         )
 
-    def _paint(self) -> None:
+    def repaint(self) -> None:
+        """Re-render the block from its accumulated text."""
         self.update(self._content())
 
 
@@ -429,6 +427,19 @@ class ToolBlock(Static):
 
     def _paint(self) -> None:
         self.update(self._content())
+
+
+class _Foldable(Protocol):
+    """The ctrl+t surface a completed block offers: the text it folds, whether
+    it is unfolded, and the toggle between the two. ``ToolBlock`` and
+    ``ReasoningBlock`` match it structurally; no union has to widen when the
+    next foldable block lands.
+    """
+
+    result: str
+    expanded: bool
+
+    def toggle(self) -> None: ...
 
 
 class MenuPanel(Container):
@@ -835,19 +846,19 @@ class ChatApp(App[None]):
         self._turn_started: float | None = None
         self._frame = 0
         #: ctrl+t's target: the last completed tool result or folded thinking.
-        self._last_detail: ToolBlock | ReasoningBlock | None = None
+        self._last_detail: _Foldable | None = None
         #: The inline menu while it is open; None when docked away.
         self._menu: MenuPanel | None = None
         #: The slash completion panel while it is up; None when docked away.
         self._command_panel: CommandPanel | None = None
         #: The live reply block while model text streams; None between calls.
         self._live: AgentBlock | None = None
-        #: Everything streamed into the live block so far.
-        self._live_text = ""
-        #: Whether unpainted streamed text waits for the next spinner tick.
-        self._live_dirty = False
+        #: Reply text streamed but not yet painted; empty when nothing is pending.
+        self._pending = ""
         #: The live reasoning block while thinking streams; None between calls.
         self._reasoning: ReasoningBlock | None = None
+        #: Reasoning streamed but not yet painted; empty when nothing is pending.
+        self._reasoning_pending = ""
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
@@ -1058,27 +1069,30 @@ class ChatApp(App[None]):
     def show_reasoning(self, text: str) -> None:
         """Append one reasoning fragment to the live thinking block.
 
-        The first fragment mounts the block. Reasoning is dim plain text, so
-        every fragment repaints -- there is no Markdown re-parse to spare --
-        and the block folds itself once the body starts or the call finishes.
+        The first fragment mounts the block. Fragments only accumulate -- the
+        spinner tick repaints, so the event path never re-renders -- and the
+        block folds itself once the body starts or the call finishes.
         Reasoning is rendered where it arrives: every shipped adapter streams
         it before the body, so the first body fragment folds this block; a
         provider sending it after body text would have the block appear after
         that text, folded when the call finishes.
         """
+        self._reasoning_pending += text
         block = self._reasoning
         if block is None:
             block = ReasoningBlock(muted=self._token("text-muted", "dim"))
             self._reasoning = block
             self._append(block)
-        block.feed(text)
-        self._transcript().scroll_end(animate=False)
 
     def _collapse_reasoning(self) -> None:
-        """Fold the live thinking block and hand it to ctrl+t."""
+        """Fold the live thinking block and hand it to ctrl+t; the fold line's
+        count covers the unpainted tail, so it flushes first."""
         block, self._reasoning = self._reasoning, None
         if block is None:
             return
+        if self._reasoning_pending:
+            block.extend(self._reasoning_pending)
+            self._reasoning_pending = ""
         block.collapse()
         self._remember_detail(block)
 
@@ -1086,22 +1100,16 @@ class ChatApp(App[None]):
         """Append one streamed fragment to the live reply block.
 
         The first body fragment folds the thinking block that preceded it.
-        A fragment carrying a structural marker repaints at once -- the
-        Markdown layout can change mid-stream -- while a plain fragment only
-        marks the block dirty and lets the spinner tick repaint it, keeping
-        the re-parse off the event path.
+        Fragments only fill the pending buffer -- the spinner tick repaints,
+        keeping the Markdown re-parse off the event path.
         """
         self._collapse_reasoning()
         block = self._live
         if block is None:
             block = AgentBlock()
             self._live = block
-            self._live_text = ""
             self._append(block)
-        self._live_text += text
-        self._live_dirty = True
-        if any(marker in text for marker in _STRUCTURAL):
-            self._paint_live()
+        self._pending += text
 
     def finish_assistant(self, reply: str) -> None:
         """Close the live block with the authoritative reply.
@@ -1114,8 +1122,8 @@ class ChatApp(App[None]):
         """
         self._collapse_reasoning()
         block, self._live = self._live, None
-        accumulated, self._live_text = self._live_text, ""
-        self._live_dirty = False
+        accumulated = (block.text if block is not None else "") + self._pending
+        self._pending = ""
         if block is not None:
             block.finalize(reply or accumulated)
             self._transcript().scroll_end(animate=False)
@@ -1125,10 +1133,21 @@ class ChatApp(App[None]):
     def _paint_live(self) -> None:
         """Feed the unpainted text to the live block and follow it."""
         block = self._live
-        if block is None or not self._live_dirty:
+        if block is None or not self._pending:
             return
-        block.feed(self._live_text[len(block.text) :])
-        self._live_dirty = False
+        block.extend(self._pending)
+        block.repaint()
+        self._pending = ""
+        self._transcript().scroll_end(animate=False)
+
+    def _paint_reasoning(self) -> None:
+        """Flush the unpainted reasoning into the block, repaint it, follow it."""
+        block = self._reasoning
+        if block is None or not self._reasoning_pending:
+            return
+        block.extend(self._reasoning_pending)
+        self._reasoning_pending = ""
+        block.repaint()
         self._transcript().scroll_end(animate=False)
 
     def show_tool(self, detail: Mapping[str, str]) -> None:
@@ -1151,7 +1170,7 @@ class ChatApp(App[None]):
         self._remember_detail(block)
         self._transcript().scroll_end(animate=False)
 
-    def _remember_detail(self, block: ToolBlock | ReasoningBlock) -> None:
+    def _remember_detail(self, block: _Foldable) -> None:
         """The latest completed call carrying a result -- or the thinking block
         just folded -- becomes ctrl+t's target; the status block's fold hint
         follows it."""
@@ -1173,10 +1192,7 @@ class ChatApp(App[None]):
         Blocks still standing belong to a cancelled turn whose finish never
         came, so they are finalized from what they streamed first.
         """
-        if self._live is not None:
-            self.finish_assistant("")
-        if self._reasoning is not None:
-            self._collapse_reasoning()
+        self.finish_assistant("")
         self._turn_started = time.monotonic()
         self._frame = 0
         self._state = "thinking"
@@ -1210,17 +1226,22 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def action_toggle_detail(self) -> None:
-        """ctrl+t: fold or unfold the latest completed result or thinking."""
+        """ctrl+t: fold or unfold the latest completed result or thinking.
+
+        Unflushed reasoning paints first: a toggle must show the full text,
+        not the painted prefix.
+        """
+        self._paint_reasoning()
         block = self._last_detail
         if block is not None:
             block.toggle()
             self._paint_ribbon()
 
     def _tick(self) -> None:
-        """Advance the spinner, repainting a dirty live reply first; the
-        ribbon itself stays put unless a turn is running."""
-        if self._live_dirty:
-            self._paint_live()
+        """Advance the spinner, repainting a dirty live reply or thinking
+        block first; the ribbon itself stays put unless a turn is running."""
+        self._paint_live()
+        self._paint_reasoning()
         if self._turn_started is None:
             return
         self._frame = (self._frame + 1) % len(_SPINNER)
@@ -1319,16 +1340,16 @@ class ChatApp(App[None]):
         do not define it, and NO_COLOR swaps every colour for weight.
 
         Textual theme values are CSS colour expressions, not Rich styles:
-        ``text-muted`` resolves to ``auto 60%``, which Rich cannot parse and
-        silently drops, leaving the text unstyled. A value Rich can parse is
-        used as-is; anything else falls back to the Rich-native style.
+        ``text-muted`` resolves to ``auto 60%``, which Rich refuses. A value
+        Rich parses -- a colour or a style such as ``dim`` or ``red on black``
+        -- is used as-is; anything else falls back to the Rich-native style.
         """
         if os.environ.get("NO_COLOR"):
             return self._NO_COLOR_STYLES.get(name, "")
         value = self.theme_variables.get(name, fallback)
         try:
-            RichColor.parse(value)
-        except RichColorError:
+            Style.parse(value)
+        except StyleSyntaxError:
             return fallback
         return value
 

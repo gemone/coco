@@ -173,11 +173,20 @@ class AnthropicModel(FacadePlugin, Model):
             except Exception as exc:
                 raise ProviderError(f"{self._label}: {exc}") from exc
             return from_messages_response(response.model_dump())
-        accumulator = MessagesStreamAccumulator()
         try:
             stream = await client.messages.create(**kwargs, stream=True)
         except Exception as exc:
             raise ProviderError(f"{self._label}: {exc}") from exc
+        return await self._consume(stream, MessagesStreamAccumulator(), on_delta)
+
+    async def _consume(self, stream: Any, accumulator: Any, on_delta: DeltaSink) -> Message:
+        """Feed a response stream to its accumulator, answering the sink per
+        :class:`Delta` fragment; the stream is closed before the authoritative
+        reply is built.
+
+        Sink exceptions propagate unchanged -- only SDK and wire-shape failures
+        become ``ProviderError``.
+        """
         try:
             async for event in _chunks(stream, self._label):
                 for delta in accumulator.feed(event.model_dump()):

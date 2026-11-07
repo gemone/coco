@@ -9,7 +9,7 @@ covered by their own tests.
 
 import io
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -39,6 +39,7 @@ from coco.agent.tui import (
 from coco.api.models import Event, EventKind
 from coco.core.paths import config_file, credentials_file
 from coco.core.yaml import read_yaml, write_yaml
+from conftest import RecordingFront
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
@@ -425,38 +426,12 @@ async def test_a_selection_passed_at_construction_paints_the_ribbon():
         assert status_text(app).strip().startswith("glm / glm-5.3 (glm-4.5)")
 
 
-class RecordingApp:
-    """A ChatApp stand-in: records every method call ``_to_app`` would cross."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple[object, ...]]] = []
-
-    def call_from_thread(self, fn: Callable[..., object], *args: object) -> None:
-        self.calls.append((getattr(fn, "__name__", "?"), args))
-
-    def turn_started(self) -> None: ...
-
-    def tool_started(self, tool: str) -> None: ...
-
-    def tool_finished(self) -> None: ...
-
-    def turn_finished(self) -> None: ...
-
-    def show_tool(self, detail: Mapping[str, str]) -> None: ...
-
-    def show_reasoning(self, text: str) -> None: ...
-
-    def show_delta(self, text: str) -> None: ...
-
-    def finish_assistant(self, reply: str) -> None: ...
-
-
 async def test_render_drives_the_tui_sequence():
     """``ChatUI._render`` emits the exact sequence the TUI paints -- the ribbon
     state per event, the streamed text and each call's finish, the tool lines;
     TURN_FINISHED only stops the ribbon."""
     ui = ChatUI()
-    app = RecordingApp()
+    app = RecordingFront()
     ui._app = cast(ChatApp, app)
 
     await ui._render(Event(kind=EventKind.TURN_STARTED))
@@ -467,7 +442,7 @@ async def test_render_drives_the_tui_sequence():
     await ui._render(Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "t", "result": "ok"}))
     await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
 
-    assert app.calls == [
+    assert app.log == [
         ("turn_started", ()),
         ("show_reasoning", ("hmm",)),
         ("show_delta", ("echo",)),
@@ -481,8 +456,8 @@ async def test_render_drives_the_tui_sequence():
 
 
 async def test_a_streamed_reply_shows_in_one_live_block_before_the_finish():
-    """Deltas accumulate into a single live block: a structural fragment
-    repaints at once, a plain one waits for the spinner tick."""
+    """Deltas accumulate into a single live block: every fragment only fills
+    the pending buffer, the spinner tick is what paints it."""
     app = ChatApp(Bridge())
     async with app.run_test():
         app.turn_started()
@@ -491,8 +466,9 @@ async def test_a_streamed_reply_shows_in_one_live_block_before_the_finish():
         assert len(blocks(app)) == 1
         live = blocks(app)[0]
         assert isinstance(live, AgentBlock)
-        assert "Hello" in block_text(live)
-        assert "world" in block_text(live)
+        assert "Hello" not in block_text(live), "a fragment waits for the tick"
+        app._tick()
+        assert "Hello world" in block_text(live)
 
         app.show_delta(" plain")
         assert "plain" not in block_text(live), "a plain fragment waits for the tick"
@@ -550,8 +526,7 @@ async def test_an_empty_finish_keeps_the_streamed_text_and_clears_the_state():
         assert "partial answer" in block_text(block)
         assert len(blocks(app)) == 1
         assert app._live is None
-        assert app._live_text == ""
-        assert app._live_dirty is False
+        assert app._pending == ""
 
         app.turn_started()
         assert len(blocks(app)) == 1, "no dangling block to finalize again"
@@ -580,7 +555,8 @@ async def test_a_cancelled_turns_live_block_is_finalized_by_the_next_turn():
 
 async def test_streamed_reasoning_shows_dim_and_plain_before_the_body():
     """Reasoning streams into its own block, expanded: a muted thinking header
-    over literal dim text -- backticks stay text, never Markdown."""
+    over literal dim text -- backticks stay text, never Markdown. Fragments
+    only accumulate; the spinner tick repaints."""
     app = ChatApp(Bridge())
     async with app.run_test():
         app.turn_started()
@@ -589,6 +565,8 @@ async def test_streamed_reasoning_shows_dim_and_plain_before_the_body():
         block = blocks(app)[-1]
         assert isinstance(block, ReasoningBlock)
         assert block.expanded
+        assert "let me check" not in block_text(block), "a fragment waits for the tick"
+        app._tick()
         rendered = block_text(block)
         assert "thinking" in rendered
         assert "let me check `x`" in rendered
@@ -596,11 +574,12 @@ async def test_streamed_reasoning_shows_dim_and_plain_before_the_body():
 
 async def test_reasoning_text_renders_dim():
     """The default theme's ``text-muted`` is the CSS expression ``auto 60%``,
-    which Rich cannot parse; ``_token`` must fall back to the Rich-native dim
+    which Rich refuses; ``_token`` must fall back to the Rich-native dim
     style instead of emitting an unstyled block."""
     app = ChatApp(Bridge())
     async with app.run_test():
         app.show_reasoning("let me check")
+        app._tick()
         block = blocks(app)[-1]
         console = Console(force_terminal=True, color_system="truecolor", width=80)
         with console.capture() as capture:
@@ -625,6 +604,23 @@ async def test_the_first_body_fragment_folds_the_reasoning_block():
         assert "some thinking" not in rendered
         assert app._reasoning is None
         assert app._last_detail is reasoning
+
+
+async def test_the_fold_count_covers_an_unpainted_reasoning_tail():
+    """Reasoning never repaints per event: painted or not, a fold counts every
+    char the call streamed -- the collapse flushes the pending tail first."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_reasoning("abc")
+        app._tick()  # "abc" painted
+        app.show_reasoning("defgh")  # pending only, never painted
+        block = blocks(app)[-1]
+        assert isinstance(block, ReasoningBlock)
+        assert "defgh" not in block_text(block)
+        app.finish_assistant("")  # the fold is the flush point
+        assert block.result == "abcdefgh"
+        assert "thinking · 8 chars" in block_text(block)
 
 
 async def test_the_collapsed_reasoning_count_is_compact():

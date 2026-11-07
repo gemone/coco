@@ -7,9 +7,9 @@ fixture, not seventeen copies: a change to RealContext's signature should be one
 edit, not seventeen.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import Protocol
+from typing import Any, Protocol
 
 import anyio
 import pytest
@@ -119,3 +119,50 @@ async def assembly(plan, *, bus=None, config=None):
 def write_credentials(coco_home, **pairs: str) -> None:
     """Write credentials.yaml with the given name/value pairs."""
     write_yaml(coco_home / "credentials.yaml", pairs)
+
+
+class RecordingFront:
+    """A ChatApp stand-in the two render tests share: ``call_from_thread``
+    records the (method name, args) pairs ``ChatUI._to_app`` crosses onto the
+    app thread, and every front method it can name is a no-op. The recording
+    lives at the thread seam, so the log is the crossing order."""
+
+    def __init__(self, **init: object) -> None:
+        self.init = init
+        self.log: list[tuple[str, tuple[object, ...]]] = []
+
+    def call_from_thread(self, fn: Callable[..., Any], *args: object) -> None:
+        self.log.append((getattr(fn, "__name__", "?"), args))
+        fn(*args)
+
+    def turn_started(self) -> None: ...
+
+    def tool_started(self, tool: str) -> None: ...
+
+    def tool_finished(self) -> None: ...
+
+    def turn_finished(self) -> None: ...
+
+    def show_user(self, text: str) -> None: ...
+
+    def show_assistant(self, text: str) -> None: ...
+
+    def show_tool(self, detail: Mapping[str, str]) -> None: ...
+
+    def show_notice(self, text: str) -> None: ...
+
+    def show_model(self, selection: str | None) -> None: ...
+
+    def show_reasoning(self, text: str) -> None: ...
+
+    def show_delta(self, text: str) -> None: ...
+
+    def finish_assistant(self, reply: str) -> None: ...
+
+    def refresh_catalogue(self) -> None: ...
+
+    def toggle_menu(self) -> None: ...
+
+    def ask_approval(self, question: str) -> None: ...
+
+    def exit(self) -> None: ...

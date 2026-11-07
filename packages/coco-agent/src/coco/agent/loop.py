@@ -63,8 +63,10 @@ class _DeltaSink:
         self._ctx = ctx
         self._kind: DeltaKind | None = None
         self._buffer = ""
-        self._first = {DeltaKind.TEXT: True, DeltaKind.REASONING: True}
-        self._last_flush = {DeltaKind.TEXT: 0.0, DeltaKind.REASONING: 0.0}
+        self._last_flush: dict[DeltaKind, float | None] = {
+            DeltaKind.TEXT: None,
+            DeltaKind.REASONING: None,
+        }
 
     def feed(self, delta: Delta) -> None:
         """Accept one fragment; emit when a threshold is met."""
@@ -78,11 +80,8 @@ class _DeltaSink:
         self._kind = delta.kind
         self._buffer += delta.text
         now = time.monotonic()
-        if (
-            self._first[delta.kind]
-            or len(self._buffer) >= _DELTA_FLUSH
-            or now - self._last_flush[delta.kind] >= _DELTA_INTERVAL
-        ):
+        last = self._last_flush[delta.kind]
+        if last is None or len(self._buffer) >= _DELTA_FLUSH or now - last >= _DELTA_INTERVAL:
             self.flush(now)
 
     def flush(self, now: float | None = None) -> None:
@@ -91,7 +90,6 @@ class _DeltaSink:
             return
         kind = self._kind
         text, self._buffer = self._buffer, ""
-        self._first[kind] = False
         self._last_flush[kind] = time.monotonic() if now is None else now
         event = (
             EventKind.ASSISTANT_REASONING
