@@ -3,8 +3,10 @@
 ; is what turns the boundary into a failing build.
 ;
 ; Three layers, one direction: coco.api (the contract) <- coco.core (the
-; mechanism) <- coco.runtime (the lifecycle) <- coco.cli (the surface). The tree
-; ships no plugins; third-party ones sit outside it and depend only on coco-api.
+; mechanism) <- coco.runtime (the lifecycle) <- coco.cli (the surface). The
+; plugin distributions sit beside that stack: providers and coco-tools depend on
+; coco-api alone, coco-agent on the application surface it drives, and none of
+; them is reachable from below.
 
 [importlinter]
 root_package = coco

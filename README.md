@@ -13,18 +13,30 @@ The criterion, used everywhere:
 
 ## Current state
 
-The core is complete; the tree ships no plugins. An empty assembly is the normal
-case, and it is a success:
+The core is complete and ships no plugins, so an empty assembly is the normal
+case for it, and it is a success:
 
 ```
-$ coco doctor
-default: ok (0 plugins)
-
 $ coco explain -p default
 profile: default
 order: 0 plugin(s)
 selected:
   (none)
+```
+
+The tree also carries four plugin distributions — an agent application, a
+toolset, and two model providers — but they are plugins like any third-party
+one: each registers in `coco.plugins`, and the core never imports them. `coco
+doctor` therefore sweeps both shapes at once:
+
+```
+$ coco doctor
+agent: ok (3 plugin(s))
+anthropic: ok (4 plugin(s))
+default: ok (0 plugin(s))
+echo: ok (4 plugin(s))
+openai: ok (4 plugin(s))
+openai-responses: ok (4 plugin(s))
 ```
 
 `coco run` assembles the profile, hosts the event bus until it settles, and tears
@@ -34,8 +46,8 @@ down whatever the plugins registered.
 |:---|:---|
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
-| plugins | none — a plugin is any distribution registering in `coco.plugins` |
-| cli | `ls` / `explain` / `doctor` / `run` |
+| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic` |
+| cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
 plugin's `setup`. Discovery does import plugin modules to read their
@@ -47,11 +59,18 @@ declarations.
 packages/
   coco-api/     the contract surface; its own distribution, and the only coco
                 module a plugin may import
-  coco/         core, runtime, the CLI, the bundled profiles
+  coco/         core, runtime, the CLI, the bundled default profile
+  coco-agent/   plugin: agent loop, chat front (TUI / line mode), chat command
+  coco-tools/   plugin: read_file / write_file / edit_file / run_command /
+                glob / grep
+  coco-provider-openai/     plugin: Chat Completions + Responses adapters
+  coco-provider-anthropic/  plugin: Messages adapter
 ```
 
-The two share the `coco/` namespace as PEP 420 implicit namespace packages, so
-`coco-api` can be installed and released independently of the application.
+Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace
+package, so `coco-api` can be installed and released independently of the
+application, and each plugin depends on the contract alone (or, for
+`coco-agent`, on the application surface it drives).
 
 ## Try it
 
@@ -61,10 +80,17 @@ uv run coco ls                          # what was discovered
 uv run coco doctor                      # solve every profile, run none
 uv run coco explain -p default          # what would be assembled, and in what order
 uv run coco run -p default              # assemble, host the bus, shut down
+uv run coco explain -p echo             # the tool loop, wired to the offline echo model
+uv run coco chat -p echo                # a real session, no network
 ```
 
 The bundled `default` profile lists no plugins. That is the point: it is how the
-claim "the core holds no business capability of its own" stays checkable.
+claim "the core holds no business capability of its own" stays checkable, even
+with the four plugin distributions installed beside it.
+
+Configure a real provider by writing `provider:` sections into `config.yaml`,
+store keys with `coco secret set <name>`, then `coco chat` picks the model from
+the `/menu`.
 
 ## Gates
 
@@ -77,9 +103,13 @@ uv run lint-imports                      # layering contracts
 
 ## Docs
 
-- [docs/architecture.md](docs/architecture.md) — the core, with a flow diagram
+- [docs/architecture.md](docs/architecture.md) — the core and the packages around
+  it, with a flow diagram
+- [docs/tui-design.md](docs/tui-design.md) — the chat front's layout
 - [packages/coco-api/README.md](packages/coco-api/README.md) — what a plugin may
   import
+- [packages/coco-agent/README.md](packages/coco-agent/README.md) — the agent
+  application, its loop, and its chat surface
 
 ## The one interesting decision
 
