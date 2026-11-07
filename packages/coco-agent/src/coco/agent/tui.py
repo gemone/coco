@@ -153,6 +153,11 @@ def _is_narrow(width: int) -> bool:
     return 0 < width < _NARROW
 
 
+def _trailing_backslashes(text: str) -> int:
+    """The run of backslashes closing ``text``; ``0`` when it does not."""
+    return len(text) - len(text.rstrip("\\"))
+
+
 def _tool_line(
     tool: str,
     summary: str,
@@ -808,6 +813,9 @@ class ChatApp(App[None]):
         # enter and submits.
         Binding("enter", "submit_prompt", "send", priority=True),
         Binding("shift+enter", "prompt_newline", "", show=False),
+        # ctrl+j is the LF key: it arrives through tmux and every other
+        # legacy terminal as itself, where shift+enter cannot.
+        Binding("ctrl+j", "prompt_newline", "", show=False),
         Binding("ctrl+c", "cancel_turn", "cancel", priority=True),
         Binding("ctrl+d", "quit", "quit", priority=True),
         Binding("ctrl+p", "history_prev", "prev", priority=True),
@@ -1012,6 +1020,14 @@ class ChatApp(App[None]):
         fills the editor."""
         editor = self.query_one("#prompt-editor", TextArea)
         text = editor.text
+        # A line ending in an odd run of backslashes escapes the enter: the
+        # last one folds the break instead of sending (``\\`` still sends
+        # two literal backslashes), the shell line-continuation rule.
+        if _trailing_backslashes(text) % 2:
+            editor.text = text[:-1]
+            editor.move_cursor(editor.document.end)
+            editor.insert("\n")
+            return
         if text.strip() == "/menu":
             editor.clear()
             self._remember(text)

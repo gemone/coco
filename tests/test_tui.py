@@ -291,10 +291,49 @@ async def test_enter_submits_multiline_text_as_one_message():
         await pilot.press(*"two")
         await pilot.press("enter")
         assert queued(bridge) == [("line", "one\ntwo")]
+        editor = app.query_one("#prompt-editor", TextArea)
         assert editor.text == ""
         echoed = [block for block in blocks(app) if isinstance(block, UserBlock)]
         assert len(echoed) == 1
         assert block_text(echoed[0]) == f"{USER_GLYPH} one\ntwo"
+
+
+async def test_ctrl_j_breaks_the_line_like_shift_enter():
+    """ctrl+j is the LF key: it is the newline chord that survives tmux and
+    every legacy terminal, landing in the editor like shift+enter."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        await pilot.press(*"part")
+        await pilot.press("ctrl+j")
+        await pilot.press(*"two")
+        await pilot.pause()
+        assert editor.text == "part\ntwo"
+        assert editor.size.height == 2
+        await pilot.press("enter")
+        assert queued(bridge) == [("line", "part\ntwo")]
+
+
+async def test_a_trailing_backslash_escapes_the_enter():
+    """A line ending in an odd run of backslashes folds the break instead of
+    sending: one backslash is stripped and the enter becomes a newline; an
+    even run still sends. The shell line-continuation rule."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        await pilot.press(*"keep\\")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == "keep\n", "the odd backslash folds the break"
+        await pilot.press(*"more")
+        await pilot.press("enter")
+        assert queued(bridge) == [("line", "keep\nmore")]
+
+        editor.text = "two\\\\"
+        await pilot.press("enter")
+        assert queued(bridge) == [("line", "keep\nmore"), ("line", "two\\\\")]
 
 
 async def test_a_submitted_line_echoes_into_the_transcript():
