@@ -45,7 +45,7 @@ from rich.markdown import Markdown
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Input, OptionList, Static, TextArea
 
 pytestmark = pytest.mark.anyio
 
@@ -200,12 +200,12 @@ async def open_menu(pilot) -> None:
 
 async def test_compose_mounts_the_transcript_and_prompt():
     """The screen is the two surfaces that matter: a scrollable transcript to
-    render blocks into, an input to type at."""
+    render blocks into, an editor to type at."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
         assert transcript(app) is not None
-        assert app.query_one(Input) is not None
+        assert app.query_one("#prompt-editor", TextArea) is not None
 
 
 async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar():
@@ -221,18 +221,18 @@ async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar()
         assert not app.query("#hints") and not app.query("Footer")
 
 
-async def test_the_prompt_is_an_accent_glyph_and_a_borderless_input():
-    """The input line is a two-column rail: the accent glyph then a one-row
-    Input with no border, focused for typing."""
+async def test_the_prompt_is_an_accent_glyph_and_a_borderless_editor():
+    """The editor line is a two-column rail: the accent glyph then a TextArea
+    with no border, focused for typing, soft-wrapping long lines."""
     app = ChatApp(Bridge())
     async with app.run_test() as pilot:
         await pilot.pause()
         prompt = app.query_one("#prompt", Static)
         assert str(prompt.content) == f"{USER_GLYPH} "
-        inp = app.query_one(Input)
-        assert not inp.styles.border_top[0]
-        assert inp.size.height == 1
-        assert app.focused is inp
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert not editor.styles.border_top[0]
+        assert editor.size.height == 1
+        assert app.focused is editor
 
 
 async def test_the_prompt_placeholder_belongs_to_an_empty_session():
@@ -240,10 +240,10 @@ async def test_the_prompt_placeholder_belongs_to_an_empty_session():
     conversation block; the mount-time banner does not count."""
     app = ChatApp(Bridge())
     async with app.run_test():
-        inp = app.query_one(Input)
-        assert inp.placeholder
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.placeholder
         app.show_user("hi")
-        assert inp.placeholder == ""
+        assert editor.placeholder == ""
 
 
 async def test_a_submitted_line_crosses_the_bridge_and_clears_the_input():
@@ -254,7 +254,47 @@ async def test_a_submitted_line_crosses_the_bridge_and_clears_the_input():
         await pilot.press(*"hi")
         await pilot.press("enter")
         assert queued(bridge) == [("line", "hi")]
-        assert app.query_one(Input).value == ""
+        assert app.query_one("#prompt-editor", TextArea).text == ""
+
+
+async def test_shift_enter_breaks_the_line_and_the_editor_grows():
+    """shift+enter is a newline in the editor: the text keeps the break and
+    the editor row grows with the line count, up to its cap."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(60, 24)) as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        await pilot.press(*"hi")
+        await pilot.press("shift+enter")
+        await pilot.pause()
+        assert editor.text == "hi\n"
+        assert editor.size.height == 2
+        await pilot.press(*"there")
+        await pilot.pause()
+        assert editor.text == "hi\nthere"
+        assert editor.size.height == 2
+        for _ in range(9):
+            await pilot.press("shift+enter")
+        await pilot.pause()
+        assert editor.size.height == 8, "the editor caps at its max-height"
+        assert editor.text.count("\n") == 10
+
+
+async def test_enter_submits_multiline_text_as_one_message():
+    """enter sends the whole editor text -- newlines included -- as one bridge
+    line; one user block echoes it and the editor empties."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        await pilot.press(*"one")
+        await pilot.press("shift+enter")
+        await pilot.press(*"two")
+        await pilot.press("enter")
+        assert queued(bridge) == [("line", "one\ntwo")]
+        assert editor.text == ""
+        echoed = [block for block in blocks(app) if isinstance(block, UserBlock)]
+        assert len(echoed) == 1
+        assert block_text(echoed[0]) == f"{USER_GLYPH} one\ntwo"
 
 
 async def test_a_submitted_line_echoes_into_the_transcript():
@@ -698,19 +738,19 @@ async def test_history_walks_submitted_lines():
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        inp = app.query_one(Input)
+        editor = app.query_one("#prompt-editor", TextArea)
         await pilot.press(*"one")
         await pilot.press("enter")
         await pilot.press(*"two")
         await pilot.press("enter")
         await pilot.press("ctrl+p")
-        assert inp.value == "two"
+        assert editor.text == "two"
         await pilot.press("ctrl+p")
-        assert inp.value == "one"
+        assert editor.text == "one"
         await pilot.press("ctrl+n")
-        assert inp.value == "two"
+        assert editor.text == "two"
         await pilot.press("ctrl+n")
-        assert inp.value == ""
+        assert editor.text == ""
 
 
 async def test_adjacent_duplicate_submits_ring_once():
@@ -719,16 +759,16 @@ async def test_adjacent_duplicate_submits_ring_once():
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        inp = app.query_one(Input)
+        editor = app.query_one("#prompt-editor", TextArea)
         await pilot.press(*"one")
         await pilot.press("enter")
         for _ in range(2):
             await pilot.press(*"two")
             await pilot.press("enter")
         await pilot.press("ctrl+p")
-        assert inp.value == "two"
+        assert editor.text == "two"
         await pilot.press("ctrl+p")
-        assert inp.value == "one"
+        assert editor.text == "one"
 
 
 async def test_the_transcript_lays_blocks_in_order():
@@ -918,7 +958,7 @@ async def test_tab_opens_the_menu_and_escape_closes_it():
         await pilot.press("tab")
         await pilot.pause()
         assert menu_panel(app) is None
-        assert app.focused is app.query_one(Input), "tab must not steal the prompt"
+        assert app.focused is app.query_one("#prompt-editor", TextArea), "tab must not steal the prompt"
         await open_menu(pilot)
         assert menu_panel(app) is not None
         assert not isinstance(app.screen, ModalScreen)
@@ -1390,7 +1430,7 @@ async def test_a_broken_catalogue_keeps_the_front_alive(coco_home):
     async with app.run_test() as pilot:
         await pilot.pause()
         assert any("unknown keys" in block_text(block) for block in blocks(app))
-        assert app.query_one(Input) is not None
+        assert app.query_one("#prompt-editor", TextArea) is not None
 
 
 async def test_a_denied_call_shows_as_a_failed_rail_block():
@@ -1660,7 +1700,7 @@ async def test_enter_accepts_the_highlighted_command_without_submitting():
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
-        assert app.query_one(Input).value == "/tools "
+        assert app.query_one("#prompt-editor", TextArea).text == "/tools "
         assert command_panel(app) is None
         assert queued(bridge) == []
         assert app._history == []
@@ -1676,10 +1716,10 @@ async def test_tab_accepts_the_highlighted_command():
         await pilot.pause()
         await pilot.press("tab")
         await pilot.pause()
-        assert app.query_one(Input).value == "/model "
+        assert app.query_one("#prompt-editor", TextArea).text == "/model "
         assert command_panel(app) is None
         assert queued(bridge) == []
-        assert app.focused is app.query_one(Input)
+        assert app.focused is app.query_one("#prompt-editor", TextArea)
 
 
 async def test_down_and_up_move_the_completion_highlight():
@@ -1708,7 +1748,7 @@ async def test_escape_closes_the_completion_panel():
         await pilot.press("escape")
         await pilot.pause()
         assert command_panel(app) is None
-        assert app.query_one(Input).value == "/to"
+        assert app.query_one("#prompt-editor", TextArea).text == "/to"
 
 
 async def test_the_menu_and_the_completion_never_coexist():
@@ -1735,7 +1775,7 @@ async def test_an_accepted_command_line_still_reaches_the_drive():
         await pilot.pause()
         await pilot.press("enter")  # accept
         await pilot.pause()
-        assert app.query_one(Input).value == "/tools "
+        assert app.query_one("#prompt-editor", TextArea).text == "/tools "
         await pilot.press("enter")  # submit
         assert queued(bridge) == [("line", "/tools ")]
 

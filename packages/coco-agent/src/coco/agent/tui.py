@@ -46,7 +46,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 
@@ -760,7 +760,7 @@ class ChatApp(App[None]):
 
     CSS = """
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
-    #prompt-row { height: 3; width: 1fr; border: round $panel; padding: 0 1; }
+    #prompt-row { height: auto; width: 1fr; border: round $panel; padding: 0 1; }
     MenuPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; background: transparent; }
     MenuPanel #menu:focus { border: none; }
@@ -775,7 +775,7 @@ class ChatApp(App[None]):
     ToolBlock { padding-left: 2; }
     NoticeBlock { padding-left: 2; }
     #prompt { width: 2; height: 1; color: $accent; }
-    #prompt-row Input { border: none; height: 1; padding: 0; width: 1fr; background: transparent; }
+    #prompt-editor { border: none; height: auto; max-height: 8; padding: 0; width: 1fr; background: transparent; }
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
     ApprovalScreen { align: center bottom; }
@@ -788,8 +788,9 @@ class ChatApp(App[None]):
 
     # Priority: the input owns ctrl+c/ctrl+d for copy/delete otherwise. The
     # history keys are the readline pair -- arrows stay with cursor movement
-    # inside the input; walking submitted lines rides ctrl+p/ctrl+n instead.
-    # The app keys ride the priority lane: with the prompt
+    # inside the editor; walking submitted lines rides ctrl+p/ctrl+n instead.
+    # enter and shift+enter are app keys so the editor's own enter never
+    # breaks a line; the app keys ride the priority lane: with the prompt
     # focused it would otherwise land as the screen's focus-next.
     BINDINGS: ClassVar[list[BindingType]] = [
         # tab is not an entry: swallow it so focus traversal cannot move the
@@ -797,10 +798,16 @@ class ChatApp(App[None]):
         Binding("tab", "swallow_tab", "", priority=True, show=False),
         # Down/up move the completion highlight; the guard in ``check_action``
         # keeps them out of the way whenever the panel is down, so the menu's
-        # own list and the editor keep their behaviour.
-        Binding("down", "command_down", "", show=False),
-        Binding("up", "command_up", "", show=False),
+        # own list and the editor keep their behaviour. They ride the priority
+        # lane because the editor binds the arrows for its own cursor.
+        Binding("down", "command_down", "", show=False, priority=True),
+        Binding("up", "command_up", "", show=False, priority=True),
         Binding("escape", "close_commands", "", show=False),
+        # enter submits; shift+enter breaks the line. Kitty-protocol terminals
+        # send the distinct shift+enter key, everywhere else it degrades to
+        # enter and submits.
+        Binding("enter", "submit_prompt", "send", priority=True),
+        Binding("shift+enter", "prompt_newline", "", show=False),
         Binding("ctrl+c", "cancel_turn", "cancel", priority=True),
         Binding("ctrl+d", "quit", "quit", priority=True),
         Binding("ctrl+p", "history_prev", "prev", priority=True),
@@ -864,7 +871,7 @@ class ChatApp(App[None]):
         yield VerticalScroll(id="log")
         with Horizontal(id="prompt-row"):
             yield Static(f"{_USER_GLYPH} ", id="prompt")
-            yield Input(placeholder="message", id="prompt-input")
+            yield TextArea(placeholder="message", id="prompt-editor")
         yield Static("ready", id="status")
 
     def on_mount(self) -> None:
@@ -875,7 +882,7 @@ class ChatApp(App[None]):
         if self._open_menu:
             self.show_notice("no model selected — choose one from the menu")
             self.toggle_menu()
-        self.query_one(Input).focus()
+        self.query_one("#prompt-editor", TextArea).focus()
 
     @property
     def selection(self) -> str | None:
@@ -924,13 +931,13 @@ class ChatApp(App[None]):
         panel, self._menu = self._menu, None
         if panel is not None:
             panel.remove()
-        self.query_one(Input).focus()
+        self.query_one("#prompt-editor", TextArea).focus()
 
-    def on_input_changed(self, event: Input.Changed) -> None:
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
         """Slash completion: a bare ``/word`` opens the candidate list and
         narrows it as the word grows; anything else closes it."""
-        if event.input.id == "prompt-input":
-            self._complete(event.value)
+        if event.text_area.id == "prompt-editor":
+            self._complete(event.text_area.text)
 
     def _complete(self, value: str) -> None:
         """Recompute the candidates for the prompt's current value."""
@@ -966,7 +973,7 @@ class ChatApp(App[None]):
         name = None if panel is None else panel.selected()
         if name is None:
             return False
-        self.query_one(Input).value = f"/{name} "
+        self._fill_editor(f"/{name} ")
         self.close_commands()
         return True
 
@@ -989,32 +996,50 @@ class ChatApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """The completion keys exist only while the panel is up; with it down
         the key travels on to the focused widget (the menu's own list, or the
-        editor's own handling)."""
+        editor's own handling). The prompt actions need the editor to own the
+        floor: while a modal (the add form, an approval) or the menu's list
+        holds it, enter and shift+enter stay theirs."""
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
+        if action in ("submit_prompt", "prompt_newline"):
+            return not isinstance(self.screen, ModalScreen) and self._menu is None
         return True
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        """The raw line crosses the bridge; the drive owns what it means --
-        except ``/menu``, which opens the front's own panel, and an accept of
-        the highlighted completion, which only fills the editor."""
-        line = event.value
-        if line.strip() == "/menu":
-            event.input.value = ""
-            self._remember(line)
+    def action_submit_prompt(self) -> None:
+        """enter: the raw editor text crosses the bridge as one line; the
+        drive owns what it means -- except ``/menu``, which opens the front's
+        own panel, and an accept of the highlighted completion, which only
+        fills the editor."""
+        editor = self.query_one("#prompt-editor", TextArea)
+        text = editor.text
+        if text.strip() == "/menu":
+            editor.clear()
+            self._remember(text)
             self.close_commands()
             self.toggle_menu()
             return
         if self._accept_command():
             return
-        self._bridge.send(line)
-        self._remember(line)
-        # The prompt clears on submit, so the transcript would lose the
+        self._bridge.send(text)
+        self._remember(text)
+        # The editor clears on submit, so the transcript would lose the
         # question; echoing it here is the front's own rendering. Slash
         # commands stay out -- the drive answers them with notices.
-        if line and not line.startswith("/"):
-            self.show_user(line)
-        event.input.value = ""
+        if text and not text.startswith("/"):
+            self.show_user(text)
+        editor.clear()
+
+    def action_prompt_newline(self) -> None:
+        """shift+enter: put a newline in the editor, whose height follows the
+        line count up to its cap."""
+        self.query_one("#prompt-editor", TextArea).insert("\n")
+
+    def _fill_editor(self, text: str) -> None:
+        """Replace the editor's text and park the cursor at the end, where
+        typing continues."""
+        editor = self.query_one("#prompt-editor", TextArea)
+        editor.text = text
+        editor.move_cursor(editor.document.end)
 
     def _remember(self, line: str) -> None:
         """Ring the submitted lines: adjacent dupes collapse, the cursor resets."""
@@ -1025,21 +1050,22 @@ class ChatApp(App[None]):
 
     def action_history_prev(self) -> None:
         """Step back through submitted lines; the bottom entry is saved as draft."""
-        if self.focused is not self.query_one(Input):
+        if self.focused is not self.query_one("#prompt-editor", TextArea):
             return
+        editor = self.query_one("#prompt-editor", TextArea)
         if self._cursor == len(self._history):
-            self._draft = self.query_one(Input).value
+            self._draft = editor.text
         if self._cursor > 0:
             self._cursor -= 1
-            self.query_one(Input).value = self._history[self._cursor]
+            self._fill_editor(self._history[self._cursor])
 
     def action_history_next(self) -> None:
         """Step forward; past the newest entry the saved draft comes back."""
-        if self.focused is not self.query_one(Input):
+        if self.focused is not self.query_one("#prompt-editor", TextArea):
             return
         if self._cursor < len(self._history):
             self._cursor += 1
-            self.query_one(Input).value = (
+            self._fill_editor(
                 self._history[self._cursor] if self._cursor < len(self._history) else self._draft
             )
 
@@ -1359,7 +1385,7 @@ class ChatApp(App[None]):
         log = self._transcript()
         log.mount(block)
         log.scroll_end(animate=False)
-        self.query_one(Input).placeholder = ""
+        self.query_one("#prompt-editor", TextArea).placeholder = ""
 
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#log", VerticalScroll)
