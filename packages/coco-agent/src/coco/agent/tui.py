@@ -765,7 +765,7 @@ class ChatApp(App[None]):
 
     CSS = """
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
-    #prompt-row { height: auto; width: 1fr; border: round $panel; padding: 0 1; }
+    #prompt-row { height: auto; width: 1fr; margin-top: 1; border: round $panel; padding: 0 1; }
     MenuPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; background: transparent; }
     MenuPanel #menu:focus { border: none; }
@@ -775,10 +775,10 @@ class ChatApp(App[None]):
     #log { height: 1fr; padding: 0 2; }
     #log Static { width: 1fr; }
     UserBlock { margin-top: 1; }
-    AgentBlock { padding-left: 2; }
-    ReasoningBlock { padding-left: 2; }
-    ToolBlock { padding-left: 2; }
-    NoticeBlock { padding-left: 2; }
+    AgentBlock { margin-top: 1; padding-left: 2; }
+    ReasoningBlock { margin-top: 1; padding-left: 2; }
+    ToolBlock { margin-top: 1; padding-left: 2; }
+    NoticeBlock { margin-top: 1; padding-left: 2; }
     #prompt { width: 2; height: 1; color: $accent; }
     #prompt-editor { border: none; height: auto; max-height: 8; padding: 0; width: 1fr; background: transparent; }
     Input { border: round $panel; }
