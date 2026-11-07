@@ -180,9 +180,8 @@ class AnthropicModel(FacadePlugin, Model):
             raise ProviderError(f"{self._label}: {exc}") from exc
         try:
             async for event in _chunks(stream, self._label):
-                text = accumulator.feed(event.model_dump())
-                if text:
-                    on_delta(text)
+                for delta in accumulator.feed(event.model_dump()):
+                    on_delta(delta)
         finally:
             await _close(stream)
         return accumulator.message()

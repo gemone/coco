@@ -15,12 +15,14 @@ registered with `ctx.register_hookspecs`.
 
 `Model` is one wire interface: `complete(messages, *, spec, tools=None,
 on_delta=None)` returns one authoritative `Message`. `on_delta` opts into
-streaming -- the adapter calls the sink once per non-empty fragment of the
-reply body, synchronously on the caller's task, and the returned message stays
-authoritative. Without a sink the request is non-streaming. The keyword is a
-breaking change for existing implementations: every `Model` must accept
-`on_delta` in `complete`; the in-tree adapters are updated. `DeltaSink` is
-exported from `coco.api`.
+streaming -- the adapter calls the sink once per non-empty `Delta`, in the
+order the model produced them, synchronously on the caller's task. `Delta`
+carries a `DeltaKind`: `TEXT` is the reply body, `REASONING` the model's
+display-only thinking, which never enters the authoritative message. The
+returned message stays authoritative either way. Without a sink the request is
+non-streaming. The keyword is a breaking change for existing implementations:
+every `Model` must accept `on_delta` in `complete`; the in-tree adapters are
+updated. `Delta`, `DeltaKind` and `DeltaSink` are exported from `coco.api`.
 
 Third-party plugins declare a dependency on this distribution:
 

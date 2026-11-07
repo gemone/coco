@@ -210,6 +210,9 @@ class FakeApp:
     def turn_finished(self) -> None:
         pass
 
+    def show_reasoning(self, text: str) -> None:
+        pass
+
     def show_delta(self, text: str) -> None:
         pass
 
@@ -242,6 +245,7 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         assert app.init["open_menu"] is True
 
         await ui._render(Event(kind=EventKind.TURN_STARTED))
+        await ui._render(Event(kind=EventKind.ASSISTANT_REASONING, detail={"text": "hmm"}))
         await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "echo"}))
         await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))
         await ui._render(
@@ -250,6 +254,7 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
         assert [name for name, _ in app.log] == [
             "turn_started",
+            "show_reasoning",
             "show_delta",
             "finish_assistant",
             "show_tool",

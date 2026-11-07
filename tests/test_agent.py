@@ -25,7 +25,7 @@ from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderEr
 from coco.api.hooks import hookimpl
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
+from coco.api.provider import Delta, DeltaKind, DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool, ToolPlugin
 from coco.core import registry
 from coco.core.bus import EventBus
@@ -790,6 +790,11 @@ def test_provider_injection_skips_a_profile_listed_adapter(coco_home, monkeypatc
     assert set(agent_cli._provider_plugins(AppConfig(), "agent")) == {"other"}
 
 
+def body(*chunks: str) -> tuple[Delta, ...]:
+    """Scripted body-text chunks: the common case for a streaming entry."""
+    return tuple(Delta(kind=DeltaKind.TEXT, text=chunk) for chunk in chunks)
+
+
 @dataclass(frozen=True)
 class Streamed:
     """A scripted reply that streams: ``chunks`` reach ``on_delta`` in order,
@@ -797,7 +802,7 @@ class Streamed:
     an exception (``Exception``, or a cancellation-shaped ``BaseException``)."""
 
     message: Message | BaseException
-    chunks: tuple[str, ...]
+    chunks: tuple[Delta, ...]
 
 
 class ScriptedModel(FacadePlugin, Model):
@@ -1285,7 +1290,7 @@ async def test_deltas_coalesce_and_the_reply_is_authoritative(monkeypatch):
     monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
     text = "x" * 90
 
-    outcome = await scripted_turn(Streamed(Message.agent(text), ("x" * 30,) * 3))
+    outcome = await scripted_turn(Streamed(Message.agent(text), body("x" * 30, "x" * 30, "x" * 30)))
 
     assert [(e.kind, e.detail) for e in outcome.events] == [
         (EventKind.TURN_STARTED, None),
@@ -1318,11 +1323,11 @@ def test_the_interval_threshold_flushes_a_slow_stream(monkeypatch):
     recorder = Recorder()
     sink = _DeltaSink(cast(Context, recorder))
 
-    sink.feed("a" * 10)
+    sink.feed(Delta(kind=DeltaKind.TEXT, text="a" * 10))
     assert [e.detail["text"] for e in recorder.events if e.detail is not None] == ["a" * 10]
-    sink.feed("b" * 10)
+    sink.feed(Delta(kind=DeltaKind.TEXT, text="b" * 10))
     assert len(recorder.events) == 1, "below both thresholds: held"
-    sink.feed("c" * 10)
+    sink.feed(Delta(kind=DeltaKind.TEXT, text="c" * 10))
     assert [e.detail["text"] for e in recorder.events if e.detail is not None] == [
         "a" * 10,
         "b" * 10 + "c" * 10,
@@ -1336,7 +1341,7 @@ async def test_the_character_threshold_flushes_without_the_clock(monkeypatch):
     monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
 
     outcome = await scripted_turn(
-        Streamed(Message.agent("done"), ("a" * 50, "b" * 50, "c" * 20, "d" * 10))
+        Streamed(Message.agent("done"), body("a" * 50, "b" * 50, "c" * 20, "d" * 10))
     )
 
     deltas = [
@@ -1347,11 +1352,120 @@ async def test_the_character_threshold_flushes_without_the_clock(monkeypatch):
     assert deltas == ["a" * 50, "b" * 50 + "c" * 20, "d" * 10]
 
 
+async def test_reasoning_streams_before_the_body(monkeypatch):
+    """Reasoning and body text keep the provider's order: the thinking event
+    precedes the reply-body event, and both are emitted as their own kinds."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    chunks = (
+        Delta(kind=DeltaKind.REASONING, text="pondering"),
+        Delta(kind=DeltaKind.TEXT, text="done"),
+    )
+
+    outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
+
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_REASONING, {"text": "pondering"}),
+        (EventKind.ASSISTANT_DELTA, {"text": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.TURN_FINISHED, {"reply": "done"}),
+    ]
+
+
+async def test_a_kind_switch_flushes_the_pending_buffer_first(monkeypatch):
+    """Switching from reasoning to text flushes the held reasoning buffer
+    before the first body event: under a frozen clock the 20 buffered
+    characters still land ahead of it."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    chunks = (
+        Delta(kind=DeltaKind.REASONING, text="r" * 10),
+        Delta(kind=DeltaKind.REASONING, text="r" * 20),
+        Delta(kind=DeltaKind.TEXT, text="t" * 5),
+    )
+
+    outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
+
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
+        (EventKind.ASSISTANT_REASONING, {"text": "r" * 20}),
+        (EventKind.ASSISTANT_DELTA, {"text": "t" * 5}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.TURN_FINISHED, {"reply": "done"}),
+    ]
+
+
+async def test_a_text_to_reasoning_switch_flushes_the_text_buffer_first(monkeypatch):
+    """The reverse switch orders the same way: held body text is emitted
+    before the first reasoning event."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    chunks = (
+        Delta(kind=DeltaKind.TEXT, text="t" * 10),
+        Delta(kind=DeltaKind.TEXT, text="t" * 20),
+        Delta(kind=DeltaKind.REASONING, text="r" * 5),
+    )
+
+    outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
+
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_DELTA, {"text": "t" * 10}),
+        (EventKind.ASSISTANT_DELTA, {"text": "t" * 20}),
+        (EventKind.ASSISTANT_REASONING, {"text": "r" * 5}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.TURN_FINISHED, {"reply": "done"}),
+    ]
+
+
+async def test_a_string_constructed_kind_still_maps_to_reasoning(monkeypatch):
+    """msgspec does not validate Struct construction, so a Delta built with
+    the bare string "reasoning" must compare equal to the enum: it coalesces
+    with enum fragments and emits ASSISTANT_REASONING, not body text."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    chunks = (
+        Delta(kind=DeltaKind.REASONING, text="r" * 10),
+        Delta(kind="reasoning", text="r" * 5),  # pyright: ignore[reportArgumentType] -- unvalidated
+        Delta(kind=DeltaKind.REASONING, text="r" * 15),
+        Delta(kind=DeltaKind.TEXT, text="done"),
+    )
+
+    outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
+
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
+        (EventKind.ASSISTANT_REASONING, {"text": "r" * 20}),
+        (EventKind.ASSISTANT_DELTA, {"text": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.TURN_FINISHED, {"reply": "done"}),
+    ]
+
+
+async def test_a_failure_flushes_buffered_reasoning_before_the_empty_finish(monkeypatch):
+    """The failure path flushes the reasoning channel too: a held fragment
+    reaches the front as ASSISTANT_REASONING before the empty finish."""
+    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    chunks = (
+        Delta(kind=DeltaKind.REASONING, text="r" * 10),
+        Delta(kind=DeltaKind.REASONING, text="r" * 50),
+    )
+
+    outcome = await scripted_turn(Streamed(ProviderError("boom"), chunks))
+
+    assert isinstance(outcome.failure, ProviderError)
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
+        (EventKind.ASSISTANT_REASONING, {"text": "r" * 50}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ]
+
+
 async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
     """A call that dies mid-stream still closes the front's live block: the
     text it streamed is flushed, one ASSISTANT_FINISHED carries an empty
     reply, and the original exception propagates without a TURN_FINISHED."""
-    outcome = await scripted_turn(Streamed(ProviderError("boom"), ("partial",)))
+    outcome = await scripted_turn(Streamed(ProviderError("boom"), body("partial")))
 
     assert isinstance(outcome.failure, ProviderError)
     assert [(e.kind, e.detail) for e in outcome.events] == [
@@ -1384,7 +1498,7 @@ async def test_a_refused_flush_does_not_mask_the_model_exception(monkeypatch):
     attempted, so the front can close its live block."""
     monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
     outcome = await scripted_turn(
-        Streamed(ProviderError("boom"), ("first", "second")),
+        Streamed(ProviderError("boom"), body("first", "second")),
         bus=RefusingDeltaBus(),
     )
 
@@ -1405,8 +1519,8 @@ async def test_a_streamed_tool_round_keeps_its_explanatory_text(monkeypatch):
     first = Message.agent("Let me look", tool_calls=(ToolCall(id="t1", name="read_thing"),))
 
     outcome = await scripted_turn(
-        Streamed(first, ("Let me look",)),
-        Streamed(Message.agent("done"), ("do", "ne")),
+        Streamed(first, body("Let me look")),
+        Streamed(Message.agent("done"), body("do", "ne")),
     )
 
     assert [(e.kind, e.detail) for e in outcome.events] == [
@@ -1439,7 +1553,7 @@ async def test_a_cancelled_model_call_flushes_and_closes_with_an_empty_reply():
     """Cancellation is a BaseException, not an Exception: the failure path
     still flushes the streamed text, emits one empty finish, and the original
     cancellation propagates unmasked."""
-    outcome = await scripted_turn(Streamed(Cancelled("cancelled"), ("partial",)))
+    outcome = await scripted_turn(Streamed(Cancelled("cancelled"), body("partial")))
 
     assert isinstance(outcome.failure, Cancelled)
     assert [(e.kind, e.detail) for e in outcome.events] == [

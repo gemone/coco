@@ -75,9 +75,11 @@ its own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
 A missing credential raises `coco.api.errors.ProviderError` naming
 `coco secret set`; the adapter reads no configuration at setup. Streaming is
 caller-driven: passing `on_delta` makes the adapter send a streaming request
-and call the sink with each non-empty body fragment; without one the request
-is non-streaming and the reply returns buffered. `stream` stays reserved -- the
-adapter sets it itself. One async SDK client is cached per endpoint, credential
-and header set, and a rotated credential rebuilds it. The client sends the
-default user agent `coco/<version>`; a spec's `headers` override it. Errors
-raise `ProviderError`, naming the adapter.
+and call the sink with each non-empty delta, tagged `TEXT` for the reply body
+or `REASONING` for the `thinking_delta` stream; without one the request is
+non-streaming and the reply returns buffered. Thinking stays display-only: it
+never enters the authoritative reply and is never persisted or sent back.
+`stream` stays reserved -- the adapter sets it itself. One async SDK client
+is cached per endpoint, credential and header set, and a rotated credential
+rebuilds it. The client sends the default user agent `coco/<version>`; a
+spec's `headers` override it. Errors raise `ProviderError`, naming the adapter.

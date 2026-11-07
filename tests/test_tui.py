@@ -8,6 +8,7 @@ covered by their own tests.
 """
 
 import io
+import sys
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Any, cast
@@ -28,9 +29,11 @@ from coco.agent.tui import (
     CommandPanel,
     MenuPanel,
     NoticeBlock,
+    ReasoningBlock,
     ToolBlock,
     UserBlock,
     _args_summary,
+    _char_count,
     _parse_params,
 )
 from coco.api.models import Event, EventKind
@@ -441,6 +444,8 @@ class RecordingApp:
 
     def show_tool(self, detail: Mapping[str, str]) -> None: ...
 
+    def show_reasoning(self, text: str) -> None: ...
+
     def show_delta(self, text: str) -> None: ...
 
     def finish_assistant(self, reply: str) -> None: ...
@@ -455,6 +460,7 @@ async def test_render_drives_the_tui_sequence():
     ui._app = cast(ChatApp, app)
 
     await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_REASONING, detail={"text": "hmm"}))
     await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "echo"}))
     await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))
     await ui._render(Event(kind=EventKind.TOOL_STARTED, detail={"tool": "t", "args": '{"a": 1}'}))
@@ -463,6 +469,7 @@ async def test_render_drives_the_tui_sequence():
 
     assert app.calls == [
         ("turn_started", ()),
+        ("show_reasoning", ("hmm",)),
         ("show_delta", ("echo",)),
         ("finish_assistant", ("echo: hi",)),
         ("show_tool", ({"tool": "t", "args": '{"a": 1}'},)),
@@ -569,6 +576,124 @@ async def test_a_cancelled_turns_live_block_is_finalized_by_the_next_turn():
         assert "half an answer" in block_text(blocks(app)[0])
         app.finish_assistant("")
         assert len(blocks(app)) == 1, "no live block: a late finish adds nothing"
+
+
+async def test_streamed_reasoning_shows_dim_and_plain_before_the_body():
+    """Reasoning streams into its own block, expanded: a muted thinking header
+    over literal dim text -- backticks stay text, never Markdown."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_reasoning("let me check ")
+        app.show_reasoning("`x`")
+        block = blocks(app)[-1]
+        assert isinstance(block, ReasoningBlock)
+        assert block.expanded
+        rendered = block_text(block)
+        assert "thinking" in rendered
+        assert "let me check `x`" in rendered
+
+
+async def test_reasoning_text_renders_dim():
+    """The default theme's ``text-muted`` is the CSS expression ``auto 60%``,
+    which Rich cannot parse; ``_token`` must fall back to the Rich-native dim
+    style instead of emitting an unstyled block."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.show_reasoning("let me check")
+        block = blocks(app)[-1]
+        console = Console(force_terminal=True, color_system="truecolor", width=80)
+        with console.capture() as capture:
+            console.print(block.content)
+        assert "\x1b[2m" in capture.get(), "reasoning text is not dim"
+
+
+async def test_the_first_body_fragment_folds_the_reasoning_block():
+    """The body starting ends the thinking display: one summary line replaces
+    the text, which stays on the block for ctrl+t."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_reasoning("some thinking")
+        app.show_delta("answer")
+        reasoning = blocks(app)[0]
+        assert isinstance(reasoning, ReasoningBlock)
+        assert not reasoning.expanded
+        assert reasoning.result == "some thinking"
+        rendered = block_text(reasoning)
+        assert "thinking · 13 chars" in rendered
+        assert "some thinking" not in rendered
+        assert app._reasoning is None
+        assert app._last_detail is reasoning
+
+
+async def test_the_collapsed_reasoning_count_is_compact():
+    """A four-digit stream folds to a one-decimal count: 1200 -> 1.2k."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.show_reasoning("x" * 1200)
+        app.show_delta("body")
+        assert "thinking · 1.2k chars" in block_text(blocks(app)[0])
+    assert _char_count(999) == "999"
+    assert _char_count(1200) == "1.2k"
+
+
+async def test_ctrl_t_expands_and_folds_the_reasoning_block():
+    """The folded thinking block is the fold target: ctrl+t unfolds the text
+    and folds it back, and the ribbon hint follows the state."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_reasoning("deep thought")
+        app.show_delta("answer")
+        reasoning = blocks(app)[0]
+        assert isinstance(reasoning, ReasoningBlock)
+        assert not reasoning.expanded
+        assert "ctrl+t expand" in status_text(app)
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert reasoning.expanded
+        assert "deep thought" in block_text(reasoning)
+        assert "ctrl+t collapse" in status_text(app)
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert not reasoning.expanded
+        assert "deep thought" not in block_text(reasoning)
+        assert "ctrl+t expand" in status_text(app)
+
+
+async def test_a_reasoning_only_call_folds_its_block_on_finish():
+    """A call that thinks but streams no body leaves one folded summary line;
+    the finish is the fold point."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_reasoning("just thinking")
+        app.finish_assistant("")
+        assert len(blocks(app)) == 1
+        block = blocks(app)[0]
+        assert isinstance(block, ReasoningBlock)
+        assert not block.expanded
+        assert "thinking · 13 chars" in block_text(block)
+        assert app._reasoning is None
+        assert app._last_detail is block
+
+
+async def test_a_cancelled_turn_folds_its_dangling_reasoning_block():
+    """A cancelled turn never sends its finish; the next TURN_STARTED folds
+    what the thinking block streamed and clears the live state."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_reasoning("half a thought")
+        app.turn_started()
+        assert app._reasoning is None
+        block = blocks(app)[0]
+        assert isinstance(block, ReasoningBlock)
+        assert not block.expanded
+        assert "half a thought" not in block_text(block)
+        assert app._last_detail is block
 
 
 async def test_history_walks_submitted_lines():
@@ -1337,6 +1462,41 @@ async def test_the_menu_line_opens_the_inline_panel_and_tab_toggles_it():
 # --- setup and line mode ------------------------------------------------------
 
 
+class _SetupContext:
+    """The minimal ``Context`` surface ``ChatUI.setup`` uses in line mode."""
+
+    def __init__(self) -> None:
+        self.subscriptions: list[dict[str, Any]] = []
+
+    def provide(self, *args: object) -> None:
+        pass
+
+    def subscribe(self, handler: Callable[..., object], **options: Any) -> None:
+        self.subscriptions.append({"handler": handler, **options})
+
+
+async def test_setup_subscribes_to_every_streamed_event_kind(coco_home, monkeypatch):
+    """The render subscription names every kind the front renders. The render
+    tests call ``_render`` directly, so only setup's tuple proves an event like
+    ASSISTANT_REASONING actually reaches the front."""
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: False))
+    ctx = _SetupContext()
+    await ChatUI().setup(cast(Any, ctx))
+    (subscription,) = ctx.subscriptions
+    assert subscription["name"] == "render"
+    assert tuple(subscription["kinds"]) == (
+        EventKind.TURN_STARTED,
+        EventKind.ASSISTANT_REASONING,
+        EventKind.ASSISTANT_DELTA,
+        EventKind.ASSISTANT_FINISHED,
+        EventKind.TOOL_STARTED,
+        EventKind.TOOL_FINISHED,
+        EventKind.TURN_FINISHED,
+    )
+    assert subscription["capacity"] == 1024
+
+
 def test_the_remembered_selection_opens_the_session_on_it(coco_home):
     """state.yaml's validated selection reaches the front; the menu stays shut."""
     seed_config(coco_home)
@@ -1398,11 +1558,12 @@ def test_line_mode_echoes_the_selection(capsys):
 
 
 async def test_line_mode_streams_deltas_and_closes_the_line_once(capsys):
-    """Line mode echoes each delta without a newline, so the authoritative
-    reply is never repeated; the finish closes the line once and the turn end
-    prints nothing."""
+    """Line mode echoes each body delta without a newline, so the
+    authoritative reply is never repeated; the finish closes the line once, the
+    turn end prints nothing, and reasoning stays off stdout."""
     ui = ChatUI()
     await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_REASONING, detail={"text": "thinking hard"}))
     await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "echo: "}))
     await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "hi"}))
     await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))

@@ -9,6 +9,7 @@ from typing import Any
 
 from coco.api.errors import ProviderError
 from coco.api.models import Message, ToolCall
+from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
 
 
@@ -64,36 +65,44 @@ class ChatStreamAccumulator:
     """Assemble one streamed Chat Completions reply from its chunk dicts.
 
     Pure dicts in, like the rest of the module: feed each chunk's
-    ``model_dump`` and each call answers with the fragment of reply body it
-    carried -- an empty string when it carried none. ``tool_calls`` arrive
-    fragmented across chunks and are keyed by ``index``: ``id`` is overwritten
-    when a chunk carries one, names and arguments are concatenated.
+    ``model_dump`` and each call answers with the :class:`Delta` fragments it
+    carried -- an empty tuple when it carried none. Only ``content`` enters the
+    reply body; ``reasoning_content`` (DeepSeek) and ``reasoning`` (some
+    gateways) stream as display-only reasoning, ahead of the body when one
+    chunk carries both.
 
-    ``message()`` rebuilds the non-streaming response shape and hands it to
-    :func:`from_chat_completion`, so the authoritative reply is mapped exactly
-    once, by the same function.
+    ``tool_calls`` arrive fragmented across chunks and are keyed by ``index``:
+    ``id`` is overwritten when a chunk carries one, names and arguments are
+    concatenated. ``message()`` rebuilds the non-streaming response shape and
+    hands it to :func:`from_chat_completion`, so the authoritative reply is
+    mapped exactly once, by the same function.
     """
 
     def __init__(self) -> None:
         self._content: list[str] = []
         self._calls: dict[int, dict[str, str]] = {}
 
-    def feed(self, chunk: dict[str, Any]) -> str:
-        """Accumulate one chunk; return the non-empty body fragment it carried."""
+    def feed(self, chunk: dict[str, Any]) -> tuple[Delta, ...]:
+        """Accumulate one chunk; return the fragments it carried."""
         try:
             choices = chunk.get("choices") or ()
             if not choices:
-                return ""  # a usage-only chunk carries no reply body
+                return ()  # a usage-only chunk carries no reply body
             delta = choices[0].get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
             text = delta.get("content") or ""
             calls = delta.get("tool_calls") or ()
         except (AttributeError, TypeError) as exc:
             raise ProviderError(f"openai: unexpected stream chunk: {chunk!r}") from exc
+        fragments: list[Delta] = []
+        if reasoning:
+            fragments.append(Delta(kind=DeltaKind.REASONING, text=reasoning))
         if text:
             self._content.append(text)
+            fragments.append(Delta(kind=DeltaKind.TEXT, text=text))
         for call in calls:
             self._add_call(call)
-        return text
+        return tuple(fragments)
 
     def _add_call(self, call: Any) -> None:
         try:

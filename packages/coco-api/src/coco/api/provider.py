@@ -11,6 +11,7 @@ callable without a restart.
 """
 
 from collections.abc import Callable, Sequence
+from enum import StrEnum
 from typing import Any, Protocol
 
 import msgspec
@@ -20,9 +21,29 @@ from coco.api.models import Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
 
-#: Receives one streamed fragment of the reply body at a time. A provider
-#: given one calls it synchronously on the caller's task; see :class:`Model`.
-DeltaSink = Callable[[str], None]
+
+class DeltaKind(StrEnum):
+    """Which stream of a model call a fragment belongs to."""
+
+    TEXT = "text"
+    REASONING = "reasoning"
+
+
+class Delta(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """One streamed fragment of a model call.
+
+    ``kind`` selects the channel: ``TEXT`` is the reply body, ``REASONING`` is
+    the model's thinking. Reasoning is display-only: it never enters the
+    authoritative reply and may be absent entirely.
+    """
+
+    kind: DeltaKind
+    text: str
+
+
+#: Receives one streamed fragment at a time. A provider given one calls it
+#: synchronously on the caller's task; see :class:`Model`.
+DeltaSink = Callable[[Delta], None]
 
 
 class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -58,13 +79,15 @@ class Model(Protocol):
     provider sends none.
 
     ``on_delta`` opts into streaming: with a sink the adapter sends a streaming
-    request and calls it once per non-empty fragment of the reply body, in
-    order, on the caller's task -- the event-loop thread -- so the sink must
-    return quickly. An exception the sink raises propagates unchanged, never
-    wrapped as ``ProviderError``. With ``None`` the request is the plain
-    non-streaming one. Only the body is streamed: reasoning is not. The
-    returned ``Message`` is authoritative either way -- it carries the complete
-    reply, which the caller should prefer over the accumulated fragments.
+    request and calls it once per non-empty :class:`Delta`, in the order the
+    model produced them -- reasoning before body text when both stream -- on
+    the caller's task, the event-loop thread, so the sink must return quickly.
+    ``Delta.kind`` separates the reply body (``TEXT``) from the model's
+    thinking (``REASONING``). An exception the sink raises propagates
+    unchanged, never wrapped as ``ProviderError``. With ``None`` the request is
+    the plain non-streaming one. The returned ``Message`` is authoritative
+    either way: it carries the complete reply body -- never the reasoning --
+    which the caller should prefer over the accumulated fragments.
     """
 
     async def complete(

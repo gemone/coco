@@ -14,7 +14,7 @@ from coco.api import tracing
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import Model, ModelSpec
+from coco.api.provider import Delta, DeltaKind, Model, ModelSpec
 from coco.api.tools import Tool
 
 #: Subscriber payloads -- event details and gate previews -- are clipped to
@@ -24,14 +24,15 @@ from coco.api.tools import Tool
 _CLIP = 200
 _RESULT_CLIP = 4000
 
-#: Streaming text coalesces before it reaches the bus. A fragment is emitted
-#: once the buffer holds this many characters...
+#: Streaming fragments coalesce per kind before they reach the bus. A fragment
+#: is emitted once the buffer holds this many characters...
 _DELTA_FLUSH = 64
-#: ...or once this much time has passed since the previous emission. Together
-#: the two thresholds cap the stream at roughly ten events per second -- far
-#: below the bus's per-turn delivery budget. The first fragment is exempt: it
-#: is always emitted at once, so a fast first token followed by a stall still
-#: shows text.
+#: ...or once this much time has passed since that kind's previous emission.
+#: Per kind, the two thresholds cap the stream at roughly ten events per
+#: second -- far below the bus's per-turn delivery budget; adapters stream one
+#: kind at a time, so alternation does not add throughput in practice. Each
+#: kind's first fragment is exempt: it is always emitted at once, so a fast
+#: first token followed by a stall still shows text.
 _DELTA_INTERVAL = 0.1
 
 
@@ -43,45 +44,61 @@ def _clip(text: str, limit: int = _CLIP) -> str:
 
 
 class _DeltaSink:
-    """Coalesces streamed fragments into ``ASSISTANT_DELTA`` events.
+    """Coalesces streamed fragments into reasoning and body events.
 
     A provider calls :meth:`feed` synchronously on the caller's task with each
-    non-empty fragment of the reply body. The first fragment is emitted at
-    once, so the first token shows even if the stream then stalls; afterwards
-    the sink emits when the buffer reaches ``_DELTA_FLUSH`` characters or
-    ``_DELTA_INTERVAL`` seconds have passed since the previous emission, so a
-    burst of fragments becomes one event. The loop flushes the remainder when
-    the model call returns; the authoritative text travels separately in
+    non-empty :class:`Delta`. Kinds buffer separately, and switching kinds
+    flushes the pending buffer first, so event order follows the provider's
+    order -- reasoning before body text when both stream. Each kind's first
+    fragment is emitted at once; afterwards a buffer is emitted when it
+    reaches ``_DELTA_FLUSH`` characters or ``_DELTA_INTERVAL`` seconds have
+    passed since that kind's previous emission, so a burst of fragments
+    becomes one event. The loop flushes the remainder when the model call
+    returns. Reasoning becomes ``ASSISTANT_REASONING``, body text
+    ``ASSISTANT_DELTA``; the authoritative reply travels separately in
     ``ASSISTANT_FINISHED``.
     """
 
     def __init__(self, ctx: Context) -> None:
         self._ctx = ctx
+        self._kind: DeltaKind | None = None
         self._buffer = ""
-        self._first = True
-        self._last_flush = 0.0
+        self._first = {DeltaKind.TEXT: True, DeltaKind.REASONING: True}
+        self._last_flush = {DeltaKind.TEXT: 0.0, DeltaKind.REASONING: 0.0}
 
-    def feed(self, text: str) -> None:
+    def feed(self, delta: Delta) -> None:
         """Accept one fragment; emit when a threshold is met."""
-        if not text:
+        if not delta.text:
             return
-        self._buffer += text
+        # Equality, not identity: msgspec does not validate Struct
+        # construction, so a Delta built with the bare string "reasoning" must
+        # still compare equal to the enum member.
+        if self._kind is not None and delta.kind != self._kind:
+            self.flush()
+        self._kind = delta.kind
+        self._buffer += delta.text
         now = time.monotonic()
         if (
-            self._first
+            self._first[delta.kind]
             or len(self._buffer) >= _DELTA_FLUSH
-            or now - self._last_flush >= _DELTA_INTERVAL
+            or now - self._last_flush[delta.kind] >= _DELTA_INTERVAL
         ):
             self.flush(now)
 
     def flush(self, now: float | None = None) -> None:
         """Emit whatever is buffered; a no-op on an empty buffer."""
-        if not self._buffer:
+        if not self._buffer or self._kind is None:
             return
+        kind = self._kind
         text, self._buffer = self._buffer, ""
-        self._first = False
-        self._last_flush = time.monotonic() if now is None else now
-        self._ctx.emit(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": text}))
+        self._first[kind] = False
+        self._last_flush[kind] = time.monotonic() if now is None else now
+        event = (
+            EventKind.ASSISTANT_REASONING
+            if kind == DeltaKind.REASONING
+            else EventKind.ASSISTANT_DELTA
+        )
+        self._ctx.emit(Event(kind=event, detail={"text": text}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,9 +170,10 @@ class AgentLoop(Plugin, Loop):
         ``(round limit reached)``; an interrupted turn repairs the ledger with
         ``(turn interrupted)``, keeping whatever completed before the break.
 
-        Every model call streams: its text fragments arrive as
-        ``ASSISTANT_DELTA`` events, coalesced by the sink, and the call closes
-        with one ``ASSISTANT_FINISHED`` carrying the authoritative
+        Every model call streams: its thinking arrives as
+        ``ASSISTANT_REASONING`` events and its body text as
+        ``ASSISTANT_DELTA`` events, coalesced per kind by the sink, and the
+        call closes with one ``ASSISTANT_FINISHED`` carrying the authoritative
         ``reply.content``. A call that raises or is cancelled flushes what it
         streamed, emits the finish with an empty reply so the front can close
         its live block, and re-raises.

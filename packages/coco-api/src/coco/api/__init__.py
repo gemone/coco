@@ -36,7 +36,7 @@ from coco.api.models import (
     ToolCall,
 )
 from coco.api.plugin import Plugin
-from coco.api.provider import DeltaSink, Model, ModelSpec
+from coco.api.provider import Delta, DeltaKind, DeltaSink, Model, ModelSpec
 from coco.api.tools import Tool, ToolPlugin, ToolsSpec
 
 __all__ = [
@@ -53,6 +53,8 @@ __all__ = [
     "Context",
     "ContractViolation",
     "CoreConfig",
+    "Delta",
+    "DeltaKind",
     "DeltaSink",
     "DependencyCycle",
     "DependencyMissing",

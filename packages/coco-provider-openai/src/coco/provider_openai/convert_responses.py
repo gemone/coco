@@ -11,6 +11,7 @@ from typing import Any
 
 from coco.api.errors import ProviderError
 from coco.api.models import Message, ToolCall
+from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
 
 
@@ -73,23 +74,28 @@ def from_responses_response(response: dict[str, Any]) -> Message:
 class ResponsesStreamAccumulator:
     """Assemble one streamed Responses reply from its event dicts.
 
-    Feed each event's ``model_dump``: ``response.output_text.delta`` events
-    answer with their text as it arrives, and ``response.completed`` or
-    ``response.incomplete`` records the final response object -- a truncated
-    reply is still a reply, as on the buffered path -- which ``message()`` maps
-    through :func:`from_responses_response`. An ``error`` or ``response.failed``
-    event fails the stream, and so does a stream that ends without either
-    terminal event.
+    Feed each event's ``model_dump``: ``response.output_text.delta`` answers
+    with a ``TEXT`` fragment, and ``response.reasoning_summary_text.delta`` or
+    ``response.reasoning_text.delta`` with a display-only ``REASONING`` one.
+    ``response.completed`` or ``response.incomplete`` records the final
+    response object -- a truncated reply is still a reply, as on the buffered
+    path -- which ``message()`` maps through :func:`from_responses_response`.
+    An ``error`` or ``response.failed`` event fails the stream, and so does a
+    stream that ends without either terminal event.
     """
 
     def __init__(self) -> None:
         self._response: dict[str, Any] | None = None
 
-    def feed(self, event: dict[str, Any]) -> str:
-        """Accumulate one event; return the non-empty body fragment it carried."""
+    def feed(self, event: dict[str, Any]) -> tuple[Delta, ...]:
+        """Accumulate one event; return the fragments it carried."""
         kind = event.get("type")
+        if kind in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+            text = event.get("delta") or ""
+            return (Delta(kind=DeltaKind.REASONING, text=text),) if text else ()
         if kind == "response.output_text.delta":
-            return event.get("delta") or ""
+            text = event.get("delta") or ""
+            return (Delta(kind=DeltaKind.TEXT, text=text),) if text else ()
         if kind in {"response.completed", "response.incomplete"}:
             try:
                 self._response = event["response"]
@@ -97,7 +103,7 @@ class ResponsesStreamAccumulator:
                 raise ProviderError(f"openai-responses: unexpected stream event: {event!r}") from exc
         elif kind in {"error", "response.failed"}:
             raise ProviderError(f"openai-responses: stream failed: {event!r}")
-        return ""
+        return ()
 
     def message(self) -> Message:
         """The authoritative reply the terminal event carried."""

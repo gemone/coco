@@ -20,7 +20,7 @@ from coco.api.config import AppConfig
 from coco.api.errors import ProviderError
 from coco.api.models import Message, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import Model, ModelSpec
+from coco.api.provider import Delta, DeltaKind, Model, ModelSpec
 from coco.core.config import load
 from coco.core.context import RealContext
 from coco.core.plan import plan_for
@@ -580,6 +580,16 @@ async def test_an_sdk_call_failure_raises_provider_error(plugin_cls, coco_home, 
 # --- streaming -----------------------------------------------------------------
 
 
+def body(fragments: Sequence[Delta]) -> list[str]:
+    """The reply-body fragments a sink received, in order."""
+    return [fragment.text for fragment in fragments if fragment.kind is DeltaKind.TEXT]
+
+
+def reasoning(fragments: Sequence[Delta]) -> list[str]:
+    """The reasoning fragments a sink received, in order."""
+    return [fragment.text for fragment in fragments if fragment.kind is DeltaKind.REASONING]
+
+
 async def test_openai_chat_streams_text_fragments_in_order(coco_home, monkeypatch):
     """Each chunk's body fragment reaches the sink as it arrives, and the
     accumulated text is the authoritative reply."""
@@ -589,16 +599,56 @@ async def test_openai_chat_streams_text_fragments_in_order(coco_home, monkeypatc
         {"choices": [{"delta": {}, "finish_reason": "stop"}]},
     ]
     _, model, captured = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["Hel", "lo"]
+    assert body(fragments) == ["Hel", "lo"]
     assert reply == Message.agent("Hello")
     assert captured["calls"][-1]["stream"] is True
     assert captured["streams"][-1].closed
+
+
+async def test_openai_chat_streams_reasoning_before_text(coco_home, monkeypatch):
+    """Both reasoning spellings reach the sink as REASONING, ahead of the body;
+    reasoning never enters the authoritative reply."""
+    chunks = [
+        {"choices": [{"delta": {"reasoning_content": "let me"}}]},
+        {"choices": [{"delta": {"reasoning": " think"}}]},
+        {"choices": [{"delta": {"content": "answer"}}]},
+    ]
+    _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+    fragments: list[Delta] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert [(fragment.kind, fragment.text) for fragment in fragments] == [
+        (DeltaKind.REASONING, "let me"),
+        (DeltaKind.REASONING, " think"),
+        (DeltaKind.TEXT, "answer"),
+    ]
+    assert reply == Message.agent("answer")
+
+
+async def test_openai_chat_splits_a_chunk_carrying_reasoning_and_text(coco_home, monkeypatch):
+    """One chunk can carry both channels; the reasoning fragment comes first."""
+    chunks = [{"choices": [{"delta": {"reasoning_content": "hmm", "content": "ok"}}]}]
+    _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+    fragments: list[Delta] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert [(fragment.kind, fragment.text) for fragment in fragments] == [
+        (DeltaKind.REASONING, "hmm"),
+        (DeltaKind.TEXT, "ok"),
+    ]
+    assert reply == Message.agent("ok")
 
 
 async def test_openai_chat_tolerates_a_usage_only_chunk(coco_home, monkeypatch):
@@ -610,13 +660,13 @@ async def test_openai_chat_tolerates_a_usage_only_chunk(coco_home, monkeypatch):
         {"choices": [{"delta": {"content": "b"}}]},
     ]
     _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["a", "b"]
+    assert body(fragments) == ["a", "b"]
     assert reply == Message.agent("ab")
 
 
@@ -630,7 +680,7 @@ async def test_openai_chat_gives_a_no_argument_tool_empty_json(coco_home, monkey
     ]
     _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
 
-    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda delta: None)
 
     assert reply == Message.agent("", tool_calls=(ToolCall(id="c1", name="ping", arguments="{}"),))
 
@@ -650,7 +700,7 @@ async def test_openai_chat_assembles_fragmented_tool_calls(coco_home, monkeypatc
         ]}}]},
     ]
     _, model, captured = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
@@ -682,16 +732,45 @@ async def test_responses_stream_forwards_deltas_and_finalizes_on_completed(coco_
         },
     ]
     _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["lo", "ok"]
+    assert body(fragments) == ["lo", "ok"]
     assert reply == Message.agent("look")
     assert captured["calls"][-1]["stream"] is True
     assert captured["streams"][-1].closed
+
+
+async def test_responses_stream_forwards_reasoning_events(coco_home, monkeypatch):
+    """Summary and raw reasoning deltas both stream as REASONING, ahead of the
+    body; the completed response supplies the authoritative reply."""
+    events = [
+        {"type": "response.reasoning_summary_text.delta", "delta": "sum"},
+        {"type": "response.reasoning_text.delta", "delta": "raw"},
+        {"type": "response.output_text.delta", "delta": "body"},
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "body"}]}]
+            },
+        },
+    ]
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+    fragments: list[Delta] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert [(fragment.kind, fragment.text) for fragment in fragments] == [
+        (DeltaKind.REASONING, "sum"),
+        (DeltaKind.REASONING, "raw"),
+        (DeltaKind.TEXT, "body"),
+    ]
+    assert reply == Message.agent("body")
 
 
 async def test_responses_stream_treats_incomplete_output_as_a_reply(coco_home, monkeypatch):
@@ -709,13 +788,13 @@ async def test_responses_stream_treats_incomplete_output_as_a_reply(coco_home, m
         },
     ]
     _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["trun"]
+    assert body(fragments) == ["trun"]
     assert reply == Message.agent("truncated")
     assert captured["streams"][-1].closed
 
@@ -737,7 +816,7 @@ async def test_responses_stream_completed_response_carries_tool_calls(coco_home,
     ]
     _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
 
-    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda delta: None)
 
     assert reply == Message.agent(
         "using", tool_calls=(ToolCall(id="c1", name="find", arguments='{"q": "x"}'),)
@@ -747,13 +826,13 @@ async def test_responses_stream_completed_response_carries_tool_calls(coco_home,
 async def test_responses_stream_without_a_completed_response_is_an_error(coco_home, monkeypatch):
     events = [{"type": "response.output_text.delta", "delta": "partial"}]
     _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     with pytest.raises(ProviderError) as exc:
         await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append)
 
     assert "completed" in str(exc.value)
-    assert fragments == ["partial"]
+    assert body(fragments) == ["partial"]
     assert captured["streams"][-1].closed
 
 
@@ -768,7 +847,7 @@ async def test_responses_stream_failure_events_are_provider_errors(event, coco_h
     _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=[event])
 
     with pytest.raises(ProviderError) as exc:
-        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda delta: None)
 
     assert "openai-responses" in str(exc.value)
     assert "boom" in str(exc.value)
@@ -785,21 +864,21 @@ async def test_anthropic_stream_forwards_text_and_assembles_the_reply(coco_home,
         {"type": "message_stop"},
     ]
     _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["Hey", " there"]
+    assert body(fragments) == ["Hey", " there"]
     assert reply == Message.agent("Hey there")
     assert captured["calls"][-1]["stream"] is True
     assert captured["streams"][-1].closed
 
 
-async def test_anthropic_stream_ignores_thinking_blocks(coco_home, monkeypatch):
-    """Thinking is not reply body: it neither reaches the sink nor the
-    authoritative Message."""
+async def test_anthropic_stream_forwards_thinking_but_keeps_it_out_of_the_reply(coco_home, monkeypatch):
+    """A thinking block opens no content slot: its deltas reach the sink as
+    REASONING (display only) and never enter the authoritative Message."""
     events = [
         {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
         {
@@ -813,13 +892,16 @@ async def test_anthropic_stream_ignores_thinking_blocks(coco_home, monkeypatch):
         {"type": "message_stop"},
     ]
     _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["answer"]
+    assert [(fragment.kind, fragment.text) for fragment in fragments] == [
+        (DeltaKind.REASONING, "hmm"),
+        (DeltaKind.TEXT, "answer"),
+    ]
     assert reply == Message.agent("answer")
 
 
@@ -829,13 +911,13 @@ async def test_anthropic_stream_accumulates_a_text_delta_without_a_start(coco_ho
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "def"}},
     ]
     _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["abc", "def"]
+    assert body(fragments) == ["abc", "def"]
     assert reply == Message.agent("abcdef")
 
 
@@ -848,13 +930,13 @@ async def test_anthropic_stream_merges_a_late_text_block_start(coco_home, monkey
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "def"}},
     ]
     _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["abc", "def"]
+    assert body(fragments) == ["abc", "def"]
     assert reply == Message.agent("abcdef")
 
 
@@ -882,13 +964,13 @@ async def test_anthropic_stream_assembles_fragmented_tool_input(coco_home, monke
         {"type": "message_stop"},
     ]
     _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
-    fragments: list[str] = []
+    fragments: list[Delta] = []
 
     reply = await model.complete(
         [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
     )
 
-    assert fragments == ["look"], "tool input is not body text"
+    assert body(fragments) == ["look"], "tool input is not body text"
     assert reply == Message.agent(
         "look", tool_calls=(ToolCall(id="t1", name="find", arguments='{"q": "x"}'),)
     )
@@ -907,7 +989,7 @@ async def test_anthropic_stream_gives_a_no_argument_tool_an_empty_input(coco_hom
     ]
     _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
 
-    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda delta: None)
 
     assert reply == Message.agent("", tool_calls=(ToolCall(id="t1", name="ping", arguments="{}"),))
 
@@ -929,7 +1011,7 @@ async def test_anthropic_stream_rejects_malformed_tool_json(coco_home, monkeypat
     _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
 
     with pytest.raises(ProviderError) as exc:
-        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda delta: None)
 
     assert "find" in str(exc.value)
     assert captured["streams"][-1].closed
@@ -955,7 +1037,7 @@ async def test_a_sink_exception_propagates_unwrapped_and_closes_the_stream(coco_
     ]
     _, model, captured = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
 
-    def sink(text: str) -> None:
+    def sink(delta: Delta) -> None:
         raise RuntimeError("sink failed")
 
     with pytest.raises(RuntimeError, match="sink failed"):
@@ -969,7 +1051,7 @@ async def test_a_stream_iteration_failure_is_a_provider_error(plugin_cls, coco_h
     _, model, captured = await set_up(plugin_cls, monkeypatch, stream_items=[RuntimeError("boom")])
 
     with pytest.raises(ProviderError) as exc:
-        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda text: None)
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=lambda delta: None)
 
     label = plugin_cls.provides[0][1]
     assert str(exc.value) == f"{label}: boom"

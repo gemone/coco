@@ -149,16 +149,16 @@ class _SharedModel(FacadePlugin):
 
     async def _consume(self, stream: Any, accumulator: Any, on_delta: DeltaSink) -> Message:
         """Feed a response stream to its accumulator, answering the sink per
-        fragment; the stream is closed before the authoritative reply is built.
+        :class:`Delta` fragment; the stream is closed before the authoritative
+        reply is built.
 
         Sink exceptions propagate unchanged -- only SDK and wire-shape failures
         become ``ProviderError``.
         """
         try:
             async for item in _chunks(stream, self._label):
-                text = accumulator.feed(item.model_dump())
-                if text:
-                    on_delta(text)
+                for delta in accumulator.feed(item.model_dump()):
+                    on_delta(delta)
         finally:
             await _close(stream)
         return accumulator.message()

@@ -97,15 +97,17 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
 class EventKind(StrEnum):
     """Closed set of events. Members arrive with their first producer.
 
-    ``Event.detail`` conventions: ``ASSISTANT_DELTA`` carries ``{text}``, one
-    streamed fragment of the reply body; ``ASSISTANT_FINISHED`` ``{reply}``,
-    the authoritative reply of one model call -- empty when that call failed or
-    was cancelled, so a front can close its live block; ``TURN_FINISHED``
-    ``{reply}``, the turn's final reply. Tool events: ``TOOL_STARTED``
-    ``{tool, args}``, ``TOOL_FINISHED`` ``{tool, result}``.
+    ``Event.detail`` conventions: ``ASSISTANT_REASONING`` carries ``{text}``,
+    one streamed fragment of the model's thinking; ``ASSISTANT_DELTA``
+    ``{text}``, one streamed fragment of the reply body; ``ASSISTANT_FINISHED``
+    ``{reply}``, the authoritative reply of one model call -- empty when that
+    call failed or was cancelled, so a front can close its live block;
+    ``TURN_FINISHED`` ``{reply}``, the turn's final reply. Tool events:
+    ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED`` ``{tool, result}``.
     """
 
     TURN_STARTED = "turn.started"
+    ASSISTANT_REASONING = "assistant.reasoning"
     ASSISTANT_DELTA = "assistant.delta"
     ASSISTANT_FINISHED = "assistant.finished"
     TURN_FINISHED = "turn.finished"

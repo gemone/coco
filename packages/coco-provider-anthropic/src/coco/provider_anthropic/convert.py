@@ -10,6 +10,7 @@ from typing import Any
 
 from coco.api.errors import ProviderError
 from coco.api.models import Message, ToolCall
+from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
 
 
@@ -81,10 +82,11 @@ class MessagesStreamAccumulator:
 
     Feed each event's ``model_dump``: ``content_block_start`` opens a slot for
     each text or tool-use block by ``index`` (a text block may start late --
-    a bare ``text_delta`` still accumulates), ``text_delta`` answers with the
-    text it carried, and ``input_json_delta`` appends to its tool-use block's
-    argument text. Thinking and other block types are not part of the reply
-    body and are ignored.
+    a bare ``text_delta`` still accumulates), ``text_delta`` answers with a
+    ``TEXT`` fragment and ``thinking_delta`` with a display-only ``REASONING``
+    one that is never accumulated, and ``input_json_delta`` appends to its
+    tool-use block's argument text. Other block types are ignored; a thinking
+    delta needs no block slot to be forwarded.
 
     ``message()`` rebuilds the content blocks -- parsing the tool arguments as
     JSON, ``{}`` when a no-argument tool streamed none -- and hands them to
@@ -94,14 +96,14 @@ class MessagesStreamAccumulator:
     def __init__(self) -> None:
         self._blocks: dict[int, dict[str, Any]] = {}
 
-    def feed(self, event: dict[str, Any]) -> str:
-        """Accumulate one event; return the non-empty body fragment it carried."""
+    def feed(self, event: dict[str, Any]) -> tuple[Delta, ...]:
+        """Accumulate one event; return the fragments it carried."""
         kind = event.get("type")
         if kind == "content_block_start":
             self._start(event)
         elif kind == "content_block_delta":
             return self._delta(event)
-        return ""
+        return ()
 
     def _start(self, event: dict[str, Any]) -> None:
         try:
@@ -126,29 +128,32 @@ class MessagesStreamAccumulator:
                 "json": "",
             }
 
-    def _delta(self, event: dict[str, Any]) -> str:
+    def _delta(self, event: dict[str, Any]) -> tuple[Delta, ...]:
         try:
             index = event["index"]
             delta = event["delta"]
             delta_type = delta["type"]
         except (KeyError, TypeError) as exc:
             raise ProviderError(f"anthropic: unexpected stream event: {event!r}") from exc
+        if delta_type == "thinking_delta":
+            text = delta.get("thinking") or ""
+            return (Delta(kind=DeltaKind.REASONING, text=text),) if text else ()
         if delta_type == "text_delta":
             text = delta.get("text") or ""
             if not text:
-                return ""
+                return ()
             slot = self._blocks.get(index)
             if slot is None:
                 slot = self._blocks[index] = {"type": "text", "text": ""}
             if slot["type"] != "text":
-                return ""
+                return ()
             slot["text"] += text
-            return text
+            return (Delta(kind=DeltaKind.TEXT, text=text),)
         if delta_type == "input_json_delta":
             slot = self._blocks.get(index)
             if slot is not None and slot["type"] == "tool_use":
                 slot["json"] += delta.get("partial_json") or ""
-        return ""
+        return ()
 
     def message(self) -> Message:
         """The authoritative reply the accumulated events spell out."""

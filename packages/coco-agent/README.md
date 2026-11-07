@@ -13,25 +13,31 @@ the core never imports.
   `agent-loop` section of `config.yaml` sets `max_rounds` (default 25) and
   per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
   behaves as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
-  `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`, `TOOL_STARTED`, `TOOL_FINISHED` and
-  `TURN_FINISHED` on one causal chain. Every model call streams: the loop
-  coalesces body fragments into `ASSISTANT_DELTA` events (64 characters or
-  100 ms) and closes each call with one `ASSISTANT_FINISHED` carrying the
-  authoritative reply -- empty on failure or cancel -- while `TURN_FINISHED`
-  keeps the turn's `reply`. The loop always passes `on_delta`, so a third-party
-  `Model` implementation's `complete` must accept the keyword.
+  `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
+  `TOOL_STARTED`, `TOOL_FINISHED` and `TURN_FINISHED` on one causal chain.
+  Every model call streams: the loop buffers reasoning and body fragments
+  separately, flushes the pending buffer when the kind switches, and coalesces
+  each kind at 64 characters or 100 ms into `ASSISTANT_REASONING` or
+  `ASSISTANT_DELTA` events (each kind's first fragment goes out at once). A
+  call closes with one `ASSISTANT_FINISHED` carrying the authoritative reply --
+  empty on failure or cancel -- while `TURN_FINISHED` keeps the turn's `reply`.
+  The loop always passes `on_delta`, so a third-party `Model` implementation's
+  `complete` must accept the keyword.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
   on its own thread, laid out as the Rail design in `docs/tui-design.md`:
   gutter-aligned blocks, the framed editor, and a two-line status block under
   it. The left slot names the active model as `provider / model (wire id)`
   (`no model selected` when none is), the right slot the turn state; the
   second line carries a fold hint only while one applies. Each tool call is
-  one rail line that settles in place, `ctrl+t` folds the latest result, and
-  approvals appear in a y/n overlay. ctrl+c cancels the in-flight turn, ctrl+d
-  quits. Agent replies stream as live Markdown and finalize from the
-  authoritative reply. Everywhere else it is line mode: stdin lines, no prompt
-  surface, approvals refused; each delta is written as it arrives and the line
-  closes when the model call finishes. The driver injects it through
+  one rail line that settles in place, `ctrl+t` folds the latest result or
+  thinking block, and approvals appear in a y/n overlay. ctrl+c cancels the
+  in-flight turn, ctrl+d quits. Reasoning streams as dim plain text and
+  auto-folds to a `thinking · N chars` summary once the body starts or the call
+  finishes; agent replies
+  stream as live Markdown and finalize from the authoritative reply. Everywhere
+  else it is line mode: stdin lines, no prompt surface, approvals refused; each
+  body delta is written as it arrives, the line closes when the model call
+  finishes, and reasoning stays off stdout. The driver injects it through
   `run_session`'s `extra` parameter, which registers it under the driver's own
   key and distribution name.
 - Selection is explicit. `coco chat` injects every installed `Model` adapter

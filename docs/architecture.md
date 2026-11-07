@@ -180,7 +180,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 **交付永不内联。** 处理器里的那次 `emit` 只追加到全局队列，不重新进入派发。新事件排在当前事件之后，于是栈深恒定，无论级联多深。
 
-事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `TURN_FINISHED`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 也带 `{"reply"}`，本回合的最终回复。
+事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `TURN_FINISHED`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 也带 `{"reply"}`，本回合的最终回复。
 
 ## 优先级
 
@@ -262,7 +262,7 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 
 ## provider 契约
 
-`Model.complete(..., on_delta=...)` 的流式由调用方开启：传入 sink 时适配器发流式请求，每段非空正文按序调用一次；回调在调用方的任务上同步执行（事件循环线程），必须快速返回，它抛出的异常原样上抛、不包装成 `ProviderError`。只流正文文本，reasoning 不流；返回的 `Message` 始终是权威回复。不传 sink 时走非流式请求，回复整段返回。新增的关键字参数对现有 `Model` 实现是破坏性变更：`complete` 必须接受 `on_delta`，仓库内适配器已同步更新。适配器使用异步 SDK 客户端（`AsyncOpenAI` / `AsyncAnthropic`）。
+`Model.complete(..., on_delta=...)` 的流式由调用方开启：传入 sink 时适配器发流式请求，按模型产生的顺序对每条非空 `Delta` 调用一次；sink 是单一有序通道，`Delta.kind`（`DeltaKind.TEXT` / `DeltaKind.REASONING`）区分正文与思考。回调在调用方的任务上同步执行（事件循环线程），必须快速返回，它抛出的异常原样上抛、不包装成 `ProviderError`。reasoning 只用于展示，从不进入权威的 `Message`，也可能完全缺失；返回的 `Message` 始终是权威回复。不传 sink 时走非流式请求，回复整段返回。新增的关键字参数对现有 `Model` 实现是破坏性变更：`complete` 必须接受 `on_delta`，仓库内适配器已同步更新。适配器使用异步 SDK 客户端（`AsyncOpenAI` / `AsyncAnthropic`）。
 
 ## chat 驱动
 
@@ -293,7 +293,7 @@ provider:
 
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
-一次回合里每次模型调用都流式：循环把 `complete` 收到的正文分片按 64 字符或 100ms 合并成 `ASSISTANT_DELTA` 事件，调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 仍带本回合的 `{"reply"}`。TUI 在 delta 到达时实时重渲染 Markdown、完成时用权威文本定稿；行模式逐段写出正文，在每次调用结束时换行。
+一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 仍带本回合的 `{"reply"}`。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。
 
 ## Context 与所有权
 

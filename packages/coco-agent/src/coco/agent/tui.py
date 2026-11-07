@@ -36,6 +36,8 @@ from coco.core.config import load
 from coco.core.discovery import plugins
 from coco.core.paths import config_file, project_config_file
 from coco.core.yaml import read_yaml, write_yaml
+from rich.color import Color as RichColor
+from rich.color import ColorParseError as RichColorError
 from rich.console import Group
 from rich.markdown import Markdown
 from rich.table import Table
@@ -95,6 +97,11 @@ _STRUCTURAL = ("`", "#", "|", ">", "\n")
 def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
     """Clip text to ``width`` characters, marking the cut with an ellipsis."""
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _char_count(count: int) -> str:
+    """A compact character count: plain below 1000, one decimal above."""
+    return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
 
 
 def _args_summary(arguments: str) -> str:
@@ -269,6 +276,53 @@ class AgentBlock(Static):
         """Replace the streamed buffer with the authoritative reply."""
         self._buffer = text
         self.update(Markdown(text) if text else Text())
+
+
+class ReasoningBlock(Static):
+    """Streamed model reasoning: dim plain text, never Markdown.
+
+    While the call streams the block shows expanded -- a muted ``thinking``
+    header over the text. :meth:`collapse` folds it to one summary line,
+    ``thinking · {count} chars``; ``result``, ``expanded`` and :meth:`toggle` are the
+    same ctrl+t surface a completed tool block offers.
+    """
+
+    def __init__(self, *, muted: str = "dim") -> None:
+        self.result = ""
+        #: Whether the reasoning text is shown; folded once the body starts.
+        self.expanded = True
+        self._muted = muted
+        super().__init__(self._content())
+
+    def feed(self, chunk: str) -> None:
+        """Accumulate one reasoning fragment and repaint."""
+        self.result += chunk
+        self._paint()
+
+    def collapse(self) -> None:
+        """Fold to the one-line summary; an already folded block stays folded."""
+        if self.expanded:
+            self.expanded = False
+            self._paint()
+
+    def toggle(self) -> None:
+        """Expand or fold the reasoning text."""
+        self.expanded = not self.expanded
+        self._paint()
+
+    def _content(self) -> Group:
+        """The header and text while expanded, the summary line when folded."""
+        if self.expanded:
+            return Group(
+                Text("thinking", style=self._muted),
+                Text(self.result, style=self._muted),
+            )
+        return Group(
+            Text(f"thinking · {_char_count(len(self.result))} chars", style=self._muted)
+        )
+
+    def _paint(self) -> None:
+        self.update(self._content())
 
 
 class NoticeBlock(Static):
@@ -706,6 +760,7 @@ class ChatApp(App[None]):
     #log Static { width: 1fr; }
     UserBlock { margin-top: 1; }
     AgentBlock { padding-left: 2; }
+    ReasoningBlock { padding-left: 2; }
     ToolBlock { padding-left: 2; }
     NoticeBlock { padding-left: 2; }
     #prompt { width: 2; height: 1; color: $accent; }
@@ -779,8 +834,8 @@ class ChatApp(App[None]):
         self._tool = ""
         self._turn_started: float | None = None
         self._frame = 0
-        #: ctrl+t's target: the last completed tool block carrying a result.
-        self._last_detail: ToolBlock | None = None
+        #: ctrl+t's target: the last completed tool result or folded thinking.
+        self._last_detail: ToolBlock | ReasoningBlock | None = None
         #: The inline menu while it is open; None when docked away.
         self._menu: MenuPanel | None = None
         #: The slash completion panel while it is up; None when docked away.
@@ -791,6 +846,8 @@ class ChatApp(App[None]):
         self._live_text = ""
         #: Whether unpainted streamed text waits for the next spinner tick.
         self._live_dirty = False
+        #: The live reasoning block while thinking streams; None between calls.
+        self._reasoning: ReasoningBlock | None = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
@@ -998,14 +1055,43 @@ class ChatApp(App[None]):
     def show_assistant(self, text: str) -> None:
         self._append(AgentBlock(text))
 
+    def show_reasoning(self, text: str) -> None:
+        """Append one reasoning fragment to the live thinking block.
+
+        The first fragment mounts the block. Reasoning is dim plain text, so
+        every fragment repaints -- there is no Markdown re-parse to spare --
+        and the block folds itself once the body starts or the call finishes.
+        Reasoning is rendered where it arrives: every shipped adapter streams
+        it before the body, so the first body fragment folds this block; a
+        provider sending it after body text would have the block appear after
+        that text, folded when the call finishes.
+        """
+        block = self._reasoning
+        if block is None:
+            block = ReasoningBlock(muted=self._token("text-muted", "dim"))
+            self._reasoning = block
+            self._append(block)
+        block.feed(text)
+        self._transcript().scroll_end(animate=False)
+
+    def _collapse_reasoning(self) -> None:
+        """Fold the live thinking block and hand it to ctrl+t."""
+        block, self._reasoning = self._reasoning, None
+        if block is None:
+            return
+        block.collapse()
+        self._remember_detail(block)
+
     def show_delta(self, text: str) -> None:
         """Append one streamed fragment to the live reply block.
 
-        The first fragment mounts the block. A fragment carrying a structural
-        marker repaints at once -- the Markdown layout can change mid-stream --
-        while a plain fragment only marks the block dirty and lets the spinner
-        tick repaint it, keeping the re-parse off the event path.
+        The first body fragment folds the thinking block that preceded it.
+        A fragment carrying a structural marker repaints at once -- the
+        Markdown layout can change mid-stream -- while a plain fragment only
+        marks the block dirty and lets the spinner tick repaint it, keeping
+        the re-parse off the event path.
         """
+        self._collapse_reasoning()
         block = self._live
         if block is None:
             block = AgentBlock()
@@ -1021,10 +1107,12 @@ class ChatApp(App[None]):
         """Close the live block with the authoritative reply.
 
         The reply wins when non-empty; an empty one (failure or cancel) keeps
-        what the block streamed. With no live block -- the call never streamed
-        -- a non-empty reply lands as a finished block, and an empty one adds
-        nothing.
+        what the block streamed. A thinking block from the same call folds
+        here too -- a reasoning-only call leaves just its summary line. With
+        no live block -- the call never streamed -- a non-empty reply lands as
+        a finished block, and an empty one adds nothing.
         """
+        self._collapse_reasoning()
         block, self._live = self._live, None
         accumulated, self._live_text = self._live_text, ""
         self._live_dirty = False
@@ -1063,9 +1151,10 @@ class ChatApp(App[None]):
         self._remember_detail(block)
         self._transcript().scroll_end(animate=False)
 
-    def _remember_detail(self, block: ToolBlock) -> None:
-        """The latest completed call carrying a result becomes ctrl+t's target;
-        the status block's fold hint follows it."""
+    def _remember_detail(self, block: ToolBlock | ReasoningBlock) -> None:
+        """The latest completed call carrying a result -- or the thinking block
+        just folded -- becomes ctrl+t's target; the status block's fold hint
+        follows it."""
         if block.result:
             self._last_detail = block
             self._paint_ribbon()
@@ -1081,11 +1170,13 @@ class ChatApp(App[None]):
     def turn_started(self) -> None:
         """A turn opened: the ribbon starts thinking and the clock runs.
 
-        A live block still standing belongs to a cancelled turn whose finish
-        never came, so it is finalized from what it streamed first.
+        Blocks still standing belong to a cancelled turn whose finish never
+        came, so they are finalized from what they streamed first.
         """
         if self._live is not None:
             self.finish_assistant("")
+        if self._reasoning is not None:
+            self._collapse_reasoning()
         self._turn_started = time.monotonic()
         self._frame = 0
         self._state = "thinking"
@@ -1119,7 +1210,7 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def action_toggle_detail(self) -> None:
-        """ctrl+t: fold or unfold the latest completed tool result."""
+        """ctrl+t: fold or unfold the latest completed result or thinking."""
         block = self._last_detail
         if block is not None:
             block.toggle()
@@ -1147,8 +1238,8 @@ class ChatApp(App[None]):
         self.query_one("#status", Static).update(content)
 
     def _fold_hint(self) -> str | None:
-        """The ctrl+t hint, only while a completed result can be folded or
-        unfolded; nothing else is ever hinted at."""
+        """The ctrl+t hint, only while a completed result or folded thinking
+        text can be expanded or collapsed; nothing else is ever hinted at."""
         block = self._last_detail
         if block is None or not block.result:
             return None
@@ -1225,10 +1316,21 @@ class ChatApp(App[None]):
 
     def _token(self, name: str, fallback: str) -> str:
         """One theme colour as a Rich style; the fallback covers themes that
-        do not define it, and NO_COLOR swaps every colour for weight."""
+        do not define it, and NO_COLOR swaps every colour for weight.
+
+        Textual theme values are CSS colour expressions, not Rich styles:
+        ``text-muted`` resolves to ``auto 60%``, which Rich cannot parse and
+        silently drops, leaving the text unstyled. A value Rich can parse is
+        used as-is; anything else falls back to the Rich-native style.
+        """
         if os.environ.get("NO_COLOR"):
             return self._NO_COLOR_STYLES.get(name, "")
-        return self.theme_variables.get(name, fallback)
+        value = self.theme_variables.get(name, fallback)
+        try:
+            RichColor.parse(value)
+        except RichColorError:
+            return fallback
+        return value
 
     def _append(self, block: Static) -> None:
         """Mount one block at the tail and follow it. The prompt's placeholder
@@ -1298,6 +1400,7 @@ class ChatUI(Plugin, Gate, Console):
             self._render,
             kinds=(
                 EventKind.TURN_STARTED,
+                EventKind.ASSISTANT_REASONING,
                 EventKind.ASSISTANT_DELTA,
                 EventKind.ASSISTANT_FINISHED,
                 EventKind.TOOL_STARTED,
@@ -1480,17 +1583,19 @@ class ChatUI(Plugin, Gate, Console):
 
     async def _render(self, event: Event) -> None:
         """Deliver the turn's flow to whichever front is attached: streamed
-        text fragments, each model call's finish, tool starts and results,
-        and the turn boundaries. The reply arrives as deltas and is pinned by
-        ``ASSISTANT_FINISHED``; ``TURN_FINISHED`` only stops the ribbon. The
-        TUI takes the ribbon's state per event (thinking, running, ready);
-        line mode streams the deltas to stdout and closes the line once per
-        model call."""
+        reasoning and body fragments, each model call's finish, tool starts
+        and results, and the turn boundaries. The reply arrives as deltas and
+        is pinned by ``ASSISTANT_FINISHED``; ``TURN_FINISHED`` only stops the
+        ribbon. The TUI takes the ribbon's state per event (thinking, running,
+        ready) and shows reasoning as a dim thinking block; line mode streams
+        only the body deltas to stdout and closes the line once per call."""
         detail = event.detail or {}
         tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
         if self._app is not None:
             if event.kind is EventKind.TURN_STARTED:
                 self._to_app(self._app.turn_started)
+            elif event.kind is EventKind.ASSISTANT_REASONING:
+                self._to_app(self._app.show_reasoning, detail["text"])
             elif event.kind is EventKind.ASSISTANT_DELTA:
                 self._to_app(self._app.show_delta, detail["text"])
             elif event.kind is EventKind.ASSISTANT_FINISHED:
@@ -1520,7 +1625,8 @@ class ChatUI(Plugin, Gate, Console):
                 typer.echo(f"● {detail['tool']} {detail['args']}")
             else:
                 typer.echo(f"  └ {detail['result']}")
-        # TURN_FINISHED prints nothing: the reply already streamed or landed.
+        # TURN_FINISHED prints nothing -- the reply already streamed or landed
+        # -- and reasoning has no line-mode branch: thinking stays off stdout.
 
     async def receive(self) -> str | None:
         """The next line, or ``None`` at EOF / a closed front.
