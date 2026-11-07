@@ -32,6 +32,7 @@ from coco.core.config import load
 from coco.core.discovery import Discovered
 from coco.core.plan import plan_for
 from coco.core.resolve import solve
+from coco.core.yaml import read_yaml, write_yaml
 from conftest import assembly, entry
 from typer.testing import CliRunner
 
@@ -202,8 +203,16 @@ def test_chat_replies_through_the_whole_stack(coco_home):
 
     from coco.core.paths import config_file
 
-    config_file().write_text(
-        '[provider.local]\ntype = "echo"\n\n[provider.local.model."fast"]\nid = "echo-1"\n'
+    write_yaml(
+        config_file(),
+        {
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "echo-1", "params": {"max_tokens": 64}}},
+                }
+            }
+        },
     )
     chat_app = typer.Typer()
     register(chat_app)
@@ -485,28 +494,26 @@ class RecordingLoop(Plugin, Loop):
 
 
 def model_config(*models: tuple[str, str, str, str]) -> AppConfig:
-    """An app config whose ``[provider.*]`` tables name models:
+    """An app config whose ``provider`` namespace names models:
     ``(provider, model, type, wire id)``."""
     providers: dict[str, dict[str, Any]] = {}
     for provider, name, type_, wire in models:
         section = providers.setdefault(provider, {"type": type_, "model": {}})
-        section["model"][name] = {"id": wire}
+        section["model"][name] = {"id": wire, "params": {"max_tokens": 512}}
     return AppConfig(plugin_config={"provider": providers})
 
 
 def remember(coco_home, selection: str) -> None:
     """Write the chat state file the drive reads on startup."""
-    (coco_home / "state.toml").write_text(f'[chat]\nmodel = "{selection}"\n')
+    write_yaml(coco_home / "state.yaml", {"chat": {"model": selection}})
 
 
 def test_state_writing_preserves_unrelated_sections(coco_home):
-    """state.toml is shared with future front state: a write keeps what it does
+    """state.yaml is shared with future front state: a write keeps what it does
     not own."""
-    from coco.core.toml import read_toml
-
-    (coco_home / "state.toml").write_text('[other]\nx = 1\n\n[chat]\nmodel = "local/fast"\n')
+    write_yaml(coco_home / "state.yaml", {"other": {"x": 1}, "chat": {"model": "local/fast"}})
     write_selection("local/slow")
-    raw = read_toml(coco_home / "state.toml")
+    raw = read_yaml(coco_home / "state.yaml")
     assert raw["other"]["x"] == 1
     assert raw["chat"]["model"] == "local/slow"
 

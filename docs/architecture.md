@@ -119,34 +119,35 @@ packages/
           host.py           # actor 所在 task group，跨线程唤醒
           __init__.py       # re-export EventBus
         plan.py             # 发现 + 求解，无副作用
-        toml.py             # 一处 TOML 读写
+        yaml.py             # 一处 YAML 读写
         paths.py            # 一处目录解析（XDG / 平台目录）
       runtime/              # 生命周期，核心之外（驱动注入接缝：extra 由调用方带 key）
         app.py              # 启动与关闭序列（drive 是驱动者的协作点）
         assembly.py         # setup / 回滚 / 关闭
       profiles/
-        default.toml        # plugins = []，空装配
+        default.yaml        # plugins: []，空装配
   coco-agent/               # 发行版 coco-agent：应用层，全部以扩展接入
     src/coco/agent/
       capabilities.py       # Loop / Gate / Console——应用自己的能力
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
       bridge.py             # trio 宿主与 TUI 线程的交接
-      catalogue.py          # [provider.*] 配置 → provider/model 选择项与 ModelSpec
-      state.py              # state.toml：记住上次 provider/model 选择
+      catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
+      state.py              # state.yaml：记住上次 provider/model 选择
       tui.py                # ChatUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
       cli.py                # coco chat 入口：恢复选择、/model、/reload
       commands.py           # agent-commands：内置命令插件
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.toml   # plugins = [tools, agent-loop, agent-commands]
-      profiles/echo.toml    # 同上，另加 agent-echo（测试与开发）
+      profiles/agent.yaml   # plugins: [tools, agent-loop, agent-commands]
+      profiles/echo.yaml    # 同上，另加 agent-echo（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
-    # provider 实例由配置描述：一个 [provider.<名字>] 表用 type 指定适配器，
+    # provider 实例由配置描述：provider 节下每个名字一节，用 type 指定适配器，
     # url / secret / headers / timeout / extra_body 描述连接，secret 是
-    # credentials.toml 里的条目名。[provider.<名字>.model."<模型名>"] 的
-    # id 是线格式模型 id，其余键作为请求参数透传。选择 id 是 provider/model，
-    # 由 chat 驱动选定；每次调用传一份 ModelSpec，适配器不读配置。
+    # credentials.yaml 里的条目名。每个模型一节，只认 id / params / meta：
+    # id 是线格式模型 id，params 作为请求参数透传，meta 是自由元数据、永不
+    # 发给 API。选择 id 是 provider/model，由 chat 驱动选定；每次调用传一份
+    # ModelSpec，适配器不读配置。
   coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / glob / grep）
 ```
 
@@ -225,20 +226,20 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 | 层 | 位置 |
 |:---|:---|
-| 全局 | `<config>/config.toml` |
-| 项目 | `.coco/config.toml`（相对工作树，随仓库走） |
+| 全局 | `<config>/config.yaml` |
+| 项目 | `.coco/config.yaml`（相对工作树，随仓库走） |
 
-`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。
+`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`state.yaml` 与 `profiles/*.yaml`，同样随 `COCO_CONFIG_HOME` 搬迁。
 
 每个节对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完。结构一律 `frozen=True`，配置因此天然是只读快照。
 
-**已知节里的未知键报错，未知的顶层节放行。** 前者是拼写错误（`[select] chat = 1` 当场失败），后者是插件自己的命名空间，原样收进 `plugin_config`——核心不认识插件的字段。插件通过 `ctx.config()` 只读到自己那一节（按插件 key 命名空间），`ctx.plugin` 就是它在 profile 里的名字。
+**已知节里的未知键报错，未知的顶层节放行。** 前者是拼写错误（`core: {profle: fast}` 当场失败），后者是插件自己的命名空间，原样收进 `plugin_config`——核心不认识插件的字段。插件通过 `ctx.config()` 只读到自己那一节（按插件 key 命名空间），`ctx.plugin` 就是它在 profile 里的名字。
 
 ## Profile
 
-Profile 是数据：一列插件名。它**从不 import 插件类**，所以分不出内置与第三方，两者也就没有差别。哪个实现被选用不是 Profile 的决定——`[select]` 映射在配置层。列表顺序也是 Profile 的决定：依赖合法时，插件按列表顺序 setup（`coco explain` 显示的 order 就是它）。
+Profile 是数据：一列插件名。它**从不 import 插件类**，所以分不出内置与第三方，两者也就没有差别。哪个实现被选用不是 Profile 的决定——`select` 映射在配置层。列表顺序也是 Profile 的决定：依赖合法时，插件按列表顺序 setup（`coco explain` 显示的 order 就是它）。
 
-两个来源，用户优先：`<config>/profiles/<name>.toml`，然后是随包分发的 `coco.profiles` 数据包（可为空——纯核心构建可以一个 Profile 都不带）。同名时用户覆盖内置。
+两个来源，用户优先：`<config>/profiles/<name>.yaml`，然后是随包分发的 `coco.profiles` 数据包（可为空——纯核心构建可以一个 Profile 都不带）。同名时用户覆盖内置。Profile 文件用 `plugins` 键列出插件名。
 
 ## 求解
 
@@ -250,24 +251,41 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 |:---|:---|
 | Profile 里的名字未被发现 | `profile names plugin 'x', which was not discovered` |
 | 硬 `requires` 无提供者 | `plugin 'l' requires SomeProtocol, which nothing provides` |
-| `[select]` 指名的实现不存在或指空 | `[select] SomeProtocol = 'nope' has no provider` |
-| `[select]` 指名的能力没有任何提供者 | `[select] NoSuchProtocol = 'x' names no capability` |
+| `select` 指名的实现不存在或指空 | `select SomeProtocol = 'nope' has no provider` |
+| `select` 指名的能力没有任何提供者 | `select NoSuchProtocol = 'x' names no capability` |
 | 同一实现名被两个插件提供 | `implementation 'l' is claimed by both …` |
 | `requires` 成环 | `dependency cycle among: …` |
 
 空插件列表不属于任何一类——`Plan(order=())` **是成功的结果**。校验器是用来拦写错的，不是用来拦空集的。
 
-`[select]` 只为一件事兜底：某个能力只有一个实现时自动选中它，因为别无选择。多个实现且没有条目时能力保持未选，调用方按名字选择；`ctx.select(Cap)` 在无默认时抛出 `CapabilityNotFound`，信息列出可用的实现名。
+`select` 只为一件事兜底：某个能力只有一个实现时自动选中它，因为别无选择。多个实现且没有条目时能力保持未选，调用方按名字选择；`ctx.select(Cap)` 在无默认时抛出 `CapabilityNotFound`，信息列出可用的实现名。
 
 ## chat 驱动
 
 `coco chat` 加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配。
 
-模型目录在 `coco.agent.catalogue`：`[provider.*]` 严格解析为 `provider/model` 选择项与对应的 `ModelSpec`，未知 provider 键、缺 `id` 的模型条目都在读取时报错。驱动按选择项的 `type` 取适配器，把 `spec` 传给一次调用。
+模型目录在 `coco.agent.catalogue`：`provider` 节严格解析为 `provider/model` 选择项与对应的 `ModelSpec`。provider 键与模型条目的键都是封闭集，未知键、缺 `id` 的模型条目都在读取时报错。模型条目的键限于 `id`、`params`、`meta`：`params` 是唯一的请求参数表，原样透传给 SDK；`meta` 是自由元数据，从不发给 API，由 `ModelChoice.meta` 携带。驱动按选择项的 `type` 取适配器，把 `spec` 传给一次调用。
 
-`/menu` 由前端打开内联菜单：已配置模型逐行列出，当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即向驱动发 `/model provider/model`。添加表单写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.toml`），不写凭据值；`secret` 只是凭据条目名。
+```yaml
+provider:
+  glm:
+    type: openai
+    secret: glm_api_key
+    url: https://open.bigmodel.cn/api/paas/v4
+    model:
+      glm-5.3:
+        id: glm-4.5
+        params:
+          max_tokens: 8192
+          temperature: 0.2
+        meta:
+          context_window: 128000
+          display_name: GLM 5.3
+```
 
-`state.toml` 与 `config.toml` 同目录，`[chat] model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。
+`/menu` 由前端打开内联菜单：已配置模型逐行列出，当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即向驱动发 `/model provider/model`。添加表单写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值；`secret` 只是凭据条目名。
+
+`state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。
 
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
@@ -284,7 +302,7 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 | `task(coro)` | `_tasks[key]`（每个任务一个取消作用域） |
 | `on_shutdown(cb)` | `_shutdown[key]` |
 
-`installing(key)` 之后的所有注册都归 `key`。注册只在 setup 期间允许，且实现名必须先在 `provides` 里声明——这是 `[select]` 能在 setup 之前校验的前提。
+`installing(key)` 之后的所有注册都归 `key`。注册只在 setup 期间允许，且实现名必须先在 `provides` 里声明——这是 `select` 能在 setup 之前校验的前提。
 
 `register_hookspecs` 是唯一不随 dispose 撤销的注册：pluggy 没有移除 spec 的接口，而且 spec 是契约，其他插件可能仍要实现它。它的生命周期是进程。
 

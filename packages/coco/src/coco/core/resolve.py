@@ -1,4 +1,4 @@
-"""Capability resolution: check feasibility, order setup, fix `[select]` targets.
+"""Capability resolution: check feasibility, order setup, fix `select` targets.
 
 Purely static — it never calls ``setup``. ``coco doctor`` and
 ``coco explain`` stop here, which is what lets assembly be inspected
@@ -57,7 +57,7 @@ def _collect(
 
 
 def _providers(entries: list[Discovered]) -> dict[type, dict[str, str]]:
-    """Two plugins claiming one implementation name is a hard failure: `[select]`
+    """Two plugins claiming one implementation name is a hard failure: `select`
     would have no way to name one of them."""
     providers: dict[type, dict[str, str]] = defaultdict(dict)
     for entry in entries:
@@ -87,14 +87,14 @@ def _selected(
     """Resolve each capability's implementation.
 
     The core knows no capability names of its own: the set comes from what the
-    assembled plugins declare in ``provides``, and ``[select]`` keys are the
+    assembled plugins declare in ``provides``, and ``select`` keys are the
     protocol class names those plugins used. Named selection is the normal
     path: a capability with several implementations and no entry stays
     unselected, and its callers name one per use. Only a single provider is
     auto-selected, because there is nothing to choose; no other default is
     forced.
 
-    ``universe`` is every capability any discovered plugin provides. A ``[select]``
+    ``universe`` is every capability any discovered plugin provides. A ``select``
     key outside this profile but inside the universe is left alone -- the config
     is global, so one profile's choice must not fail another profile. A key
     outside the universe is a typo and fails.
@@ -107,7 +107,7 @@ def _selected(
             raise ContractViolation(
                 f"two capability protocols are both named {cap.__name__!r} "
                 f"({first.__module__}, {cap.__module__}); "
-                f"[select] could not tell them apart"
+                f"select could not tell them apart"
             )
 
     for key, impl in config.select.items():
@@ -116,13 +116,13 @@ def _selected(
             if key in universe:
                 continue  # this profile does not use it; another one might
             raise CapabilityNotFound(
-                f"[select] {key} = {impl!r} names no capability; known: "
+                f"select {key} = {impl!r} names no capability; known: "
                 f"{names(universe)}"
             )
         available = providers[cap]
         if impl not in available:
             raise CapabilityNotFound(
-                f"[select] {key} = {impl!r} has no provider; available: "
+                f"select {key} = {impl!r} has no provider; available: "
                 f"{names(available)}"
             )
         chosen[cap] = impl

@@ -1,7 +1,7 @@
 """Extension-point markers.
 
 A capability is "exactly one, pick which"; an extension point is "many
-contributors, layered". Keeping the two apart is what lets ``[select]`` stay
+contributors, layered". Keeping the two apart is what lets ``select`` stay
 validatable: capabilities are declared, extension points are accumulated.
 
 The core ships the mechanism and no hooks. A layer that wants an extension point

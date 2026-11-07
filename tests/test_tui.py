@@ -35,7 +35,7 @@ from coco.agent.tui import (
 )
 from coco.api.models import Event, EventKind
 from coco.core.paths import config_file, credentials_file
-from coco.core.toml import read_toml, write_toml
+from coco.core.yaml import read_yaml, write_yaml
 from rich.console import Console
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
@@ -52,7 +52,7 @@ def anyio_backend():
 
 
 #: The provider configuration the tests feed the catalogue and seed into
-#: config.toml; the dotted model name is deliberate.
+#: config.yaml; the dotted model name is deliberate.
 CATALOGUE: dict[str, Any] = {
     "provider": {
         "glm": {
@@ -60,7 +60,7 @@ CATALOGUE: dict[str, Any] = {
             "url": "https://gw.example.com/v1",
             "secret": "glm_api_key",
             "model": {
-                "glm-5.3": {"id": "glm-4.5", "max_tokens": 8192},
+                "glm-5.3": {"id": "glm-4.5", "params": {"max_tokens": 8192}},
                 "fast": {"id": "glm-4.5-flash"},
             },
         },
@@ -91,7 +91,7 @@ def chat(bridge: Bridge | None = None, **kwargs: Any) -> ChatApp:
 
 def seed_config(coco_home) -> None:
     """Write the catalogue to the user config, where the form reads it."""
-    write_toml(coco_home / "config.toml", CATALOGUE)
+    write_yaml(coco_home / "config.yaml", CATALOGUE)
 
 
 def queued(bridge: Bridge) -> list[tuple[str, object]]:
@@ -658,8 +658,8 @@ async def test_args_summary_takes_the_first_value_and_clips():
 
 
 def test_the_params_parser_reads_typed_values():
-    """The form's params field reads integers, floats and booleans by their TOML
-    spelling; everything else stays a string."""
+    """The form's params field reads integers, floats and booleans; everything
+    else stays a string."""
     assert _parse_params("") == {}
     assert _parse_params("   ") == {}
     assert _parse_params(
@@ -822,7 +822,7 @@ async def test_the_add_rows_push_the_form_for_that_provider_or_a_new_one():
 
 
 async def test_the_existing_provider_form_writes_one_model_and_selects_it(coco_home):
-    """A filled form lands a nested ``[provider.*.model.*]`` entry, preserves
+    """A filled form lands a nested ``provider.<name>.model.<name>`` entry, preserves
     the provider's connection and every other model, writes no credential, and
     asks the drive for the new selection."""
     seed_config(coco_home)
@@ -839,13 +839,16 @@ async def test_the_existing_provider_form_writes_one_model_and_selects_it(coco_h
         assert any(choice.selection == "glm/probe" for choice in app.choices), "refreshed"
         assert any("selected glm/probe" in block_text(block) for block in blocks(app))
 
-    raw = read_toml(config_file())
+    raw = read_yaml(config_file())
     glm = raw["provider"]["glm"]
     assert glm["type"] == "openai"
     assert glm["url"] == "https://gw.example.com/v1"
     assert glm["secret"] == "glm_api_key"
     assert set(glm["model"]) == {"glm-5.3", "fast", "probe"}
-    assert glm["model"]["probe"] == {"id": "glm-4.6", "max_tokens": 4096, "temperature": 0.2}
+    assert glm["model"]["probe"] == {
+        "id": "glm-4.6",
+        "params": {"max_tokens": 4096, "temperature": 0.2},
+    }
     assert not credentials_file().exists()
     assert queued(bridge) == [("line", "/model glm/probe")]
 
@@ -874,12 +877,12 @@ async def test_the_new_provider_form_writes_the_connection_and_first_model(coco_
         await pilot.press("enter")  # params: save
         await pilot.pause()
 
-    raw = read_toml(config_file())
+    raw = read_yaml(config_file())
     assert raw["provider"]["deepseek"] == {
         "type": "openai",
         "url": "https://api.deepseek.com/v1",
         "secret": "deepseek_api_key",
-        "model": {"chat": {"id": "deepseek-chat", "max_tokens": 8192}},
+        "model": {"chat": {"id": "deepseek-chat", "params": {"max_tokens": 8192}}},
     }
     assert not credentials_file().exists()
     assert queued(bridge) == [("line", "/model deepseek/chat")]
@@ -907,7 +910,7 @@ async def test_the_new_provider_form_allows_an_empty_url_and_secret(coco_home):
         await pilot.press("enter")  # params: save
         await pilot.pause()
 
-    raw = read_toml(config_file())
+    raw = read_yaml(config_file())
     assert raw["provider"]["local"] == {"type": "openai", "model": {"m": {"id": "wire"}}}
     assert queued(bridge) == [("line", "/model local/m")]
 
@@ -916,7 +919,7 @@ async def test_the_form_validates_before_writing_anything(coco_home):
     """An empty model id keeps the form up with the reason shown; the config
     is untouched and nothing is sent."""
     seed_config(coco_home)
-    before = (coco_home / "config.toml").read_text()
+    before = (coco_home / "config.yaml").read_text()
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
@@ -930,7 +933,7 @@ async def test_the_form_validates_before_writing_anything(coco_home):
         assert isinstance(form, AddModelScreen)
         assert "model id" in str(form.query_one("#error", Static).content)
 
-    assert (coco_home / "config.toml").read_text() == before
+    assert (coco_home / "config.yaml").read_text() == before
     assert queued(bridge) == []
 
 
@@ -950,15 +953,18 @@ async def test_the_form_rejects_a_model_that_already_exists(coco_home):
         assert isinstance(form, AddModelScreen)
         assert "already exists" in str(form.query_one("#error", Static).content)
 
-    raw = read_toml(config_file())
-    assert raw["provider"]["glm"]["model"]["glm-5.3"] == {"id": "glm-4.5", "max_tokens": 8192}
+    raw = read_yaml(config_file())
+    assert raw["provider"]["glm"]["model"]["glm-5.3"] == {
+        "id": "glm-4.5",
+        "params": {"max_tokens": 8192},
+    }
     assert queued(bridge) == []
 
 
 async def test_the_form_rejects_a_params_id_override(coco_home):
     """``id`` is the model's wire id field; a params entry may not shadow it."""
     seed_config(coco_home)
-    before = (coco_home / "config.toml").read_text()
+    before = (coco_home / "config.yaml").read_text()
     app = chat()
     async with app.run_test() as pilot:
         app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
@@ -972,17 +978,17 @@ async def test_the_form_rejects_a_params_id_override(coco_home):
         assert isinstance(form, AddModelScreen)
         assert "model id field" in str(form.query_one("#error", Static).content)
 
-    assert (coco_home / "config.toml").read_text() == before
+    assert (coco_home / "config.yaml").read_text() == before
 
 
 async def test_the_form_writes_a_project_layer_provider_into_that_layer(
     coco_home, tmp_path, monkeypatch
 ):
-    """A provider defined in .coco/config.toml wins the merge; the form must
+    """A provider defined in .coco/config.yaml wins the merge; the form must
     add the model there, not to a shadowed user table."""
     monkeypatch.chdir(tmp_path)
-    project = tmp_path / ".coco" / "config.toml"
-    write_toml(
+    project = tmp_path / ".coco" / "config.yaml"
+    write_yaml(
         project,
         {"provider": {"glm": {"type": "openai", "model": {"glm-5.3": {"id": "glm-4.5"}}}}},
     )
@@ -995,8 +1001,8 @@ async def test_the_form_writes_a_project_layer_provider_into_that_layer(
         await pilot.press("enter")  # params empty: save
         await pilot.pause()
 
-    assert read_toml(project)["provider"]["glm"]["model"]["probe"] == {"id": "glm-4.6"}
-    assert not (coco_home / "config.toml").exists()
+    assert read_yaml(project)["provider"]["glm"]["model"]["probe"] == {"id": "glm-4.6"}
+    assert not (coco_home / "config.yaml").exists()
     assert any(choice.selection == "glm/probe" for choice in app.choices)
 
 
@@ -1048,10 +1054,18 @@ async def test_the_new_provider_form_rejects_an_unknown_type(coco_home):
 async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
     """The save rewrites the whole user config, so what it does not know about
     survives: an unrelated section, another model, the provider's connection."""
-    (coco_home / "config.toml").write_text(
-        '[unrelated]\nx = 1\n\n'
-        '[provider.glm]\ntype = "openai"\nurl = "https://gw.example.com/v1"\n\n'
-        '[provider.glm.model."glm-5.3"]\nid = "glm-4.5"\n'
+    write_yaml(
+        coco_home / "config.yaml",
+        {
+            "unrelated": {"x": 1},
+            "provider": {
+                "glm": {
+                    "type": "openai",
+                    "url": "https://gw.example.com/v1",
+                    "model": {"glm-5.3": {"id": "glm-4.5"}},
+                }
+            },
+        },
     )
     app = chat()
     async with app.run_test() as pilot:
@@ -1062,7 +1076,7 @@ async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
         await pilot.press("enter")  # params empty: save
         await pilot.pause()
 
-    raw = read_toml(config_file())
+    raw = read_yaml(config_file())
     assert set(raw) == {"unrelated", "provider"}
     assert raw["unrelated"]["x"] == 1
     assert raw["provider"]["glm"]["model"]["glm-5.3"] == {"id": "glm-4.5"}
@@ -1073,7 +1087,7 @@ async def test_a_broken_config_keeps_the_form_up(coco_home):
     """The save is one file write; a file error must surface in the form, not
     kill the front -- a dead TUI thread leaves the trio side waiting on the
     bridge forever."""
-    (coco_home / "config.toml").write_text("this is not toml [")
+    (coco_home / "config.yaml").write_text("provider: [unclosed\n")
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
@@ -1095,7 +1109,7 @@ async def test_refresh_keeps_the_old_catalogue_when_the_config_breaks(coco_home)
     data and reports why."""
     app = chat()
     before = app.choices
-    (coco_home / "config.toml").write_text('[provider.glm]\ntype = "openai"\noops = true\n')
+    (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
     async with app.run_test():
         app.refresh_catalogue()
         assert app.choices == before
@@ -1119,7 +1133,7 @@ async def test_refresh_updates_the_menu_and_the_ribbon(coco_home):
             },
         }
     }
-    write_toml(coco_home / "config.toml", updated)
+    write_yaml(coco_home / "config.yaml", updated)
     async with app.run_test() as pilot:
         await pilot.pause()
         assert "glm-4.5-flash" in status_text(app)
@@ -1132,7 +1146,7 @@ async def test_refresh_updates_the_menu_and_the_ribbon(coco_home):
 async def test_a_broken_catalogue_keeps_the_front_alive(coco_home):
     """Setup's catalogue read is not fatal: the front starts empty and says why
     instead of leaving the drive without a UI."""
-    (coco_home / "config.toml").write_text('[provider.glm]\ntype = "openai"\noops = true\n')
+    (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
     front = ChatUI._front(TYPES)
     assert front.choices == ()
     assert front.providers == ()
@@ -1219,9 +1233,9 @@ async def test_the_menu_line_opens_the_inline_panel_and_tab_toggles_it():
 
 
 def test_the_remembered_selection_opens_the_session_on_it(coco_home):
-    """state.toml's validated selection reaches the front; the menu stays shut."""
+    """state.yaml's validated selection reaches the front; the menu stays shut."""
     seed_config(coco_home)
-    write_toml(coco_home / "state.toml", {"chat": {"model": "glm/fast"}})
+    write_yaml(coco_home / "state.yaml", {"chat": {"model": "glm/fast"}})
     front = ChatUI._front(TYPES)
     assert front.selection == "glm/fast"
     assert front.open_menu is False
@@ -1232,7 +1246,7 @@ def test_a_stale_selection_is_dropped_and_opens_the_menu(coco_home):
     """A state file naming a model the catalogue no longer has is no selection;
     the front carries the notice so the report does not race the app loop."""
     seed_config(coco_home)
-    write_toml(coco_home / "state.toml", {"chat": {"model": "glm/gone"}})
+    write_yaml(coco_home / "state.yaml", {"chat": {"model": "glm/gone"}})
     front = ChatUI._front(TYPES)
     assert front.selection is None
     assert front.open_menu is True
@@ -1244,7 +1258,7 @@ def test_a_stale_selection_is_dropped_and_opens_the_menu(coco_home):
 def test_line_mode_reports_a_stale_selection(coco_home, capsys):
     """Line mode prints the same stale-selection notice before the drive runs."""
     seed_config(coco_home)
-    write_toml(coco_home / "state.toml", {"chat": {"model": "glm/gone"}})
+    write_yaml(coco_home / "state.yaml", {"chat": {"model": "glm/gone"}})
     ChatUI._line_notice(ChatUI._front(TYPES))
     err = capsys.readouterr().err
     assert "last model 'glm/gone' is not configured" in err
@@ -1262,7 +1276,7 @@ def test_line_mode_names_the_selection_command(coco_home, capsys):
 
 def test_line_mode_reports_a_broken_catalogue(coco_home, capsys):
     """A catalogue that does not parse is reported, not swallowed."""
-    (coco_home / "config.toml").write_text('[provider.glm]\ntype = "openai"\noops = true\n')
+    (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
     ChatUI._line_notice(ChatUI._front(TYPES))
     err = capsys.readouterr().err
     assert "catalogue" in err

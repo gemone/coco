@@ -11,7 +11,7 @@ import msgspec
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
 from coco.core import paths
-from coco.core.toml import read_toml
+from coco.core.yaml import read_yaml
 
 #: Sections the core owns: the fields of ``AppConfig`` except the plugin
 #: namespace itself. Derived rather than retyped, so adding a core section to the
@@ -40,7 +40,7 @@ def load() -> AppConfig:
     # Low to high: the user's config, then the project's. Resolved per call, not
     # at import, so a test or container can still set COCO_CONFIG_HOME.
     for layer in (paths.config_file(), paths.project_config_file()):
-        merged = _merge(merged, read_toml(layer))
+        merged = _merge(merged, read_yaml(layer))
 
     known = {k: v for k, v in merged.items() if k in CORE_SECTIONS}
     known["plugin_config"] = {k: v for k, v in merged.items() if k not in CORE_SECTIONS}

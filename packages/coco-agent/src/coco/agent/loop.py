@@ -66,7 +66,7 @@ class AgentLoop(Plugin, Loop):
     and the resolved ``ModelSpec`` to hand it, so a session can switch
     adapters without being reassembled. The loop stores neither.
 
-    Its ``[agent-loop]`` config section: ``max_rounds`` bounds the tool rounds
+    Its ``agent-loop`` config section: ``max_rounds`` bounds the tool rounds
     of one turn (default 25), and ``permissions`` maps a tool name to
     ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
     ``"allow"`` when ``read_only``, as ``"ask"`` otherwise.

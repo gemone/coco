@@ -35,7 +35,7 @@ from coco.api.provider import Model
 from coco.core.config import load
 from coco.core.discovery import plugins
 from coco.core.paths import config_file, project_config_file
-from coco.core.toml import read_toml, write_toml
+from coco.core.yaml import read_yaml, write_yaml
 from rich.console import Group
 from rich.markdown import Markdown
 from rich.table import Table
@@ -188,9 +188,9 @@ def _provider_entry(raw: Any, provider: str) -> Any:
 def _parse_params(text: str) -> dict[str, Any]:
     """Parse the form's ``key=value,...`` field into request parameters.
 
-    Values read by their TOML spelling -- integers, floats and booleans -- and
-    everything else stays a string. Empty entries and entries without a key are
-    rejected: they are typos, not parameters.
+    Values read as integers, floats and booleans; everything else stays a
+    string. Empty entries and entries without a key are rejected: they are
+    typos, not parameters.
     """
     params: dict[str, Any] = {}
     if not text.strip():
@@ -453,7 +453,7 @@ class AddModelScreen(ModalScreen[None]):
     provider with its first model.
 
     The provider mode comes from the menu row that pushed the form; ``None``
-    asks for the provider's connection fields too. Saving writes config.toml
+    asks for the provider's connection fields too. Saving writes config.yaml
     only -- the form never sees a credential, ``secret`` is the name of one --
     then reloads the front's catalogue and asks the drive for the new
     ``provider/model`` selection. The write happens here, on the TUI thread:
@@ -526,7 +526,7 @@ class AddModelScreen(ModalScreen[None]):
         self.dismiss(None)
 
     def _save(self) -> None:
-        """Validate, write config.toml, then select the new model; the form
+        """Validate, write config.yaml, then select the new model; the form
         stays up over any problem.
 
         The config is re-read whole and re-written whole, so sections the form
@@ -616,9 +616,9 @@ class AddModelScreen(ModalScreen[None]):
         form writes no credential: ``secret`` is only a credential's name.
         """
         project_path = project_config_file()
-        project_raw = read_toml(project_path, what="project configuration")
+        project_raw = read_yaml(project_path, what="project configuration")
         user_path = config_file()
-        user_raw = read_toml(user_path, what="configuration")
+        user_raw = read_yaml(user_path, what="configuration")
         if _provider_entry(project_raw, provider) is not None:
             path, raw = project_path, project_raw
         else:
@@ -645,8 +645,11 @@ class AddModelScreen(ModalScreen[None]):
             raise ValueError(f"provider.{provider}.model: not a table")
         if name in models:
             raise ValueError(f"{provider}/{name} already exists")
-        models[name] = {"id": model_id, **params}
-        write_toml(path, raw)
+        entry: dict[str, Any] = {"id": model_id}
+        if params:
+            entry["params"] = params
+        models[name] = entry
+        write_yaml(path, raw)
         return f"{provider}/{name}"
 
 

@@ -22,7 +22,7 @@ class Plugin:
 
     ``provides`` states which implementation names this plugin will register. The
     names have to be declared here rather than appearing for the first time in
-    ``setup``: ``[select]`` validation and ``coco doctor`` both run before setup,
+    ``setup``: ``select`` validation and ``coco doctor`` both run before setup,
     and neither can check a name it cannot see yet.
 
     ``requires`` are hard dependencies and take part in ordering. ``wants`` are

@@ -2,7 +2,7 @@
 
 Tools are many-contributors: any number of plugins contribute tools, and the
 loop aggregates all of them. That is an extension point (pluggy hookspec), not
-a capability (``[select]`` picks one of many) -- the distinction coco.api.hooks
+a capability (``select`` picks one of many) -- the distinction coco.api.hooks
 documents. The hook is synchronous and returns tool objects whose ``run()`` is
 async, which is compatible: pluggy gathers the objects, the loop awaits
 ``run()``.

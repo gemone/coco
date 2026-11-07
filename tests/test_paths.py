@@ -113,9 +113,10 @@ def test_windows_derived_files_come_from_the_platform_root(windows):
     root = paths.config_home()
     assert root == Path(f"{WIN_BASE}/coco")
 
-    assert paths.config_file() == root / "config.toml"
+    assert paths.config_file() == root / "config.yaml"
     assert paths.profiles_dir() == root / "profiles"
-    assert paths.credentials_file() == root / "credentials.toml"
+    assert paths.credentials_file() == root / "credentials.yaml"
+    assert paths.state_file() == root / "state.yaml"
 
 
 # --- precedence between the two override layers -----------------------------
@@ -143,5 +144,5 @@ def test_the_project_config_ignores_both_override_layers(monkeypatch):
     monkeypatch.setenv("COCO_CONFIG_HOME", "/tmp/relocated")
     monkeypatch.setenv("XDG_CONFIG_HOME", "/x/config")
 
-    assert paths.project_config_file() == Path(f".{paths.APP_NAME}") / "config.toml"
+    assert paths.project_config_file() == Path(f".{paths.APP_NAME}") / "config.yaml"
     assert not paths.project_config_file().is_absolute()

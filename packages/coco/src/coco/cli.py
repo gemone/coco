@@ -126,7 +126,7 @@ def run(profile: str | None = PROFILE) -> None:
         _fail(exc)
 
 
-secret_app = typer.Typer(help="Manage credentials.toml entries.")
+secret_app = typer.Typer(help="Manage credentials.yaml entries.")
 app.add_typer(secret_app, name="secret")
 
 
@@ -135,7 +135,7 @@ def secret_set(
     name: str = typer.Argument(..., help="The credential name, e.g. openai_api_key."),
     stdin: bool = typer.Option(False, "--stdin", help="Read the value from stdin, not a prompt."),
 ) -> None:
-    """Store a value encrypted in credentials.toml. Other entries are kept."""
+    """Store a value encrypted in credentials.yaml. Other entries are kept."""
     import getpass
 
     from coco.core.credentials import store
@@ -151,10 +151,9 @@ def secret_set(
 def secret_list() -> None:
     """List credential names and whether each value is encrypted."""
     from coco.core.crypto import is_encrypted
-    from coco.core.paths import credentials_file
-    from coco.core.toml import read_toml
+    from coco.core.credentials import load as load_credentials
 
-    table = read_toml(credentials_file(), what="credentials")
+    table = load_credentials()
     if not table:
         typer.echo("(no credentials)")
         return

@@ -15,49 +15,56 @@ Setup:
    coco secret set openai_api_key
    ```
 
-2. Configure a provider instance per endpoint under `[provider.<name>]` in
-   `config.toml`. `type` names the adapter; `secret` names a credential, not
-   the key itself. A provider holds any number of models, each a nested
-   `[provider.<name>.model."<model name>"]` table whose `id` is the wire model
-   id and whose other keys become request parameters:
+2. Configure a provider instance per endpoint under `provider` in
+   `config.yaml`. `type` names the adapter; `secret` names a credential, not
+   the key itself. A provider holds any number of models, each keyed by model
+   name and carrying exactly `id`, `params` and `meta`: `id` is the wire model
+   id, `params` is the request-parameter table, and `meta` is free-form
+   metadata that is never sent to the API:
 
-   ```toml
-   [provider.openai]
-   type = "openai"
-   secret = "openai_api_key"
-
-   [provider.openai.model."gpt-4o-mini"]
-   id = "gpt-4o-mini"
-
-   [provider.gateway]
-   type = "openai"
-   url = "https://gateway.example.com/v1"
-   secret = "gateway_key"
-   headers = { X-Team = "coco" }
-   timeout = 30.0
-
-   [provider.gateway.model."o3"]
-   id = "o3"
-   max_tokens = 8192
+   ```yaml
+   provider:
+     openai:
+       type: openai
+       secret: openai_api_key
+       model:
+         gpt-4o-mini:
+           id: gpt-4o-mini
+     gateway:
+       type: openai
+       url: https://gateway.example.com/v1
+       secret: gateway_key
+       headers:
+         X-Team: coco
+       timeout: 30.0
+       model:
+         o3:
+           id: o3
+           params:
+             max_tokens: 8192
+           meta:
+             display_name: o3
    ```
 
    `url` defaults to `https://api.openai.com/v1`, `timeout` to 120 seconds, and
    an empty `secret` means a keyless endpoint (the SDK receives a placeholder
-   key). The parser is strict: an unknown provider key and a model entry
-   without `id` fail when the catalogue is read. The adapter refuses request
-   parameters that collide with the keys it builds itself (`model`,
-   `messages`, `input`, `tools`, `timeout`, `extra_body`, `stream`).
+   key). The parser is strict: an unknown provider key, an unknown model-entry
+   key and a model entry without `id` fail when the catalogue is read. The
+   adapter refuses request parameters that collide with the keys it builds
+   itself (`model`, `messages`, `input`, `tools`, `timeout`, `extra_body`,
+   `stream`).
 
    The Responses adapter uses the same shape with
-   `type = "openai-responses"`:
+   `type: openai-responses`:
 
-   ```toml
-   [provider.responses]
-   type = "openai-responses"
-   secret = "openai_api_key"
-
-   [provider.responses.model."gpt-5-mini"]
-   id = "gpt-5-mini"
+   ```yaml
+   provider:
+     responses:
+       type: openai-responses
+       secret: openai_api_key
+       model:
+         gpt-5-mini:
+           id: gpt-5-mini
    ```
 
 3. Select a model by `provider/model`. `coco chat` injects every installed
@@ -76,12 +83,12 @@ Setup:
    /model openai/gpt-4o-mini
    ```
 
-   The chat front remembers a selection in `state.toml`; with configured models
+   The chat front remembers a selection in `state.yaml`; with configured models
    and no selection it opens the menu.
 
-The add-model form writes these tables and asks only for the credential name;
-the value is stored separately with `coco secret set`. Every call carries its
-own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
+The add-model form writes this configuration and asks only for the credential
+name; the value is stored separately with `coco secret set`. Every call carries
+its own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
 `params`), so a model configured after assembly is callable without a restart.
 A missing credential raises `coco.api.errors.ProviderError` naming
 `coco secret set`; the adapter reads no configuration at setup. One SDK client

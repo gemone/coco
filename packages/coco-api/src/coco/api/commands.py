@@ -2,7 +2,7 @@
 
 Commands are many-contributors: any number of plugins contribute commands, the
 chat drive dispatches them, and the front lists them for slash completion.
-That is an extension point (pluggy hookspec), not a capability (``[select]``
+That is an extension point (pluggy hookspec), not a capability (``select``
 picks one of many) -- the distinction ``coco.api.hooks`` documents. The hook is
 synchronous and returns command objects whose ``run()`` is async, which is
 compatible: pluggy gathers the objects, the drive awaits ``run()``.

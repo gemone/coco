@@ -454,7 +454,7 @@ async def test_a_missing_credential_is_a_provider_error(coco_home, monkeypatch):
 
 
 async def test_an_encrypted_credential_decrypts_on_the_path(coco_home, monkeypatch):
-    """An enc:v1 value in credentials.toml reaches the client as the key."""
+    """An enc:v1 value in credentials.yaml reaches the client as the key."""
     from coco.core.crypto import encrypt, load_or_create_keyfile
     from coco.core.paths import keyfile
 
@@ -565,7 +565,7 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
 
 def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
     """A single provider per capability is still auto-selected, so a profile
-    that pairs one model with one loop needs no `[select]` entry."""
+    that pairs one model with one loop needs no `select` entry."""
     for profile, key in (
         ("openai", "openai"),
         ("openai-responses", "openai-responses"),

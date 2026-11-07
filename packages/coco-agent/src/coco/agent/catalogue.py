@@ -1,15 +1,17 @@
-"""The model catalogue: ``[provider.*]`` configuration as selectable models.
+"""The model catalogue: ``provider.*`` configuration as selectable models.
 
 Provider configuration is app policy, not a provider's concern:
 
-    [provider.glm]
-    type = "openai"
-    secret = "glm_api_key"
-    url = "https://open.bigmodel.cn/api/paas/v4"
-
-    [provider.glm.model."glm-5.3"]
-    id = "glm-4.5"
-    max_tokens = 8192
+    provider:
+      glm:
+        type: openai
+        secret: glm_api_key
+        url: https://open.bigmodel.cn/api/paas/v4
+        model:
+          glm-5.3:
+            id: glm-4.5
+            params:
+              max_tokens: 8192
 
 ``type`` names the ``Model`` implementation; ``secret`` names a credential,
 not the key itself. A model's selection id is ``provider/model``; ``id`` is the
@@ -40,6 +42,10 @@ _PROVIDER_KEYS = frozenset(
     {"type", "url", "secret", "headers", "timeout", "extra_body", MODEL_TABLE}
 )
 
+#: The keys a model entry may carry: its wire id, request params and free-form
+#: metadata. Request params never mix with metadata.
+_MODEL_KEYS = frozenset({"id", "params", "meta"})
+
 
 class CatalogueError(ValueError):
     """The provider configuration cannot be read as a model catalogue."""
@@ -56,11 +62,12 @@ class SelectionError(CatalogueError):
 
 @dataclass(frozen=True, slots=True)
 class ModelInfo:
-    """One configured model: its name, wire id and request parameters."""
+    """One configured model: its name, wire id, request params and metadata."""
 
     name: str
     id: str
     params: dict[str, Any]
+    meta: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +92,7 @@ class ModelChoice:
     name: str
     type: str
     spec: ModelSpec
+    meta: dict[str, Any]
 
     @property
     def selection(self) -> str:
@@ -145,6 +153,7 @@ def choices(plugin_config: Mapping[str, Any]) -> tuple[ModelChoice, ...]:
                 extra_body=dict(provider.extra_body),
                 params=dict(model.params),
             ),
+            meta=dict(model.meta),
         )
         for provider in providers(plugin_config)
         for model in provider.models
@@ -175,9 +184,16 @@ def _models(raw: Any, path: str) -> tuple[ModelInfo, ...]:
         _check_name(name, model_path)
         if not isinstance(entry, Mapping):
             raise CatalogueError(f"{model_path}: must be a table")
-        params = {str(key): value for key, value in entry.items() if key != "id"}
+        unknown = sorted(set(entry) - _MODEL_KEYS)
+        if unknown:
+            raise CatalogueError(f"{model_path}: unknown keys: {', '.join(unknown)}")
         found.append(
-            ModelInfo(name=str(name), id=_str(entry, "id", model_path, required=True), params=params)
+            ModelInfo(
+                name=str(name),
+                id=_str(entry, "id", model_path, required=True),
+                params=_table(entry.get("params"), f"{model_path}.params"),
+                meta=_table(entry.get("meta"), f"{model_path}.meta"),
+            )
         )
     return tuple(found)
 

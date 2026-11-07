@@ -61,7 +61,7 @@ def test_doctor_solves_the_bundled_profile():
 def test_doctor_exits_nonzero_when_a_profile_fails(coco_home):
     """A profile naming a plugin nobody provides must fail the sweep loudly."""
     (coco_home / "profiles").mkdir()
-    (coco_home / "profiles" / "broken.toml").write_text('plugins = ["ghost"]\n')
+    (coco_home / "profiles" / "broken.yaml").write_text("plugins: [ghost]\n")
 
     result = runner.invoke(app, ["doctor"])
 
@@ -98,10 +98,10 @@ def test_explain_without_p_flag_uses_the_default_profile():
 
 def test_explain_prints_the_selected_capabilities(monkeypatch, coco_home):
     """`explain` answers "which implementation was picked": with two providers
-    of one capability and a `[select]`, the chosen one is in the output."""
-    (coco_home / "config.toml").write_text('[select]\nSomeCap = "impl-a"\n')
+    of one capability and a `select`, the chosen one is in the output."""
+    (coco_home / "config.yaml").write_text("select:\n  SomeCap: impl-a\n")
     (coco_home / "profiles").mkdir()
-    (coco_home / "profiles" / "default.toml").write_text('plugins = ["p", "q"]\n')
+    (coco_home / "profiles" / "default.yaml").write_text("plugins: [p, q]\n")
 
     class SomeCap:
         pass
@@ -153,24 +153,24 @@ def test_ls_reports_a_discovery_failure_and_exits_two(monkeypatch):
 
 def test_doctor_reports_an_unreadable_config_and_exits_two(coco_home):
     """`doctor` sweeps profiles, but the config layers are read first: a file
-    that is not valid TOML is a startup failure, reported like one."""
-    (coco_home / "config.toml").write_text("not valid toml ][")
+    that is not valid YAML is a startup failure, reported like one."""
+    (coco_home / "config.yaml").write_text("core: [unclosed\n")
 
     result = runner.invoke(app, ["doctor"])
 
     assert result.exit_code == 2
-    assert "not valid TOML" in result.output
+    assert "not valid YAML" in result.output
 
 
 def test_run_reports_an_unreadable_config_and_exits_two(coco_home):
     """`run` fails before any loop starts or plugin code executes: the bad
     config is a CocoError out of `load`, not a crash inside the runtime."""
-    (coco_home / "config.toml").write_text("not valid toml ][")
+    (coco_home / "config.yaml").write_text("core: [unclosed\n")
 
     result = runner.invoke(app, ["run"])
 
     assert result.exit_code == 2
-    assert "not valid TOML" in result.output
+    assert "not valid YAML" in result.output
 
 
 # --- the secret facade: values never sit on disk in plaintext -----------------
@@ -183,7 +183,7 @@ def test_secret_set_stores_encrypted_and_list_reports_it(coco_home):
     assert result.exit_code == 0, result.output
     assert "openai_api_key stored (encrypted)" in result.output
 
-    raw = (coco_home / "credentials.toml").read_text()
+    raw = (coco_home / "credentials.yaml").read_text()
     assert "sk-test" not in raw, "the value must not sit on disk in plaintext"
     assert "enc:v1:" in raw
 
@@ -196,12 +196,12 @@ def test_secret_set_stores_encrypted_and_list_reports_it(coco_home):
 def test_secret_set_keeps_other_entries(coco_home):
     from coco.cli import secret_app
 
-    (coco_home / "credentials.toml").write_text('other = "plain-value"\n')
+    (coco_home / "credentials.yaml").write_text("other: plain-value\n")
     result = CliRunner().invoke(secret_app, ["set", "openai_api_key", "--stdin"], input="sk\n")
     assert result.exit_code == 0, result.output
 
-    raw = (coco_home / "credentials.toml").read_text()
-    assert 'other = "plain-value"' in raw, "unrelated entries survive the rewrite"
+    raw = (coco_home / "credentials.yaml").read_text()
+    assert "other: plain-value" in raw, "unrelated entries survive the rewrite"
     assert "enc:v1:" in raw
 
 
@@ -213,16 +213,16 @@ def test_store_encrypts_merges_and_keeps_the_file_owner_only(coco_home):
     from coco.core.credentials import store
     from coco.core.crypto import is_encrypted
     from coco.core.paths import credentials_file
-    from coco.core.toml import read_toml
+    from coco.core.yaml import read_yaml
 
-    (coco_home / "credentials.toml").write_text('other = "plain-value"\n')
+    (coco_home / "credentials.yaml").write_text("other: plain-value\n")
 
     store("openai_api_key", "sk-test")
 
-    raw = (coco_home / "credentials.toml").read_text()
+    raw = (coco_home / "credentials.yaml").read_text()
     assert "sk-test" not in raw, "the value must not sit on disk in plaintext"
-    assert 'other = "plain-value"' in raw, "unrelated entries survive the rewrite"
-    table = read_toml(credentials_file(), what="credentials")
+    assert "other: plain-value" in raw, "unrelated entries survive the rewrite"
+    table = read_yaml(credentials_file(), what="credentials")
     assert is_encrypted(str(table["openai_api_key"]))
     assert stat.S_IMODE(credentials_file().stat().st_mode) == 0o600
 

@@ -15,38 +15,40 @@ Setup:
    coco secret set anthropic_api_key
    ```
 
-2. Configure a provider instance per endpoint under `[provider.<name>]` in
-   `config.toml`. `type` names the adapter; `secret` names a credential, not
-   the key itself. A provider holds any number of models, each a nested
-   `[provider.<name>.model."<model name>"]` table whose `id` is the wire model
-   id and whose other keys become request parameters:
+2. Configure a provider instance per endpoint under `provider` in
+   `config.yaml`. `type` names the adapter; `secret` names a credential, not
+   the key itself. A provider holds any number of models, each keyed by model
+   name and carrying exactly `id`, `params` and `meta`: `id` is the wire model
+   id, `params` is the request-parameter table, and `meta` is free-form
+   metadata that is never sent to the API:
 
-   ```toml
-   [provider.anthropic]
-   type = "anthropic"
-   secret = "anthropic_api_key"
-
-   [provider.anthropic.model."claude-sonnet-4-5"]
-   id = "claude-sonnet-4-5"
-   max_tokens = 1024
-
-   [provider.proxy]
-   type = "anthropic"
-   url = "https://proxy.example.com"
-   secret = "proxy_key"
-
-   [provider.proxy.model."claude-opus-5-5"]
-   id = "claude-opus-5-5"
+   ```yaml
+   provider:
+     anthropic:
+       type: anthropic
+       secret: anthropic_api_key
+       model:
+         claude-sonnet-4-5:
+           id: claude-sonnet-4-5
+           params:
+             max_tokens: 1024
+     proxy:
+       type: anthropic
+       url: https://proxy.example.com
+       secret: proxy_key
+       model:
+         claude-opus-5-5:
+           id: claude-opus-5-5
    ```
 
    `url` defaults to `https://api.anthropic.com`, `timeout` to 120 seconds, and
    an empty `secret` means a keyless endpoint (the SDK receives a placeholder
    key). `max_tokens` is required by the API: the adapter supplies 1024 when
-   the model entry does not set it. The parser is strict: an unknown provider
-   key and a model entry without `id` fail when the catalogue is read. The
-   adapter refuses request parameters that collide with the keys it builds
-   itself (`model`, `messages`, `input`, `tools`, `timeout`, `extra_body`,
-   `stream`).
+   `params` does not set it. The parser is strict: an unknown provider key, an
+   unknown model-entry key and a model entry without `id` fail when the
+   catalogue is read. The adapter refuses request parameters that collide with
+   the keys it builds itself (`model`, `messages`, `input`, `tools`, `timeout`,
+   `extra_body`, `stream`).
 
 3. Select a model by `provider/model`. `coco chat` injects every installed
    adapter the profile does not already list, so the bundled `agent` profile
@@ -63,12 +65,12 @@ Setup:
    /model anthropic/claude-sonnet-4-5
    ```
 
-   The chat front remembers a selection in `state.toml`; with configured models
+   The chat front remembers a selection in `state.yaml`; with configured models
    and no selection it opens the menu.
 
-The add-model form writes these tables and asks only for the credential name;
-the value is stored separately with `coco secret set`. Every call carries its
-own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
+The add-model form writes this configuration and asks only for the credential
+name; the value is stored separately with `coco secret set`. Every call carries
+its own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
 `params`), so a model configured after assembly is callable without a restart.
 A missing credential raises `coco.api.errors.ProviderError` naming
 `coco secret set`; the adapter reads no configuration at setup. One SDK client

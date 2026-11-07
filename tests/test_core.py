@@ -75,7 +75,7 @@ def test_provider_is_ordered_before_consumer():
 
 def test_two_plugins_claiming_one_implementation_name_is_rejected():
     """Implementation names are unique per capability: with two claimants,
-    `[select]` could not say which one it meant."""
+    `select` could not say which one it meant."""
 
     class One(Plugin):
         provides = ((Loop, "l"),)
@@ -96,7 +96,7 @@ def test_select_naming_an_unknown_implementation_is_rejected():
 
 
 def test_select_for_a_capability_this_profile_does_not_use_is_ignored():
-    """`[select]` is global. A key for a capability another profile uses must not
+    """`select` is global. A key for a capability another profile uses must not
     fail this one -- only a key that no discovered plugin mentions is a typo."""
     found = discovered(a=NeedsTransport, b=Transport)
     plan = solve(["b"], found, AppConfig(select={"Loop": "l"}), "p")
@@ -105,7 +105,7 @@ def test_select_for_a_capability_this_profile_does_not_use_is_ignored():
 
 
 def test_two_implementations_without_a_select_stay_unselected():
-    """Several implementations and no `[select]`: the capability has no
+    """Several implementations and no `select`: the capability has no
     default. Named selection is the normal path, so nothing is forced; the
     single-provider capability is still auto-selected."""
     class Alt(Plugin):
@@ -126,7 +126,7 @@ def test_a_select_still_chooses_among_several_implementations():
 
 
 def test_two_capabilities_with_the_same_name_are_rejected():
-    """`[select]` addresses a capability by its class name, so two different
+    """`select` addresses a capability by its class name, so two different
     protocols sharing one name could not be told apart."""
     SameName = type("ChatTransport", (), {})
 
@@ -173,7 +173,7 @@ def test_a_plugin_declaring_one_implementation_twice_is_rejected():
 
 
 def test_a_select_key_nobody_mentions_is_rejected():
-    """A `[select]` key no discovered plugin mentions is a typo and fails, even
+    """A `select` key no discovered plugin mentions is a typo and fails, even
     though the profile itself never uses that capability. (A key another profile
     does use is ignored -- pinned by
     `test_select_for_a_capability_this_profile_does_not_use_is_ignored`.)"""
@@ -188,7 +188,7 @@ def test_a_select_key_nobody_mentions_is_rejected():
 
 def test_an_explicit_name_bypasses_the_operator_select():
     """`select(cap, name)` with an explicit name ignores the operator's
-    `[select]`: the plugin asked for exactly that implementation. The operator's
+    `select`: the plugin asked for exactly that implementation. The operator's
     choice still answers the nameless form."""
 
     class A(Plugin):
@@ -206,7 +206,7 @@ def test_an_explicit_name_bypasses_the_operator_select():
     with ctx.installing("b"):
         ctx.provide(Loop, "b", from_b)
 
-    assert ctx.select(Loop, "b") is from_b, "the explicit name won over [select]"
+    assert ctx.select(Loop, "b") is from_b, "the explicit name won over select"
     assert ctx.select(Loop) is from_a, "the operator's selection answers the default"
 
 
@@ -221,7 +221,7 @@ def test_try_select_returns_none_before_the_provider_is_set_up():
 
 
 def test_select_without_a_default_names_the_registered_implementations():
-    """No `[select]` and several implementations: the nameless form has no
+    """No `select` and several implementations: the nameless form has no
     answer, and the error says so instead of guessing."""
     class A(Plugin):
         provides = ((Loop, "a"),)
@@ -254,7 +254,7 @@ def test_select_with_nothing_registered_keeps_the_old_message():
 
 
 def test_undeclared_provide_is_rejected():
-    """`provides` is what makes `[select]` checkable before setup, so registering
+    """`provides` is what makes `select` checkable before setup, so registering
     a name that was never declared has to fail loudly."""
     ctx = real_ctx()
     with ctx.installing("sneaky"), pytest.raises(ContractViolation):
@@ -352,7 +352,7 @@ def test_plugin_sections_pass_through_and_typos_do_not(coco_home):
     is the relocated one -- the same lever a container would use. That a typo
     inside a known section fails is pinned by
     `test_an_unknown_key_inside_a_known_section_is_rejected`."""
-    (coco_home / "config.toml").write_text("[myplugin]\noption = 1\n")
+    (coco_home / "config.yaml").write_text("myplugin:\n  option: 1\n")
     assert load().plugin_config == {"myplugin": {"option": 1}}
 
 
@@ -360,23 +360,23 @@ def test_a_user_profile_shadows_the_bundled_one(coco_home):
     # Through the environment, not a patched constant: that is how a real
     # relocation happens, so the test also covers the resolution itself.
     (coco_home / "profiles").mkdir()
-    (coco_home / "profiles" / "default.toml").write_text('plugins = ["x", "y"]\n')
+    (coco_home / "profiles" / "default.yaml").write_text("plugins: [x, y]\n")
 
     assert plugin_names("default") == ["x", "y"]
 
 
 def test_a_plugin_list_that_is_not_a_list_is_rejected(coco_home):
-    """`plugins = "xy"` is a string, and `list("xy")` would silently mangle it
+    """`plugins: xy` is a string, and `list("xy")` would silently mangle it
     into two plugin names: the profile is rejected instead."""
     (coco_home / "profiles").mkdir()
-    (coco_home / "profiles" / "that.toml").write_text('plugins = "xy"\n')
+    (coco_home / "profiles" / "that.yaml").write_text("plugins: xy\n")
 
     with pytest.raises(ConfigError) as exc:
         plugin_names("that")
 
     assert "list of strings" in str(exc.value)
 
-    (coco_home / "profiles" / "that.toml").write_text('plugins = ["a", 2]\n')
+    (coco_home / "profiles" / "that.yaml").write_text("plugins: [a, 2]\n")
     with pytest.raises(ConfigError) as exc:
         plugin_names("that")
 
@@ -391,9 +391,9 @@ def test_a_project_layer_overrides_the_global_one(tmp_path, coco_home, monkeypat
     the entry of the same name and merges at the section level."""
     project = tmp_path / "project"
     project.mkdir()
-    (coco_home / "config.toml").write_text('[core]\nprofile = "from-user"\n[myplugin]\na = 1\n')
+    (coco_home / "config.yaml").write_text("core:\n  profile: from-user\nmyplugin:\n  a: 1\n")
     (project / ".coco").mkdir()
-    (project / ".coco" / "config.toml").write_text('[core]\nprofile = "from-project"\n')
+    (project / ".coco" / "config.yaml").write_text("core:\n  profile: from-project\n")
     monkeypatch.chdir(project)
 
     config = load()
@@ -405,13 +405,13 @@ def test_a_project_layer_overrides_the_global_one(tmp_path, coco_home, monkeypat
 def test_a_higher_layer_omitting_a_key_leaves_the_lower_layers_value(tmp_path, coco_home, monkeypatch):
     """Sections merge field by field: a key the higher layer does not mention
     survives, so a project override cannot erase the rest of the user's table.
-    Pinned on `[select]` -- a novel key in `[core]` would be a typo, which the
+    Pinned on `select` -- a novel key in `[core]` would be a typo, which the
     unknown-key test rejects."""
     project = tmp_path / "project"
     project.mkdir()
-    (coco_home / "config.toml").write_text('[select]\nChat = "a"\n[myplugin]\na = 1\n')
+    (coco_home / "config.yaml").write_text("select:\n  Chat: a\nmyplugin:\n  a: 1\n")
     (project / ".coco").mkdir()
-    (project / ".coco" / "config.toml").write_text('[select]\nLoop = "x"\n')
+    (project / ".coco" / "config.yaml").write_text("select:\n  Loop: x\n")
     monkeypatch.chdir(project)
 
     config = load()
@@ -460,7 +460,7 @@ def test_plugin_name_is_empty_outside_setup():
 
 def test_a_bad_value_names_the_field(coco_home):
     """Validation runs once, after merging, so the message carries the field path."""
-    (coco_home / "config.toml").write_text('[select]\nchat = 1\n')
+    (coco_home / "config.yaml").write_text("select:\n  chat: 1\n")
 
     with pytest.raises(ConfigError) as exc:
         load()
@@ -470,7 +470,7 @@ def test_a_bad_value_names_the_field(coco_home):
 def test_an_unknown_key_inside_a_known_section_is_rejected(coco_home):
     """Unknown top-level sections are plugin namespace, but a typo inside a
     section the core owns is a hard error naming the misspelled field."""
-    (coco_home / "config.toml").write_text('[core]\nprofil = "x"\n')
+    (coco_home / "config.yaml").write_text("core:\n  profil: x\n")
 
     with pytest.raises(ConfigError) as exc:
         load()
@@ -499,15 +499,23 @@ def test_wants_is_soft_and_does_not_change_the_order():
 
 
 def _ctx_with_credentials(coco_home, content: str) -> RealContext:
-    (coco_home / "credentials.toml").write_text(content)
+    (coco_home / "credentials.yaml").write_text(content)
     return real_ctx()
 
 
 def test_secret_reads_the_credentials_file(coco_home):
-    ctx = _ctx_with_credentials(coco_home, 'api_key = "sk-123"\nretries = 3\n')
+    ctx = _ctx_with_credentials(coco_home, 'api_key: sk-123\nretries: "3"\n')
 
     assert ctx.secret("api_key") == "sk-123"
-    assert ctx.secret("retries") == "3", "values are coerced to strings"
+    assert ctx.secret("retries") == "3", "credentials are strings"
+
+
+def test_a_non_string_credential_is_rejected(coco_home):
+    """A bare number is a configuration mistake, not a secret; the error names
+    the entry and never echoes its value."""
+    ctx = _ctx_with_credentials(coco_home, "retries: 3\n")
+    with pytest.raises(ConfigError, match="retries"):
+        ctx.secret("retries")
 
 
 def test_secret_returns_none_for_missing_file_and_missing_key(coco_home):
@@ -515,7 +523,7 @@ def test_secret_returns_none_for_missing_file_and_missing_key(coco_home):
 
     assert ctx.secret("anything") is None, "no credentials file at all"
 
-    (coco_home / "credentials.toml").write_text('other = "x"\n')
+    (coco_home / "credentials.yaml").write_text("other: x\n")
     ctx2 = real_ctx()
     assert ctx2.secret("anything") is None, "file exists, key does not"
 
@@ -523,16 +531,16 @@ def test_secret_returns_none_for_missing_file_and_missing_key(coco_home):
 def test_secret_decodes_once_per_context(coco_home):
     """The file is read on first use and kept: a second call must not re-read, so
     a later edit to the file cannot split a session's view of its own secrets."""
-    ctx = _ctx_with_credentials(coco_home, 'key = "first"\n')
+    ctx = _ctx_with_credentials(coco_home, "key: first\n")
 
     assert ctx.secret("key") == "first"
 
-    (coco_home / "credentials.toml").write_text('key = "second"\n')
+    (coco_home / "credentials.yaml").write_text("key: second\n")
     assert ctx.secret("key") == "first", "the decoded snapshot is per context"
 
 
 def test_a_malformed_credentials_file_raises(coco_home):
-    ctx = _ctx_with_credentials(coco_home, "not valid toml ][")
+    ctx = _ctx_with_credentials(coco_home, "key: [unclosed\n")
 
     with pytest.raises(ConfigError):
         ctx.secret("key")
@@ -541,16 +549,16 @@ def test_a_malformed_credentials_file_raises(coco_home):
 def test_reload_re_reads_the_config_and_drops_cached_credentials(coco_home):
     """Reload refreshes data only: the same context picks up a rewritten
     config and credentials, while its plan and registrations stay in place."""
-    (coco_home / "config.toml").write_text("[one]\nvalue = 1\n")
-    (coco_home / "credentials.toml").write_text('key = "first"\n')
+    (coco_home / "config.yaml").write_text("one:\n  value: 1\n")
+    (coco_home / "credentials.yaml").write_text("key: first\n")
     ctx = real_ctx()
     ctx.reload()
     with ctx.installing("one"):
         assert ctx.config() == {"value": 1}
     assert ctx.secret("key") == "first"
 
-    (coco_home / "config.toml").write_text("[two]\nvalue = 2\n")
-    (coco_home / "credentials.toml").write_text('key = "second"\n')
+    (coco_home / "config.yaml").write_text("two:\n  value: 2\n")
+    (coco_home / "credentials.yaml").write_text("key: second\n")
     ctx.reload()
 
     with ctx.installing("two"):
@@ -660,9 +668,7 @@ def test_secret_decrypts_enc_values(coco_home):
     from coco.core.paths import keyfile
 
     key = load_or_create_keyfile(keyfile())
-    (coco_home / "credentials.toml").write_text(
-        f'api_key = "{encrypt("sk-enc", key)}"\n'
-    )
+    (coco_home / "credentials.yaml").write_text(f'api_key: "{encrypt("sk-enc", key)}"\n')
     ctx = real_ctx()
 
     assert ctx.secret("api_key") == "sk-enc"
@@ -674,7 +680,7 @@ def test_a_tampered_enc_value_is_a_config_error(coco_home):
 
     key = load_or_create_keyfile(keyfile())
     value = encrypt("sk-enc", key)
-    (coco_home / "credentials.toml").write_text(f'api_key = "{value[:-4]}AAAA"\n')
+    (coco_home / "credentials.yaml").write_text(f'api_key: "{value[:-4]}AAAA"\n')
     ctx = real_ctx()
 
     with pytest.raises(ConfigError):

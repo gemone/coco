@@ -85,13 +85,13 @@ Status: 已实现
 
 添加表单是模态浮层。已有 provider 时依次问模型名、线格式 id、可选 `key=value,...` 请求参数；新建 provider 时先问 provider 名、type、base url（可空，空表示适配器默认）、secret 名（可空），再问模型名、线格式 id、请求参数。`type` 只接受已发现的适配器名。
 
-保存整份重写拥有该 provider 的配置层（用户配置，或项目 `.coco/config.toml`；新 provider 写入用户配置），表单不认识的节及其内容保留；表单不写凭据值，`secret` 只是 `credentials.toml` 里的条目名，值用 `coco secret set <名字>` 写入。保存后刷新目录并在原会话选中新模型，不重启。校验失败时表单留在屏幕上显示原因，配置文件不动。
+保存整份重写拥有该 provider 的配置层（用户配置，或项目 `.coco/config.yaml`；新 provider 写入用户配置），表单不认识的节及其内容保留；请求参数写入模型条目的 `params`，表单不写 `meta`。表单不写凭据值，`secret` 只是 `credentials.yaml` 里的条目名，值用 `coco secret set <名字>` 写入。保存后刷新目录并在原会话选中新模型，不重启。校验失败时表单留在屏幕上显示原因，配置文件不动。
 
 ## 选择与状态
 
 选择 id 是 `provider/model`。状态带左侧显示当前模型的 `provider / 模型名 (线格式 id)`；没有选择时显示 `no model selected`，目录不再认识的选择按原文显示。
 
-`state.toml` 与 `config.toml` 同目录，`[chat] model` 保存上次选择。启动时它仍能解析就恢复并直接进入对话；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态，修好后 `/reload` 可恢复。`/model` 与 `/reload` 都在原会话内生效，记录与装配延续。
+`state.yaml` 与 `config.yaml` 同目录，`chat.model` 保存上次选择。启动时它仍能解析就恢复并直接进入对话；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态，修好后 `/reload` 可恢复。`/model` 与 `/reload` 都在原会话内生效，记录与装配延续。
 
 ## 审批
 

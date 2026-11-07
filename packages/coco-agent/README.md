@@ -10,9 +10,9 @@ the core never imports.
   until a plain reply. Each round resolves every tool call in order -- permission policy,
   argument parsing, the approval gate, one call at a time -- then runs the
   approved calls together; results land in the session in call order. The
-  `[agent-loop]` config section sets `max_rounds` (default 25) and per-tool
-  `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool behaves
-  as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
+  `agent-loop` section of `config.yaml` sets `max_rounds` (default 25) and
+  per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
+  behaves as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
   `TOOL_STARTED`, `TOOL_FINISHED` and `TURN_FINISHED` on one causal chain.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
   on its own thread, laid out as the Rail design in `docs/tui-design.md`:
@@ -43,10 +43,16 @@ the core never imports.
   new provider, the project file when the provider lives there -- keeps the
   sections it does not own, writes no credential value, refreshes the
   catalogue, and selects the new model in place. Values go to
-  `credentials.toml` through `coco secret set <name>`; the form records only
+  `credentials.yaml` through `coco secret set <name>`; the form records only
   the name.
-- `state.toml`, beside `config.toml`, remembers the last `provider/model` in
-  `[chat] model`. Startup restores it when the catalogue still resolves it; a
+- A model entry in `config.yaml` carries exactly `id`, `params` and `meta`.
+  `params` is the only request-parameter table: adapters forward it under the
+  wire names and reject the keys they build themselves (`model`, `messages`,
+  `input`, `tools`, `timeout`, `extra_body`, `stream`). `meta` is free-form
+  metadata, never sent to an adapter; `ModelChoice.meta` carries it. An unknown
+  entry key is a `CatalogueError`, as is a missing `id`.
+- `state.yaml`, beside `config.yaml`, remembers the last `provider/model` in
+  `chat.model`. Startup restores it when the catalogue still resolves it; a
   selection that no longer exists is cleared and the menu opens; an
   unparseable catalogue is reported and the entry is kept. Line mode has no
   menu: `/menu` there says the menu needs the terminal front, and selection

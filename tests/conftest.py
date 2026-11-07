@@ -19,6 +19,7 @@ from coco.api.plugin import Plugin
 from coco.core.context import RealContext
 from coco.core.discovery import Discovered
 from coco.core.resolve import Plan, solve
+from coco.core.yaml import write_yaml
 from coco.runtime.assembly import Assembler
 
 
@@ -56,8 +57,8 @@ def real_ctx(*classes: type, config: AppConfig | None = None) -> RealContext:
 
 @pytest.fixture
 def coco_home(tmp_path, monkeypatch):
-    """A relocated user config root: config.toml, profiles/ and credentials.toml
-    land here, never in the developer's real home."""
+    """A relocated user config root: config.yaml, profiles/, credentials.yaml and
+    state.yaml land here, never in the developer's real home."""
     home = tmp_path / "coco"
     home.mkdir()
     monkeypatch.setenv("COCO_CONFIG_HOME", str(home))
@@ -116,7 +117,5 @@ async def assembly(plan, *, bus=None, config=None):
 
 
 def write_credentials(coco_home, **pairs: str) -> None:
-    """Write credentials.toml with the given name/value pairs."""
-    (coco_home / "credentials.toml").write_text(
-        "\n".join(f'{k} = "{v}"' for k, v in pairs.items()) + "\n"
-    )
+    """Write credentials.yaml with the given name/value pairs."""
+    write_yaml(coco_home / "credentials.yaml", pairs)

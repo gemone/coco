@@ -1,6 +1,6 @@
 """The chat session's remembered model selection.
 
-State is not configuration: ``state.toml`` records what the user last chose,
+State is not configuration: ``state.yaml`` records what the user last chose,
 and nothing in the config layer reads it. A missing, unreadable or malformed
 file simply means no remembered selection -- the menu opens and the user
 chooses.
@@ -8,7 +8,7 @@ chooses.
 
 from coco.api.errors import CocoError
 from coco.core.paths import state_file
-from coco.core.toml import read_toml, write_toml
+from coco.core.yaml import read_yaml, write_yaml
 
 _SECTION = "chat"
 _KEY = "model"
@@ -17,7 +17,7 @@ _KEY = "model"
 def read_selection() -> str | None:
     """The remembered ``provider/model`` selection, or ``None``."""
     try:
-        raw = read_toml(state_file(), what="state")
+        raw = read_yaml(state_file(), what="state")
     except (CocoError, OSError):
         return None
     section = raw.get(_SECTION)
@@ -34,7 +34,7 @@ def write_selection(selection: str | None) -> None:
     happened, and the caller decides how loudly to say so.
     """
     try:
-        raw = read_toml(state_file(), what="state")
+        raw = read_yaml(state_file(), what="state")
     except (CocoError, OSError):
         raw = {}
     section = raw.get(_SECTION)
@@ -45,4 +45,4 @@ def write_selection(selection: str | None) -> None:
         section.pop(_KEY, None)
     else:
         section[_KEY] = selection
-    write_toml(state_file(), raw)
+    write_yaml(state_file(), raw)
