@@ -19,6 +19,7 @@ dependencies = [
 agent-loop = "coco.agent.loop:AgentLoop"
 agent-echo = "coco.agent.provider:EchoModel"
 agent-commands = "coco.agent.commands:BuiltinCommands"
+sessions = "coco.agent.sessions:SessionStore"
 
 [project.entry-points."coco.profile_packages"]
 agent = "coco.agent.profiles"

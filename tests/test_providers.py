@@ -14,7 +14,7 @@ from typing import Any, cast
 import anthropic
 import openai
 import pytest
-from coco.agent.capabilities import Loop
+from coco.agent.capabilities import Loop, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
 from coco.api.errors import ProviderError
@@ -1140,10 +1140,11 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
     assert [e.key for e in plan.order] == [
         "tools",
         "agent-loop",
+        "sessions",
         "agent-echo",
         "agent-commands",
     ]
-    assert plan.selected == {Model: "echo", Loop: "simple"}
+    assert plan.selected == {Model: "echo", Loop: "simple", Sessions: "sessions"}
 
 
 def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):

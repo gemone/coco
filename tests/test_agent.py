@@ -13,11 +13,12 @@ from typing import Any, ClassVar, cast
 
 import anyio
 import pytest
-from coco.agent.capabilities import Console, Gate, Loop
+from coco.agent.capabilities import Console, Gate, Loop, Sessions
 from coco.agent.cli import register
 from coco.agent.loop import AgentLoop, _DeltaSink
 from coco.api.context import Context
 from coco.agent.provider import EchoModel
+from coco.agent.sessions import SessionStore
 from coco.agent.state import read_selection, write_selection
 from coco.api.commands import CommandPlugin
 from coco.api.config import AppConfig
@@ -54,11 +55,13 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
     assert registry.plugin_names("agent") == [
         "tools",
         "agent-loop",
+        "sessions",
         "agent-commands",
     ]
     assert registry.plugin_names("echo") == [
         "tools",
         "agent-loop",
+        "sessions",
         "agent-echo",
         "agent-commands",
     ]
@@ -126,16 +129,17 @@ def test_a_broken_profile_package_is_a_discovery_error(monkeypatch, coco_home):
 
 def test_the_agent_profile_assembles_without_a_model(coco_home):
     """The loop no longer requires `Model`, so the chat default profile needs
-    no provider: its solved plan is the three listed plugins, and only `Loop`
-    is selected."""
+    no provider: its solved plan is the four listed plugins, and `Loop` plus
+    the session store are what gets selected."""
     plan = plan_for(load(), profile="agent")
 
     assert [e.key for e in plan.order] == [
         "tools",
         "agent-loop",
+        "sessions",
         "agent-commands",
     ]
-    assert plan.selected == {Loop: "simple"}
+    assert plan.selected == {Loop: "simple", Sessions: "sessions"}
 
 
 def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
@@ -152,6 +156,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
     assert [e.key for e in plan.order] == [
         "tools",
         "agent-loop",
+        "sessions",
         "agent-commands",
         "chat:Extra",
     ]
@@ -201,15 +206,18 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
     assert len({e.trace_id for e in events}) == 1, "the turn is one causal chain"
 
 
-def test_chat_replies_through_the_whole_stack(coco_home):
+def test_chat_replies_through_the_whole_stack(coco_home, monkeypatch):
     """`coco chat` assembles the default profile with the injected UI plugin
     and every installed model adapter, resolves a ``provider/model`` selection,
     drives one turn per line, and the reply is rendered by the UI's
-    subscription off TURN_FINISHED; EOF closes the session cleanly."""
+    subscription off TURN_FINISHED; EOF closes the session cleanly. The
+    session store is in the profile now, so the data home relocates with the
+    config home: a test session never lands in a real ``~/.local/share``."""
     import typer
 
     from coco.core.paths import config_file
 
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     write_yaml(
         config_file(),
         {
@@ -230,28 +238,28 @@ def test_chat_replies_through_the_whole_stack(coco_home):
     assert "echo: hi" in result.output
 
 
-def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home):
+def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home, monkeypatch):
     """No configuration default exists: with no remembered selection the drive
-    reports how to select one and runs nothing -- an injected echo adapter
-    included, because nothing names it."""
+    reports how to select one and runs no turn -- an injected echo adapter
+    included, because nothing names it. The store resumes nothing here: the
+    relocated data home is empty, so the session starts fresh."""
     import typer
 
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
     result = runner.invoke(chat_app, [], input="hi\n")
 
     assert result.exit_code == 0, result.output
-    assert (
-        "no model selected — open the menu with /menu or run /model <provider>/<model>"
-        in result.output
-    )
+    assert "no model selected — open the menu with /menu or run /model <provider>/<model>" in result.output
     assert "echo: hi" not in result.output
 
 
-def test_a_bare_model_command_prints_the_usage_line(coco_home):
+def test_a_bare_model_command_prints_the_usage_line(coco_home, monkeypatch):
     """`/model` with no argument selects nothing and prints the usage line."""
     import typer
 
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
     result = runner.invoke(chat_app, [], input="/model\n")
@@ -290,11 +298,12 @@ async def test_a_tool_result_reaches_the_front_whole(coco_home):
     assert len(finished[0].detail["result"]) == 1000
 
 
-def test_chat_exits_cleanly_on_both_quit_spellings(coco_home):
+def test_chat_exits_cleanly_on_both_quit_spellings(coco_home, monkeypatch):
     """``quit`` and ``/quit`` both end the session: the drive breaks out of the
     read loop and the session tears down with exit 0."""
     import typer
 
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
     for farewell in ("/quit\n", "quit\n"):
@@ -337,7 +346,7 @@ async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home
     assert len(sessions) == 1, "the session runs once; a switch never restarts it"
     session = sessions[0]
     assert session["profile"] == "agent"
-    assert session["drive"] is agent_cli._drive
+    assert session["drive"] is not None
     assert {"adapter", "chat:ChatUI"} <= set(session["extra"])
     assert "shadowed" not in session["extra"], "the profile's own adapter is not re-added"
     assert "unrelated" not in session["extra"], "only Model adapters are injected"
@@ -361,12 +370,13 @@ def test_provider_injection_falls_back_to_the_config_default_profile(coco_home, 
     assert asked == ["default"]
 
 
-def test_chat_tools_lists_the_builtins(coco_home):
+def test_chat_tools_lists_the_builtins(coco_home, monkeypatch):
     """``/tools`` reports the aggregated toolset through the built-in commands
     plugin -- the agent profile includes the tools dist, so every built-in name
     shows, read-only ones marked."""
     import typer
 
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
     result = runner.invoke(chat_app, [], input="/tools\n")
@@ -378,17 +388,18 @@ def test_chat_tools_lists_the_builtins(coco_home):
     assert "write_file  ro" not in result.output, "write_file mutates: unmarked"
 
 
-def test_chat_unknown_command_names_the_available_commands(coco_home):
-    """The drive's unknown-command line lists the dispatchable set: the four
+def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatch):
+    """The drive's unknown-command line lists the dispatchable set: the five
     built-ins plus every plugin command (``tools`` is a plugin command)."""
     import typer
 
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
     result = runner.invoke(chat_app, [], input="/nope\n")
 
     assert result.exit_code == 0, result.output
-    assert "unknown command /nope; commands: menu, model, quit, reload, tools" in result.output
+    assert "unknown command /nope; commands: menu, model, quit, reload, sessions, tools" in result.output
 
 
 class GreetCommand:
@@ -413,7 +424,9 @@ class GreetCommands(CommandPlugin):
 
 class RecordingConsole(Plugin, Console):
     """Provides ``Console``: replays scripted lines and records what the drive
-    reports, so the dispatch is observable without a front."""
+    reports, so the dispatch is observable without a front. It also implements
+    the sessions front extension the drive probes for, so the picker and the
+    history replay are observable the same way."""
 
     provides = ((Console, "recording"),)
     lines: ClassVar[list[str]] = []
@@ -421,6 +434,8 @@ class RecordingConsole(Plugin, Console):
     models: ClassVar[list[str | None]] = []
     menus: ClassVar[int] = 0
     refreshes: ClassVar[int] = 0
+    history: ClassVar[list[list[Message]]] = []
+    pickers: ClassVar[list[tuple]] = []
 
     async def setup(self, ctx):
         ctx.provide(Console, "recording", self)
@@ -443,6 +458,12 @@ class RecordingConsole(Plugin, Console):
 
     def open_menu(self):
         RecordingConsole.menus += 1
+
+    def load_history(self, messages):
+        RecordingConsole.history.append(list(messages))
+
+    def open_sessions(self, infos):
+        RecordingConsole.pickers.append(tuple(infos))
 
 
 class QuietLoop(Plugin, Loop):
@@ -480,7 +501,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
 
     assert RecordingConsole.reports == [
         "hello there",
-        "unknown command /nope; commands: greet, menu, model, quit, reload",
+        "unknown command /nope; commands: greet, menu, model, quit, reload, sessions",
     ]
 
 
@@ -531,13 +552,21 @@ async def run_drive(
     config: AppConfig,
     monkeypatch: pytest.MonkeyPatch,
     more_configs: Sequence[AppConfig | Exception] = (),
+    new: bool = False,
+    resume: str | None = None,
+    store: bool = False,
+    loop_plugin: type[Plugin] = RecordingLoop,
 ) -> None:
     """One drive over a recording console and an echo adapter.
 
     ``config`` is what the drive's ``load()`` answers; ``more_configs``
     scripts later answers in order (the drive reads the config again on
     ``/model`` and ``/reload``), and an exception entry is raised. ``load``
-    is patched on ``cli`` because that is where the drive reads it.
+    is patched on ``cli`` because that is where the drive reads it. ``new``
+    and ``resume`` are the CLI flags the drive receives, ``store`` joins the
+    real ``SessionStore`` -- its directory relocated by the caller through
+    ``COCO_DATA_HOME`` -- and ``loop_plugin`` swaps the loop for one that
+    fails, exercising the turn's interrupt path.
     """
     from coco.agent import cli as agent_cli
 
@@ -554,23 +583,25 @@ async def run_drive(
     RecordingConsole.models = []
     RecordingConsole.menus = 0
     RecordingConsole.refreshes = 0
+    RecordingConsole.history = []
+    RecordingConsole.pickers = []
     RecordingLoop.turns = []
     monkeypatch.setattr(agent_cli, "load", scripted_load)
     found = {
         "console": entry("console", RecordingConsole),
-        "recording-loop": entry("recording-loop", RecordingLoop),
+        "recording-loop": entry("recording-loop", loop_plugin),
         "echo": entry("echo", EchoModel),
     }
+    if store:
+        found["sessions"] = entry("sessions", SessionStore)
     plan = solve(list(found), found, AppConfig(), "p")
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
-        await agent_cli._drive(ctx)
+        await agent_cli._drive(ctx, new=new, resume=resume)
 
 
-async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(
-    coco_home, monkeypatch
-):
+async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(coco_home, monkeypatch):
     """The report is the drive's; nothing is appended to the session and no
     turn opens -- a provider is never called without a selection."""
     await run_drive(
@@ -713,9 +744,7 @@ async def test_reload_reresolves_the_current_selection(coco_home, monkeypatch):
     before = model_config(("local", "fast", "echo", "wire-fast"))
     after = model_config(("local", "fast", "echo", "wire-new"))
 
-    await run_drive(
-        ["/reload", "hi"], config=before, more_configs=[after], monkeypatch=monkeypatch
-    )
+    await run_drive(["/reload", "hi"], config=before, more_configs=[after], monkeypatch=monkeypatch)
 
     assert RecordingConsole.reports == ["reloaded; model local/fast is configured"]
     assert [wire for _, _, wire in RecordingLoop.turns] == ["wire-new"]
@@ -732,8 +761,7 @@ async def test_reload_drops_a_selection_that_no_longer_resolves(coco_home, monke
     await run_drive(["/reload"], config=before, more_configs=[after], monkeypatch=monkeypatch)
 
     assert RecordingConsole.reports == [
-        "model 'local/fast' is no longer configured; "
-        "open /menu or run /model provider/model"
+        "model 'local/fast' is no longer configured; open /menu or run /model provider/model"
     ]
     assert RecordingConsole.models == ["local/fast", None]
     assert RecordingConsole.refreshes >= 1
@@ -769,6 +797,227 @@ async def test_reload_without_a_selection_says_so(coco_home, monkeypatch):
     assert RecordingConsole.reports == ["reloaded; no model selected"]
     assert RecordingConsole.models == []
     assert RecordingLoop.turns == []
+
+
+# --- sessions: resume entries, /sessions dispatch, turn persistence ------------
+
+
+class FailingLoop(Plugin, Loop):
+    """Provides ``Loop``: every turn fails with a provider error, so the
+    drive's finally-path persistence is observable without scripting a real
+    cancellation."""
+
+    provides = ((Loop, "failing"),)
+
+    async def setup(self, ctx):
+        ctx.provide(Loop, "failing", self)
+
+    async def run_turn(self, ctx, session, *, model, spec):
+        raise ProviderError("boom")
+
+
+def seed_session(tmp_path, session_id: str, *texts: str) -> None:
+    """One stored session file, written through the real store so the drive
+    reads back the shipped format rather than a test double's."""
+    session = Session(id=session_id, messages=[Message.human(text) for text in texts])
+    SessionStore().turn_done(session)
+
+
+async def test_the_latest_session_resumes_by_default(coco_home, monkeypatch, tmp_path):
+    """The default entry: the store's latest session comes back -- the drive
+    begins it, announces it with the store's title, and the next turn runs on
+    the loaded messages."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "hello there", "second question")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True)
+
+    assert RecordingConsole.reports == ["resumed seed01 — hello there"]
+    [(_session, count, wire)] = RecordingLoop.turns
+    assert (count, wire) == (3, "wire-fast"), "2 stored messages + the new question"
+
+
+async def test_the_new_flag_starts_a_fresh_session(coco_home, monkeypatch, tmp_path):
+    """``--new`` ignores the saved store: fresh session, no resume notice, the
+    turn runs on the one message the session holds."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "hello there")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, new=True)
+
+    assert RecordingConsole.reports == []
+    [(_session, count, wire)] = RecordingLoop.turns
+    assert (count, wire) == (1, "wire-fast")
+
+
+async def test_the_resume_flag_loads_by_id_prefix(coco_home, monkeypatch, tmp_path):
+    """``--resume <prefix>`` loads the one matching session; the notice names
+    it with the store's title, and the turn carries its history."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "first session opener")
+    seed_session(tmp_path, "seed02", "second session opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, resume="seed01")
+
+    assert RecordingConsole.reports == ["resumed seed01 — first session opener"]
+    [(_session, count, wire)] = RecordingLoop.turns
+    assert (count, wire) == (2, "wire-fast")
+
+
+async def test_an_unknown_resume_prefix_reports_and_starts_fresh(coco_home, monkeypatch, tmp_path):
+    """A prefix that matches nothing is a report, not a crash: the drive says
+    why and starts a fresh session instead."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "hello there")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, resume="ghost")
+
+    assert RecordingConsole.reports == ["no session starts with 'ghost'"]
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 1, "the fresh session carries no history"
+
+
+async def test_a_valueless_resume_hands_the_choice_to_the_front(coco_home, monkeypatch, tmp_path):
+    """``--resume`` with no value opens the picker instead of loading: the
+    front decides how -- the panel on a tty, the numbered list in line mode --
+    and the session starts fresh until a row is chosen."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "hello there")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive([], config=config, monkeypatch=monkeypatch, store=True, resume="")
+
+    assert len(RecordingConsole.pickers) == 1, "the picker opened once at startup"
+    [infos] = RecordingConsole.pickers
+    assert [info.id for info in infos] == ["seed01"]
+    assert RecordingConsole.reports == [], "the front owns the rendering"
+    assert RecordingLoop.turns == []
+
+
+async def test_a_sessions_line_without_the_store_reports_the_plugin(coco_home, monkeypatch):
+    """A profile without the sessions plugin: ``/sessions`` says so instead of
+    listing or picking -- the drive's silent no-persistence fallback."""
+    await run_drive(
+        ["/sessions"],
+        config=model_config(("local", "fast", "echo", "wire-fast")),
+        monkeypatch=monkeypatch,
+    )
+
+    assert RecordingConsole.reports == ["sessions plugin is not in this profile"]
+    assert RecordingConsole.pickers == []
+
+
+async def test_a_bare_sessions_line_opens_the_picker(coco_home, monkeypatch, tmp_path):
+    """``/sessions`` with no argument: the front gets every stored session,
+    newest first -- the tty docks the panel, line mode prints the same rows."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "first opener")
+    seed_session(tmp_path, "seed02", "second opener")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True)
+
+    assert len(RecordingConsole.pickers) == 1
+    [infos] = RecordingConsole.pickers
+    assert [info.id for info in infos] == ["seed02", "seed01"], "newest first"
+
+
+async def test_a_sessions_switch_rebinds_the_session(coco_home, monkeypatch, tmp_path):
+    """``/sessions <prefix>`` loads, rebinds the drive's session, replays the
+    loaded messages onto the front and reports the switch; the next turn runs
+    on the switched session's history."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["/sessions seed01", "hi"], config=config, monkeypatch=monkeypatch, store=True)
+
+    assert "switched to seed01" in RecordingConsole.reports
+    assert "resumed seed01 — one opener" in RecordingConsole.reports, "startup resumed it"
+    assert len(RecordingConsole.history) == 2, "startup replay plus the switch replay"
+    [startup, switched] = RecordingConsole.history
+    assert [m.content for m in startup] == ["one opener", "two opener", "three opener"]
+    assert [m.content for m in switched] == ["one opener", "two opener", "three opener"]
+    [(_session, count, wire)] = RecordingLoop.turns
+    assert (count, wire) == (4, "wire-fast"), "the switch carried the loaded history"
+
+
+async def test_a_sessions_switch_reports_an_unknown_prefix(coco_home, monkeypatch, tmp_path):
+    """A ``/sessions`` prefix that matches nothing keeps the current session:
+    the switch reports the reason and the turn runs on what was loaded."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener", "two opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["/sessions ghost", "hi"], config=config, monkeypatch=monkeypatch, store=True)
+
+    assert "no session starts with 'ghost'" in RecordingConsole.reports
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 3, "2 stored + 1 new: the startup session was kept"
+
+
+async def test_sessions_new_starts_a_fresh_transcript(coco_home, monkeypatch, tmp_path):
+    """``/sessions new`` starts a fresh session: the front's history clears,
+    the next turn runs on one message, and the fresh id is not the resumed
+    one."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["/sessions new", "hi"], config=config, monkeypatch=monkeypatch, store=True)
+
+    assert len(RecordingConsole.history) == 2, "startup replay plus the fresh clearing"
+    [startup, cleared] = RecordingConsole.history
+    assert [m.content for m in startup] == ["one opener"], "startup replayed the resumed turn"
+    assert cleared == [], "the transcript cleared"
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 1
+    assert "switched" not in "".join(RecordingConsole.reports)
+
+
+async def test_a_turn_lands_the_session_on_disk(coco_home, monkeypatch, tmp_path):
+    """Persistence is per turn: as soon as the scripted turn finishes, the
+    session file holds what the turn recorded -- the recording loop appends
+    no reply, the question is what lands."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True)
+
+    files = list((tmp_path / "sessions").glob("*.yaml"))
+    assert len(files) == 1, "the turn's session is the only one stored"
+    raw = read_yaml(files[0])
+    assert [m["role"] for m in raw["messages"]] == ["user"]
+    assert raw["messages"][0]["content"] == "hi"
+    assert raw["title"] == "hi"
+
+
+async def test_a_failed_turn_still_lands_the_session(coco_home, monkeypatch, tmp_path):
+    """The persist sits in the turn's finally: a turn that dies with a provider
+    error has already been recorded up to the failure -- the question is on
+    disk, the reply is not."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, loop_plugin=FailingLoop)
+
+    [file] = (tmp_path / "sessions").glob("*.yaml")
+    raw = read_yaml(file)
+    assert [m["role"] for m in raw["messages"]] == ["user"], "the reply never landed"
+    assert "(boom)" in RecordingConsole.reports
 
 
 def test_provider_injection_skips_a_profile_listed_adapter(coco_home, monkeypatch):
@@ -1063,9 +1312,7 @@ async def scripted_turn(
         await asm.setup_all()
         loop = ctx.select(Loop)
         try:
-            await loop.run_turn(
-                ctx, outcome.session, model=ScriptedModel(), spec=ModelSpec(id="scripted")
-            )
+            await loop.run_turn(ctx, outcome.session, model=ScriptedModel(), spec=ModelSpec(id="scripted"))
         except anyio.get_cancelled_exc_class():
             raise
         except BaseException as exc:
@@ -1245,6 +1492,7 @@ async def test_the_round_limit_stops_the_loop_with_a_balanced_ledger():
     """``max_rounds=1``: the next reply's tool calls are filled with the limit
     text and the loop stops -- the script holds exactly two replies, so a
     further model call would pop an empty script and fail."""
+
     def call(n):
         return Message.agent("", tool_calls=(ToolCall(id=f"t{n}", name="read_thing"),))
 
@@ -1253,7 +1501,11 @@ async def test_the_round_limit_stops_the_loop_with_a_balanced_ledger():
     assert outcome.failure is None
     assert len(ScriptedModel.tools_seen) == 2
     assert [m.role for m in outcome.session.messages] == [
-        "user", "assistant", "tool", "assistant", "tool",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
     ]
     assert outcome.session.messages[4].content == "(round limit reached)"
     asked = {c.id for m in outcome.session.messages if m.role == "assistant" for c in m.tool_calls}
@@ -1276,9 +1528,7 @@ async def test_a_provider_failure_interrupts_the_turn_without_finishing_it():
     answered = {m.tool_call_id for m in outcome.session.messages if m.role == "tool"}
     assert asked == answered, "the ledger stays balanced"
     finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
-    assert finishes and finishes[-1].detail == {"reply": ""}, (
-        "the failed call still closes the live block"
-    )
+    assert finishes and finishes[-1].detail == {"reply": ""}, "the failed call still closes the live block"
 
 
 async def test_deltas_coalesce_and_the_reply_is_authoritative(monkeypatch):
@@ -1745,5 +1995,3 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
         ("t2", "the content"),
         ("t1", "(turn interrupted)"),
     ]
-
-

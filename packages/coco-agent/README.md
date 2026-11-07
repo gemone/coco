@@ -71,19 +71,40 @@ the core never imports.
   unparseable catalogue is reported and the entry is kept. Line mode has no
   menu: `/menu` there says the menu needs the terminal front, and selection
   uses `/model <provider>/<model>`.
+- The `sessions` plugin provides `Sessions`: every conversation lands on disk
+  as one `{id}.yaml` in the store directory -- id, title (the first user
+  message, clipped), created/updated stamps and the whole transcript --
+  rewritten atomically at each turn boundary. The persist runs in the turn's
+  `finally`, so an interrupted turn still lands what it recorded. `coco chat`
+  resumes the latest session by default (`--new` starts fresh), `--resume
+  <id-prefix>` loads one by unique id prefix, and `/sessions` is the hot
+  switch: with no argument the terminal front docks the session panel --
+  `(new session)` first, then `MM-dd HH:mm  title (n turns)`, newest first --
+  line mode prints the numbered list; `/sessions <prefix>` loads, replays the
+  transcript and reports `switched to <id>`; `/sessions new` starts fresh and
+  clears it. A resume is announced as `resumed <id> — <title>`. The store
+  reads a top-level `sessions` section:
+
+  ```yaml
+  sessions:
+    location: user   # user | project -- the data home, or .coco/sessions
+    keep: 20         # rolling retention of the newest sessions, 0 keeps all
+  ```
+
+  A profile without the plugin runs the same chat with no persistence.
 - Slash commands: the front intercepts `/menu` itself, the drive dispatches
-  `/model <provider>/<model>`, `/reload` and `/quit`, and every plugin command
-  contributed through the `commands` extension point (`coco.api.commands`,
-  base `CommandPlugin`). The bundled `agent-commands` plugin supplies
-  `/tools`; a third-party plugin adds commands the same way. In the TUI a bare
-  `/word` opens a completion panel above the editor: rows read
-  `/name  summary`, the list filters by prefix, up/down move the highlight,
-  tab or enter accepts the highlighted name into the editor (a second enter
-  submits), escape closes. Line mode has no panel; `/menu` there says the
-  menu is a terminal feature. `/model` with no argument prints the usage
-  line. `/reload` re-reads configuration and the credential cache without
-  re-solving the assembly; a selection that still resolves survives, one that
-  does not is cleared with a report.
+  `/model <provider>/<model>`, `/reload`, `/sessions` and `/quit`, and every
+  plugin command contributed through the `commands` extension point
+  (`coco.api.commands`, base `CommandPlugin`). The bundled `agent-commands`
+  plugin supplies `/tools`; a third-party plugin adds commands the same way.
+  In the TUI a bare `/word` opens a completion panel above the editor: rows
+  read `/name  summary`, the list filters by prefix, up/down move the
+  highlight, tab or enter accepts the highlighted name into the editor (a
+  second enter submits), escape closes. Line mode has no panel; `/menu` there
+  says the menu is a terminal feature. `/model` with no argument prints the
+  usage line. `/reload` re-reads configuration and the credential cache
+  without re-solving the assembly; a selection that still resolves survives,
+  one that does not is cleared with a report.
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation
   that needs no network. The bundled `echo` profile assembles it for tests and
   development; the add-provider `type` list never offers `echo`. Real providers
@@ -97,8 +118,10 @@ the core never imports.
 startup -- drives the session: each line is one turn, `/model
 <provider>/<model>` selects a configured model, `/reload` re-reads
 configuration and credentials, `/tools` (a plugin command) lists the
-aggregated toolset, `/quit` leaves. A message sent before any selection
-reports that no model is selected and runs no turn. The bundled `agent`
-profile lists the tools, loop and built-in commands plugins; `echo` adds the
+aggregated toolset, `/sessions` switches saved sessions, `/quit` leaves.
+`--resume <id-prefix>` resumes a saved session, `--new` starts fresh, and the
+default resumes the latest. A message sent before any selection reports that
+no model is selected and runs no turn. The bundled `agent` profile lists the
+tools, loop, session store and built-in commands plugins; `echo` adds the
 echo adapter; the provider packages bundle profiles of their own
 (`coco chat -p openai`).

@@ -17,19 +17,20 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from typing import Any, ClassVar, Protocol
 
 import anyio
 import typer
 from coco.agent.bridge import Bridge
-from coco.agent.capabilities import Console, Gate
+from coco.agent.capabilities import Console, Gate, SessionInfo
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
 from coco.agent.provider import ECHO_IMPL
 from coco.agent.state import read_selection
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
-from coco.api.models import Event, EventKind
+from coco.api.models import Event, EventKind, Message
 from coco.api.plugin import Plugin
 from coco.api.provider import Model
 from coco.core.config import load
@@ -97,6 +98,31 @@ def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
 def _char_count(count: int) -> str:
     """A compact character count: plain below 1000, one decimal above."""
     return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
+
+
+def _turn_count(turns: int) -> str:
+    """`n turns`, singular without the s."""
+    return "1 turn" if turns == 1 else f"{turns} turns"
+
+
+def _session_stamp(updated: str) -> str:
+    """The picker row's stamp: MM-dd HH:mm out of the stored timestamp; the
+    raw text when it does not parse."""
+    try:
+        moment = datetime.fromisoformat(updated)
+    except ValueError:
+        return updated
+    return moment.strftime("%m-%d %H:%M")
+
+
+def session_list(infos: Sequence[SessionInfo]) -> str:
+    """The line-mode session list: one numbered row per saved session, with
+    the ids the ``/sessions <id>`` switch needs to name."""
+    if not infos:
+        return "no saved sessions"
+    return "\n".join(
+        f"{n}. {info.id}  {info.title} ({_turn_count(info.turns)})" for n, info in enumerate(infos, 1)
+    )
 
 
 def _args_summary(arguments: str) -> str:
@@ -241,7 +267,6 @@ def _parse_value(value: str) -> Any:
 _USER_GLYPH = chr(0x276F)
 
 
-
 class UserBlock(Static):
     """A user turn: the accent glyph and the plain text, never markup."""
 
@@ -319,9 +344,7 @@ class ReasoningBlock(Static):
                 Text("thinking", style=self._muted),
                 Text(self.result, style=self._muted),
             )
-        return Group(
-            Text(f"thinking · {_char_count(len(self.result))} chars", style=self._muted)
-        )
+        return Group(Text(f"thinking · {_char_count(len(self.result))} chars", style=self._muted))
 
     def repaint(self) -> None:
         """Re-render the block from its accumulated text."""
@@ -379,7 +402,7 @@ class ToolBlock(Static):
         refuses to answer until then)."""
         try:
             return _is_narrow(self.size.width)
-        except (AttributeError, RuntimeError):
+        except AttributeError, RuntimeError:
             return False
 
     def update_running(self) -> None:
@@ -425,9 +448,7 @@ class ToolBlock(Static):
         #: detail rail at the design's four-column indent.
         details = [Text(f"  │ {count} lines", style=self._muted)]
         if self.expanded:
-            details.extend(
-                Text(f"  │ {line}", style=self._muted) for line in self.result.split("\n")
-            )
+            details.extend(Text(f"  │ {line}", style=self._muted) for line in self.result.split("\n"))
         return Group(main, *details)
 
     def _paint(self) -> None:
@@ -480,8 +501,7 @@ class MenuPanel(Container):
             for choice in selectable
         ]
         options.extend(
-            Option(f"add model · {provider.name}", id=f"add:{provider.name}")
-            for provider in configurable
+            Option(f"add model · {provider.name}", id=f"add:{provider.name}") for provider in configurable
         )
         options.append(Option("add provider…", id="add"))
         yield OptionList(*options, id="menu", markup=False)
@@ -501,11 +521,59 @@ class MenuPanel(Container):
         if option_id == "add":
             self._chat.push_screen(AddModelScreen(self._chat))
         elif option_id.startswith("add:"):
-            self._chat.push_screen(
-                AddModelScreen(self._chat, option_id.removeprefix("add:"))
-            )
+            self._chat.push_screen(AddModelScreen(self._chat, option_id.removeprefix("add:")))
         elif option_id.startswith("model:"):
             self._chat.switch_model(option_id.removeprefix("model:"))
+
+
+class SessionsPanel(Container):
+    """The session picker: an inline panel docked above the editor, opened by
+    the drive's ``/sessions`` line or a valueless ``--resume`` startup.
+
+    Rows: ``(new session)``, then one row per saved session --
+    ``MM-dd HH:mm  title (n turns)`` -- newest first. Choosing a row sends
+    ``/sessions <id>`` (``/sessions new`` for the first) over the bridge, the
+    same move the model menu makes for ``/model``; ``escape`` closes and
+    changes nothing. The ids stay off the rows: an id is data, the row is a
+    key, so the panel keeps the id each row stands for.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
+
+    def __init__(self, chat: ChatApp, infos: Sequence[SessionInfo]) -> None:
+        super().__init__()
+        self._chat = chat
+        self._infos = tuple(infos)
+        self._ids = [info.id for info in infos]
+
+    def compose(self) -> ComposeResult:
+        options = [Option("(new session)", id="new")]
+        options.extend(
+            Option(
+                f"{_session_stamp(info.updated)}  {info.title} ({_turn_count(info.turns)})",
+                id=f"row{index}",
+            )
+            for index, info in enumerate(self._infos)
+        )
+        yield OptionList(*options, id="menu", markup=False)
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    def action_close(self) -> None:
+        """escape: leave the picker, changing nothing."""
+        self._chat.close_sessions()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """Dispatch one row: ``/sessions new`` or ``/sessions <id>``; the
+        picker closes either way."""
+        option_id = event.option.id or ""
+        self._chat.close_sessions()
+        if option_id == "new":
+            self._chat.switch_session("new")
+        elif option_id.startswith("row"):
+            index = int(option_id.removeprefix("row"))
+            self._chat.switch_session(self._ids[index])
 
 
 class CommandPanel(Container):
@@ -769,6 +837,9 @@ class ChatApp(App[None]):
     MenuPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; background: transparent; }
     MenuPanel #menu:focus { border: none; }
+    SessionsPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
+    SessionsPanel #menu { border: none; width: 1fr; background: transparent; }
+    SessionsPanel #menu:focus { border: none; }
     CommandPanel { height: auto; max-height: 8; margin: 0 2; border: round $panel; padding: 0 1; }
     CommandPanel #menu { border: none; width: 1fr; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
@@ -834,6 +905,7 @@ class ChatApp(App[None]):
         open_menu: bool = False,
         commands: Sequence[tuple[str, str]] = (),
         notice: str | None = None,
+        on_ready: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
@@ -864,8 +936,13 @@ class ChatApp(App[None]):
         self._last_detail: _Foldable | None = None
         #: The inline menu while it is open; None when docked away.
         self._menu: MenuPanel | None = None
+        #: The session picker while it is open; None when docked away.
+        self._sessions: SessionsPanel | None = None
         #: The slash completion panel while it is up; None when docked away.
         self._command_panel: CommandPanel | None = None
+        #: Called on the app thread once mounted; ChatUI holds its early
+        #: front calls here until then.
+        self._on_ready = on_ready
         #: The live reply block while model text streams; None between calls.
         self._live: AgentBlock | None = None
         #: Reply text streamed but not yet painted; empty when nothing is pending.
@@ -891,6 +968,8 @@ class ChatApp(App[None]):
             self.show_notice("no model selected — choose one from the menu")
             self.toggle_menu()
         self.query_one("#prompt-editor", TextArea).focus()
+        if self._on_ready is not None:
+            self._on_ready()
 
     @property
     def selection(self) -> str | None:
@@ -900,6 +979,10 @@ class ChatApp(App[None]):
     def switch_model(self, selection: str) -> None:
         """Select one model: the drive's ``/model provider/model`` line."""
         self._bridge.send(f"/model {selection}")
+
+    def switch_session(self, target: str) -> None:
+        """Select one session: the drive's ``/sessions <id|new>`` line."""
+        self._bridge.send(f"/sessions {target}")
 
     def refresh_catalogue(self) -> None:
         """Re-read the provider configuration after the form wrote it; a broken
@@ -929,7 +1012,8 @@ class ChatApp(App[None]):
         if self._menu is not None:
             self.close_menu()
             return
-        self.close_commands()  # the two panels never share the floor
+        self.close_sessions()
+        self.close_commands()  # the panels never share the floor
         panel = MenuPanel(self)
         self._menu = panel
         self.mount(panel, before=self.query_one("#prompt-row"))
@@ -937,6 +1021,24 @@ class ChatApp(App[None]):
     def close_menu(self) -> None:
         """Take the menu down and put the cursor back in the editor."""
         panel, self._menu = self._menu, None
+        if panel is not None:
+            panel.remove()
+        self.query_one("#prompt-editor", TextArea).focus()
+
+    def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
+        """Open the session picker above the editor. A modal (the add form, an
+        approval) owns the floor and keeps it from opening beneath it."""
+        if isinstance(self.screen, ModalScreen):
+            return
+        self.close_menu()
+        self.close_commands()  # the panels never share the floor
+        panel = SessionsPanel(self, infos)
+        self._sessions = panel
+        self.mount(panel, before=self.query_one("#prompt-row"))
+
+    def close_sessions(self) -> None:
+        """Take the picker down and put the cursor back in the editor."""
+        panel, self._sessions = self._sessions, None
         if panel is not None:
             panel.remove()
         self.query_one("#prompt-editor", TextArea).focus()
@@ -953,10 +1055,8 @@ class ChatApp(App[None]):
             self.close_commands()
             return
         prefix = value[1:]
-        candidates = [
-            (name, summary) for name, summary in self.commands if name.startswith(prefix)
-        ]
-        if not candidates or self._menu is not None:
+        candidates = [(name, summary) for name, summary in self.commands if name.startswith(prefix)]
+        if not candidates or self._menu is not None or self._sessions is not None:
             self.close_commands()
             return
         panel = self._command_panel
@@ -1010,7 +1110,7 @@ class ChatApp(App[None]):
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
         if action in ("submit_prompt", "prompt_newline"):
-            return not isinstance(self.screen, ModalScreen) and self._menu is None
+            return not isinstance(self.screen, ModalScreen) and self._menu is None and self._sessions is None
         return True
 
     def action_submit_prompt(self) -> None:
@@ -1196,8 +1296,12 @@ class ChatApp(App[None]):
         """One tool event: a start mounts a running block; a result updates the
         block its ``call`` id -- or, without one, the last running block of the
         same tool -- names, and lands a completed block when no start was seen.
+
+        ``tool`` is optional: a replayed transcript (``load_history``) carries
+        the call id and the result, but the tool's name lived only in the live
+        events -- the rail then renders the result under a bare glyph.
         """
-        tool = detail["tool"]
+        tool = detail.get("tool", "")
         call = detail.get("call")
         if "result" not in detail:
             self._append(self._tool_block(tool, detail.get("args", ""), call))
@@ -1222,6 +1326,37 @@ class ChatApp(App[None]):
 
     def show_notice(self, text: str) -> None:
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
+
+    def load_history(self, messages: Sequence[Message]) -> None:
+        """Replay a session's messages onto a cleared transcript.
+
+        The replay is the render entry points themselves, the same ones a live
+        turn paints with: a user message, an assistant reply's text, a tool
+        result as a completed rail block keyed to its call id. Assistant
+        tool_calls themselves are not rendered -- only their text content.
+        The placeholder belongs to an empty session, so a non-empty history
+        retires it and an empty one leaves it standing; ctrl+t's target resets
+        with the transcript it pointed into.
+        """
+        log = self._transcript()
+        for child in list(log.children):
+            child.remove()
+        self._last_detail = None
+        self._paint_ribbon()
+        for message in messages:
+            if message.role == "user":
+                self.show_user(message.content)
+            elif message.role == "assistant":
+                # A tool round's assistant message carries only tool calls --
+                # nothing to say, so it would land as a stray blank bubble.
+                if message.content:
+                    self.show_assistant(message.content)
+            elif message.role == "tool":
+                detail: dict[str, str] = {"result": message.content}
+                if message.tool_call_id is not None:
+                    detail["call"] = message.tool_call_id
+                self.show_tool(detail)
+        log.scroll_end(animate=False)
 
     def show_model(self, selection: str | None) -> None:
         """The drive's active ``provider/model`` selection; None clears it."""
@@ -1448,6 +1583,12 @@ class ChatUI(Plugin, Gate, Console):
         self._bridge: Bridge | None = None
         self._app: ChatApp | None = None
         self._thread: threading.Thread | None = None
+        #: Set on the app thread once mounted; front calls that arrive while
+        #: the app is still starting (a resumed session's replay) queue here
+        #: and flush on mount instead of being dropped by a suppressed
+        #: ``call_from_thread``.
+        self._ready = threading.Event()
+        self._pending: list[tuple[Callable[..., None], tuple[object, ...]]] = []
         #: Whether the current model call has streamed in line mode.
         self._streamed = False
 
@@ -1486,8 +1627,7 @@ class ChatUI(Plugin, Gate, Console):
             typer.echo(f"coco: {front.error}", err=True)
         elif front.selection is None:
             typer.echo(
-                "coco: no model selected; use `/model <provider>/<model>`"
-                " (the menu needs a terminal)",
+                "coco: no model selected; use `/model <provider>/<model>` (the menu needs a terminal)",
                 err=True,
             )
 
@@ -1504,6 +1644,7 @@ class ChatUI(Plugin, Gate, Console):
             open_menu=front.open_menu,
             commands=self._commands(ctx),
             notice=front.notice or front.error,
+            on_ready=self._on_app_ready,
         )
         bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
         self._bridge = bridge
@@ -1523,6 +1664,7 @@ class ChatUI(Plugin, Gate, Console):
             ("menu", "open the menu"),
             ("model", "switch the selected model"),
             ("reload", "reload config and credentials"),
+            ("sessions", "list, switch or start saved sessions"),
             ("quit", "leave the session"),
         ]
         caller = getattr(ctx.hook, "commands", None)
@@ -1560,13 +1702,8 @@ class ChatUI(Plugin, Gate, Console):
             # The catalogue is unreadable: show the error and the add path,
             # and leave the remembered selection for the drive to keep.
             selection = None
-        elif selection is not None and all(
-            choice.selection != selection for choice in found_choices
-        ):
-            notice = (
-                f"last model {selection!r} is not configured; "
-                "open /menu or run /model provider/model"
-            )
+        elif selection is not None and all(choice.selection != selection for choice in found_choices):
+            notice = f"last model {selection!r} is not configured; open /menu or run /model provider/model"
             selection = None
         return Front(
             choices=found_choices,
@@ -1593,6 +1730,14 @@ class ChatUI(Plugin, Gate, Console):
             if capability is Model and impl != ECHO_IMPL
         }
         return tuple(sorted(names))
+
+    def _on_app_ready(self) -> None:
+        """The app thread's mount hook: open the gate and flush what queued
+        while the loop was starting. Runs on the TUI thread."""
+        self._ready.set()
+        pending, self._pending = self._pending, []
+        for method, args in pending:
+            method(*args)
 
     @staticmethod
     def _run_app(app: ChatApp, bridge: Bridge) -> None:
@@ -1637,9 +1782,17 @@ class ChatUI(Plugin, Gate, Console):
                 print("coco: the TUI thread did not stop within 2s")
 
     def _to_app(self, method: Callable[..., None], *args: object) -> None:
-        """Run one app method on the TUI thread; late renders are dropped."""
+        """Run one app method on the TUI thread.
+
+        Calls that arrive before the app mounts (a resumed session's replay,
+        a startup notice) queue and flush on mount; calls that arrive after
+        the app is leaving are dropped.
+        """
         app, bridge = self._app, self._bridge
         if app is None or (bridge is not None and bridge.closed()):
+            return
+        if not self._ready.is_set():
+            self._pending.append((method, args))
             return
         with contextlib.suppress(RuntimeError):  # the app is leaving; drop it
             app.call_from_thread(method, *args)
@@ -1750,9 +1903,22 @@ class ChatUI(Plugin, Gate, Console):
             self._to_app(self._app.toggle_menu)
         else:
             typer.echo(
-                "coco: the menu needs the terminal front; edit config or run"
-                " `coco chat` in a terminal"
+                "coco: the menu needs the terminal front; edit config or run `coco chat` in a terminal"
             )
+
+    def load_history(self, messages: Sequence[Message]) -> None:
+        """Replay a loaded session onto the front; line mode has no transcript
+        to clear, so it does nothing there."""
+        if self._app is not None:
+            self._to_app(self._app.load_history, list(messages))
+
+    def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
+        """The session picker: the tty front docks the panel above the editor;
+        line mode reports the numbered list instead."""
+        if self._app is not None:
+            self._to_app(self._app.open_sessions, list(infos))
+        else:
+            typer.echo(session_list(infos))
 
     async def ask(self, tool: str, preview: str) -> bool:
         """One approval. The tty front asks its modal; line mode has no prompt

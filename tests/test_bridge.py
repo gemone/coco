@@ -201,6 +201,7 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
     async with assembly(plan_of(ChatUI), bus=bus) as (ctx, asm):
         await asm.setup_all()
         ui = cast(ChatUI, ctx.select(Console))
+        ui._on_app_ready()  # the fake never mounts; flush the queued startup calls
         app, bridge = cast(FakeApp, ui._app), ui._bridge
         assert app is not None and bridge is not None
         # nothing is configured under this home, so the front opens on the menu

@@ -295,6 +295,10 @@ provider:
 
 一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 仍带本回合的 `{"reply"}`。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。
 
+会话持久化由 `sessions` 插件（能力 `Sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.yaml`：id、标题（首条 user 消息截断）、created/updated 时间戳与整份消息记录；每回合结束原子重写整份文件，`created` 沿用上次写入的值。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
+
+三个恢复入口：`coco chat` 默认续上次的会话（`--new` 开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端在编辑框上方停靠会话面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
+
 ## Context 与所有权
 
 核心最不可替代的部分。每个注册都记在所属插件名下，撤销因此能精确到插件：

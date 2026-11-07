@@ -20,6 +20,7 @@ USER_GLYPH = chr(0x276F)
 import pytest
 from coco.agent.bridge import Bridge
 from coco.agent.catalogue import choices, providers
+from coco.agent.capabilities import SessionInfo
 from coco.agent.tui import (
     AddModelScreen,
     AgentBlock,
@@ -30,13 +31,15 @@ from coco.agent.tui import (
     MenuPanel,
     NoticeBlock,
     ReasoningBlock,
+    SessionsPanel,
     ToolBlock,
     UserBlock,
     _args_summary,
     _char_count,
     _parse_params,
+    session_list,
 )
-from coco.api.models import Event, EventKind
+from coco.api.models import Event, EventKind, Message, ToolCall
 from coco.core.paths import config_file, credentials_file
 from coco.core.yaml import read_yaml, write_yaml
 from conftest import RecordingFront
@@ -124,9 +127,7 @@ def block_text(block: Static) -> str:
     content = block.content
     if isinstance(content, Text):
         return str(content)
-    console = Console(
-        width=120, record=True, file=io.StringIO(), color_system=None, force_terminal=False
-    )
+    console = Console(width=120, record=True, file=io.StringIO(), color_system=None, force_terminal=False)
     console.print(content)
     return console.export_text()
 
@@ -186,6 +187,7 @@ COMMANDS = [
     ("menu", "open the menu"),
     ("model", "switch the selected model"),
     ("reload", "reload config and credentials"),
+    ("sessions", "list, switch or start saved sessions"),
     ("quit", "leave the session"),
     ("tools", "list the aggregated toolset"),
 ]
@@ -512,6 +514,7 @@ async def test_render_drives_the_tui_sequence():
     ui = ChatUI()
     app = RecordingFront()
     ui._app = cast(ChatApp, app)
+    ui._ready.set()  # the test bypasses the mount; nothing may queue
 
     await ui._render(Event(kind=EventKind.TURN_STARTED))
     await ui._render(Event(kind=EventKind.ASSISTANT_REASONING, detail={"text": "hmm"}))
@@ -923,9 +926,7 @@ async def test_ctrl_t_folds_the_latest_tool_result():
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
         app.show_tool({"call": "t1", "tool": "run", "args": '{"command": "pytest"}'})
-        app.show_tool(
-            {"call": "t1", "tool": "run", "result": "exit 1\nline two\nline three"}
-        )
+        app.show_tool({"call": "t1", "tool": "run", "result": "exit 1\nline two\nline three"})
         first = tool_blocks(app)[0]
         assert not first.expanded
         assert "3 lines" in block_text(first)
@@ -967,9 +968,7 @@ def test_the_params_parser_reads_typed_values():
     else stays a string."""
     assert _parse_params("") == {}
     assert _parse_params("   ") == {}
-    assert _parse_params(
-        "max_tokens=8192, temperature=0.2, stream=true, cache=false, tag=chat-1"
-    ) == {
+    assert _parse_params("max_tokens=8192, temperature=0.2, stream=true, cache=false, tag=chat-1") == {
         "max_tokens": 8192,
         "temperature": 0.2,
         "stream": True,
@@ -1286,9 +1285,7 @@ async def test_the_form_rejects_a_params_id_override(coco_home):
     assert (coco_home / "config.yaml").read_text() == before
 
 
-async def test_the_form_writes_a_project_layer_provider_into_that_layer(
-    coco_home, tmp_path, monkeypatch
-):
+async def test_the_form_writes_a_project_layer_provider_into_that_layer(coco_home, tmp_path, monkeypatch):
     """A provider defined in .coco/config.yaml wins the merge; the form must
     add the model there, not to a shadowed user table."""
     monkeypatch.chdir(tmp_path)
@@ -1692,6 +1689,7 @@ def test_the_completion_catalogue_keeps_builtins_ahead_of_plugin_commands():
         ("menu", "open the menu"),
         ("model", "switch the selected model"),
         ("reload", "reload config and credentials"),
+        ("sessions", "list, switch or start saved sessions"),
         ("quit", "leave the session"),
         ("tools", "list the aggregated toolset"),
     ]
@@ -1705,7 +1703,7 @@ async def test_a_slash_shows_every_command_and_the_word_narrows_it():
         await pilot.press("/")
         await pilot.pause()
         assert command_panel(app) is not None
-        assert command_names(app) == ["menu", "model", "reload", "quit", "tools"]
+        assert command_names(app) == ["menu", "model", "reload", "sessions", "quit", "tools"]
 
         await pilot.press("t", "o")
         await pilot.pause()
@@ -1846,3 +1844,145 @@ async def test_the_status_fold_hint_appears_only_with_a_result_to_fold():
         app.action_toggle_detail()
         await pilot.pause()
         assert "ctrl+t collapse" in status_text(app)
+
+
+# --- session history and the sessions picker -----------------------------------
+
+
+def info(session_id: str, title: str, updated: str, turns: int) -> SessionInfo:
+    """One picker row's data."""
+    return SessionInfo(id=session_id, title=title, updated=updated, turns=turns)
+
+
+def sessions_panel(app) -> SessionsPanel | None:
+    """The session picker while it is mounted; None when docked away."""
+    found = list(app.query(SessionsPanel))
+    return found[0] if found else None
+
+
+def picker_rows(app) -> list[str]:
+    """The picker rows' labels, in list order; the panel must be mounted."""
+    panel = sessions_panel(app)
+    assert panel is not None
+    options = panel.query_one(OptionList)
+    return [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
+
+
+async def test_load_history_replays_the_stored_blocks_in_order():
+    """A loaded session replays through the live render entry points: the
+    question, a tool result keyed to its call id, and the replies land as the
+    same blocks a live turn paints, in stored order -- the stale transcript is
+    gone."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.show_user("stale")
+        app.show_assistant("stale reply")
+        assert len(blocks(app)) == 2
+
+        app.load_history(
+            [
+                Message.human("hello"),
+                Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing", arguments="{}"),)),
+                Message.tool("t1", "the content"),
+                Message.agent("done"),
+            ]
+        )
+        await pilot.pause()  # the stale blocks' removal flushes with the frame
+        assert [type(block) for block in blocks(app)] == [
+            UserBlock,
+            ToolBlock,
+            AgentBlock,
+        ], "a tool-call-only assistant turn leaves no blank bubble"
+        tool = tool_blocks(app)[0]
+        assert tool.call_id == "t1"
+        assert tool.state == "done"
+        assert tool.tool == "", "the stored transcript has no tool name"
+        assert tool.result == "the content", "the result rides the block for ctrl+t"
+        assert "done" in block_text(blocks(app)[-1])
+
+
+async def test_load_history_clears_and_keeps_the_placeholder_rules():
+    """An empty history clears the transcript and leaves the placeholder (it
+    belongs to an empty session); a non-empty one retires it, like a live
+    turn does."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.placeholder
+        app.load_history([])
+        assert not transcript(app).children
+        assert editor.placeholder, "an empty session keeps its placeholder"
+
+        app.load_history([Message.human("hello")])
+        assert len(blocks(app)) == 1
+        assert editor.placeholder == "", "a non-empty history retires it"
+
+
+async def test_the_sessions_picker_docks_rows_and_sends_the_switch():
+    """The picker docks above the editor: ``(new session)`` first, then one
+    ``MM-dd HH:mm  title (n turns)`` row per session; choosing a row sends the
+    drive's ``/sessions <id>`` line and closes."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        app.open_sessions(
+            (
+                info("20261108-150001", "hello there", "2026-11-08 15:30:12", 2),
+                info("20261107-090005", "earlier question", "2026-11-07 09:00:05", 1),
+            )
+        )
+        await pilot.pause()
+        assert sessions_panel(app) is not None
+        assert picker_rows(app) == [
+            "(new session)",
+            "11-08 15:30  hello there (2 turns)",
+            "11-07 09:00  earlier question (1 turn)",
+        ]
+
+        await pilot.press("down")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert queued(bridge) == [("line", "/sessions 20261108-150001")]
+        assert sessions_panel(app) is None
+
+
+async def test_the_pickers_first_row_starts_a_new_session():
+    """The ``(new session)`` row sends ``/sessions new``; escape takes the
+    picker down without sending anything."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        app.open_sessions((info("s1", "t", "2026-11-08 15:30:12", 1),))
+        await pilot.pause()
+        await pilot.press("enter")  # the first row is highlighted by default
+        await pilot.pause()
+        assert queued(bridge) == [("line", "/sessions new")]
+        assert sessions_panel(app) is None
+
+        app.open_sessions(())
+        await pilot.pause()
+        assert sessions_panel(app) is not None
+        await pilot.press("escape")
+        await pilot.pause()
+        assert sessions_panel(app) is None
+        assert queued(bridge) == [("line", "/sessions new")], "escape sent nothing"
+
+
+def test_the_line_mode_sessions_reports_the_numbered_list(capsys):
+    """Line mode has no panel: ``open_sessions`` prints the same rows with the
+    ids the ``/sessions <id>`` switch needs to name."""
+    ChatUI().open_sessions(
+        (
+            info("20261108-150001", "hello there", "2026-11-08 15:30:12", 2),
+            info("20261107-090005", "earlier", "2026-11-07 09:00:05", 1),
+        )
+    )
+    out = capsys.readouterr().out
+    assert "1. 20261108-150001  hello there (2 turns)" in out
+    assert "2. 20261107-090005  earlier (1 turn)" in out
+
+
+def test_session_list_names_an_empty_store():
+    """An empty store reads ``no saved sessions``, not an empty report."""
+    assert session_list(()) == "no saved sessions"
+    assert "1. s1" in session_list((info("s1", "t", "2026-11-08 15:30:12", 1),))

@@ -5,14 +5,16 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 ``coco.commands`` entry-point group -- the core neither knows nor imports it.
 """
 
+from collections.abc import Sequence
 from functools import partial
+from typing import Protocol, runtime_checkable
 
 import anyio
 import typer
 from coco.agent import catalogue, state
-from coco.agent.capabilities import Console, Loop
+from coco.agent.capabilities import Console, Loop, SessionInfo, Sessions
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
-from coco.agent.tui import ChatUI
+from coco.agent.tui import ChatUI, session_list
 from coco.api.config import AppConfig
 from coco.api.errors import CapabilityNotFound, CocoError, ProviderError
 from coco.api.models import Message, Session
@@ -26,24 +28,38 @@ from coco.runtime.app import run_session
 
 PROFILE = typer.Option("agent", "--profile", "-p", help="Profile name; overrides config.")
 
+#: ``--new``: a fresh session, even when saved sessions exist.
+NEW = typer.Option(False, "--new", help="Start a new session instead of resuming the latest.")
+
+#: ``--resume <prefix>``: one saved session by id prefix.
+RESUME = typer.Option(None, "--resume", help="Resume a saved session by id prefix.")
+
 
 def register(app: typer.Typer) -> None:
     """Attach ``chat`` to the core CLI (discovered via coco.commands)."""
     app.command(name="chat")(chat)
 
 
-def chat(profile: str = PROFILE) -> None:
+def chat(
+    profile: str = PROFILE,
+    new: bool = NEW,
+    resume: str | None = RESUME,
+) -> None:
     """Read lines from stdin; each line is one turn against the selected model.
 
     Defaults to this distribution's own ``agent`` profile; the core's config
     default names an empty assembly and is not what a chat session means.
+    When the ``sessions`` plugin is in the profile the conversation persists:
+    the latest session resumes by default (``--new`` starts fresh),
+    ``--resume <prefix>`` loads one by id prefix, ``/sessions`` lists, opens
+    the picker or switches in place, and every finished turn lands on disk.
     ``/model <provider>/<model>`` switches models in place -- the session, its
     transcript and the assembly carry over. The UI plugin does the rendering --
     replies and tool flow arrive off the bus; the drive below only reads,
     dispatches and reports out-of-band lines.
     """
     try:
-        anyio.run(partial(_run, profile), backend="trio")
+        anyio.run(partial(_run, profile, new=new, resume=resume), backend="trio")
     except CocoError as exc:
         _fail(exc)
     except BaseExceptionGroup as group:
@@ -55,7 +71,7 @@ def chat(profile: str = PROFILE) -> None:
         raise
 
 
-async def _run(profile: str | None) -> None:
+async def _run(profile: str | None, *, new: bool = False, resume: str | None = None) -> None:
     """Run one chat session against ``profile``.
 
     Config is loaded once and the session never restarts. Every installed
@@ -63,13 +79,14 @@ async def _run(profile: str | None) -> None:
     a driver-injected extra, so ``/model`` can reach any of them in place.
     ``ChatUI`` is injected the same way: ``run_session`` instantiates its
     plugins itself, and the chat front joins the plan under this caller's key
-    and distribution name.
+    and distribution name. ``new`` and ``resume`` ride the drive as keyword
+    arguments: the CLI flag is the session choice, the drive is where it acts.
     """
     config = load()
     plugins = _provider_plugins(config, profile)
     key = f"chat:{ChatUI.__name__}"
     plugins[key] = Discovered(key=key, cls=ChatUI, dist="coco-agent")
-    await run_session(config, profile=profile, extra=plugins, drive=_drive)
+    await run_session(config, profile=profile, extra=plugins, drive=partial(_drive, new=new, resume=resume))
 
 
 def _provider_plugins(config: AppConfig, profile: str | None) -> dict[str, Discovered]:
@@ -88,16 +105,96 @@ def _provider_plugins(config: AppConfig, profile: str | None) -> dict[str, Disco
     }
 
 
-async def _drive(ctx: RealContext) -> None:
+@runtime_checkable
+class SessionsFront(Protocol):
+    """The front extension the sessions drive uses, when the front has it.
+
+    A tty front replays a loaded session into the transcript and opens the
+    session picker; a console without these methods keeps the drive's
+    numbered-list fallback. Probed structurally, so the drive never learns
+    which frontend it got -- it only asks whether this one can render a
+    session.
+    """
+
+    def load_history(self, messages: Sequence[Message]) -> None: ...
+
+    def open_sessions(self, infos: Sequence[SessionInfo]) -> None: ...
+
+
+def _open_session(
+    store: Sessions | None,
+    console: Console,
+    front: SessionsFront | None,
+    *,
+    new: bool,
+    resume: str | None,
+) -> Session:
+    """The session the drive starts on, and the store's say in it.
+
+    ``--new`` starts fresh; ``--resume <prefix>`` loads by prefix; ``--resume``
+    with no value hands the choice to the front -- the picker on a tty, the
+    numbered list in line mode -- and starts fresh either way; the default
+    resumes the latest saved session, or starts fresh when the store is empty.
+    Without the sessions plugin every step above is skipped: fresh session,
+    silent no-persistence fallback. Whatever was loaded is announced, so the
+    user knows which conversation they are in.
+    """
+    session: Session | None = None
+    resumed = False
+    if store is not None and not new:
+        if resume is None:
+            session = store.latest()
+            resumed = session is not None
+        elif resume:
+            try:
+                session = store.load(resume)
+            except ValueError as exc:
+                console.report(str(exc))
+            else:
+                resumed = True
+        elif front is None:
+            console.report(session_list(store.list_sessions()))
+        else:
+            front.open_sessions(store.list_sessions())
+    if session is None:
+        session = Session(id="cli")
+    if store is not None:
+        store.begin(session)
+        if resumed:
+            # The transcript replays so the conversation reads as one
+            # continuing session, not a fresh screen with an old id.
+            if front is not None:
+                front.load_history(session.messages)
+            if notice := _resume_notice(store, session):
+                console.report(notice)
+    return session
+
+
+def _resume_notice(store: Sessions, session: Session) -> str:
+    """The resumed line: id plus the listing's title, so the user knows which
+    conversation came back; the title is the store's, not a re-derivation."""
+    title = next((info.title for info in store.list_sessions() if info.id == session.id), "")
+    return f"resumed {session.id} — {title}" if title else f"resumed {session.id}"
+
+
+async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = None) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
 
     The session persists across model switches: ``/model`` resolves a new
     ``provider/model`` against the freshly reloaded configuration and the next
     turn calls that adapter with its spec. The front learns the active
     selection through ``Console.set_model``; remembering it is ``state``'s job.
+    When the ``sessions`` plugin is in the assembly, the drive also selects the
+    ``Sessions`` store: the session begins on it, ``/sessions`` lists, opens
+    the picker or switches in place, and every turn -- interrupted ones
+    included, the persist sits in the turn's ``finally`` -- lands on disk as it
+    finishes. An assembly without the plugin runs the same loop with a fresh
+    session and nothing persisted.
     """
     console = ctx.select(Console)
     loop = ctx.select(Loop)
+    store = ctx.try_select(Sessions)
+    front = console if isinstance(console, SessionsFront) else None
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
 
@@ -116,7 +213,7 @@ async def _drive(ctx: RealContext) -> None:
         else:
             console.set_model(selection)
 
-    session = Session(id="cli")
+    session = _open_session(store, console, front, new=new, resume=resume)
     while True:
         line = await console.receive()
         if line is None:  # EOF
@@ -152,13 +249,36 @@ async def _drive(ctx: RealContext) -> None:
             if name == "menu":
                 console.open_menu()
                 continue
+            if name == "sessions":
+                if store is None:
+                    console.report("sessions plugin is not in this profile")
+                    continue
+                if not args:
+                    if front is None:
+                        console.report(session_list(store.list_sessions()))
+                    else:
+                        front.open_sessions(store.list_sessions())
+                    continue
+                if args == "new":
+                    session = Session(id="cli")
+                    store.begin(session)
+                    if front is not None:
+                        front.load_history(session.messages)
+                    continue
+                try:
+                    session = store.load(args)
+                    if front is not None:
+                        front.load_history(session.messages)
+                except ValueError as exc:
+                    console.report(str(exc))
+                    continue
+                console.report(f"switched to {session.id}")
+                continue
             if name == "reload":
                 try:
                     ctx.reload()
                     refreshed = (
-                        None
-                        if selection is None
-                        else catalogue.resolve(load().plugin_config, selection)
+                        None if selection is None else catalogue.resolve(load().plugin_config, selection)
                     )
                 except SelectionError:
                     console.report(
@@ -193,19 +313,17 @@ async def _drive(ctx: RealContext) -> None:
                 if isinstance(result, str):
                     console.report(result)
                 continue
-            available = ", ".join(sorted({*commands, "menu", "model", "quit", "reload"}))
+            available = ", ".join(sorted({*commands, "menu", "model", "quit", "reload", "sessions"}))
             console.report(f"unknown command /{name}; commands: {available}")
             continue
         if choice is None:
             if selection is None:
                 console.report(
-                    "no model selected — open the menu with /menu or run /model"
-                    " <provider>/<model>"
+                    "no model selected — open the menu with /menu or run /model <provider>/<model>"
                 )
             else:
                 console.report(
-                    f"model {selection!r} cannot be resolved; fix the provider"
-                    " configuration and run /reload"
+                    f"model {selection!r} cannot be resolved; fix the provider configuration and run /reload"
                 )
             continue
         try:
@@ -222,6 +340,13 @@ async def _drive(ctx: RealContext) -> None:
                 console.report(f"({exc})")
             finally:
                 tg.cancel_scope.cancel()
+                if store is not None:
+                    try:
+                        store.turn_done(session)
+                    except (CocoError, OSError) as exc:
+                        # A finished turn that cannot land is a report, never a
+                        # dead drive -- the same rule ``_remember`` applies.
+                        console.report(f"cannot save the session: {exc}")
 
 
 def _remember(console: Console, selection: str | None) -> None:
