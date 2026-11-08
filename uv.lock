@@ -7,6 +7,7 @@ members = [
     "coco",
     "coco-agent",
     "coco-api",
+    "coco-auto-review",
     "coco-compaction",
     "coco-provider-anthropic",
     "coco-provider-openai",
@@ -175,6 +176,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "coco-auto-review"
+version = "0.1.0"
+source = { editable = "packages/coco-auto-review" }
+dependencies = [
+    { name = "coco-api" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
+
+[[package]]
 name = "coco-compaction"
 version = "0.1.0"
 source = { editable = "packages/coco-compaction" }
@@ -271,6 +283,7 @@ dependencies = [
     { name = "coco" },
     { name = "coco-agent" },
     { name = "coco-api" },
+    { name = "coco-auto-review" },
     { name = "coco-compaction" },
     { name = "coco-provider-anthropic" },
     { name = "coco-provider-openai" },
@@ -292,6 +305,7 @@ requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-auto-review", editable = "packages/coco-auto-review" },
     { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-provider-anthropic", editable = "packages/coco-provider-anthropic" },
     { name = "coco-provider-openai", editable = "packages/coco-provider-openai" },

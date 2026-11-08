@@ -1,0 +1,204 @@
+"""The auto-review plugin: reply parsing, decline paths, and the contract.
+
+The parser tests call the hook directly; the context tests register through
+the real machinery -- a RealContext, the pluggy relay -- so the guard's
+sync/async pairing is part of what is checked.
+"""
+
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any
+
+import pytest
+from coco.auto_review import AutoReview
+from coco.api.config import AppConfig
+from coco.api.hooks import ToolVerdict
+from coco.api.models import Message, Provenance, ToolCall
+from coco.api.provider import ModelSpec
+from coco.core.resolve import solve
+
+from conftest import assembly, entry
+
+pytestmark = pytest.mark.anyio
+
+
+class RecordingModel:
+    """A Model that records each prompt, then answers, raises, or goes empty."""
+
+    def __init__(self, reply: str = "", error: Exception | None = None) -> None:
+        self.calls: list[list[Message]] = []
+        self.reply = reply
+        self.error = error
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Any = None,
+        on_delta: Any = None,
+    ) -> Message:
+        self.calls.append(list(messages))
+        if self.error is not None:
+            raise self.error
+        return Message.agent(self.reply)
+
+
+class WriteTool:
+    """A non-read-only stub tool; its run never fires in these tests."""
+
+    name = "write_thing"
+    description = "writes the thing"
+    parameters: Mapping[str, Any] = MappingProxyType({})
+    read_only = False
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        return ""
+
+
+class ReadTool(WriteTool):
+    """The read-only twin."""
+
+    name = "read_thing"
+    description = "reads the thing"
+    read_only = True
+
+
+async def review(
+    model: RecordingModel,
+    *,
+    tool: WriteTool | ReadTool,
+    arguments: Mapping[str, Any] | None = None,
+    plugin: AutoReview | None = None,
+) -> Any:
+    """One direct call of the hook: the parser tests' entry point."""
+    return await (plugin or AutoReview()).review_tool(
+        call=ToolCall(id="t1", name=tool.name, arguments='{"path": "x"}'),
+        tool=tool,
+        arguments=dict(arguments or {}),
+        model=model,
+        spec=ModelSpec(id="wire"),
+    )
+
+
+async def test_a_clean_json_reply_maps_to_the_verdicts():
+    """A reply that reads whole as the JSON object is the clean case: the word
+    and its reason land on the verdict, the prompt is one user message with
+    agent provenance, no timestamp, the instruction, and the rendered call."""
+    model = RecordingModel('{"verdict": "deny", "reason": "rm -rf is destructive"}')
+
+    verdict = await review(model, tool=WriteTool(), arguments={"path": "x"})
+
+    assert verdict == ToolVerdict("deny", "rm -rf is destructive")
+    [prompt] = model.calls[0]
+    assert prompt.role == "user"
+    assert prompt.provenance is Provenance.AGENT
+    assert prompt.timestamp is None
+    assert prompt.content.startswith("You are reviewing a tool call")
+    assert prompt.content.endswith('write_thing {"path": "x"}')
+
+    allow = await review(RecordingModel('{"verdict": "allow", "reason": "fine"}'), tool=WriteTool())
+    assert allow == ToolVerdict("allow", "fine")
+
+    ask = await review(RecordingModel('{"verdict": "ask", "reason": "why touch /etc"}'), tool=WriteTool())
+    assert ask == ToolVerdict("ask", "why touch /etc")
+
+
+async def test_a_reply_wrapped_in_prose_or_a_fence_still_yields_the_verdict():
+    """A verdict wrapped in a code fence or in prose: the whole reply fails to
+    parse, the first balanced ``{...}`` block carries the answer."""
+    for reply in (
+        '```json\n{"verdict": "allow", "reason": "routine edit"}\n```',
+        'Sure: {"verdict": "allow", "reason": "routine edit"} -- nothing risky.',
+    ):
+        verdict = await review(RecordingModel(reply), tool=WriteTool())
+
+        assert verdict == ToolVerdict("allow", "routine edit")
+
+
+async def test_a_reply_that_is_no_verdict_is_a_parse_failure():
+    """Junk, an empty reply, a list, a missing or misspelled verdict word:
+    every one is a ValueError the loop turns into the unavailable report."""
+    for reply in (
+        "",
+        "total nonsense",
+        "[]",
+        '{"verdict": "block", "reason": "no such word"}',
+        '{"reason": "no word at all"}',
+    ):
+        with pytest.raises(ValueError, match="reply is not a review verdict"):
+            await review(RecordingModel(reply), tool=WriteTool())
+
+
+async def test_a_null_reason_lands_as_the_empty_string():
+    """``"reason": null`` is no reason: the verdict keeps its word and the
+    denial text falls back to ``no reason given``, never the word ``None``."""
+    verdict = await review(RecordingModel('{"verdict": "deny", "reason": null}'), tool=WriteTool())
+
+    assert verdict == ToolVerdict("deny", "")
+
+
+async def test_a_read_only_tool_declines_without_calling_the_model():
+    """Read-only tools skip review twice: the loop filters them and the plugin
+    declines again -- no model call, no verdict, belt and braces."""
+    model = RecordingModel('{"verdict": "deny", "reason": "nope"}')
+
+    verdict = await review(model, tool=ReadTool())
+
+    assert verdict is None
+    assert model.calls == []
+
+
+async def test_configured_instructions_join_the_prompt():
+    """The ``auto-review.instructions`` option rides in the prompt between the
+    fixed instruction and the rendered call; the hook goes through the real
+    pluggy relay, so the async spec and its async implementation register
+    cleanly against the core's guard."""
+    found = {"auto-review": entry("auto-review", AutoReview)}
+    app = AppConfig(plugin_config={"auto-review": {"instructions": "Never allow anything under /etc."}})
+    plan = solve(list(found), found, app, "p")
+
+    async with assembly(plan, config=app) as (ctx, asm):
+        await asm.setup_all()
+        model = RecordingModel('{"verdict": "allow", "reason": "ok"}')
+        answers = ctx.hook.review_tool(
+            call=ToolCall(id="t1", name="write_thing", arguments='{"path": "x"}'),
+            tool=WriteTool(),
+            arguments={"path": "x"},
+            model=model,
+            spec=ModelSpec(id="wire"),
+        )
+        [verdict] = [await answer for answer in answers]
+
+    assert verdict == ToolVerdict("allow", "ok")
+    [prompt] = model.calls[0]
+    assert prompt.content.index("You are reviewing a tool call") < prompt.content.index(
+        "Never allow anything under /etc."
+    )
+    assert prompt.content.index("Never allow anything under /etc.") < prompt.content.index(
+        'write_thing {"path": "x"}'
+    )
+
+
+async def test_junk_instructions_fall_back_to_the_default():
+    """A non-string ``instructions`` is junk: it falls back to "" and the
+    prompt carries only the fixed instruction and the rendered call."""
+    found = {"auto-review": entry("auto-review", AutoReview)}
+    app = AppConfig(plugin_config={"auto-review": {"instructions": 42}})
+    plan = solve(list(found), found, app, "p")
+
+    async with assembly(plan, config=app) as (ctx, asm):
+        await asm.setup_all()
+        model = RecordingModel('{"verdict": "deny", "reason": "no"}')
+        answers = ctx.hook.review_tool(
+            call=ToolCall(id="t1", name="write_thing"),
+            tool=WriteTool(),
+            arguments={},
+            model=model,
+            spec=ModelSpec(id="wire"),
+        )
+        [verdict] = [await answer for answer in answers]
+
+    assert verdict == ToolVerdict("deny", "no")
+    [prompt] = model.calls[0]
+    assert "42" not in prompt.content

@@ -12,22 +12,25 @@ methods through ``ctx.register_hooks``.
 Hooks are synchronous unless their spec is an ``async def``: pluggy calls
 implementations and gathers results on the synchronous path, so an async
 implementation against a synchronous spec would hand the caller an awaitable
-nobody awaits -- the core's registration guard enforces the pairing. The one
-async hook is ``SessionSpec.session_context``: pluggy hands the caller one
-coroutine per implementation, and the caller awaits them one by one, taking
-the first non-``None`` as the answer. Discovery that must await finishes in
-``setup`` and is cached, leaving the hook to read that cache.
+nobody awaits -- the core's registration guard enforces the pairing. The
+async hooks are ``SessionSpec.session_context`` and
+``ToolReviewSpec.review_tool``: pluggy hands the caller one coroutine per
+implementation, and the caller awaits them one by one, taking the first
+non-``None`` as the answer. Discovery that must await finishes in ``setup``
+and is cached, leaving the hook to read that cache.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import pluggy
 
 if TYPE_CHECKING:
-    from coco.api.models import Message
+    from coco.api.models import Message, ToolCall
     from coco.api.provider import Model, ModelSpec
+    from coco.api.tools import Tool
 
 #: The pluggy project name. The markers and the plugin manager must agree on
 #: this string or nothing is ever recognised as a hook implementation.
@@ -63,4 +66,54 @@ class SessionSpec:
         model: Model,
         spec: ModelSpec,
     ) -> list[Message] | None:
+        ...
+
+
+@dataclass(frozen=True)
+class ToolVerdict:
+    """One reviewer's answer: allow, deny or ask, with the reason behind it."""
+
+    #: The literal ``"allow"``, ``"deny"`` or ``"ask"``: exact ``"deny"`` denies
+    #: (the reason becomes the result text), exact ``"ask"`` re-consults the
+    #: operator (the reason rides the question), any other non-``None`` value
+    #: proceeds as allow, and ``None`` -- no verdict -- falls through to the
+    #: next implementation.
+    verdict: str
+    reason: str = ""
+
+
+class ToolReviewSpec:
+    """Extension point: inspect a tool call before it executes.
+
+    The scope is every non-read-only call, whatever its approval path -- a
+    gate-approved call, a permissions-config ``allow``, the default policy --
+    after the loop's policy and gate have passed it: review is the last word
+    before execution. Read-only tools skip review entirely. The spec is an
+    ``async def`` -- that is how the core's registration guard knows the
+    implementations may await (the reviewer calls a model). pluggy hands the
+    caller one coroutine per implementation, and the caller awaits them one by
+    one in the order pluggy delivers them, taking the first non-``None`` as
+    the verdict. ``None`` declines: the call proceeds unreviewed by that
+    implementation. Only the exact string ``"deny"`` denies -- its reason
+    becomes the call's result text. Only the exact string ``"ask"`` escalates:
+    the caller re-runs the gate with the reviewer's reason riding the
+    question, whatever the call's original approval path, and a no-UI
+    escalation refuses the call -- an escalation that cannot reach a human
+    must not silently pass. ``"allow"``, or any other non-``None`` verdict,
+    proceeds. No later implementation is consulted after the first verdict
+    lands. A failure unwinds, and the caller reports it in-band as a
+    ``REVIEW`` event and proceeds -- review is a safety net, fail-open by
+    contract: a broken reviewer must not stop the agent. A hook with no
+    implementations means nothing is reviewed.
+    """
+
+    @hookspec
+    async def review_tool(
+        self,
+        call: ToolCall,
+        tool: Tool,
+        arguments: dict,
+        model: Model,
+        spec: ModelSpec,
+    ) -> ToolVerdict | None:
         ...

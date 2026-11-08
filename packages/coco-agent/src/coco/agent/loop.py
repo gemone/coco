@@ -14,6 +14,7 @@ import anyio
 from coco.agent.capabilities import Gate, Loop
 from coco.api import tracing
 from coco.api.context import Context
+from coco.api.hooks import ToolVerdict
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import DeltaCoalescer, Model, ModelSpec
@@ -73,7 +74,12 @@ class AgentLoop(Plugin, Loop):
     Its ``agent-loop`` config section: ``max_rounds`` bounds the tool rounds
     of one turn (default 25), and ``permissions`` maps a tool name to
     ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
-    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise.
+    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise. When a
+    ``review_tool`` implementation is assembled, every non-read-only call that
+    passed policy and gate is reviewed before it executes: a ``deny`` verdict
+    becomes the call's result text, an ``ask`` verdict re-consults the
+    operator through the gate -- no gate attached, the call refuses -- and a
+    failed review reports and the call proceeds -- review is fail-open.
     """
 
     provides = ((Loop, "simple"),)
@@ -155,7 +161,7 @@ class AgentLoop(Plugin, Loop):
                     self._fill(session, "(round limit reached)")
                     break
                 rounds += 1
-                await self._run_batch(ctx, session, reply.tool_calls, tools, batch)
+                await self._run_batch(ctx, session, reply.tool_calls, tools, batch, model, spec)
             reply_text = next(
                 (m.content for m in reversed(session.messages) if m.role == "assistant"), ""
             )
@@ -183,24 +189,27 @@ class AgentLoop(Plugin, Loop):
         calls: Sequence[ToolCall],
         tools: Sequence[Tool],
         batch: _Batch,
+        model: Model,
+        spec: ModelSpec,
     ) -> None:
         """One tool round, in two phases: resolve every call in order -- policy,
-        arguments, gate -- then run the approved ones together.
+        arguments, gate, review -- then run the approved ones together.
 
-        Phase 1 is strictly serial, so approvals never overlap: each refusal
-        lands in the batch ledger right away, each approval yields a plan.
-        Phase 2 runs the plans as task-group children; every child emits its
-        own started/finished events and lands its result keyed by call id, and
-        the group closes only once every child has stopped. When it does, the
-        batch lands in call order -- refusals and results interleaved by the
-        call's position, whoever finished first -- and the batch state empties,
-        so the turn's repair pass later finds nothing in flight.
+        Phase 1 is strictly serial, so approvals and reviews never overlap:
+        each refusal lands in the batch ledger right away, each approval yields
+        a plan. Phase 2 runs the plans as task-group children; every child
+        emits its own started/finished events and lands its result keyed by
+        call id, and the group closes only once every child has stopped. When
+        it does, the batch lands in call order -- refusals and results
+        interleaved by the call's position, whoever finished first -- and the
+        batch state empties, so the turn's repair pass later finds nothing in
+        flight.
         """
         batch.calls = tuple(calls)
         batch.results = {}
         plans: list[_Plan] = []
         for call in batch.calls:
-            resolved = await self._resolve(ctx, call, tools)
+            resolved = await self._resolve(ctx, call, tools, model, spec)
             if isinstance(resolved, str):
                 # A refusal is still an event the front must show: the call
                 # happened, and the operator saw (or caused) its answer.
@@ -262,12 +271,17 @@ class AgentLoop(Plugin, Loop):
         )
         results[call.id] = result
 
-    async def _resolve(self, ctx: Context, call: ToolCall, tools: Sequence[Tool]) -> str | _Plan:
-        """One call through policy and gate, without running anything -- the
-        serial phase of a batch. Every refusal -- unknown name, bad arguments,
-        deny, ``ask`` with no gate, the operator's no -- comes back as the
-        final result text; a call that passes returns the plan the execution
-        phase runs. Gate asks happen here, strictly one call at a time."""
+    async def _resolve(
+        self, ctx: Context, call: ToolCall, tools: Sequence[Tool], model: Model, spec: ModelSpec
+    ) -> str | _Plan:
+        """One call through policy, gate and review, without running anything
+        -- the serial phase of a batch. Every refusal -- unknown name, bad
+        arguments, deny, ``ask`` with no gate, the operator's no, a ``deny``
+        review, an ``ask`` review refused or escalated with no gate -- comes
+        back as the final result text; a call that passes
+        everything returns the plan the execution phase runs. Gate asks happen
+        here, strictly one call at a time, and a review likewise, right after
+        the gate."""
         tool = next((t for t in tools if t.name == call.name), None)
         if tool is None:
             return f"(unknown tool: {call.name})"
@@ -288,7 +302,83 @@ class AgentLoop(Plugin, Loop):
                 return f"(denied: {call.name} needs approval and no UI is attached)"
             if not await gate.ask(call.name, _clip(f"{call.name} {call.arguments}")):
                 return "(denied by operator)"
+        if not tool.read_only:
+            denied = await self._review(ctx, call, tool, arguments, model, spec)
+            if denied is not None:
+                return denied
         return _Plan(call=call, tool=tool, arguments=arguments)
+
+    async def _review(
+        self,
+        ctx: Context,
+        call: ToolCall,
+        tool: Tool,
+        arguments: dict[str, Any],
+        model: Model,
+        spec: ModelSpec,
+    ) -> str | None:
+        """One call through the review extension point, after policy and gate
+        -- fail-open by contract.
+
+        No plugin registered the ``review_tool`` hookspec: nothing is reviewed
+        and this declines silently. Otherwise the coroutines pluggy delivers
+        are awaited one by one, in delivery order, and the first non-``None``
+        verdict wins: ``deny`` is the denial text that becomes the call's
+        result; ``ask`` re-consults the operator through the gate, whatever
+        the call's original approval path -- the reviewer's reason rides the
+        question, and a no-UI escalation refuses the call; ``allow`` -- or
+        anything else -- proceeds. ``None`` declines silently, no event. A
+        failure -- a provider error, an unparsable verdict -- emits one
+        ``REVIEW`` report naming the call and the call executes: a broken
+        reviewer reports and gets out of the way, it never stops the agent.
+        """
+        caller = getattr(ctx.hook, "review_tool", None)
+        if caller is None:
+            return None
+        # One coroutine per implementation, in pluggy's delivery order; the
+        # while pops off what it awaits, so the finally closes whatever a
+        # failure leaves behind -- a coroutine nobody awaits warns on
+        # collection. Cancellation at the await is the turn watcher's, and the
+        # finally runs on its way out too.
+        answers = list(caller(call=call, tool=tool, arguments=arguments, model=model, spec=spec))
+        verdict: ToolVerdict | None = None
+        try:
+            while answers:
+                verdict = await answers.pop(0)
+                if verdict is not None:
+                    break
+        except Exception as exc:
+            # Best-effort: on an already-fatal bus the emit itself raises, and
+            # the report must never replace the proceed the contract ends in.
+            with contextlib.suppress(Exception):
+                ctx.emit(
+                    Event(
+                        kind=EventKind.REVIEW,
+                        detail={"call": call.id, "text": _clip(f"(auto-review unavailable: {exc})")},
+                    )
+                )
+            return None
+        finally:
+            for leftover in answers:
+                leftover.close()
+        if verdict is None:
+            return None
+        if verdict.verdict == "deny":
+            return f"(auto-review denied: {verdict.reason or 'no reason given'})"
+        if verdict.verdict == "ask":
+            # The reviewer is suspicious but not certain: a human decides.
+            # Whatever approval path brought the call here, the gate asks
+            # again -- and an escalation with no UI must not silently pass.
+            gate = ctx.try_select(Gate)
+            if gate is None:
+                return f"(auto-review escalated: {tool.name} needs approval and no UI is attached)"
+            question = _clip(
+                f"{tool.name} {call.arguments} — auto-review: "
+                f"{verdict.reason or 'reviewer wants a human confirm'}"
+            )
+            if not await gate.ask(tool.name, question):
+                return "(denied by operator)"
+        return None
 
     def _repair(self, session: Session, batch: _Batch) -> None:
         """The interrupted turn's ledger pass: land whatever the in-flight

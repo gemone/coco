@@ -1,1 +1,1 @@
-plugins: [tools, agent-loop, sessions, compaction, agent-commands]
+plugins: [tools, agent-loop, sessions, compaction, auto-review, agent-commands]

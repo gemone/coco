@@ -524,6 +524,7 @@ async def test_render_drives_the_tui_sequence():
     await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))
     await ui._render(Event(kind=EventKind.TOOL_STARTED, detail={"tool": "t", "args": '{"a": 1}'}))
     await ui._render(Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "t", "result": "ok"}))
+    await ui._render(Event(kind=EventKind.REVIEW, detail={"call": "t1", "text": "(auto-review unavailable: boom)"}))
     await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
 
     assert app.log == [
@@ -535,6 +536,7 @@ async def test_render_drives_the_tui_sequence():
         ("tool_started", ("t",)),
         ("show_tool", ({"tool": "t", "result": "ok"},)),
         ("tool_finished", ()),
+        ("show_review", ("(auto-review unavailable: boom)",)),
         ("turn_finished", ()),
     ]
 
@@ -1566,6 +1568,7 @@ async def test_setup_subscribes_to_every_streamed_event_kind(coco_home, monkeypa
         EventKind.ASSISTANT_FINISHED,
         EventKind.TOOL_STARTED,
         EventKind.TOOL_FINISHED,
+        EventKind.REVIEW,
         EventKind.TURN_FINISHED,
     )
     assert subscription["capacity"] == 1024

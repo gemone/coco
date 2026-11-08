@@ -1328,6 +1328,10 @@ class ChatApp(App[None]):
     def show_notice(self, text: str) -> None:
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
 
+    def show_review(self, text: str) -> None:
+        """One review report: a dim plain line, never markup."""
+        self._append(Static(Text(text, style=self._token("text-muted", "dim"))))
+
     def load_history(self, messages: Sequence[Message]) -> None:
         """Replay a session's messages onto a cleared transcript.
 
@@ -1622,6 +1626,7 @@ class ChatUI(Plugin, Gate, Console):
                 EventKind.ASSISTANT_FINISHED,
                 EventKind.TOOL_STARTED,
                 EventKind.TOOL_FINISHED,
+                EventKind.REVIEW,
                 EventKind.TURN_FINISHED,
             ),
             # Streaming multiplies the per-turn event count; the mailbox bound
@@ -1830,6 +1835,8 @@ class ChatUI(Plugin, Gate, Console):
                 self._to_app(self._app.show_delta, detail["text"])
             elif event.kind is EventKind.ASSISTANT_FINISHED:
                 self._to_app(self._app.finish_assistant, detail["reply"])
+            elif event.kind is EventKind.REVIEW:
+                self._to_app(self._app.show_review, detail["text"])
             elif tool_line:
                 self._to_app(self._app.show_tool, detail)
                 if event.kind is EventKind.TOOL_STARTED:
@@ -1855,6 +1862,8 @@ class ChatUI(Plugin, Gate, Console):
                 typer.echo(f"● {detail['tool']} {detail['args']}")
             else:
                 typer.echo(f"  └ {detail['result']}")
+        elif event.kind is EventKind.REVIEW:
+            typer.echo(detail["text"])
         # TURN_FINISHED prints nothing -- the reply already streamed or landed
         # -- and reasoning has no line-mode branch: thinking stays off stdout.
 

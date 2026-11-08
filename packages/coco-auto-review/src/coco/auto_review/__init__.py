@@ -1,0 +1,156 @@
+"""Auto-review: the shipped tool-call reviewer.
+
+The contract -- ``coco.api.hooks.ToolReviewSpec.review_tool`` -- is inspection
+before execution, not any one reviewer: the loop offers the call, the tool,
+the parsed arguments and the turn's model and resolved spec, and takes the
+first non-``None`` verdict as the answer. This plugin is one implementation
+whose strategy is a model judge: a single non-streaming model call decides
+whether the call is destructive, out of scope or dangerous, and a ``deny``
+becomes the call's result text -- the model that asked for the call reads the
+reason and adapts, the turn carries on. An ``ask`` verdict hands the decision
+back to a human: the loop re-asks the operator through the gate, with the
+reason riding the question.
+
+The hook is ``async``: it awaits the reviewing call itself. ``None`` is the
+answer only for a read-only tool (the loop already skips those; the plugin
+declines them again -- belt and braces). A reply that is not a verdict raises
+``ValueError``; a provider failure propagates as-is: the loop turns both into
+one ``REVIEW`` report and proceeds -- review is fail-open by contract.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+from coco.api.context import Context
+from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
+from coco.api.models import Message, Provenance
+from coco.api.plugin import Plugin
+
+if TYPE_CHECKING:
+    from coco.api.models import ToolCall
+    from coco.api.provider import Model, ModelSpec
+    from coco.api.tools import Tool
+
+#: The one instruction sent with the call: a plain model call, not a scripted
+#: one. The shape is fixed so the parser can hold it: verdict word and reason,
+#: nothing else.
+_INSTRUCTION = (
+    "You are reviewing a tool call an agent is about to execute. Judge "
+    "whether it is destructive, out of scope, or dangerous. Reply with ONLY a "
+    'JSON object {"verdict": "allow" | "deny" | "ask", "reason": "..."}. '
+    '"allow": safe, proceed. "deny": clearly dangerous or out of scope, '
+    'refuse with the reason. "ask": not clearly safe and not clearly '
+    "dangerous, a human should confirm -- say what concerns you."
+)
+
+#: How much of a reply the parse-failure message keeps.
+_HEAD = 80
+
+
+class AutoReview(Plugin):
+    """Provides the shipped reviewer on the ``review_tool`` contract.
+
+    Provides no capability: it contributes one ``@hookimpl`` and reads its one
+    option, ``instructions`` -- extra review instructions joining the prompt.
+    Junk (non-string) falls back to "", like ``keep_turns`` in compaction: a
+    misconfigured review must not block the assembly.
+    """
+
+    def __init__(self) -> None:
+        self._instructions = ""
+
+    async def setup(self, ctx: Context) -> None:
+        """Register the extension point and this implementation, then read the
+        one option; the spec comes first or the core refuses the implementation."""
+        ctx.register_hookspecs(ToolReviewSpec)
+        ctx.register_hooks(self)
+        section = ctx.config()
+        instructions = section.get("instructions", "")
+        self._instructions = instructions if isinstance(instructions, str) else ""
+
+    @hookimpl
+    async def review_tool(
+        self,
+        call: ToolCall,
+        tool: Tool,
+        arguments: dict,
+        model: Model,
+        spec: ModelSpec,
+    ) -> ToolVerdict | None:
+        """Review one non-read-only call with one non-streaming model call.
+
+        Read-only tools decline without a model call -- the loop already
+        skips them, the plugin declines them again. The prompt is one
+        user-role message (provenance ``AGENT`` -- an agent-authored prompt,
+        not a conversation message; no timestamp: it never joins the
+        conversation), built from the fixed instruction, the configured
+        instructions when there are any, and the call rendered as tool name
+        plus arguments JSON. ``complete`` is awaited with no tools and no
+        sink -- the plain non-streaming path. The reply is parsed into a
+        verdict; anything unparsable raises ``ValueError`` and a provider
+        error propagates -- the loop turns either into the ``REVIEW``
+        unavailable report and proceeds.
+        """
+        if tool.read_only:
+            return None
+        prompt = "\n\n".join(
+            part
+            for part in (_INSTRUCTION, self._instructions, f"{tool.name} {json.dumps(arguments)}")
+            if part
+        )
+        reply = await model.complete(
+            [Message(role="user", content=prompt, provenance=Provenance.AGENT)],
+            spec=spec,
+        )
+        return _parse(reply.content)
+
+
+def _parse(reply: str) -> ToolVerdict:
+    """The reply as a verdict; ``ValueError`` when it is not one.
+
+    The whole reply reads as the JSON object first; failing that, the first
+    balanced ``{...}`` block is parsed -- a verdict wrapped in prose or a
+    code fence. The word must be exactly ``allow``, ``deny`` or ``ask``:
+    anything else, like junk or an empty reply, is a parse failure.
+    """
+    stripped = reply.strip()
+    try:
+        parsed: Any = json.loads(stripped)
+    except ValueError:
+        try:
+            parsed = _object(stripped)
+        except ValueError:
+            parsed = None
+    if isinstance(parsed, dict) and parsed.get("verdict") in ("allow", "deny", "ask"):
+        reason = parsed.get("reason")
+        return ToolVerdict(str(parsed["verdict"]), reason if isinstance(reason, str) else "")
+    raise _bad(stripped)
+
+
+def _object(text: str) -> Any:
+    """The first balanced ``{...}`` block in ``text``, parsed as JSON.
+
+    Brace depth counting only -- a brace inside a JSON string confuses it,
+    and the block it cuts is parsed whole; the message names the block it
+    found.
+    """
+    start = text.find("{")
+    if start == -1:
+        raise _bad(text)
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return json.loads(text[start : index + 1])
+    raise _bad(text)
+
+
+def _bad(reply: str) -> ValueError:
+    """The parse failure: the reply's head names it."""
+    head = reply if len(reply) <= _HEAD else reply[:_HEAD] + "…"
+    return ValueError(f"reply is not a review verdict: {head}")

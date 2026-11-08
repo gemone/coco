@@ -27,7 +27,7 @@ from coco.api.commands import CommandPlugin
 from coco.api.context import Context
 from coco.api.config import AppConfig
 from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderError
-from coco.api.hooks import PLUGGY_PROJECT, SessionSpec, hookimpl
+from coco.api.hooks import PLUGGY_PROJECT, SessionSpec, ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import (
@@ -70,6 +70,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "auto-review",
         "agent-commands",
     ]
     assert registry.plugin_names("echo") == [
@@ -77,6 +78,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "auto-review",
         "agent-echo",
         "agent-commands",
     ]
@@ -153,6 +155,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "auto-review",
         "agent-commands",
     ]
     assert plan.selected == {Loop: "simple", Sessions: "sessions"}
@@ -174,6 +177,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "auto-review",
         "agent-commands",
         "chat:Extra",
     ]
@@ -1677,14 +1681,16 @@ async def scripted_turn(
     gate_raises: bool = False,
     tool_raises: type[BaseException] | None = None,
     tool_plugin: type[ToolPlugin] = ThingTools,
+    review: type[Plugin] | None = None,
+    second_review: type[Plugin] | None = None,
     bus: EventBus | None = None,
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
-    ``tool_plugin`` swaps the stub toolset for a custom one and ``bus`` swaps
-    the event bus. The model is not assembled: the driver hands the loop an
-    adapter per turn, so a bare instance proves the loop holds none. The knobs
-    reset per call, so the tests stay independent of each other and of file
-    order."""
+    ``tool_plugin`` swaps the stub toolset for a custom one, ``review`` joins
+    a reviewer double plugin, and ``bus`` swaps the event bus. The model is
+    not assembled: the driver hands the loop an adapter per turn, so a bare
+    instance proves the loop holds none. The knobs reset per call, so the
+    tests stay independent of each other and of file order."""
     ScriptedModel.script = list(replies)
     ScriptedModel.specs_seen = []
     ScriptedModel.tools_seen = []
@@ -1713,6 +1719,10 @@ async def scripted_turn(
     }
     if gate:
         found["agent-gate"] = entry("agent-gate", StubGate)
+    if review is not None:
+        found["tool-review"] = entry("tool-review", review)
+    if second_review is not None:
+        found["tool-review-2"] = entry("tool-review-2", second_review)
     app = AppConfig(plugin_config={"agent-loop": dict(loop_config or {})})
     plan = solve(list(found), found, app, "p")
     outcome = TurnOutcome(Session(id="t"), events, None)
@@ -1845,6 +1855,336 @@ async def test_an_ask_policy_reports_a_refusal_from_the_gate():
     assert ThingTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
     assert outcome.session.messages[-1].content == "done"
+
+
+class Reviewer(Plugin):
+    """Contributes a fake ``review_tool`` implementation: the scripted verdict
+    answers every non-read-only call; ``None`` declines like a plugin that
+    only holds the spec; ``failure`` raises like a provider error or an
+    unparsable verdict. Records what it saw."""
+
+    provides = ()
+
+    calls: ClassVar[list[tuple[str, str, dict[str, Any]]]] = []
+    verdict: ClassVar[ToolVerdict | None] = ToolVerdict("deny", "too dangerous")
+    failure: ClassVar[Exception | None] = None
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(ToolReviewSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    async def review_tool(self, call, tool, arguments, model, spec):
+        Reviewer.calls.append((call.id, tool.name, dict(arguments)))
+        if Reviewer.failure is not None:
+            raise Reviewer.failure
+        return Reviewer.verdict
+
+
+class LaterReviewer(Reviewer):
+    """A second ``review_tool`` implementation on the hookspec ``Reviewer``
+    registered: it contributes only its implementation -- the spec is one
+    registration, the implementations are many -- and it keeps its own state,
+    so a two-implementation consultation can be scripted."""
+
+    calls: ClassVar[list[tuple[str, str, dict[str, Any]]]] = []
+    verdict: ClassVar[ToolVerdict | None] = None
+    failure: ClassVar[Exception | None] = None
+
+    async def setup(self, ctx):
+        ctx.register_hooks(self)
+
+    @hookimpl
+    async def review_tool(self, call, tool, arguments, model, spec):
+        LaterReviewer.calls.append((call.id, tool.name, dict(arguments)))
+        if LaterReviewer.failure is not None:
+            raise LaterReviewer.failure
+        return LaterReviewer.verdict
+
+
+async def test_an_auto_review_deny_becomes_the_result_text_and_the_tool_never_runs():
+    """The reviewer's ``deny`` rides the loop's existing refusal path: the
+    denial is the call's result text, TOOL_STARTED/FINISHED still flow, the
+    model reads the reason and answers from it -- the turn carries on."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("deny", "too dangerous")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=Reviewer,
+    )
+
+    assert [(m.role, m.content) for m in outcome.session.messages[2:]] == [
+        ("tool", "(auto-review denied: too dangerous)"),
+        ("assistant", "done"),
+    ]
+    assert WriteTool.ran_with == [], "the denied call never executed"
+    assert Reviewer.calls == [("t1", "write_thing", {"x": 1})]
+    finished = [e for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert finished and finished[0].detail is not None
+    assert (finished[0].detail["call"], finished[0].detail["result"]) == (
+        "t1",
+        "(auto-review denied: too dangerous)",
+    )
+    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert outcome.failure is None
+
+
+async def test_an_auto_review_allow_lets_the_tool_run():
+    """An ``allow`` verdict falls through to the plan: the call executes with
+    the parsed arguments and no REVIEW event fires."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("allow", "fine")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=Reviewer,
+    )
+
+    assert outcome.session.messages[2].content == "the content"
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert outcome.failure is None
+
+
+async def test_an_ask_verdict_re_consults_the_operator_and_approval_runs_the_tool():
+    """An ``ask`` verdict is the reviewer being suspicious without certainty:
+    the gate asks again with the reviewer's reason riding the question -- even
+    after the gate itself already approved -- and a yes runs the call."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("ask", "why rewrite the session file")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        gate=True,
+        review=Reviewer,
+    )
+
+    assert StubGate.asked == [
+        ("write_thing", 'write_thing {"x": 1}'),
+        (
+            "write_thing",
+            'write_thing {"x": 1} — auto-review: why rewrite the session file',
+        ),
+    ], "the gate-approved call still gets the second ask, carrying the concern"
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert outcome.session.messages[2].content == "the content"
+    assert outcome.failure is None
+
+
+async def test_a_config_allowed_call_asks_the_operator_once_on_the_review_ask():
+    """A config-allow call skipped the policy gate, so the review ``ask`` is
+    its first operator ask -- and the only one; approval runs the call."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("ask", "suspicious path")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        gate=True,
+        review=Reviewer,
+    )
+
+    assert StubGate.asked == [
+        ("write_thing", 'write_thing {"x": 1} — auto-review: suspicious path'),
+    ]
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert outcome.session.messages[2].content == "the content"
+    assert outcome.failure is None
+
+
+async def test_an_ask_verdict_the_operator_refuses_denies_the_call():
+    """The operator's no on the review ask is the refusal text and the tool
+    never runs -- the same ``(denied by operator)`` the policy ask lands."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("ask", "suspicious path")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        gate=True,
+        gate_answer=False,
+        review=Reviewer,
+    )
+
+    assert StubGate.asked == [
+        ("write_thing", 'write_thing {"x": 1} — auto-review: suspicious path'),
+    ]
+    assert outcome.session.messages[2].content == "(denied by operator)"
+    assert WriteTool.ran_with == []
+    assert outcome.failure is None
+
+
+async def test_an_ask_verdict_with_no_gate_attached_refuses_the_call():
+    """No UI attached: the escalation cannot reach a human, so it must not
+    silently pass -- the call refuses with the escalation text."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("ask", "not clearly safe")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=Reviewer,
+    )
+
+    assert outcome.session.messages[2].content == (
+        "(auto-review escalated: write_thing needs approval and no UI is attached)"
+    )
+    assert WriteTool.ran_with == []
+    assert outcome.failure is None
+    """Every implementation answering ``None`` declines: the call executes
+    unreviewed, silently -- decline and failure are different outcomes."""
+    Reviewer.calls = []
+    Reviewer.verdict = None
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=Reviewer,
+    )
+
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert outcome.failure is None
+
+
+async def test_an_unknown_verdict_word_proceeds_and_ends_consultation():
+    """Only the exact word ``deny`` denies: any other non-``None`` verdict --
+    ``block``, say -- proceeds as allow and ends the consultation, so the
+    second implementation is never asked."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("deny", "nope")
+    Reviewer.failure = None
+    LaterReviewer.calls = []
+    LaterReviewer.verdict = ToolVerdict("block", "path traversal")
+    LaterReviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=Reviewer,
+        second_review=LaterReviewer,
+    )
+
+    assert WriteTool.ran_with == [{"x": 1}], "the unknown word never denies"
+    assert len(Reviewer.calls) + len(LaterReviewer.calls) == 1, "consultation ended at the first verdict"
+    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert outcome.failure is None
+
+
+async def test_a_declining_implementation_falls_through_to_the_next_one():
+    """An implementation answering ``None`` doesn't end the consultation: the
+    next implementation is asked, and its ``deny`` lands as the denial. The
+    implementation pluggy delivers first declines; the next one denies."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("deny", "second opinion")
+    Reviewer.failure = None
+    LaterReviewer.calls = []
+    LaterReviewer.verdict = None
+    LaterReviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=Reviewer,
+        second_review=LaterReviewer,
+    )
+
+    assert outcome.session.messages[2].content == "(auto-review denied: second opinion)"
+    assert WriteTool.ran_with == []
+    assert len(Reviewer.calls) == 1 and len(LaterReviewer.calls) == 1, "both were asked"
+    assert outcome.failure is None
+
+
+async def test_a_failing_review_reports_and_proceeds():
+    """A review that raises is fail-open: one REVIEW event names the call and
+    carries the unavailable text, and the call executes anyway."""
+    Reviewer.calls = []
+    Reviewer.verdict = None
+    Reviewer.failure = RuntimeError("the reviewer fell over")
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=Reviewer,
+    )
+
+    reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert len(reviews) == 1
+    assert reviews[0].detail == {
+        "call": "t1",
+        "text": "(auto-review unavailable: the reviewer fell over)",
+    }
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert outcome.session.messages[2].content == "the content"
+    assert outcome.failure is None
+
+
+async def test_a_read_only_call_is_never_reviewed():
+    """Read-only tools skip review entirely: the hook never fires even when a
+    reviewer would deny everything."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("deny", "nope")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        review=Reviewer,
+    )
+
+    assert Reviewer.calls == []
+    assert ThingTool.ran_with == [{"x": 1}]
+    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+
+
+async def test_refusals_never_reach_the_reviewer():
+    """Every refusal returns before the review step: a policy deny, an
+    ``ask`` with no gate, and the operator's no all leave the hook unfired --
+    a refused call never bills a reviewer's model call."""
+    cases: list[dict[str, Any]] = [
+        {"loop_config": {"permissions": {"write_thing": "deny"}}},
+        {},
+        {"gate": True, "gate_answer": False},
+    ]
+    for kwargs in cases:
+        Reviewer.calls = []
+        Reviewer.verdict = ToolVerdict("deny", "nope")
+        Reviewer.failure = None
+        outcome = await scripted_turn(
+            Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+            Message.agent("done"),
+            review=Reviewer,
+            **kwargs,
+        )
+
+        assert Reviewer.calls == [], "the refused call never reached the reviewer"
+        assert outcome.failure is None
+
+
+async def test_a_loop_without_a_review_plugin_reviews_nothing():
+    """No ``review_tool`` implementation: the hook attribute is absent, so the
+    loop skips the step silently -- no events, the call executes."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("deny", "nope")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+    )
+
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert outcome.failure is None
 
 
 async def test_the_default_policy_lets_read_only_tools_run_and_asks_the_rest():

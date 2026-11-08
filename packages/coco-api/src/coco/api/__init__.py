@@ -24,7 +24,13 @@ from coco.api.errors import (
     PluginSetupError,
     ProviderError,
 )
-from coco.api.hooks import PLUGGY_PROJECT, hookimpl, hookspec
+from coco.api.hooks import (
+    PLUGGY_PROJECT,
+    ToolReviewSpec,
+    ToolVerdict,
+    hookimpl,
+    hookspec,
+)
 from coco.api.sessions import SessionInfo, Sessions
 from coco.api.models import (
     Event,
@@ -81,6 +87,8 @@ __all__ = [
     "Tool",
     "ToolCall",
     "ToolPlugin",
+    "ToolReviewSpec",
+    "ToolVerdict",
     "ToolsSpec",
     "hookimpl",
     "hookspec",

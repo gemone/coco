@@ -1,0 +1,27 @@
+# The auto-review plugin: the shipped reviewer on the tool-review contract
+# (coco.api.hooks.ToolReviewSpec.review_tool). Depends on the contract
+# (coco-api) -- never on the application or the core.
+
+[project]
+name = "coco-auto-review"
+version = "0.1.0"
+description = "Auto-review as the shipped tool-call reviewer for coco."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+]
+
+[project.entry-points."coco.plugins"]
+auto-review = "coco.auto_review:AutoReview"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

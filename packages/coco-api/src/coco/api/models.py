@@ -112,7 +112,10 @@ class EventKind(StrEnum):
     ``{reply}``, the authoritative reply of one model call -- empty when that
     call failed or was cancelled, so a front can close its live block;
     ``TURN_FINISHED`` ``{reply}``, the turn's final reply. Tool events:
-    ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED`` ``{tool, result}``.
+    ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED`` ``{tool, result}``;
+    ``REVIEW`` ``{call, text}``, one report about call ``call`` from the
+    tool-review extension point -- an unavailable reviewer is the report a
+    review puts here today; the denial itself lands as the call's result.
     """
 
     TURN_STARTED = "turn.started"
@@ -122,6 +125,7 @@ class EventKind(StrEnum):
     TURN_FINISHED = "turn.finished"
     TOOL_STARTED = "tool.started"
     TOOL_FINISHED = "tool.finished"
+    REVIEW = "review"
 
 
 class Priority(IntEnum):

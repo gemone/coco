@@ -1143,6 +1143,7 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "auto-review",
         "agent-echo",
         "agent-commands",
     ]
