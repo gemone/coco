@@ -1,21 +1,20 @@
-"""The compaction plugin: turn folding, decline paths, and the bridge.
+"""The compaction plugin: turn folding, decline paths, and the failure path.
 
 The tests drive the hook through the real machinery -- a RealContext, the
-pluggy relay, the config snapshot -- so the argument wiring between the
-hookspec and the implementation is part of what is checked. The wall clock is
-stamped into the summary; the tests assert presence and type, not the value.
+pluggy relay, a live bus -- so the argument wiring between the hookspec and
+the implementation is part of what is checked. The wall clock is stamped into
+the summary; the tests assert presence and type, not the value.
 """
 
-import threading
-from typing import Any
+from typing import Any, ClassVar
 
-import anyio
 import pytest
-import sniffio
 from coco.api.config import AppConfig
-from coco.api.models import Message, Provenance
-from coco.api.provider import ModelSpec
+from coco.api.models import Event, EventKind, Message, Provenance
+from coco.api.plugin import Plugin
+from coco.api.provider import Delta, DeltaKind, ModelSpec
 from coco.compaction import Compaction
+from coco.core.bus import EventBus
 
 import coco.compaction as compaction_module
 
@@ -25,19 +24,18 @@ pytestmark = pytest.mark.anyio
 
 
 class RecordingModel:
-    """A Model that records each prompt, then answers, raises, or goes empty.
+    """A Model that records each prompt, streams scripted fragments, then
+    answers, raises, or goes empty."""
 
-    ``threads`` records the thread each call ran on, and ``backends`` the async
-    library it ran under, so a test can check the summarizing call left the
-    caller's thread and stayed on the host backend: the bridge is part of the
-    behavior, not an implementation detail.
-    """
-
-    def __init__(self, reply: str = "summary body", error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        reply: str = "summary body",
+        error: Exception | None = None,
+        deltas: tuple[Delta, ...] = (),
+    ) -> None:
         self.calls: list[list[Message]] = []
-        self.threads: list[int] = []
-        self.backends: list[str] = []
         self.reply = reply
+        self.deltas = deltas
         self.error = error
 
     async def complete(
@@ -49,11 +47,25 @@ class RecordingModel:
         on_delta: Any = None,
     ) -> Message:
         self.calls.append(list(messages))
-        self.threads.append(threading.get_ident())
-        self.backends.append(sniffio.current_async_library())
+        if on_delta is not None:
+            for delta in self.deltas:
+                on_delta(delta)
         if self.error is not None:
             raise self.error
         return Message.agent(self.reply)
+
+
+class Audit(Plugin):
+    """A subscriber that records every event the fold emits."""
+
+    provides = ()
+    seen: ClassVar[list[Event]] = []
+
+    async def setup(self, ctx):
+        async def handler(event: Event) -> None:
+            Audit.seen.append(event)
+
+        ctx.subscribe(handler, name="audit")
 
 
 def _turns(n: int) -> list[Message]:
@@ -66,10 +78,32 @@ async def _fold(
     model: RecordingModel,
     config: AppConfig | None = None,
 ) -> Any:
-    """One hook call through the real relay, inside a live assembly."""
-    async with assembly(plan_of(Compaction), config=config) as (ctx, asm):
+    """One hook call through the relay inside a live assembly.
+
+    The hook is async and the assembly carries a bus: the fold emits as it
+    runs, so the tests read what it streamed from ``Audit.seen``. The caller
+    awaits the answers one by one and takes the first non-``None`` -- the same
+    sequential-await loop the drive runs.
+    """
+    Audit.seen = []
+    bus = EventBus()
+    folded = None
+    failure: BaseException | None = None
+    async with assembly(plan_of(Compaction, Audit), config=config, bus=bus) as (ctx, asm):
         await asm.setup_all()
-        return ctx.hook.session_context(messages=messages, model=model, spec=ModelSpec(id="m"))
+        try:
+            for answer in ctx.hook.session_context(
+                messages=messages, model=model, spec=ModelSpec(id="m")
+            ):
+                folded = await answer
+                if folded is not None:
+                    break
+        except Exception as exc:
+            failure = exc  # re-raised outside, so the assembly does not group it
+        await bus.drain()
+    if failure is not None:
+        raise failure
+    return folded
 
 
 async def test_silent_below_the_fold_line() -> None:
@@ -77,6 +111,7 @@ async def test_silent_below_the_fold_line() -> None:
     model = RecordingModel()
     assert await _fold(_turns(2), model) is None
     assert model.calls == []
+    assert Audit.seen == [], "nothing emitted: the fold never reached the model call"
 
 
 async def test_folds_all_but_the_last_two_turns() -> None:
@@ -100,27 +135,58 @@ async def test_folds_all_but_the_last_two_turns() -> None:
     assert prompt[-1].role == "user"
     assert prompt[-1].provenance is Provenance.AGENT
     assert prompt[-1].content == compaction_module._INSTRUCTION
-
-
-async def test_declines_on_model_failure() -> None:
-    """A provider error becomes a decline; the call was attempted once."""
-    model = RecordingModel(error=RuntimeError("provider down"))
-    assert await _fold(_turns(3), model) is None
-    assert len(model.calls) == 1
+    assert [(e.kind, e.detail) for e in Audit.seen] == [
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ], "the fold closes the front's live block with one empty-reply finish"
 
 
 async def test_declines_on_empty_reply() -> None:
-    """A whitespace-only reply is no summary at all; decline."""
+    """A whitespace-only reply is no summary at all; decline, with the live
+    block closed by the fold's one empty-reply finish."""
     assert await _fold(_turns(3), RecordingModel(reply="   ")) is None
+    assert [(e.kind, e.detail) for e in Audit.seen] == [
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""})
+    ]
 
 
-async def test_runs_the_model_off_the_caller_thread() -> None:
-    """The summarizing call never runs on the thread the hook was called on."""
-    caller = threading.get_ident()
-    model = RecordingModel()
-    await _fold(_turns(3), model)
-    assert model.threads
-    assert all(t != caller for t in model.threads)
+async def test_the_fold_streams_deltas_and_closes_the_live_block(monkeypatch) -> None:
+    """The summarizing call streams: reasoning first, then body fragments as
+    ``ASSISTANT_DELTA`` events, and the fold ends with one empty-reply
+    ``ASSISTANT_FINISHED`` that closes the front's live block."""
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
+    model = RecordingModel(
+        "the work so far",
+        deltas=(
+            Delta(kind=DeltaKind.REASONING, text="pondering"),
+            Delta(kind=DeltaKind.TEXT, text="the work"),
+            Delta(kind=DeltaKind.TEXT, text=" so far"),
+        ),
+    )
+    assert await _fold(_turns(3), model) is not None
+    assert [(e.kind, e.detail) for e in Audit.seen] == [
+        (EventKind.ASSISTANT_REASONING, {"text": "pondering"}),
+        (EventKind.ASSISTANT_DELTA, {"text": "the work"}),
+        (EventKind.ASSISTANT_DELTA, {"text": " so far"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ]
+
+
+async def test_a_model_failure_raises_and_closes_the_live_block() -> None:
+    """A provider error propagates -- failure and decline are different
+    outcomes -- but the fold still closes the front's live block: what it
+    streamed flushes, and one empty-reply ``ASSISTANT_FINISHED`` lands before
+    the raise."""
+    model = RecordingModel(
+        error=RuntimeError("provider down"),
+        deltas=(Delta(kind=DeltaKind.TEXT, text="half a summary"),),
+    )
+    with pytest.raises(RuntimeError, match="provider down"):
+        await _fold(_turns(3), model)
+    assert len(model.calls) == 1
+    assert [(e.kind, e.detail) for e in Audit.seen] == [
+        (EventKind.ASSISTANT_DELTA, {"text": "half a summary"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ]
 
 
 async def test_keep_turns_one_folds_a_two_turn_chat() -> None:
@@ -166,27 +232,3 @@ async def test_keep_turns_zero_folds_everything() -> None:
     assert len(model.calls) == 1
     assert model.calls[0][:-1] == messages
     assert model.calls[0][-1].content == compaction_module._INSTRUCTION
-
-
-async def test_the_worker_pins_the_host_backend(monkeypatch) -> None:
-    """The worker hands anyio.run backend="trio": the host loop is trio and the
-    shipped adapters' cached clients live on it, so an asyncio worker loop
-    would strand them cross-loop."""
-    seen: list[str | None] = []
-    real_run = anyio.run
-
-    def spy(func: Any, *args: Any, **kwargs: Any) -> Any:
-        seen.append(kwargs.get("backend"))
-        return real_run(func, *args, **kwargs)
-
-    monkeypatch.setattr(anyio, "run", spy)
-    out = await _fold(_turns(3), RecordingModel())
-    assert out is not None
-    assert seen == ["trio"]
-
-
-async def test_the_model_call_lives_on_the_pinned_backend() -> None:
-    """Inside complete the async library really is trio, not the worker default."""
-    model = RecordingModel()
-    await _fold(_turns(3), model)
-    assert model.backends == ["trio"]

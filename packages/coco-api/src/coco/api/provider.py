@@ -10,6 +10,7 @@ configuration lookup, so a model configured after the assembly started is
 callable without a restart.
 """
 
+import time
 from collections.abc import Callable, Sequence
 from enum import StrEnum
 from typing import Any, Protocol
@@ -17,7 +18,7 @@ from typing import Any, Protocol
 import msgspec
 
 from coco.api.context import Context
-from coco.api.models import Message
+from coco.api.models import Event, EventKind, Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
 
@@ -44,6 +45,74 @@ class Delta(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=Tru
 #: Receives one streamed fragment at a time. A provider given one calls it
 #: synchronously on the caller's task; see :class:`Model`.
 DeltaSink = Callable[[Delta], None]
+
+#: Streaming fragments coalesce per kind before they reach the bus. A fragment
+#: is emitted once the buffer holds this many characters...
+_DELTA_FLUSH = 64
+#: ...or once this much time has passed since that kind's previous emission.
+#: Per kind, the two thresholds cap the stream at roughly ten events per
+#: second -- far below the bus's per-turn delivery budget; adapters stream one
+#: kind at a time, so alternation does not add throughput in practice. Each
+#: kind's first fragment is exempt: it is always emitted at once, so a fast
+#: first token followed by a stall still shows text.
+_DELTA_INTERVAL = 0.1
+
+
+class DeltaCoalescer:
+    """Coalesces streamed fragments into reasoning and body events.
+
+    A provider calls :meth:`feed` synchronously on the caller's task with each
+    non-empty :class:`Delta`. Kinds buffer separately, and switching kinds
+    flushes the pending buffer first, so event order follows the provider's
+    order -- reasoning before body text when both stream. Each kind's first
+    fragment is emitted at once; afterwards a buffer is emitted when it
+    reaches ``_DELTA_FLUSH`` characters or ``_DELTA_INTERVAL`` seconds have
+    passed since that kind's previous emission, so a burst of fragments
+    becomes one event. The caller flushes the remainder when the model call
+    returns -- or, on a failure, first thing in the unwind.
+    Reasoning becomes ``ASSISTANT_REASONING``, body text
+    ``ASSISTANT_DELTA``; the authoritative reply travels separately in
+    ``ASSISTANT_FINISHED``.
+    """
+
+    def __init__(self, ctx: Context) -> None:
+        self._ctx = ctx
+        self._kind: DeltaKind | None = None
+        self._buffer = ""
+        self._last_flush: dict[DeltaKind, float | None] = {
+            DeltaKind.TEXT: None,
+            DeltaKind.REASONING: None,
+        }
+
+    def feed(self, delta: Delta) -> None:
+        """Accept one fragment; emit when a threshold is met."""
+        if not delta.text:
+            return
+        # Equality, not identity: msgspec does not validate Struct
+        # construction, so a Delta built with the bare string "reasoning" must
+        # still compare equal to the enum member.
+        if self._kind is not None and delta.kind != self._kind:
+            self.flush()
+        self._kind = delta.kind
+        self._buffer += delta.text
+        now = time.monotonic()
+        last = self._last_flush[delta.kind]
+        if last is None or len(self._buffer) >= _DELTA_FLUSH or now - last >= _DELTA_INTERVAL:
+            self.flush(now)
+
+    def flush(self, now: float | None = None) -> None:
+        """Emit whatever is buffered; a no-op on an empty buffer."""
+        if not self._buffer or self._kind is None:
+            return
+        kind = self._kind
+        text, self._buffer = self._buffer, ""
+        self._last_flush[kind] = time.monotonic() if now is None else now
+        event = (
+            EventKind.ASSISTANT_REASONING
+            if kind == DeltaKind.REASONING
+            else EventKind.ASSISTANT_DELTA
+        )
+        self._ctx.emit(Event(kind=event, detail={"text": text}))
 
 
 class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):

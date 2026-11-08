@@ -9,10 +9,14 @@ declares a class of ``@hookspec`` methods and registers it through
 ``ctx.register_hookspecs``; contributors then register objects of ``@hookimpl``
 methods through ``ctx.register_hooks``.
 
-Every hook is synchronous. pluggy calls implementations and gathers results on
-the synchronous path; a hookimpl returning an awaitable would hand the caller a
-pile of coroutines. Discovery that must await finishes in ``setup`` and is
-cached, leaving the hook to read that cache.
+Hooks are synchronous unless their spec is an ``async def``: pluggy calls
+implementations and gathers results on the synchronous path, so an async
+implementation against a synchronous spec would hand the caller an awaitable
+nobody awaits -- the core's registration guard enforces the pairing. The one
+async hook is ``SessionSpec.session_context``: pluggy hands the caller one
+coroutine per implementation, and the caller awaits them one by one, taking
+the first non-``None`` as the answer. Discovery that must await finishes in
+``setup`` and is cached, leaving the hook to read that cache.
 """
 
 from __future__ import annotations
@@ -38,17 +42,22 @@ class SessionSpec:
 
     The contract is context modification, not any one strategy: the drive
     offers the conversation's full message list plus the model and resolved
-    spec of the session's current selection, and takes the first non-None
-    answer as the replacement list. firstresult: the first plugin that
-    answers wins, so a deployment swaps strategies by registering an earlier
-    implementation. ``None`` declines; a hook with no implementations means
-    nothing modifies the context. The shipped strategy is compaction -- a
-    summary standing in for the old turns -- but it is only one
-    implementation.
+    spec of the session's current selection. The spec is an ``async def`` --
+    that is how the core's registration guard knows the implementations may
+    await. pluggy hands the caller one coroutine per implementation, and the
+    caller awaits them one by one in the order pluggy delivers them -- the
+    order ``firstresult`` used to judge -- taking the first non-``None`` as
+    the replacement list. ``None`` declines: the context stays as it was. A
+    failure raises: the caller reports a ``ProviderError`` in-band; anything
+    else unwinds like any turn failure. Failure and decline are different
+    outcomes, so a broken fold never masquerades as a quiet one. A
+    hook with no implementations means nothing modifies the context. The
+    shipped strategy is compaction -- a summary standing in for the old
+    turns -- but it is only one implementation.
     """
 
-    @hookspec(firstresult=True)
-    def session_context(
+    @hookspec
+    async def session_context(
         self,
         messages: list[Message],
         model: Model,

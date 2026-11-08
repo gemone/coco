@@ -143,15 +143,17 @@ class RealContext(Context):
             )
         if async_hooks:
             raise ContractViolation(
-                f"plugin {owner!r} implements async hook(s) "
-                f"{names(async_hooks)}; hooks are synchronous, and an "
-                f"awaitable would never be awaited"
+                f"plugin {owner!r} implements hook(s) {names(async_hooks)} "
+                f"with the wrong sync/async shape: against a synchronous "
+                f"spec an awaitable is never awaited, against an awaitable "
+                f"spec a plain value cannot be awaited"
             )
         self._pm.register(obj)
         self._hooks[owner].append(obj)
 
     def _inspect_hooks(self, obj: object) -> tuple[list[str], list[str]]:
-        """Hook names this object implements that are undeclared or async."""
+        """Hook names this object implements that are undeclared, or whose
+        sync/async shape disagrees with the spec's."""
         missing: list[str] = []
         async_hooks: list[str] = []
         for attr in dir(obj):
@@ -162,8 +164,11 @@ class RealContext(Context):
             hook = getattr(self._pm.hook, specname, None)
             if hook is None or not hook.has_spec():
                 missing.append(specname)
-            elif inspect.iscoroutinefunction(getattr(obj, attr)):
-                async_hooks.append(specname)
+            else:
+                spec_is_async = inspect.iscoroutinefunction(hook.spec.function)
+                impl_is_async = inspect.iscoroutinefunction(getattr(obj, attr))
+                if impl_is_async != spec_is_async:
+                    async_hooks.append(specname)
         return missing, async_hooks
 
     def task(self, coro: Awaitable[None]) -> None:

@@ -245,8 +245,9 @@ async def test_an_implementation_without_its_spec_is_refused():
 
 
 async def test_an_async_hook_implementation_is_refused():
-    """Hooks are synchronous by contract: an async implementation would hand the
-    caller a coroutine nobody awaits, so it is rejected at registration."""
+    """The registration guard pairs the spec's shape with the implementation's
+    both ways: an async implementation against a synchronous spec would hand
+    the caller a coroutine nobody awaits, so it is rejected at registration."""
 
     class AsyncGreeter:
         @hookimpl
@@ -262,7 +263,35 @@ async def test_an_async_hook_implementation_is_refused():
     async with assembly(plan) as (_, asm):
         with pytest.raises(PluginSetupError) as exc:
             await asm.setup_all()
-        assert "async hook" in str(exc.value)
+        assert "sync/async shape" in str(exc.value)
+        assert "greeting" in str(exc.value)
+
+
+async def test_a_sync_hook_implementation_against_an_async_spec_is_refused():
+    """The guard's other direction: a plain return against an awaitable spec
+    would reach the caller as a value the ``await`` cannot consume, so it is
+    rejected at registration."""
+
+    class FoldSpec:
+        @hookspec
+        async def greeting(self) -> str:
+            ...
+
+    class SyncGreeter:
+        @hookimpl
+        def greeting(self) -> str:
+            return "hello"  # pragma: no cover - never called
+
+    class P(Plugin):
+        async def setup(self, ctx):
+            ctx.register_hookspecs(FoldSpec)
+            ctx.register_hooks(SyncGreeter())
+
+    plan = plan_of(P)
+    async with assembly(plan) as (_, asm):
+        with pytest.raises(PluginSetupError) as exc:
+            await asm.setup_all()
+        assert "sync/async shape" in str(exc.value)
         assert "greeting" in str(exc.value)
 
 

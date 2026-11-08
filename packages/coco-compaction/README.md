@@ -5,14 +5,19 @@ session-context contract (`coco.api.hooks.SessionSpec.session_context`).
 
 The contract lets any plugin rewrite a conversation's context; this plugin's
 strategy is compaction. A model-written summary stands in for the old turns,
-followed by the last `keep_turns` user turns verbatim. Everything that can
-fail declines -- the hook returns `None` and the conversation continues
-unmodified: a provider error, an empty reply, a conversation too short to be
-worth folding.
+followed by the last `keep_turns` user turns verbatim.
 
-The contract is context modification, not compaction itself: a deployment
-swaps the strategy by registering an earlier implementation of the same hook;
-first result wins.
+The hook is async: it awaits the summarizing call itself, so the summary
+streams to the UI as it is written. The answer is `None` only when there is
+nothing to fold -- a conversation too short to be worth folding, or a reply
+too empty to summarize. A provider failure raises: the drive reports it and
+the conversation continues unmodified -- failure and decline are different
+outcomes.
+
+The contract is context modification, not compaction itself: the drive awaits
+the implementations in the order pluggy delivers them and takes the first
+answer that folds; a deployment swaps the strategy by registering a competing
+implementation of the same hook.
 
 ## Configuration
 

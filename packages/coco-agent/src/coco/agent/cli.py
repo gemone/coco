@@ -217,9 +217,11 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
     When the ``sessions`` plugin is in the assembly, the drive also selects the
     ``Sessions`` store: the session begins on it, ``/sessions`` lists, opens
     the picker or switches in place, ``/compact`` folds the conversation
-    through the ``session_context`` hook, and every turn -- interrupted ones
-    included, the persist sits in the turn's ``finally`` -- lands on disk as it
-    finishes. After each turn, and once at startup, the drive estimates the
+    through the ``session_context`` hook -- one await under the same cancel
+    watcher as a turn, its failure reported instead of mistaken for a decline
+    -- and every turn -- interrupted ones included, the persist sits in the
+    turn's ``finally`` -- lands on disk as it finishes. After each turn, and
+    once at startup, the drive estimates the
     conversation against the selection's ``context_window`` metadata and
     reports once per crossing, so long chats know when to run ``/compact``.
     An assembly without the plugin runs the same loop with a fresh session and
@@ -332,7 +334,44 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                 except CapabilityNotFound:
                     console.report(f"provider type {choice.type!r} is not installed")
                     continue
-                folded = caller(messages=session.messages, model=adapter, spec=choice.spec)
+                # The fold is one await under the same cover as a turn: the
+                # watcher cancels the scope on the console's wake, the task
+                # group absorbs its own cancellation on the way out, and the
+                # drive goes on. A failure raises through -- failure and
+                # decline are different outcomes.
+                folded: list[Message] | None = None
+                fold_failed: ProviderError | None = None
+                fold_cancelled = False
+                # One coroutine per implementation, in pluggy's delivery
+                # order; the while pops off what it awaits, so the finally
+                # below can close whatever break, a failure or a cancel
+                # leaves behind -- a coroutine nobody awaits warns on
+                # collection.
+                answers = list(caller(messages=session.messages, model=adapter, spec=choice.spec))
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_watch_cancel, console, tg.cancel_scope)
+                    try:
+                        while answers:
+                            answer = answers.pop(0)
+                            try:
+                                folded = await answer
+                            except anyio.get_cancelled_exc_class():
+                                fold_cancelled = True
+                                raise
+                            if folded is not None:
+                                break
+                    except ProviderError as exc:
+                        fold_failed = exc
+                    finally:
+                        tg.cancel_scope.cancel()
+                        for leftover in answers:
+                            leftover.close()
+                if fold_failed is not None:
+                    console.report(f"({fold_failed})")
+                    continue
+                if fold_cancelled:
+                    console.report("(fold cancelled)")
+                    continue
                 if folded is None:
                     console.report("nothing folded")
                     continue

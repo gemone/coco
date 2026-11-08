@@ -5,7 +5,9 @@ through the standard contracts -- provides/requires ordering, ownership, the
 bus -- and the tests pin that the wiring holds end to end.
 """
 
+import gc
 import json
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -13,10 +15,11 @@ from types import MappingProxyType
 from typing import Any, ClassVar, cast
 
 import anyio
+import pluggy
 import pytest
 from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
-from coco.agent.loop import AgentLoop, _DeltaSink
+from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.api import Sessions
@@ -24,10 +27,18 @@ from coco.api.commands import CommandPlugin
 from coco.api.context import Context
 from coco.api.config import AppConfig
 from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderError
-from coco.api.hooks import SessionSpec, hookimpl
+from coco.api.hooks import PLUGGY_PROJECT, SessionSpec, hookimpl
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import Delta, DeltaKind, DeltaSink, FacadePlugin, Model, ModelSpec
+from coco.api.provider import (
+    Delta,
+    DeltaCoalescer,
+    DeltaKind,
+    DeltaSink,
+    FacadePlugin,
+    Model,
+    ModelSpec,
+)
 from coco.api.tools import Tool, ToolPlugin
 from coco.core import registry
 from coco.core.bus import EventBus
@@ -1042,20 +1053,28 @@ class Folding(Plugin):
     call -- messages, adapter, spec -- and answers the conversation minus the
     first two messages, so the drive's ``/compact`` flow is observable without
     the real compaction plugin. ``declines`` flips the answer to ``None``, the
-    hook declining like a plugin that cannot fold."""
+    hook declining like a plugin that cannot fold; ``failure`` raises like a
+    provider error inside the fold; ``blocked`` parks the hook mid-call, so a
+    watcher-cancel lands inside the fold instead of missing it."""
 
     provides = ()
 
     calls: ClassVar[list[tuple[list[Message], str, ModelSpec]]] = []
     declines: ClassVar[bool] = False
+    failure: ClassVar[Exception | None] = None
+    blocked: ClassVar[bool] = False
 
     async def setup(self, ctx):
         ctx.register_hookspecs(SessionSpec)
         ctx.register_hooks(self)
 
     @hookimpl
-    def session_context(self, messages, model, spec):
+    async def session_context(self, messages, model, spec):
         Folding.calls.append((list(messages), type(model).__name__, spec))
+        if Folding.failure is not None:
+            raise Folding.failure
+        if Folding.blocked:
+            await anyio.sleep(30)
         if Folding.declines or len(messages) <= 2:
             return None
         return list(messages[2:])
@@ -1072,6 +1091,8 @@ async def test_compact_folds_the_session_through_the_hook(coco_home, monkeypatch
     config = model_config(("local", "fast", "echo", "wire-fast"))
     Folding.calls = []
     Folding.declines = False
+    Folding.failure = None
+    Folding.blocked = False
 
     await run_drive(
         ["/compact", "hi"],
@@ -1109,6 +1130,8 @@ async def test_compact_reports_when_the_hook_declines(coco_home, monkeypatch, tm
     config = model_config(("local", "fast", "echo", "wire-fast"))
     Folding.calls = []
     Folding.declines = True
+    Folding.failure = None
+    Folding.blocked = False
 
     await run_drive(
         ["/compact"],
@@ -1125,9 +1148,170 @@ async def test_compact_reports_when_the_hook_declines(coco_home, monkeypatch, tm
     assert len(RecordingConsole.history) == 1, "startup replayed; the fold replayed nothing"
 
 
-async def test_compact_without_the_compaction_plugin_reports_it(coco_home, monkeypatch):
+async def test_a_failed_fold_is_reported_and_keeps_the_session(coco_home, monkeypatch, tmp_path):
+    """A fold that fails raises through the drive and is reported -- failure
+    and decline are different outcomes: the session keeps its messages, no
+    compact line lands, and the next line still runs a turn."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    Folding.calls = []
+    Folding.declines = False
+    Folding.failure = ProviderError("boom")
+    Folding.blocked = False
+
+    await run_drive(
+        ["/compact", "hi"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        extra={"compaction": entry("compaction", Folding)},
+    )
+
+    assert "(boom)" in RecordingConsole.reports
+    assert "folded" not in "".join(RecordingConsole.reports)
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 4, "the turn after the failure ran on the untouched session"
+    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    lines = [json.loads(line) for line in file.read_text().splitlines()]
+    assert [line["kind"] for line in lines] == ["turn", "turn"], "no compact line landed"
+    # The landing is incremental: the failed fold added nothing, so the next
+    # turn's line carries only the message it added.
+    assert [m["content"] for m in lines[1]["messages"]] == ["hi"]
+
+
+async def test_a_cancelled_fold_is_reported_and_keeps_the_session(coco_home, monkeypatch, tmp_path):
+    """The fold is one await under the same cover as a turn: a cancel that
+    lands inside the fold is reported, the session stays as it was, and the
+    drive goes on."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    Folding.calls = []
+    Folding.declines = False
+    Folding.failure = None
+    Folding.blocked = True
+
+    await run_drive(
+        ["/compact", "hi"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        extra={"compaction": entry("compaction", Folding)},
+    )
+
+    assert RecordingConsole.reports == [
+        "resumed seed01 — one opener",
+        "(fold cancelled)",
+    ]
+    assert Folding.calls, "the cancel landed inside the fold, not before it"
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 4, "the turn after the cancel ran on the untouched session"
+    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    lines = [json.loads(line) for line in file.read_text().splitlines()]
+    assert [line["kind"] for line in lines] == ["turn", "turn"], "no compact line landed"
+
+
+async def test_a_fold_that_answers_leaves_no_dangling_coroutine(coco_home, monkeypatch, tmp_path):
+    """The drive stops at the first non-``None`` answer: an implementation it
+    never reached would be a coroutine nobody awaits -- a ``RuntimeWarning``
+    on collection -- so the drive closes whatever break, a failure or a
+    cancel leaves behind."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    class Decliner(Plugin):
+        """Holds the spec and registers first: pluggy delivers it last, after
+        the answerer's answer already ended the loop -- the leftover the
+        drive must close."""
+        provides = ()
+
+        async def setup(self, ctx):
+            ctx.register_hookspecs(SessionSpec)
+            ctx.register_hooks(self)
+
+        @hookimpl
+        async def session_context(self, messages, model, spec):
+            Decliner.reached = True
+            return
+
+    Decliner.reached = False
+
+    class Answerer(Plugin):
+        """Registered last, delivered first: its answer ends the loop and
+        leaves the decliner's coroutine pending."""
+        provides = ()
+
+        async def setup(self, ctx):
+            ctx.register_hooks(self)
+
+        @hookimpl
+        async def session_context(self, messages, model, spec):
+            Answerer.reached = True
+            return list(messages[2:])
+
+    Answerer.reached = False
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        await run_drive(
+            ["/compact", "hi"],
+            config=config,
+            monkeypatch=monkeypatch,
+            store=True,
+            extra={"decliner": entry("decliner", Decliner), "answerer": entry("answerer", Answerer)},
+        )
+        gc.collect()
+
+    assert Answerer.reached, "the first delivered implementation answered"
+    assert not Decliner.reached, "the leftover implementation was never awaited"
+
+
+async def test_the_drive_awaits_the_answers_until_one_folds():
+    """The sequential-await loop the drive runs, at the pluggy level: the hook
+    delivers one coroutine per implementation, the caller awaits them in
+    delivery order and stops at the first non-``None`` -- a decline moves the
+    question to the next implementation, and every reached coroutine was
+    awaited."""
+    reached: list[str] = []
+
+    class Declines:
+        @hookimpl
+        async def session_context(self, messages, model, spec):
+            reached.append("declines")
+            return
+
+    class Answers:
+        @hookimpl
+        async def session_context(self, messages, model, spec):
+            reached.append("answers")
+            return list(messages[1:])
+
+    pm = pluggy.PluginManager(PLUGGY_PROJECT)
+    pm.add_hookspecs(SessionSpec)
+    pm.register(Answers(), name="answers")  # registered first...
+    pm.register(Declines(), name="declines")  # ...so pluggy delivers it second
+
+    messages = [Message.human("one"), Message.human("two")]
+    folded: list[Message] | None = None
+    for answer in pm.hook.session_context(messages=messages, model=None, spec=ModelSpec(id="m")):
+        folded = await answer
+        if folded is not None:
+            break
+
+    assert reached == ["declines", "answers"], "delivery order: last registered first"
+    assert folded is not None
+    assert [m.content for m in folded] == ["two"]
+
+
+async def test_compact_without_the_compaction_plugin_reports_it(coco_home, monkeypatch, tmp_path):
     """A profile with the store but no ``session_context`` implementation:
     ``/compact`` names the missing plugin instead of guessing."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1198,6 +1382,8 @@ async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_pa
     remember(coco_home, "local/fast")
     Folding.calls = []
     Folding.declines = False
+    Folding.failure = None
+    Folding.blocked = False
     windowed = AppConfig(
         plugin_config={
             "provider": {
@@ -1761,7 +1947,7 @@ async def test_deltas_coalesce_and_the_reply_is_authoritative(monkeypatch):
     characters emit 30 and then the remaining 60 before the finish. The finish
     carries the returned message's content, which stays authoritative over the
     accumulated fragments."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     text = "x" * 90
 
     outcome = await scripted_turn(Streamed(Message.agent(text), body("x" * 30, "x" * 30, "x" * 30)))
@@ -1793,9 +1979,9 @@ def test_the_interval_threshold_flushes_a_slow_stream(monkeypatch):
             self.events.append(event)
 
     clock = iter([0.0, 0.05, 0.11])
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: next(clock, 1e9))
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: next(clock, 1e9))
     recorder = Recorder()
-    sink = _DeltaSink(cast(Context, recorder))
+    sink = DeltaCoalescer(cast(Context, recorder))
 
     sink.feed(Delta(kind=DeltaKind.TEXT, text="a" * 10))
     assert [e.detail["text"] for e in recorder.events if e.detail is not None] == ["a" * 10]
@@ -1812,7 +1998,7 @@ async def test_the_character_threshold_flushes_without_the_clock(monkeypatch):
     """With the clock frozen, the 64-character threshold is what flushes: 50
     then 70 characters emit as two deltas, and only the trailing 10 wait for
     the call to return."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
 
     outcome = await scripted_turn(
         Streamed(Message.agent("done"), body("a" * 50, "b" * 50, "c" * 20, "d" * 10))
@@ -1829,7 +2015,7 @@ async def test_the_character_threshold_flushes_without_the_clock(monkeypatch):
 async def test_reasoning_streams_before_the_body(monkeypatch):
     """Reasoning and body text keep the provider's order: the thinking event
     precedes the reply-body event, and both are emitted as their own kinds."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     chunks = (
         Delta(kind=DeltaKind.REASONING, text="pondering"),
         Delta(kind=DeltaKind.TEXT, text="done"),
@@ -1850,7 +2036,7 @@ async def test_a_kind_switch_flushes_the_pending_buffer_first(monkeypatch):
     """Switching from reasoning to text flushes the held reasoning buffer
     before the first body event: under a frozen clock the 20 buffered
     characters still land ahead of it."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     chunks = (
         Delta(kind=DeltaKind.REASONING, text="r" * 10),
         Delta(kind=DeltaKind.REASONING, text="r" * 20),
@@ -1872,7 +2058,7 @@ async def test_a_kind_switch_flushes_the_pending_buffer_first(monkeypatch):
 async def test_a_text_to_reasoning_switch_flushes_the_text_buffer_first(monkeypatch):
     """The reverse switch orders the same way: held body text is emitted
     before the first reasoning event."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     chunks = (
         Delta(kind=DeltaKind.TEXT, text="t" * 10),
         Delta(kind=DeltaKind.TEXT, text="t" * 20),
@@ -1895,7 +2081,7 @@ async def test_a_string_constructed_kind_still_maps_to_reasoning(monkeypatch):
     """msgspec does not validate Struct construction, so a Delta built with
     the bare string "reasoning" must compare equal to the enum: it coalesces
     with enum fragments and emits ASSISTANT_REASONING, not body text."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     chunks = (
         Delta(kind=DeltaKind.REASONING, text="r" * 10),
         Delta(kind="reasoning", text="r" * 5),  # pyright: ignore[reportArgumentType] -- unvalidated
@@ -1918,7 +2104,7 @@ async def test_a_string_constructed_kind_still_maps_to_reasoning(monkeypatch):
 async def test_a_failure_flushes_buffered_reasoning_before_the_empty_finish(monkeypatch):
     """The failure path flushes the reasoning channel too: a held fragment
     reaches the front as ASSISTANT_REASONING before the empty finish."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     chunks = (
         Delta(kind=DeltaKind.REASONING, text="r" * 10),
         Delta(kind=DeltaKind.REASONING, text="r" * 50),
@@ -1970,7 +2156,7 @@ async def test_a_refused_flush_does_not_mask_the_model_exception(monkeypatch):
     """The failed call's flush is best-effort: a bus that refuses the streamed
     text must not replace the provider's own exception. The finish is still
     attempted, so the front can close its live block."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     outcome = await scripted_turn(
         Streamed(ProviderError("boom"), body("first", "second")),
         bus=RefusingDeltaBus(),
@@ -1989,7 +2175,7 @@ async def test_a_streamed_tool_round_keeps_its_explanatory_text(monkeypatch):
     """A tool-calling round streams its explanation first: the finish closes it
     before the tool events, then the round runs, then the final reply streams
     and closes before TURN_FINISHED."""
-    monkeypatch.setattr("coco.agent.loop.time.monotonic", lambda: 0.0)
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
     first = Message.agent("Let me look", tool_calls=(ToolCall(id="t1", name="read_thing"),))
 
     outcome = await scripted_turn(
