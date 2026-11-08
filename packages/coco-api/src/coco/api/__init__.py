@@ -25,6 +25,7 @@ from coco.api.errors import (
     ProviderError,
 )
 from coco.api.hooks import PLUGGY_PROJECT, hookimpl, hookspec
+from coco.api.sessions import SessionInfo, Sessions
 from coco.api.models import (
     Event,
     EventKind,
@@ -72,6 +73,8 @@ __all__ = [
     "ProviderError",
     "Role",
     "Session",
+    "SessionInfo",
+    "Sessions",
     "ShutdownCallback",
     "Subscription",
     "Tool",

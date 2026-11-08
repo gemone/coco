@@ -5,16 +5,19 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 ``coco.commands`` entry-point group -- the core neither knows nor imports it.
 """
 
+import time
 from collections.abc import Sequence
 from functools import partial
 from typing import Protocol, runtime_checkable
 
 import anyio
+import msgspec
 import typer
 from coco.agent import catalogue, state
-from coco.agent.capabilities import Console, Loop, SessionInfo, Sessions
+from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
 from coco.agent.tui import ChatUI, session_list
+from coco.api import SessionInfo, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import CapabilityNotFound, CocoError, ProviderError
 from coco.api.models import Message, Session
@@ -53,10 +56,13 @@ def chat(
     the latest session resumes by default (``--new`` starts fresh),
     ``--resume <prefix>`` loads one by id prefix, ``/sessions`` lists, opens
     the picker or switches in place, and every finished turn lands on disk.
-    ``/model <provider>/<model>`` switches models in place -- the session, its
-    transcript and the assembly carry over. The UI plugin does the rendering --
-    replies and tool flow arrive off the bus; the drive below only reads,
-    dispatches and reports out-of-band lines.
+    ``/compact`` folds the conversation through the ``session_context``
+    extension point -- the shipped ``compaction`` plugin summarizes the old
+    turns through the session's model -- and ``/model <provider>/<model>``
+    switches models in place: the session, its transcript and the assembly
+    carry over. The UI plugin does the rendering -- replies and tool flow
+    arrive off the bus; the drive below only reads, dispatches and reports
+    out-of-band lines.
     """
     try:
         anyio.run(partial(_run, profile, new=new, resume=resume), backend="trio")
@@ -177,6 +183,30 @@ def _resume_notice(store: Sessions, session: Session) -> str:
     return f"resumed {session.id} — {title}" if title else f"resumed {session.id}"
 
 
+def _context_reminder(
+    console: Console, choice: ModelChoice | None, session: Session, reminded: bool
+) -> bool:
+    """The context-window reminder: one report per crossing of 70%.
+
+    The estimate is the conversation's character total against the current
+    choice's ``meta.context_window`` -- the same free-form metadata the model
+    catalogue never sends to an API. No window configured means silent; back
+    below the line re-arms the report, so a fold (``/compact``) makes the next
+    crossing speak again. Returns whether the crossing has been reported, the
+    state the drive carries between checks.
+    """
+    window = choice.meta.get("context_window") if choice is not None else None
+    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+        return reminded
+    estimate = sum(len(m.content) for m in session.messages)
+    if estimate <= 0.7 * window:
+        return False  # back below the line: the next crossing reports again
+    if reminded:
+        return True  # this crossing already reported
+    console.report(f"context ~{estimate * 100 // window}% of window — consider /compact")
+    return True
+
+
 async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = None) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
 
@@ -186,10 +216,14 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
     selection through ``Console.set_model``; remembering it is ``state``'s job.
     When the ``sessions`` plugin is in the assembly, the drive also selects the
     ``Sessions`` store: the session begins on it, ``/sessions`` lists, opens
-    the picker or switches in place, and every turn -- interrupted ones
+    the picker or switches in place, ``/compact`` folds the conversation
+    through the ``session_context`` hook, and every turn -- interrupted ones
     included, the persist sits in the turn's ``finally`` -- lands on disk as it
-    finishes. An assembly without the plugin runs the same loop with a fresh
-    session and nothing persisted.
+    finishes. After each turn, and once at startup, the drive estimates the
+    conversation against the selection's ``context_window`` metadata and
+    reports once per crossing, so long chats know when to run ``/compact``.
+    An assembly without the plugin runs the same loop with a fresh session and
+    nothing persisted.
     """
     console = ctx.select(Console)
     loop = ctx.select(Loop)
@@ -214,6 +248,7 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
             console.set_model(selection)
 
     session = _open_session(store, console, front, new=new, resume=resume)
+    reminded = _context_reminder(console, choice, session, False)
     while True:
         line = await console.receive()
         if line is None:  # EOF
@@ -274,6 +309,49 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                     continue
                 console.report(f"switched to {session.id}")
                 continue
+            if name == "compact":
+                if store is None:
+                    console.report("sessions plugin is not in this profile")
+                    continue
+                if choice is None:
+                    if selection is None:
+                        console.report(
+                            "no model selected — open the menu with /menu or run /model <provider>/<model>"
+                        )
+                    else:
+                        console.report(
+                            f"model {selection!r} cannot be resolved; fix the provider configuration and run /reload"
+                        )
+                    continue
+                caller = getattr(ctx.hook, "session_context", None)
+                if caller is None:
+                    console.report("no compaction plugin in this profile")
+                    continue
+                try:
+                    adapter = ctx.select(Model, choice.type)
+                except CapabilityNotFound:
+                    console.report(f"provider type {choice.type!r} is not installed")
+                    continue
+                folded = caller(messages=session.messages, model=adapter, spec=choice.spec)
+                if folded is None:
+                    console.report("nothing folded")
+                    continue
+                before = len(session.messages)
+                session.messages[:] = folded
+                try:
+                    store.turn_done(session)
+                except (CocoError, OSError) as exc:
+                    # A fold that cannot land is a report, never a dead drive:
+                    # the in-memory session stays folded either way.
+                    console.report(f"cannot save the session: {exc}")
+                    continue
+                if front is not None:
+                    front.load_history(session.messages)
+                console.report(f"folded {before} -> {len(folded)} messages")
+                # The fold moved the conversation: the reminder re-arms here,
+                # before the next turn, from the folded list itself.
+                reminded = _context_reminder(console, choice, session, reminded)
+                continue
             if name == "reload":
                 try:
                     ctx.reload()
@@ -313,7 +391,9 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                 if isinstance(result, str):
                     console.report(result)
                 continue
-            available = ", ".join(sorted({*commands, "menu", "model", "quit", "reload", "sessions"}))
+            available = ", ".join(
+                sorted({*commands, "menu", "model", "quit", "reload", "sessions", "compact"})
+            )
             console.report(f"unknown command /{name}; commands: {available}")
             continue
         if choice is None:
@@ -331,7 +411,7 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
         except CapabilityNotFound:
             console.report(f"provider type {choice.type!r} is not installed")
             continue
-        session.append(Message.human(text))
+        session.append(msgspec.structs.replace(Message.human(text), timestamp=time.time()))
         async with anyio.create_task_group() as tg:
             tg.start_soon(_watch_cancel, console, tg.cancel_scope)
             try:
@@ -347,6 +427,7 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                         # A finished turn that cannot land is a report, never a
                         # dead drive -- the same rule ``_remember`` applies.
                         console.report(f"cannot save the session: {exc}")
+        reminded = _context_reminder(console, choice, session, reminded)
 
 
 def _remember(console: Console, selection: str | None) -> None:

@@ -1,0 +1,30 @@
+# The session store: every conversation lands on disk as a JSONL turn log.
+# Depends on the contract (coco-api) and platformdirs for the user-scope
+# directory -- never on the application or the core. Third parties contribute
+# their own stores through the same extension point.
+
+[project]
+name = "coco-sessions"
+version = "0.1.0"
+description = "The coco session store: one JSONL turn log per conversation, pruned to a rolling window."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+    "msgspec>=0.22.0",
+    "platformdirs>=4.13",
+]
+
+[project.entry-points."coco.plugins"]
+sessions = "coco.sessions:SessionStore"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

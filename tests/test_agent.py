@@ -5,6 +5,7 @@ through the standard contracts -- provides/requires ordering, ownership, the
 bus -- and the tests pin that the wiring holds end to end.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -13,17 +14,17 @@ from typing import Any, ClassVar, cast
 
 import anyio
 import pytest
-from coco.agent.capabilities import Console, Gate, Loop, Sessions
+from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
 from coco.agent.loop import AgentLoop, _DeltaSink
-from coco.api.context import Context
 from coco.agent.provider import EchoModel
-from coco.agent.sessions import SessionStore
 from coco.agent.state import read_selection, write_selection
+from coco.api import Sessions
 from coco.api.commands import CommandPlugin
+from coco.api.context import Context
 from coco.api.config import AppConfig
 from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderError
-from coco.api.hooks import hookimpl
+from coco.api.hooks import SessionSpec, hookimpl
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, DeltaSink, FacadePlugin, Model, ModelSpec
@@ -35,6 +36,7 @@ from coco.core.discovery import Discovered
 from coco.core.plan import plan_for
 from coco.core.resolve import solve
 from coco.core.yaml import read_yaml, write_yaml
+from coco.sessions import SessionStore
 from conftest import assembly, entry
 from typer.testing import CliRunner
 
@@ -56,12 +58,14 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "tools",
         "agent-loop",
         "sessions",
+        "compaction",
         "agent-commands",
     ]
     assert registry.plugin_names("echo") == [
         "tools",
         "agent-loop",
         "sessions",
+        "compaction",
         "agent-echo",
         "agent-commands",
     ]
@@ -137,6 +141,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "tools",
         "agent-loop",
         "sessions",
+        "compaction",
         "agent-commands",
     ]
     assert plan.selected == {Loop: "simple", Sessions: "sessions"}
@@ -157,6 +162,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "tools",
         "agent-loop",
         "sessions",
+        "compaction",
         "agent-commands",
         "chat:Extra",
     ]
@@ -399,7 +405,10 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
     result = runner.invoke(chat_app, [], input="/nope\n")
 
     assert result.exit_code == 0, result.output
-    assert "unknown command /nope; commands: menu, model, quit, reload, sessions, tools" in result.output
+    assert (
+        "unknown command /nope; commands: compact, menu, model, quit, reload, sessions, tools"
+        in result.output
+    )
 
 
 class GreetCommand:
@@ -501,7 +510,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
 
     assert RecordingConsole.reports == [
         "hello there",
-        "unknown command /nope; commands: greet, menu, model, quit, reload, sessions",
+        "unknown command /nope; commands: compact, greet, menu, model, quit, reload, sessions",
     ]
 
 
@@ -556,6 +565,7 @@ async def run_drive(
     resume: str | None = None,
     store: bool = False,
     loop_plugin: type[Plugin] = RecordingLoop,
+    extra: Mapping[str, Discovered] | None = None,
 ) -> None:
     """One drive over a recording console and an echo adapter.
 
@@ -565,8 +575,9 @@ async def run_drive(
     is patched on ``cli`` because that is where the drive reads it. ``new``
     and ``resume`` are the CLI flags the drive receives, ``store`` joins the
     real ``SessionStore`` -- its directory relocated by the caller through
-    ``COCO_DATA_HOME`` -- and ``loop_plugin`` swaps the loop for one that
-    fails, exercising the turn's interrupt path.
+    ``COCO_DATA_HOME`` -- ``loop_plugin`` swaps the loop for one that fails,
+    exercising the turn's interrupt path, and ``extra`` joins further plugins
+    (a fake ``session_context`` implementation, for the ``/compact`` tests).
     """
     from coco.agent import cli as agent_cli
 
@@ -594,6 +605,7 @@ async def run_drive(
     }
     if store:
         found["sessions"] = entry("sessions", SessionStore)
+    found.update(extra or {})
     plan = solve(list(found), found, AppConfig(), "p")
 
     async with assembly(plan) as (ctx, asm):
@@ -989,19 +1001,23 @@ async def test_sessions_new_starts_a_fresh_transcript(coco_home, monkeypatch, tm
 async def test_a_turn_lands_the_session_on_disk(coco_home, monkeypatch, tmp_path):
     """Persistence is per turn: as soon as the scripted turn finishes, the
     session file holds what the turn recorded -- the recording loop appends
-    no reply, the question is what lands."""
+    no reply, the question is what lands, and it lands with its clock on it."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True)
 
-    files = list((tmp_path / "sessions").glob("*.yaml"))
-    assert len(files) == 1, "the turn's session is the only one stored"
-    raw = read_yaml(files[0])
-    assert [m["role"] for m in raw["messages"]] == ["user"]
-    assert raw["messages"][0]["content"] == "hi"
-    assert raw["title"] == "hi"
+    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    lines = [json.loads(line) for line in file.read_text().splitlines()]
+    assert [line["kind"] for line in lines] == ["begin", "turn"], "one turn, one turn line"
+    [turn] = (line for line in lines if line["kind"] == "turn")
+    assert [m["role"] for m in turn["messages"]] == ["user"]
+    assert turn["messages"][0]["content"] == "hi"
+    assert isinstance(turn["messages"][0]["ts"], float), "the drive stamps the user message"
+    store = SessionStore()
+    [info] = store.list_sessions()
+    assert info.title == "hi", "the title is the fold's first user message, not stored data"
 
 
 async def test_a_failed_turn_still_lands_the_session(coco_home, monkeypatch, tmp_path):
@@ -1014,10 +1030,218 @@ async def test_a_failed_turn_still_lands_the_session(coco_home, monkeypatch, tmp
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, loop_plugin=FailingLoop)
 
-    [file] = (tmp_path / "sessions").glob("*.yaml")
-    raw = read_yaml(file)
-    assert [m["role"] for m in raw["messages"]] == ["user"], "the reply never landed"
+    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    lines = [json.loads(line) for line in file.read_text().splitlines()]
+    [turn] = (line for line in lines if line["kind"] == "turn")
+    assert [m["role"] for m in turn["messages"]] == ["user"], "the reply never landed"
     assert "(boom)" in RecordingConsole.reports
+
+
+class Folding(Plugin):
+    """Contributes a fake ``session_context`` implementation: it records the
+    call -- messages, adapter, spec -- and answers the conversation minus the
+    first two messages, so the drive's ``/compact`` flow is observable without
+    the real compaction plugin. ``declines`` flips the answer to ``None``, the
+    hook declining like a plugin that cannot fold."""
+
+    provides = ()
+
+    calls: ClassVar[list[tuple[list[Message], str, ModelSpec]]] = []
+    declines: ClassVar[bool] = False
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(SessionSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def session_context(self, messages, model, spec):
+        Folding.calls.append((list(messages), type(model).__name__, spec))
+        if Folding.declines or len(messages) <= 2:
+            return None
+        return list(messages[2:])
+
+
+async def test_compact_folds_the_session_through_the_hook(coco_home, monkeypatch, tmp_path):
+    """``/compact`` offers the conversation to the ``session_context`` hook
+    with the current selection's adapter and spec; the folded list replaces the
+    drive's session, the store lands a compact line, the front replays the
+    folded transcript, and the report names the before and after counts."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    Folding.calls = []
+    Folding.declines = False
+
+    await run_drive(
+        ["/compact", "hi"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        extra={"compaction": entry("compaction", Folding)},
+    )
+
+    assert "folded 3 -> 1 messages" in RecordingConsole.reports
+    [(_session, count, wire)] = RecordingLoop.turns
+    assert count == 2, "the folded list is the history the next turn runs on"
+    assert wire == "wire-fast"
+    assert len(Folding.calls) == 1
+    [messages, adapter_name, spec] = Folding.calls[0]
+    assert [m.content for m in messages] == ["one opener", "two opener", "three opener"]
+    assert adapter_name == "EchoModel", "the hook gets the selection's adapter"
+    assert spec.id == "wire-fast", "and its resolved spec"
+    lines = [json.loads(line) for line in (tmp_path / "sessions" / "seed01.jsonl").read_text().splitlines()]
+    assert [line["kind"] for line in lines] == ["turn", "compact", "turn"], (
+        "the fold lands as its own line kind, the next turn resumes appending"
+    )
+    assert [m["content"] for m in lines[1]["messages"]] == ["three opener"]
+    assert len(RecordingConsole.history) == 2, "startup replay plus the fold replay"
+    [_startup, folded] = RecordingConsole.history
+    assert [m.content for m in folded] == ["three opener"]
+
+
+async def test_compact_reports_when_the_hook_declines(coco_home, monkeypatch, tmp_path):
+    """A ``session_context`` implementation that answers ``None`` declines: the
+    conversation stays as it was, nothing lands, and the drive says so."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    Folding.calls = []
+    Folding.declines = True
+
+    await run_drive(
+        ["/compact"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        extra={"compaction": entry("compaction", Folding)},
+    )
+
+    assert RecordingConsole.reports == ["resumed seed01 — one opener", "nothing folded"]
+    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    lines = [json.loads(line) for line in file.read_text().splitlines()]
+    assert [line["kind"] for line in lines] == ["turn"], "no compact line landed"
+    assert len(RecordingConsole.history) == 1, "startup replayed; the fold replayed nothing"
+
+
+async def test_compact_without_the_compaction_plugin_reports_it(coco_home, monkeypatch):
+    """A profile with the store but no ``session_context`` implementation:
+    ``/compact`` names the missing plugin instead of guessing."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["/compact"], config=config, monkeypatch=monkeypatch, store=True)
+
+    assert RecordingConsole.reports == ["no compaction plugin in this profile"]
+
+
+async def test_compact_without_the_store_reports_the_plugin(coco_home, monkeypatch):
+    """No ``sessions`` plugin: there is nothing to fold into or replay onto --
+    ``/compact`` says so, like ``/sessions`` there."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["/compact"], config=config, monkeypatch=monkeypatch)
+
+    assert RecordingConsole.reports == ["sessions plugin is not in this profile"]
+
+
+async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeypatch, tmp_path):
+    """The estimate is the conversation's character total against the
+    selection's ``context_window`` metadata: a resumed session over the line
+    reports at startup, a turn that keeps it over the line stays quiet, and a
+    session without the metadata never reports."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "opener", "y" * 70)
+    remember(coco_home, "local/fast")
+    windowed = AppConfig(
+        plugin_config={
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "wire-fast", "meta": {"context_window": 100}}},
+                }
+            }
+        }
+    )
+    plain = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(
+        ["hi"],
+        config=windowed,
+        monkeypatch=monkeypatch,
+        store=True,
+    )
+    assert RecordingConsole.reports == [
+        "resumed seed01 — opener",
+        "context ~76% of window — consider /compact",
+    ]
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 3, "the turn ran on the resumed history plus the question"
+
+    await run_drive(
+        ["hi"],
+        config=plain,
+        monkeypatch=monkeypatch,
+        store=True,
+    )
+    assert "context" not in "".join(RecordingConsole.reports), "no meta, no reminder"
+
+
+async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_path):
+    """Folding drops the conversation below the line, which re-arms the
+    reminder: the next crossing reports again, and the fold itself is silent
+    about the window it just relieved."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "opener", "y" * 70, "third opener")
+    remember(coco_home, "local/fast")
+    Folding.calls = []
+    Folding.declines = False
+    windowed = AppConfig(
+        plugin_config={
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "wire-fast", "meta": {"context_window": 100}}},
+                }
+            }
+        }
+    )
+
+    await run_drive(
+        ["/compact", "z" * 75],
+        config=windowed,
+        monkeypatch=monkeypatch,
+        store=True,
+        extra={"compaction": entry("compaction", Folding)},
+    )
+
+    assert RecordingConsole.reports == [
+        "resumed seed01 — opener",
+        "context ~88% of window — consider /compact",
+        "folded 3 -> 1 messages",
+        "context ~87% of window — consider /compact",
+    ]
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 2, "the turn ran on the folded history plus the question"
+
+
+async def test_the_loop_stamps_the_reply_and_the_tool_results():
+    """Every message the loop lands carries its clock: the assistant reply and
+    each tool result are stamped as they join the session; the user message
+    predating the turn keeps ``None`` -- that stamp is the drive's."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing", arguments="{}"),)),
+        Message.agent("done"),
+    )
+
+    stamps = [m.timestamp for m in outcome.session.messages]
+    assert stamps[0] is None, "the drive stamps the user line, not the loop"
+    assert stamps[1] is not None
+    assert stamps[2] is not None
+    assert stamps[3] is not None
+    assert stamps[1] <= stamps[2] <= stamps[3], "the stamps follow the conversation order"
 
 
 def test_provider_injection_skips_a_profile_listed_adapter(coco_home, monkeypatch):

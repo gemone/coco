@@ -71,19 +71,23 @@ the core never imports.
   unparseable catalogue is reported and the entry is kept. Line mode has no
   menu: `/menu` there says the menu needs the terminal front, and selection
   uses `/model <provider>/<model>`.
-- The `sessions` plugin provides `Sessions`: every conversation lands on disk
-  as one `{id}.yaml` in the store directory -- id, title (the first user
-  message, clipped), created/updated stamps and the whole transcript --
-  rewritten atomically at each turn boundary. The persist runs in the turn's
-  `finally`, so an interrupted turn still lands what it recorded. `coco chat`
-  resumes the latest session by default (`--new` starts fresh), `--resume
-  <id-prefix>` loads one by unique id prefix, and `/sessions` is the hot
-  switch: with no argument the terminal front docks the session panel --
-  `(new session)` first, then `MM-dd HH:mm  title (n turns)`, newest first --
-  line mode prints the numbered list; `/sessions <prefix>` loads, replays the
-  transcript and reports `switched to <id>`; `/sessions new` starts fresh and
-  clears it. A resume is announced as `resumed <id> — <title>`. The store
-  reads a top-level `sessions` section:
+- Conversations persist through the `sessions` plugin, which ships as its own
+  distribution, `coco-sessions` (the application only consumes the `Sessions`
+  contract from `coco.api`). Every conversation is one `{id}.jsonl` in the
+  store directory -- a JSONL turn log whose line order is the history: a
+  `begin` line reserves the id at `begin()`, each landing appends one line
+  (`turn` for the messages a turn added, `compact` for a folded list), and a
+  torn line is skipped on read. The persist runs in the turn's `finally`, so
+  an interrupted turn still lands what it recorded, and each landed message
+  carries its clock as `ts`. `coco chat` resumes the latest session by default
+  (`--new` starts fresh), `--resume <id-prefix>` loads one by unique id
+  prefix, and `/sessions` is the hot switch: with no argument the terminal
+  front docks the session panel -- `(new session)` first, then
+  `MM-dd HH:mm  title (n turns)`, newest first -- line mode prints the
+  numbered list; `/sessions <prefix>` loads, replays the transcript and
+  reports `switched to <id>`; `/sessions new` starts fresh and clears it. A
+  resume is announced as `resumed <id> — <title>`. The store reads a
+  top-level `sessions` section:
 
   ```yaml
   sessions:
@@ -92,19 +96,33 @@ the core never imports.
   ```
 
   A profile without the plugin runs the same chat with no persistence.
+- `/compact` folds the conversation through the `session_context` extension
+  point (`coco.api.hooks.SessionSpec`, firstresult): the drive offers the
+  session's messages plus the current selection's adapter and resolved spec,
+  and takes the first non-`None` answer as the replacement list. The shipped
+  implementation is the separate `coco-compaction` distribution (plugin
+  `compaction`): old turns beyond the configured `keep_turns` (default 2) are
+  summarized through the session's model. No implementation reports `no
+  compaction plugin in this profile`; a declining one reports `nothing
+  folded`; a fold reports `folded N -> M messages`, lands a compact line
+  through the store, and replays the folded transcript on the front. After
+  each turn, and once at startup, the drive estimates the conversation's
+  character count against the selection's `meta.context_window` and reports
+  once per crossing -- `context ~N% of window — consider /compact`; no
+  metadata, no reminder.
 - Slash commands: the front intercepts `/menu` itself, the drive dispatches
-  `/model <provider>/<model>`, `/reload`, `/sessions` and `/quit`, and every
-  plugin command contributed through the `commands` extension point
-  (`coco.api.commands`, base `CommandPlugin`). The bundled `agent-commands`
-  plugin supplies `/tools`; a third-party plugin adds commands the same way.
-  In the TUI a bare `/word` opens a completion panel above the editor: rows
-  read `/name  summary`, the list filters by prefix, up/down move the
-  highlight, tab or enter accepts the highlighted name into the editor (a
-  second enter submits), escape closes. Line mode has no panel; `/menu` there
-  says the menu is a terminal feature. `/model` with no argument prints the
-  usage line. `/reload` re-reads configuration and the credential cache
-  without re-solving the assembly; a selection that still resolves survives,
-  one that does not is cleared with a report.
+  `/model <provider>/<model>`, `/reload`, `/sessions`, `/compact` and
+  `/quit`, and every plugin command contributed through the `commands`
+  extension point (`coco.api.commands`, base `CommandPlugin`). The bundled
+  `agent-commands` plugin supplies `/tools`; a third-party plugin adds
+  commands the same way. In the TUI a bare `/word` opens a completion panel
+  above the editor: rows read `/name  summary`, the list filters by prefix,
+  up/down move the highlight, tab or enter accepts the highlighted name into
+  the editor (a second enter submits), escape closes. Line mode has no panel;
+  `/menu` there says the menu is a terminal feature. `/model` with no
+  argument prints the usage line. `/reload` re-reads configuration and the
+  credential cache without re-solving the assembly; a selection that still
+  resolves survives, one that does not is cleared with a report.
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation
   that needs no network. The bundled `echo` profile assembles it for tests and
   development; the add-provider `type` list never offers `echo`. Real providers
@@ -118,10 +136,11 @@ the core never imports.
 startup -- drives the session: each line is one turn, `/model
 <provider>/<model>` selects a configured model, `/reload` re-reads
 configuration and credentials, `/tools` (a plugin command) lists the
-aggregated toolset, `/sessions` switches saved sessions, `/quit` leaves.
+aggregated toolset, `/sessions` switches saved sessions, `/compact` folds the
+conversation through the `session_context` extension point, `/quit` leaves.
 `--resume <id-prefix>` resumes a saved session, `--new` starts fresh, and the
 default resumes the latest. A message sent before any selection reports that
 no model is selected and runs no turn. The bundled `agent` profile lists the
-tools, loop, session store and built-in commands plugins; `echo` adds the
-echo adapter; the provider packages bundle profiles of their own
+tools, loop, session store, compaction and built-in commands plugins; `echo`
+adds the echo adapter; the provider packages bundle profiles of their own
 (`coco chat -p openai`).

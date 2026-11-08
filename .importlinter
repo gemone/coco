@@ -4,9 +4,9 @@
 ;
 ; Three layers, one direction: coco.api (the contract) <- coco.core (the
 ; mechanism) <- coco.runtime (the lifecycle) <- coco.cli (the surface). The
-; plugin distributions sit beside that stack: providers and coco-tools depend on
-; coco-api alone, coco-agent on the application surface it drives, and none of
-; them is reachable from below.
+; plugin distributions sit beside that stack: providers, coco-tools,
+; coco-sessions and coco-compaction depend on coco-api alone, coco-agent on the
+; application surface it drives, and none of them is reachable from below.
 
 [importlinter]
 root_package = coco
@@ -45,8 +45,10 @@ forbidden_modules =
 name = provider packages and coco-tools depend only on coco-api
 type = forbidden
 source_modules =
+    coco.compaction
     coco.provider_openai
     coco.provider_anthropic
+    coco.sessions
     coco.tools
 forbidden_modules =
     coco.core

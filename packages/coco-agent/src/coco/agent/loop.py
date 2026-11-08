@@ -4,6 +4,8 @@ import contextlib
 import json
 import time
 from collections.abc import Sequence
+
+import msgspec
 from dataclasses import dataclass
 from typing import Any
 
@@ -200,6 +202,10 @@ class AgentLoop(Plugin, Loop):
                         )
                     raise
                 sink.flush()
+                # The reply's clock: when it joined the conversation, so the
+                # transcript can order by time later. Providers never send the
+                # field; the loop owns the stamp.
+                reply = msgspec.structs.replace(reply, timestamp=time.time())
                 session.append(reply)
                 ctx.emit(
                     Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.content})
@@ -283,7 +289,10 @@ class AgentLoop(Plugin, Loop):
                 for plan in plans:
                     tg.start_soon(self._run_one, ctx, plan, batch.results)
         for call in batch.calls:
-            session.append(Message.tool(call.id, batch.results[call.id]))
+            result = msgspec.structs.replace(
+                Message.tool(call.id, batch.results[call.id]), timestamp=time.time()
+            )
+            session.append(result)
         batch.calls = ()
         batch.results = {}
 
@@ -351,7 +360,11 @@ class AgentLoop(Plugin, Loop):
         nothing."""
         for call in batch.calls:
             if call.id in batch.results:
-                session.append(Message.tool(call.id, batch.results[call.id]))
+                session.append(
+                    msgspec.structs.replace(
+                        Message.tool(call.id, batch.results[call.id]), timestamp=time.time()
+                    )
+                )
         self._fill(session, "(turn interrupted)")
 
     def _fill(self, session: Session, reason: str) -> None:
@@ -364,5 +377,9 @@ class AgentLoop(Plugin, Loop):
         for message in list(session.messages):
             for call in message.tool_calls:
                 if call.id not in answered:
-                    session.append(Message.tool(call.id, reason))
+                    session.append(
+                        msgspec.structs.replace(
+                            Message.tool(call.id, reason), timestamp=time.time()
+                        )
+                    )
                     answered.add(call.id)

@@ -7,8 +7,10 @@ members = [
     "coco",
     "coco-agent",
     "coco-api",
+    "coco-compaction",
     "coco-provider-anthropic",
     "coco-provider-openai",
+    "coco-sessions",
     "coco-tools",
     "coco-workspace",
 ]
@@ -144,6 +146,7 @@ dependencies = [
     { name = "coco" },
     { name = "coco-api" },
     { name = "coco-tools" },
+    { name = "msgspec" },
     { name = "textual" },
 ]
 
@@ -152,6 +155,7 @@ requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "coco-tools", editable = "packages/coco-tools" },
+    { name = "msgspec", specifier = ">=0.22.0" },
     { name = "textual", specifier = ">=8.2" },
 ]
 
@@ -168,6 +172,21 @@ dependencies = [
 requires-dist = [
     { name = "msgspec", specifier = ">=0.22.0" },
     { name = "pluggy", specifier = ">=1.6.0" },
+]
+
+[[package]]
+name = "coco-compaction"
+version = "0.1.0"
+source = { editable = "packages/coco-compaction" }
+dependencies = [
+    { name = "anyio" },
+    { name = "coco-api" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "anyio", specifier = ">=4.15.1" },
+    { name = "coco-api", editable = "packages/coco-api" },
 ]
 
 [[package]]
@@ -213,6 +232,23 @@ requires-dist = [
 ]
 
 [[package]]
+name = "coco-sessions"
+version = "0.1.0"
+source = { editable = "packages/coco-sessions" }
+dependencies = [
+    { name = "coco-api" },
+    { name = "msgspec" },
+    { name = "platformdirs" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "coco-api", editable = "packages/coco-api" },
+    { name = "msgspec", specifier = ">=0.22.0" },
+    { name = "platformdirs", specifier = ">=4.13" },
+]
+
+[[package]]
 name = "coco-tools"
 version = "0.1.0"
 source = { editable = "packages/coco-tools" }
@@ -235,8 +271,10 @@ dependencies = [
     { name = "coco" },
     { name = "coco-agent" },
     { name = "coco-api" },
+    { name = "coco-compaction" },
     { name = "coco-provider-anthropic" },
     { name = "coco-provider-openai" },
+    { name = "coco-sessions" },
     { name = "coco-tools" },
 ]
 
@@ -254,8 +292,10 @@ requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-provider-anthropic", editable = "packages/coco-provider-anthropic" },
     { name = "coco-provider-openai", editable = "packages/coco-provider-openai" },
+    { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
 ]
 

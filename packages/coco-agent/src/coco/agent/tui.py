@@ -24,10 +24,11 @@ from typing import Any, ClassVar, Protocol
 import anyio
 import typer
 from coco.agent.bridge import Bridge
-from coco.agent.capabilities import Console, Gate, SessionInfo
+from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
 from coco.agent.provider import ECHO_IMPL
 from coco.agent.state import read_selection
+from coco.api import SessionInfo
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
 from coco.api.models import Event, EventKind, Message
@@ -1665,6 +1666,7 @@ class ChatUI(Plugin, Gate, Console):
             ("model", "switch the selected model"),
             ("reload", "reload config and credentials"),
             ("sessions", "list, switch or start saved sessions"),
+            ("compact", "fold old turns into a summary"),
             ("quit", "leave the session"),
         ]
         caller = getattr(ctx.hook, "commands", None)

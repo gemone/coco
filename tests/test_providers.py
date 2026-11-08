@@ -14,7 +14,8 @@ from typing import Any, cast
 import anthropic
 import openai
 import pytest
-from coco.agent.capabilities import Loop, Sessions
+from coco.agent.capabilities import Loop
+from coco.api import Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
 from coco.api.errors import ProviderError
@@ -1141,6 +1142,7 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
         "tools",
         "agent-loop",
         "sessions",
+        "compaction",
         "agent-echo",
         "agent-commands",
     ]

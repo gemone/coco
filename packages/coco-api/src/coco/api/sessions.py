@@ -1,0 +1,44 @@
+"""The session-store contract: one plugin persists the conversation.
+
+The drive owns the in-memory :class:`~coco.api.models.Session`; a store plugin
+turns it into files. The capability is driver-selected (`ctx.select`), the
+store plugin provides it under its own name, and the drive calls it at the
+session's boundaries: named at ``begin``, appended after every turn via
+``turn_done``.
+"""
+
+from dataclasses import dataclass
+from typing import Protocol
+
+from coco.api.models import Session
+
+
+@dataclass(frozen=True, slots=True)
+class SessionInfo:
+    """One stored session's listing line."""
+
+    id: str
+    title: str
+    updated: str
+    turns: int
+
+
+class Sessions(Protocol):
+    """One stored conversation per file; append-only at the line level.
+
+    The store is driver-selected and called at the session's boundaries:
+    ``begin`` names a fresh session (reserving its id on disk so two chats
+    begun the same second never share one), ``turn_done`` appends the turn's
+    authoritative messages. ``load`` folds a file back into a ``Session``;
+    ``list_sessions``/``latest`` read the directory.
+    """
+
+    def begin(self, session: Session) -> None: ...
+
+    def turn_done(self, session: Session) -> None: ...
+
+    def list_sessions(self) -> tuple[SessionInfo, ...]: ...
+
+    def load(self, id_prefix: str) -> Session: ...
+
+    def latest(self) -> Session | None: ...

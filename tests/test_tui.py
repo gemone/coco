@@ -20,7 +20,6 @@ USER_GLYPH = chr(0x276F)
 import pytest
 from coco.agent.bridge import Bridge
 from coco.agent.catalogue import choices, providers
-from coco.agent.capabilities import SessionInfo
 from coco.agent.tui import (
     AddModelScreen,
     AgentBlock,
@@ -39,6 +38,7 @@ from coco.agent.tui import (
     _parse_params,
     session_list,
 )
+from coco.api import SessionInfo
 from coco.api.models import Event, EventKind, Message, ToolCall
 from coco.core.paths import config_file, credentials_file
 from coco.core.yaml import read_yaml, write_yaml
@@ -188,6 +188,7 @@ COMMANDS = [
     ("model", "switch the selected model"),
     ("reload", "reload config and credentials"),
     ("sessions", "list, switch or start saved sessions"),
+    ("compact", "fold old turns into a summary"),
     ("quit", "leave the session"),
     ("tools", "list the aggregated toolset"),
 ]
@@ -1690,6 +1691,7 @@ def test_the_completion_catalogue_keeps_builtins_ahead_of_plugin_commands():
         ("model", "switch the selected model"),
         ("reload", "reload config and credentials"),
         ("sessions", "list, switch or start saved sessions"),
+        ("compact", "fold old turns into a summary"),
         ("quit", "leave the session"),
         ("tools", "list the aggregated toolset"),
     ]
@@ -1703,7 +1705,15 @@ async def test_a_slash_shows_every_command_and_the_word_narrows_it():
         await pilot.press("/")
         await pilot.pause()
         assert command_panel(app) is not None
-        assert command_names(app) == ["menu", "model", "reload", "sessions", "quit", "tools"]
+        assert command_names(app) == [
+            "menu",
+            "model",
+            "reload",
+            "sessions",
+            "compact",
+            "quit",
+            "tools",
+        ]
 
         await pilot.press("t", "o")
         await pilot.pause()

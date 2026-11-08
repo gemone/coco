@@ -1,6 +1,6 @@
 Title: coco 最小核心
 Author(s): gemo
-Last updated: 2026-11-07
+Last updated: 2026-11-08
 Status: 已实现
 
 本文描述**当前代码**。
@@ -69,7 +69,7 @@ flowchart TD
 
 | 层 | 内容 | 可以 import |
 |:---|:---|:---|
-| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、工具契约（`Tool`）、命令扩展点（`Command`）、hookspec 标记、错误类型 | 无 coco 层 |
+| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
@@ -94,9 +94,10 @@ packages/
       context.py            # Context 协议
       config.py             # 配置模型（msgspec，frozen）
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
-      hooks.py              # 扩展点标记（hookspec / hookimpl），不含任何 hook
+      hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
       provider.py           # Model 协议、ModelSpec、FacadePlugin 基类
+      sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
@@ -134,10 +135,10 @@ packages/
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
       tui.py                # ChatUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
-      cli.py                # coco chat 入口：恢复选择、/model、/reload
+      cli.py                # coco chat 入口：恢复选择、/model、/reload、/compact、超限提醒
       commands.py           # agent-commands：内置命令插件
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.yaml   # plugins: [tools, agent-loop, agent-commands]
+      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, agent-commands]
       profiles/echo.yaml    # 同上，另加 agent-echo（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
@@ -149,6 +150,8 @@ packages/
     # 发给 API。选择 id 是 provider/model，由 chat 驱动选定；每次调用传一份
     # ModelSpec，适配器不读配置。
   coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / glob / grep）
+  coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）
+  coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
 ```
 
 真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
@@ -295,9 +298,13 @@ provider:
 
 一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 仍带本回合的 `{"reply"}`。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。
 
-会话持久化由 `sessions` 插件（能力 `Sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.yaml`：id、标题（首条 user 消息截断）、created/updated 时间戳与整份消息记录；每回合结束原子重写整份文件，`created` 沿用上次写入的值。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
+会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——比盘上已折叠数长的列表落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)），不比它长的列表是折叠结果、落 `compact` 行（payload 重置累计）。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
 
 三个恢复入口：`coco chat` 默认续上次的会话（`--new` 开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端在编辑框上方停靠会话面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
+
+`/compact` 把当前会话交给 `session_context` 扩展点修改。契约在 `coco.api.hooks.SessionSpec`：驱动以会话的完整消息列表加当前选择的适配器与已解析 spec 调用 `session_context(messages, model, spec)`，firstresult——多个插件可实现，第一个非 None 的回答就是替换列表；`None` 婉拒，没有实现时钩子不存在。装运实现是 `coco-compaction` 发行版（插件 `compaction`，在其 `setup` 里注册 hookspec 与实现，CommandPlugin 形状）：把最近 `keep_turns`（配置 `compaction: {keep_turns: 2}`）个用户回合之外的旧回合经当前模型摘要，失败即返回 `None`。压缩只是被装运的一种策略，不是契约本身。驱动的流程：无钩子 → 报告 `no compaction plugin in this profile`；钩子返回 `None` → `nothing folded`；拿到列表则就地替换会话消息、`turn_done` 落 `compact` 行、前端重放折叠后的记录、报告 `folded N -> M messages`。
+
+每回合后（和启动时）驱动做一次超限提醒：会话消息内容的字符总数对当前选择的 `meta.context_window` 估算，越过 70% 报告一次 `context ~N% of window — consider /compact`——每次越过只报一次，回落到线下重新武装（一次 `/compact` 折叠到线下即重新武装）；未配置 `context_window` 时全程静默。这是字符近似，不是 token 计数；驱动从不自动压缩，只提醒。
 
 ## Context 与所有权
 
@@ -322,7 +329,7 @@ provider:
 
 ## 核心不含什么
 
-- 任何具体协议：`Loop` / `Gate` / `Console` 属于应用层（`coco.agent.capabilities`），`Tool` 契约在 `coco.api`；
+- 任何具体协议：`Loop` / `Gate` / `Console` 属于应用层（`coco.agent.capabilities`），`Tool` 与 `Sessions` 契约在 `coco.api`；
 - 任何具体扩展点：`tools()` 之类的 hookspec 由定义它的层注册；
 - 模型调用、工具实现、Agent Loop、会话存储格式、权限规则、沙箱、UI 渲染；
 - 任何 `openai` / `docker` / `react` 这类业务名词；
@@ -342,4 +349,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包与 `coco-tools` 只依赖 `coco-api` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions` 与 `coco-compaction` 只依赖 `coco-api` |

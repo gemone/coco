@@ -63,6 +63,10 @@ class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defa
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
+    #: Epoch seconds when the message entered the conversation; None when the
+    #: caller has no clock on it (the field rides along but providers never
+    #: send it, and persistence carries it when set).
+    timestamp: float | None = None
 
     @classmethod
     def human(cls, content: str) -> Message:

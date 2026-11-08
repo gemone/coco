@@ -5,22 +5,24 @@ stamps come straight out of it -- so these tests pin the clock instead of
 racing one.
 """
 
+import json
 import re
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from itertools import count
+from pathlib import Path
 from typing import Any
 
 import pytest
-import coco.agent.sessions as sessions_module
-from coco.agent.capabilities import Sessions
-from coco.agent.sessions import SessionStore
+import coco.sessions as sessions_module
 from coco.api.config import AppConfig
 from coco.api.models import Message, Session, ToolCall
+from coco.api.sessions import Sessions
+from coco.sessions import SessionStore
 from coco.core.context import RealContext
 from coco.core.resolve import solve
-from coco.core.yaml import read_yaml
+from msgspec.structs import replace
 from platformdirs.unix import Unix
 
 from conftest import entry
@@ -47,6 +49,11 @@ def _stamp(moment: datetime, fmt: str) -> str:
         f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}"
         f" {moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}"
     )
+
+
+def _lines(path: Path) -> list[dict[str, Any]]:
+    """The file's lines, decoded: what the store wrote, read back raw."""
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 @pytest.fixture(autouse=True)
@@ -157,18 +164,44 @@ async def test_same_second_collisions_suffix_the_id(data_home, frozen):
     assert ids[2] == f"{ids[0]}-3"
 
 
+async def test_a_lost_create_race_suffixes_instead_of_sharing(data_home, monkeypatch):
+    """Two chats whose naming race picked the same id -- each preflight blind
+    to the other -- still cannot share a file: the begin line is created
+    exclusively, and the loser suffixes around the winner instead of
+    overwriting it."""
+    store = await store_for()
+    picks = iter(["20240101-090000", "20240101-090000-2"])
+    monkeypatch.setattr(store, "_new_id", lambda but_not=None: next(picks))
+
+    first = Session(id="cli")
+    store.begin(first)
+    second = Session(id="cli")
+    store.begin(second)
+
+    assert first.id == "20240101-090000"
+    assert second.id == "20240101-090000-2"
+    for session in (first, second):
+        lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+        assert lines[0]["kind"] == "begin"
+        assert lines[0]["id"] == session.id
+
+
 async def test_begin_reserves_the_id_against_other_processes(data_home):
-    """``begin`` writes a stub file the moment it names a session, so two
+    """``begin`` writes a begin line the moment it names a session, so two
     chats begun the same second in different processes suffix instead of
-    sharing one id. The stub carries no title or stamp: listings skip it
-    until ``turn_done`` fills the file in."""
+    sharing one id. The begin line carries no messages, so listings skip the
+    file until ``turn_done`` fills it in."""
     store = await store_for()
     session = Session(id="cli")
     store.begin(session)
 
-    path = data_home / "sessions" / f"{session.id}.yaml"
+    path = data_home / "sessions" / f"{session.id}.jsonl"
     assert path.exists(), "the id is reserved on disk"
-    assert read_yaml(path) == {"id": session.id}
+    lines = _lines(path)
+    assert lines[0]["seq"] == 0
+    assert lines[0]["kind"] == "begin"
+    assert lines[0]["id"] == session.id
+    assert isinstance(lines[0]["created"], str)
     assert store.list_sessions() == (), "an empty reservation is not a session"
     assert store.latest() is None
 
@@ -188,22 +221,21 @@ async def test_the_title_is_the_first_user_message_clipped(data_home):
     empty = Session(id="cli")
     store.begin(empty)
     store.turn_done(empty)
-    empty_raw = read_yaml(data_home / "sessions" / f"{empty.id}.yaml")
-    assert empty_raw["title"] == "(empty)"
 
     short = Session(id="cli")
     store.begin(short)
     short.append(Message.human("short question"))
     store.turn_done(short)
-    short_raw = read_yaml(data_home / "sessions" / f"{short.id}.yaml")
-    assert short_raw["title"] == "short question"
 
     long = Session(id="cli")
     store.begin(long)
     long.append(Message.human("x" * 60))
     store.turn_done(long)
-    long_raw = read_yaml(data_home / "sessions" / f"{long.id}.yaml")
-    assert long_raw["title"] == "x" * 40 + "…"
+
+    titles = {i.id: i.title for i in store.list_sessions()}
+    assert titles[empty.id] == "(empty)"
+    assert titles[short.id] == "short question"
+    assert titles[long.id] == "x" * 40 + "…"
 
 
 async def test_a_written_session_round_trips_through_load(data_home):
@@ -230,61 +262,64 @@ async def test_a_written_session_round_trips_through_load(data_home):
 
 
 async def test_load_takes_the_file_id_not_the_file_field(data_home):
-    """The filename is the id: ``load`` names the session from the listing, and
-    the file's own ``id`` field is informational. Rename the file and the
-    session loads under its new name."""
+    """The filename is the id: ``load`` names the session from the listing,
+    and the begin line's ``id`` field is informational. Rename the file and
+    the session loads under its new name."""
     store = await store_for()
 
     session = Session(id="cli")
     write_session(store, session)
-    (data_home / "sessions" / f"{session.id}.yaml").rename(
-        data_home / "sessions" / "19990101-010101.yaml"
+    (data_home / "sessions" / f"{session.id}.jsonl").rename(
+        data_home / "sessions" / "19990101-010101.jsonl"
     )
     loaded = store.load("1999")
     assert loaded.id == "19990101-010101"
 
 
-async def test_rewriting_keeps_created_and_refreshes_updated(data_home, frozen):
-    """``created`` is the first write's stamp and survives the rewrite; only
-    ``updated`` moves (pinned here, so both move in a live store)."""
+async def test_the_begin_line_pins_created_while_updated_stamps_each_turn(data_home, frozen):
+    """``created`` is the begin line's stamp and never moves; ``updated`` is
+    stamped per landing (pinned here, so both read the same)."""
     store = await store_for()
 
     session = Session(id="cli")
     write_session(store, session)
-    first = read_yaml(data_home / "sessions" / f"{session.id}.yaml")
+    path = data_home / "sessions" / f"{session.id}.jsonl"
+    first = _lines(path)
     session.append(Message.agent("a reply"))
     store.turn_done(session)
-    second = read_yaml(data_home / "sessions" / f"{session.id}.yaml")
-    assert second["created"] == first["created"]
-    assert second["updated"] == first["updated"]
+    second = _lines(path)
+    assert first[0] == second[0], "the begin line never moves"
+    assert second[1]["updated"] == first[1]["updated"] == first[0]["created"]
 
 
-async def test_a_corrupt_file_starts_fresh_on_rewrite(data_home):
-    """A previous file that does not parse is not a brick wall: the rewrite
-    succeeds and stamps itself as both created and updated."""
+async def test_a_torn_file_does_not_block_the_next_turn(data_home):
+    """A previous file that does not parse is not a brick wall: the next
+    landing appends past the junk, and the fold reads the good lines only."""
     store = await store_for()
 
     session = Session(id="cli")
     store.begin(session)
-    path = data_home / "sessions" / f"{session.id}.yaml"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("::: not yaml :::")
+    path = data_home / "sessions" / f"{session.id}.jsonl"
+    path.write_text("::: not json :::\n", encoding="utf-8")
     session.append(Message.human("again"))
     store.turn_done(session)
-    raw = read_yaml(path)
-    assert raw["created"] == raw["updated"]
+    loaded = store.load(session.id)
+    assert [m.content for m in loaded.messages] == ["again"]
 
 
 async def test_the_listing_skips_a_corrupt_file(data_home):
     """One damaged file must not remove the others from the picker -- or from
-    ``latest``: junk YAML and a not-a-transcript file are skipped."""
+    ``latest``: junk text and a decodable-but-not-a-transcript file are
+    skipped."""
     store = await store_for()
 
     good = Session(id="cli")
     write_session(store, good)
     junk_dir = data_home / "sessions"
-    (junk_dir / "19990101-000000.yaml").write_text("---\n- [a, b")
-    (junk_dir / "19990101-000100.yaml").write_text("title: not a transcript\n")
+    (junk_dir / "19990101-000000.jsonl").write_text("---\n- [a, b")
+    (junk_dir / "19990101-000100.jsonl").write_text(
+        '{"seq":0,"kind":"note","updated":"2024-01-01 09:00:00"}\n'
+    )
     (junk_dir / "notes.txt").write_text("not a session file")
 
     infos = store.list_sessions()
@@ -327,7 +362,7 @@ async def test_pruning_drops_the_oldest_beyond_keep(data_home):
         write_session(store, session)
         ids.append(session.id)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.yaml"))
+    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
     assert stems == sorted(ids[1:])
 
 
@@ -341,7 +376,7 @@ async def test_keep_one_keeps_only_the_current(data_home):
     current = Session(id="cli")
     write_session(store, current)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.yaml"))
+    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
     assert stems == [current.id]
 
 
@@ -355,7 +390,7 @@ async def test_keep_zero_keeps_everything(data_home):
         write_session(store, session)
         ids.append(session.id)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.yaml"))
+    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
     assert stems == sorted(ids)
 
 
@@ -398,7 +433,7 @@ async def test_project_scope_writes_beside_the_working_tree(tmp_path, monkeypatc
     session = Session(id="cli")
     write_session(store, session)
 
-    stems = sorted(p.stem for p in (tmp_path / ".coco" / "sessions").glob("*.yaml"))
+    stems = sorted(p.stem for p in (tmp_path / ".coco" / "sessions").glob("*.jsonl"))
     assert stems == [session.id]
 
 
@@ -410,7 +445,7 @@ async def test_an_unknown_location_falls_back_to_the_user_scope(data_home):
     session = Session(id="cli")
     write_session(store, session)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.yaml"))
+    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
     assert stems == [session.id]
 
 
@@ -424,7 +459,7 @@ async def test_without_the_override_the_platform_names_the_directory(monkeypatch
     session = Session(id="cli")
     write_session(store, session)
 
-    assert (tmp_path / "coco" / "sessions" / f"{session.id}.yaml").is_file()
+    assert (tmp_path / "coco" / "sessions" / f"{session.id}.jsonl").is_file()
 
 
 async def test_the_override_expanduser_tildes(data_home, tmp_path, monkeypatch):
@@ -437,4 +472,145 @@ async def test_the_override_expanduser_tildes(data_home, tmp_path, monkeypatch):
     session = Session(id="cli")
     write_session(store, session)
 
-    assert (tmp_path / "relocated-data" / "sessions" / f"{session.id}.yaml").is_file()
+    assert (tmp_path / "relocated-data" / "sessions" / f"{session.id}.jsonl").is_file()
+
+
+# --- the JSONL fold ---------------------------------------------------------------
+
+
+async def test_a_folded_conversation_lands_as_a_compact_line(data_home):
+    """Handing ``turn_done`` a conversation no longer than what is already on
+    disk is a fold: one compact line resets accumulation, later turns append
+    after it, and a load reads the folded list as the whole history."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    session.append(Message.agent("reply"))
+    store.turn_done(session)
+
+    session.messages[:] = [session.messages[0]]
+    store.turn_done(session)
+
+    session.append(Message.human("after"))
+    store.turn_done(session)
+
+    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    assert [line["kind"] for line in lines] == ["begin", "turn", "compact", "turn"]
+    assert [line["seq"] for line in lines] == [0, 1, 2, 3]
+    loaded = store.load(session.id)
+    assert [m.content for m in loaded.messages] == ["first", "after"]
+
+
+async def test_a_restarted_store_appends_after_the_compact_line(data_home):
+    """A fold survives the restart: a fresh store resumes the loaded session,
+    and its landing is a turn line carrying only what the turn added -- the
+    compact payload is not re-landed, and the whole file still folds to the
+    conversation."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    session.append(Message.agent("reply"))
+    store.turn_done(session)
+    session.messages[:] = [session.messages[0]]
+    store.turn_done(session)
+
+    resumed = await store_for()
+    loaded = resumed.load(session.id)
+    loaded.append(Message.human("after"))
+    resumed.turn_done(loaded)
+
+    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    assert [line["kind"] for line in lines] == ["begin", "turn", "compact", "turn"]
+    assert [line["seq"] for line in lines] == [0, 1, 2, 3]
+    assert [m["content"] for m in lines[3]["messages"]] == ["after"]
+    again = resumed.load(session.id)
+    assert [m.content for m in again.messages] == ["first", "after"]
+
+
+async def test_a_torn_tail_line_is_ignored(data_home):
+    """A line torn mid-append is skipped on read, and the next landing
+    terminates it and writes after it instead of concatenating onto it: the
+    crash costs at most the turn it was landing."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    write_session(store, session)
+    path = data_home / "sessions" / f"{session.id}.jsonl"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"seq":2,"kind":"turn","updated":"2024-01-01 09:00')
+
+    assert [i.id for i in store.list_sessions()] == [session.id]
+    loaded = store.load(session.id)
+    assert [m.content for m in loaded.messages] == [f"question {session.id}"]
+
+    session.append(Message.human("next"))
+    store.turn_done(session)
+    again = store.load(session.id)
+    assert [m.content for m in again.messages] == [f"question {session.id}", "next"]
+
+
+async def test_a_failed_append_leaves_its_turn_for_the_next_landing(data_home, monkeypatch):
+    """An append that fails leaves the cursor where it was: the file keeps the
+    landings before it, and the next ``turn_done`` re-lands everything the
+    failed one was carrying, lost turn included."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    store.turn_done(session)
+    path = data_home / "sessions" / f"{session.id}.jsonl"
+
+    real = sessions_module._append
+    failed = {"once": False}
+
+    def fail_once(path: Path, line: dict[str, Any]) -> None:
+        if not failed["once"]:
+            failed["once"] = True
+            raise OSError("disk full")
+        real(path, line)
+
+    monkeypatch.setattr(sessions_module, "_append", fail_once)
+
+    session.append(Message.human("lost"))
+    with pytest.raises(OSError):
+        store.turn_done(session)
+    assert len(_lines(path)) == 2, "the failed line never reached the file"
+    loaded = store.load(session.id)
+    assert [m.content for m in loaded.messages] == ["first"]
+
+    session.append(Message.human("after"))
+    store.turn_done(session)
+    lines = _lines(path)
+    assert len(lines) == 3
+    assert lines[2]["seq"] == 2
+    assert [m["content"] for m in lines[2]["messages"]] == ["lost", "after"]
+    loaded = store.load(session.id)
+    assert [m.content for m in loaded.messages] == ["first", "lost", "after"]
+
+
+async def test_a_stamped_message_round_trips_through_load(data_home):
+    """The drive's clock rides along: a stamped message lands as ``ts`` in the
+    line and comes back with its ``timestamp``; an unstamped one comes back
+    unstamped. Both compare equal to what went in, so the file is the session,
+    not a summary of it."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(replace(Message.human("hello"), timestamp=1735689600.0))
+    session.append(Message.agent("reply"))
+    store.turn_done(session)
+
+    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    landed = lines[1]["messages"]
+    assert landed[0]["ts"] == 1735689600.0
+    assert "ts" not in landed[1]
+
+    loaded = store.load(session.id)
+    assert list(loaded.messages) == list(session.messages)
+    assert loaded.messages[0].timestamp == 1735689600.0
