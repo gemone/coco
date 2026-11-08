@@ -214,6 +214,7 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
 
     assert [m.role for m in session.messages] == ["user", "assistant"]
     assert session.messages[-1].content == "echo: hi"
+    assert session.messages[-1].reasoning is None, "the echo adapter streams no thinking"
     assert [(e.kind, e.detail) for e in events] == [
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_DELTA, {"text": "echo: hi"}),
@@ -2027,6 +2028,60 @@ async def test_reasoning_streams_before_the_body(monkeypatch):
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_REASONING, {"text": "pondering"}),
         (EventKind.ASSISTANT_DELTA, {"text": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.TURN_FINISHED, {"reply": "done"}),
+    ]
+
+
+async def test_the_reply_stamps_the_full_streamed_reasoning(monkeypatch):
+    """A streaming call's thinking lands on the reply: the coalescer keeps
+    every ``REASONING`` fragment whole on its ``reasoning`` attribute, whatever
+    the coalescing did to the event stream, and the loop stamps that
+    accumulation onto the authoritative reply -- ``None`` when none streamed."""
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
+    chunks = (
+        Delta(kind=DeltaKind.REASONING, text="thin"),
+        Delta(kind=DeltaKind.REASONING, text="king"),
+        Delta(kind=DeltaKind.TEXT, text="done"),
+    )
+
+    outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
+
+    assert outcome.failure is None
+    assert [(e.kind, e.detail) for e in outcome.events] == [
+        (EventKind.TURN_STARTED, None),
+        (EventKind.ASSISTANT_REASONING, {"text": "thin"}),
+        (EventKind.ASSISTANT_REASONING, {"text": "king"}),
+        (EventKind.ASSISTANT_DELTA, {"text": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.TURN_FINISHED, {"reply": "done"}),
+    ], "the events stay coalesced; the attribute is what keeps the whole"
+    reply = outcome.session.messages[-1]
+    assert reply.content == "done"
+    assert reply.reasoning == "thinking", "the fragments concatenate in order"
+
+    plain = await scripted_turn(Streamed(Message.agent("done"), body("done")))
+    assert plain.session.messages[-1].reasoning is None, "no reasoning, no stamp"
+
+
+async def test_reasoning_across_a_kind_switch_stays_in_order(monkeypatch):
+    """Reasoning that resumes after body text rejoins the same accumulation:
+    ``REASONING`` fragments concatenate in arrival order across kind
+    switches, whatever interleaving the event stream shows."""
+    monkeypatch.setattr("coco.api.provider.time.monotonic", lambda: 0.0)
+    chunks = (
+        Delta(kind=DeltaKind.REASONING, text="thin"),
+        Delta(kind=DeltaKind.TEXT, text="done"),
+        Delta(kind=DeltaKind.REASONING, text="king"),
+    )
+
+    outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
+
+    assert outcome.failure is None
+    reply = outcome.session.messages[-1]
+    assert reply.reasoning == "thinking", "the accumulation crosses kind switches"
+    assert [(e.kind, e.detail) for e in outcome.events][-3:] == [
+        (EventKind.ASSISTANT_REASONING, {"text": "king"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]

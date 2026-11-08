@@ -1333,11 +1333,13 @@ class ChatApp(App[None]):
 
         The replay is the render entry points themselves, the same ones a live
         turn paints with: a user message, an assistant reply's text, a tool
-        result as a completed rail block keyed to its call id. Assistant
-        tool_calls themselves are not rendered -- only their text content.
-        The placeholder belongs to an empty session, so a non-empty history
-        retires it and an empty one leaves it standing; ctrl+t's target resets
-        with the transcript it pointed into.
+        result as a completed rail block keyed to its call id. An assistant
+        message's reasoning replays as a folded thinking block above its reply
+        -- the same widget, fold line and ctrl+t surface the live path folds
+        to. Assistant tool_calls themselves are not rendered -- only their text
+        content. The placeholder belongs to an empty session, so a non-empty
+        history retires it and an empty one leaves it standing; ctrl+t's target
+        resets with the transcript it pointed into.
         """
         log = self._transcript()
         for child in list(log.children):
@@ -1345,6 +1347,16 @@ class ChatApp(App[None]):
         self._last_detail = None
         self._paint_ribbon()
         for message in messages:
+            if message.reasoning:
+                # A message that thinks shows its thinking, whatever role it
+                # rides under -- the compaction summary is user-role and
+                # carries the fold's reasoning. The block lands folded,
+                # exactly as the live path folds it when the body starts.
+                block = ReasoningBlock(muted=self._token("text-muted", "dim"))
+                block.extend(message.reasoning)
+                block.collapse()
+                self._append(block)
+                self._remember_detail(block)
             if message.role == "user":
                 self.show_user(message.content)
             elif message.role == "assistant":

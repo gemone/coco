@@ -592,3 +592,25 @@ async def test_a_stamped_message_round_trips_through_load(data_home):
     loaded = store.load(session.id)
     assert list(loaded.messages) == list(session.messages)
     assert loaded.messages[0].timestamp == 1735689600.0
+
+
+async def test_a_thinking_message_round_trips_through_load(data_home):
+    """The model's thinking rides along like the stamp: a message carrying
+    ``reasoning`` lands with a ``reasoning`` key and comes back with it; a
+    message without one keeps the key out of the line, like ``ts``."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(replace(Message.agent("reply"), reasoning="pondering"))
+    session.append(Message.human("plain"))
+    store.turn_done(session)
+
+    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    landed = lines[1]["messages"]
+    assert landed[0]["reasoning"] == "pondering"
+    assert "reasoning" not in landed[1], "no thinking, no key"
+
+    loaded = store.load(session.id)
+    assert list(loaded.messages) == list(session.messages)
+    assert loaded.messages[0].reasoning == "pondering"

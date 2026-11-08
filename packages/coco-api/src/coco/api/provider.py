@@ -72,11 +72,16 @@ class DeltaCoalescer:
     returns -- or, on a failure, first thing in the unwind.
     Reasoning becomes ``ASSISTANT_REASONING``, body text
     ``ASSISTANT_DELTA``; the authoritative reply travels separately in
-    ``ASSISTANT_FINISHED``.
+    ``ASSISTANT_FINISHED``. Every ``REASONING`` fragment also accumulates on
+    the public ``reasoning`` attribute, so the call's thinking survives the
+    coalescing whole -- the events stay coalesced, the attribute does not.
     """
 
     def __init__(self, ctx: Context) -> None:
         self._ctx = ctx
+        # Every REASONING fragment, concatenated in arrival order: the call's
+        # thinking whole, whatever the coalescing did to the event stream.
+        self.reasoning = ""
         self._kind: DeltaKind | None = None
         self._buffer = ""
         self._last_flush: dict[DeltaKind, float | None] = {
@@ -94,6 +99,8 @@ class DeltaCoalescer:
         if self._kind is not None and delta.kind != self._kind:
             self.flush()
         self._kind = delta.kind
+        if delta.kind == DeltaKind.REASONING:
+            self.reasoning += delta.text
         self._buffer += delta.text
         now = time.monotonic()
         last = self._last_flush[delta.kind]

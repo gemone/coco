@@ -18,6 +18,7 @@ from typing import Any, cast
 USER_GLYPH = chr(0x276F)
 
 import pytest
+from msgspec.structs import replace
 from coco.agent.bridge import Bridge
 from coco.agent.catalogue import choices, providers
 from coco.agent.tui import (
@@ -1909,6 +1910,34 @@ async def test_load_history_replays_the_stored_blocks_in_order():
         assert tool.tool == "", "the stored transcript has no tool name"
         assert tool.result == "the content", "the result rides the block for ctrl+t"
         assert "done" in block_text(blocks(app)[-1])
+
+
+async def test_load_history_replays_a_stored_thinking_block():
+    """A stored assistant message's reasoning replays as a folded thinking
+    block above its reply -- the same widget, fold line and ctrl+t surface the
+    live path folds to."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.load_history(
+            [
+                Message.human("hello"),
+                replace(Message.agent("done"), reasoning="some thinking"),
+            ]
+        )
+        await pilot.pause()  # the stale blocks' removal flushes with the frame
+        assert [type(block) for block in blocks(app)] == [UserBlock, ReasoningBlock, AgentBlock]
+        reasoning = blocks(app)[1]
+        assert isinstance(reasoning, ReasoningBlock)
+        assert not reasoning.expanded, "replayed thinking lands folded"
+        assert reasoning.result == "some thinking"
+        rendered = block_text(reasoning)
+        assert "thinking · 13 chars" in rendered
+        assert "some thinking" not in rendered
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert reasoning.expanded, "ctrl+t unfolds the replayed thinking"
+        assert "some thinking" in block_text(reasoning)
 
 
 async def test_load_history_clears_and_keeps_the_placeholder_rules():

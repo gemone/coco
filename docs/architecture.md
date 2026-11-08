@@ -265,7 +265,7 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 
 ## provider 契约
 
-`Model.complete(..., on_delta=...)` 的流式由调用方开启：传入 sink 时适配器发流式请求，按模型产生的顺序对每条非空 `Delta` 调用一次；sink 是单一有序通道，`Delta.kind`（`DeltaKind.TEXT` / `DeltaKind.REASONING`）区分正文与思考。回调在调用方的任务上同步执行（事件循环线程），必须快速返回，它抛出的异常原样上抛、不包装成 `ProviderError`。reasoning 只用于展示，从不进入权威的 `Message`，也可能完全缺失；返回的 `Message` 始终是权威回复。不传 sink 时走非流式请求，回复整段返回。新增的关键字参数对现有 `Model` 实现是破坏性变更：`complete` 必须接受 `on_delta`，仓库内适配器已同步更新。适配器使用异步 SDK 客户端（`AsyncOpenAI` / `AsyncAnthropic`）。
+`Model.complete(..., on_delta=...)` 的流式由调用方开启：传入 sink 时适配器发流式请求，按模型产生的顺序对每条非空 `Delta` 调用一次；sink 是单一有序通道，`Delta.kind`（`DeltaKind.TEXT` / `DeltaKind.REASONING`）区分正文与思考。回调在调用方的任务上同步执行（事件循环线程），必须快速返回，它抛出的异常原样上抛、不包装成 `ProviderError`。reasoning 只用于展示，从不进入适配器返回的 `Message`，也可能完全缺失；返回的 `Message` 始终是权威回复（循环随后把思考经 coalescer 的累积落进 `reply.reasoning`，随会话持久化）。不传 sink 时走非流式请求，回复整段返回。新增的关键字参数对现有 `Model` 实现是破坏性变更：`complete` 必须接受 `on_delta`，仓库内适配器已同步更新。适配器使用异步 SDK 客户端（`AsyncOpenAI` / `AsyncAnthropic`）。
 
 ## chat 驱动
 
@@ -298,7 +298,7 @@ provider:
 
 一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 仍带本回合的 `{"reply"}`。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。
 
-会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——比盘上已折叠数长的列表落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)），不比它长的列表是折叠结果、落 `compact` 行（payload 重置累计）。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
+会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——比盘上已折叠数长的列表落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)），不比它长的列表是折叠结果、落 `compact` 行（payload 重置累计）。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`；模型的思考同理随消息携带（`reasoning`，无则省略），fold 一并还原回 `Message.reasoning`。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
 
 三个恢复入口：`coco chat` 默认续上次的会话（`--new` 开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端在编辑框上方停靠会话面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
 

@@ -171,6 +171,29 @@ async def test_the_fold_streams_deltas_and_closes_the_live_block(monkeypatch) ->
     ]
 
 
+async def test_the_summary_carries_the_folds_reasoning() -> None:
+    """The summarizing call's thinking rides on the summary message: the sink
+    holds every reasoning fragment whole, exactly as the loop stamps a turn's
+    reply -- ``None`` when the fold streamed none."""
+    model = RecordingModel(
+        "the work so far",
+        deltas=(
+            Delta(kind=DeltaKind.REASONING, text="pondering"),
+            Delta(kind=DeltaKind.TEXT, text="the work so far"),
+        ),
+    )
+    out = await _fold(_turns(3), model)
+    assert out is not None
+    summary = out[0]
+    assert summary.role == "user"
+    assert summary.reasoning == "pondering"
+    assert summary.content.endswith("the work so far")
+
+    plain = await _fold(_turns(3), RecordingModel("the work so far"))
+    assert plain is not None
+    assert plain[0].reasoning is None, "no thinking, no stamp"
+
+
 async def test_a_model_failure_raises_and_closes_the_live_block() -> None:
     """A provider error propagates -- failure and decline are different
     outcomes -- but the fold still closes the front's live block: what it

@@ -84,8 +84,8 @@ def _title(messages: list[Message]) -> str:
 
 def _raw(message: Message) -> dict[str, Any]:
     """One message dict-ified for the file: provenance spelled out, the tool
-    fields only when they carry data, the drive's stamp as ``ts`` only when
-    there is a clock on it."""
+    fields only when they carry data, the drive's stamp as ``ts`` and the
+    model's thinking as ``reasoning`` only when there is one."""
     raw: dict[str, Any] = {
         "role": message.role,
         "provenance": message.provenance.value,
@@ -98,6 +98,8 @@ def _raw(message: Message) -> dict[str, Any]:
         ]
     if message.tool_call_id is not None:
         raw["tool_call_id"] = message.tool_call_id
+    if message.reasoning is not None:
+        raw["reasoning"] = message.reasoning
     if message.timestamp is not None:
         raw["ts"] = message.timestamp
     return raw

@@ -67,6 +67,11 @@ class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defa
     #: caller has no clock on it (the field rides along but providers never
     #: send it, and persistence carries it when set).
     timestamp: float | None = None
+    #: The model's thinking streamed beside the reply, whole; None when the
+    #: call streamed none (the field rides along but providers never send it:
+    #: the loop stamps it from the coalescing sink, and persistence carries it
+    #: when set).
+    reasoning: str | None = None
 
     @classmethod
     def human(cls, content: str) -> Message:

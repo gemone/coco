@@ -107,9 +107,11 @@ class AgentLoop(Plugin, Loop):
         ``ASSISTANT_REASONING`` events and its body text as
         ``ASSISTANT_DELTA`` events, coalesced per kind by the sink, and the
         call closes with one ``ASSISTANT_FINISHED`` carrying the authoritative
-        ``reply.content``. A call that raises or is cancelled flushes what it
-        streamed, emits the finish with an empty reply so the front can close
-        its live block, and re-raises.
+        ``reply.content``. The reply that lands carries the call's thinking in
+        ``reply.reasoning`` -- the sink's full accumulation, ``None`` when none
+        streamed -- so the transcript keeps what the model thought. A call that
+        raises or is cancelled flushes what it streamed, emits the finish with
+        an empty reply so the front can close its live block, and re-raises.
         """
         turn = sum(1 for m in session.messages if m.role == "user") + 1
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
@@ -137,8 +139,12 @@ class AgentLoop(Plugin, Loop):
                 sink.flush()
                 # The reply's clock: when it joined the conversation, so the
                 # transcript can order by time later. Providers never send the
-                # field; the loop owns the stamp.
-                reply = msgspec.structs.replace(reply, timestamp=time.time())
+                # field; the loop owns the stamp. The call's thinking rides on
+                # the same stamp: the coalescer holds every reasoning fragment
+                # whole, so the reply lands carrying it for the transcript.
+                reply = msgspec.structs.replace(
+                    reply, reasoning=sink.reasoning or None, timestamp=time.time()
+                )
                 session.append(reply)
                 ctx.emit(
                     Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.content})

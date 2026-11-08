@@ -87,7 +87,9 @@ class Compaction(Plugin):
         fold and the hook declines. Otherwise the old turns plus one
         instruction go to the model exactly once, and the answer becomes the
         summary message: user role, ``[conversation summary]`` prefix, stamped
-        with the fold time. The summary rides as user role so the provider and
+        with the fold time, carrying the fold's thinking in ``reasoning`` --
+        the sink's full accumulation, exactly as the loop stamps a turn's
+        reply. The summary rides as user role so the provider and
         the loop treat it as conversation input; provenance ``AGENT`` says an
         agent authored it, not the human whose name it speaks with -- an audit
         reading the transcript can tell the two apart. The trailing turns are
@@ -139,6 +141,7 @@ class Compaction(Plugin):
                 role="user",
                 content=_SUMMARY_PREFIX + reply.content,
                 provenance=Provenance.AGENT,
+                reasoning=sink.reasoning or None,
                 timestamp=time.time(),
             )
             return [summary, *messages[cut:]]
