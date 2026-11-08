@@ -1718,6 +1718,7 @@ def test_the_completion_catalogue_keeps_builtins_ahead_of_plugin_commands():
         ("menu", "open the menu"),
         ("model", "switch the selected model"),
         ("reload", "reload config and credentials"),
+        ("new", "start a fresh session"),
         ("sessions", "list, switch or start saved sessions"),
         ("compact", "fold old turns into a summary"),
         ("quit", "leave the session"),

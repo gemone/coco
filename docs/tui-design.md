@@ -69,12 +69,12 @@ Status: 已实现
 | 归属 | 命令 | 说明 |
 |:---|:---|:---|
 | 前端 | `/menu` | 前端拦截，打开或关闭统一菜单；行模式回答菜单是终端功能 |
-| 驱动 | `/model <provider>/<model>`、`/reload`、`/sessions`、`/compact`、`/quit` | 切换模型（参数必填；省略时只打印用法）、重读配置与凭据缓存、会话热切换（无参时终端前端停靠会话面板、行模式打印编号列表）、把旧回合折叠成摘要（经 `session_context` 扩展点，无插件时报告）、结束会话 |
+| 驱动 | `/model <provider>/<model>`、`/reload`、`/new`、`/sessions`、`/compact`、`/quit` | 切换模型（参数必填；省略时只打印用法）、重读配置与凭据缓存、开新会话并清空记录区（报告 `new session <id>`）、会话热切换（无参时终端前端停靠会话面板、行模式打印编号列表）、把旧回合折叠成摘要（经 `session_context` 扩展点，无插件时报告）、结束会话 |
 | 插件 | `/tools`、`/config` 与第三方命令 | 经 `coco.api.commands` 扩展点汇聚；驱动派发，前端列出 |
 
 插件命令实现 `Command` 协议：`name`（裸名）、`summary`（补全列表的一行摘要）、`run(ctx, arguments)` 返回一行文本由前端呈现，返回 `None` 表示静默。内置命令插件 `agent-commands` 提供 `/tools` 与 `/config`，与会话共用同一扩展点，第三方插件按同一条路径加入。
 
-`/sessions` 在会话内切换保存的对话：无参时终端前端在编辑框上方停靠会话面板——首行 `(new session)`，其后每个会话一行 `MM-dd HH:mm  标题 (n turns)`，按更新时间倒序；行模式打印编号列表。`/sessions <id前缀>` 载入该会话（前缀须唯一命中，零匹配或多匹配报告原因），重放记录并报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。面板内 `up`/`down` 移动高亮，`enter` 选中即向驱动发 `/sessions <id>`（首行发 `/sessions new`），`escape` 关闭且不改变当前会话。装配里没有 `sessions` 插件时 `/sessions` 报告一行说明。
+`/sessions` 在会话内切换保存的对话：无参时终端前端在编辑框上方停靠会话面板——首行 `(new session)`，其后每个会话一行 `MM-dd HH:mm  标题 (n turns)`，按更新时间倒序；行模式打印编号列表。`/sessions <id前缀>` 载入该会话（前缀须唯一命中，零匹配或多匹配报告原因），重放记录并报告 `switched to <id>`；`/new` 与面板首行的 `/sessions new` 是同一件事：开新会话、清空记录区、在存储上预留新 id，报告 `new session <id>`。面板内 `up`/`down` 移动高亮，`enter` 选中即向驱动发 `/sessions <id>`（首行发 `/sessions new`），`escape` 关闭且不改变当前会话。装配里没有 `sessions` 插件时 `/sessions` 报告一行说明。
 
 输入以 `/` 开头的裸词时，编辑框上方出现补全面板：每行 `/名称  摘要`，按前缀实时过滤；`up`/`down` 移动高亮，`enter`/`tab` 接受为 `/名称 ` 并关闭面板，`escape` 关闭，空格结束裸词状态。接受只填编辑框，再次 `enter` 才提交给驱动。补全面板与统一菜单互斥。补全只在 TUI 前端存在，行模式没有候选面板。
 

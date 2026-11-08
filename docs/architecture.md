@@ -135,7 +135,7 @@ packages/
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
       tui.py                # ChatUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
-      cli.py                # coco chat 入口：恢复选择、/model、/reload、/compact、审查徽标、超限提醒
+      cli.py                # coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, agent-commands]
@@ -303,7 +303,7 @@ provider:
 
 会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——比盘上已折叠数长的列表落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)），不比它长的列表是折叠结果、落 `compact` 行（payload 重置累计）。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`；模型的思考同理随消息携带（`reasoning`，无则省略），fold 一并还原回 `Message.reasoning`。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
 
-三个恢复入口：`coco chat` 默认续上次的会话（`--new` 开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端在编辑框上方停靠会话面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
+三个恢复入口：`coco chat` 默认续上次的会话（`--new` 开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/new` 开新会话（等同于面板首行的 `/sessions new`：存储预留新 id、记录区清空、报告 `new session <id>`），`/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端在编辑框上方停靠会话面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
 
 `/compact` 把当前会话交给 `session_context` 扩展点修改。契约在 `coco.api.hooks.SessionSpec`：驱动以会话的完整消息列表加当前选择的适配器与已解析 spec 调用 `session_context(messages, model, spec)`；实现是 async 的，pluggy 把各实现的协程一次性交给驱动，驱动按 pluggy 的交付顺序逐个 await，第一个非 None 的回答就是替换列表；`None` 婉拒（上下文不变），实现抛错则向上传播——驱动只上报 `ProviderError`，其余异常与回合失败同路径展开，失败与婉拒是两种结局；没有实现时钩子不存在。装运实现是 `coco-compaction` 发行版（插件 `compaction`，在其 `setup` 里注册 hookspec 与实现）：把最近 `keep_turns`（配置 `compaction: {keep_turns: 2}`）个用户回合之外的旧回合经当前模型摘要。钩子直接 await 模型调用，摘要以 delta 事件流式过总线，折叠收尾发一条空回复的 `ASSISTANT_FINISHED` 关闭前端活动块；provider 失败向上抛出，由驱动上报。压缩是契约的一种装运实现，契约允许任何修改上下文的实现。驱动的流程：无钩子 → 报告 `no compaction plugin in this profile`；全部婉拒 → `nothing folded`；实现抛错 → 以 `(...)` 上报异常；被取消 → `(fold cancelled)`；拿到列表则就地替换会话消息、`turn_done` 落 `compact` 行、前端重放折叠后的记录、报告 `folded N -> M messages`。
 

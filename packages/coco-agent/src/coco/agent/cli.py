@@ -176,6 +176,25 @@ def _open_session(
     return session
 
 
+def _fresh_session(
+    store: Sessions | None, console: Console, front: SessionsFront | None
+) -> Session:
+    """A new conversation, mid-drive: a fresh session, a fresh id from the
+    store when one is attached, and a cleared transcript.
+
+    The old session needs no saving: every turn landed on disk as it finished.
+    A store assigns the id through ``begin``, so the new conversation is
+    reserved on disk at once, like the launch path's ``--new``.
+    """
+    session = Session(id="cli")
+    if store is not None:
+        store.begin(session)
+    if front is not None:
+        front.load_history(session.messages)
+    console.report(f"new session {session.id}" if store is not None else "new session")
+    return session
+
+
 def _resume_notice(store: Sessions, session: Session) -> str:
     """The resumed line: id plus the listing's title, so the user knows which
     conversation came back; the title is the store's, not a re-derivation."""
@@ -216,7 +235,9 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
     selection through ``Console.set_model``; remembering it is ``state``'s job.
     When the ``sessions`` plugin is in the assembly, the drive also selects the
     ``Sessions`` store: the session begins on it, ``/sessions`` lists, opens
-    the picker or switches in place, ``/compact`` folds the conversation
+    the picker or switches in place, ``/new`` begins a fresh conversation --
+    a new id on the store and a cleared transcript, the old one already on
+    disk -- ``/compact`` folds the conversation
     through the ``session_context`` hook -- one await under the same cancel
     watcher as a turn, its failure reported instead of mistaken for a decline
     -- and every turn -- interrupted ones included, the persist sits in the
@@ -269,6 +290,13 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
             name, args = name.strip(), args.strip()
             if name == "quit":
                 break
+            if name == "new":
+                # The store reserved the old conversation and every turn
+                # landed as it finished; swapping the session is the whole
+                # switch. The reminder state restarts with the transcript.
+                session = _fresh_session(store, console, front)
+                reminded = False
+                continue
             if name == "model":
                 if not args:
                     console.report("usage: /model <provider>/<model>")
@@ -301,10 +329,9 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                         front.open_sessions(store.list_sessions())
                     continue
                 if args == "new":
-                    session = Session(id="cli")
-                    store.begin(session)
-                    if front is not None:
-                        front.load_history(session.messages)
+                    # The picker's first row; same fresh conversation as /new.
+                    session = _fresh_session(store, console, front)
+                    reminded = False
                     continue
                 try:
                     session = store.load(args)
@@ -313,6 +340,9 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                 except ValueError as exc:
                     console.report(str(exc))
                     continue
+                # A different conversation has a different size: the crossing
+                # state belongs to the transcript it was computed from.
+                reminded = False
                 console.report(f"switched to {session.id}")
                 continue
             if name == "compact":
@@ -435,7 +465,9 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                     console.report(result)
                 continue
             available = ", ".join(
-                sorted({*commands, "menu", "model", "quit", "reload", "sessions", "compact"})
+                sorted(
+                    {*commands, "menu", "model", "new", "quit", "reload", "sessions", "compact"}
+                )
             )
             console.report(f"unknown command /{name}; commands: {available}")
             continue

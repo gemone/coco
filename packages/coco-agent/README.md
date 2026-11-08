@@ -85,7 +85,9 @@ the core never imports.
   front docks the session panel -- `(new session)` first, then
   `MM-dd HH:mm  title (n turns)`, newest first -- line mode prints the
   numbered list; `/sessions <prefix>` loads, replays the transcript and
-  reports `switched to <id>`; `/sessions new` starts fresh and clears it. A
+  reports `switched to <id>`; `/new` starts a fresh conversation mid-chat --
+  a new id on the store, the transcript cleared, the old one already on disk
+  -- and `/sessions new` is the picker's row for the same thing. A
   resume is announced as `resumed <id> — <title>`. The store reads a
   top-level `sessions` section:
 

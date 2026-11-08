@@ -424,7 +424,7 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert (
-        "unknown command /nope; commands: compact, config, menu, model, quit, reload, sessions, tools"
+        "unknown command /nope; commands: compact, config, menu, model, new, quit, reload, sessions, tools"
         in result.output
     )
 
@@ -532,7 +532,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
 
     assert RecordingConsole.reports == [
         "hello there",
-        "unknown command /nope; commands: compact, greet, menu, model, quit, reload, sessions",
+        "unknown command /nope; commands: compact, greet, menu, model, new, quit, reload, sessions",
     ]
 
 
@@ -970,6 +970,26 @@ async def test_the_new_flag_starts_a_fresh_session(coco_home, monkeypatch, tmp_p
     assert RecordingConsole.reports == []
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (1, "wire-fast")
+
+
+async def test_new_begins_a_fresh_session_mid_drive(coco_home, monkeypatch, tmp_path):
+    """``/new`` swaps to a fresh conversation in place: a new id reserved on
+    the store, an emptied transcript, and the next turn runs on the new
+    session alone -- the old one is already on disk, turn by turn."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(
+        ["hi", "/new", "hi again"], config=config, monkeypatch=monkeypatch, store=True
+    )
+
+    [(first, count_one, _), (second, count_two, _)] = RecordingLoop.turns
+    assert first != second, "the second turn ran on a different session object"
+    assert (count_one, count_two) == (1, 1), "the new session starts empty"
+    [notice] = RecordingConsole.reports
+    assert notice.startswith("new session ")
+    assert RecordingConsole.history[-1] == [], "the transcript was cleared"
 
 
 async def test_the_resume_flag_loads_by_id_prefix(coco_home, monkeypatch, tmp_path):
