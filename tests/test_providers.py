@@ -398,6 +398,47 @@ async def test_openai_chat_complete_builds_the_call_from_the_spec(coco_home, mon
     assert client["default_headers"]["X-Team"] == "coco"
 
 
+async def test_openai_chat_sends_the_system_prompt_as_a_leading_message(coco_home, monkeypatch):
+    """``ModelSpec.system`` rides as the first Chat Completions message, so
+    the conversation keeps its own roles untouched."""
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m", system="be brief"))
+
+    assert captured["calls"][-1]["messages"] == [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "hi"},
+    ]
+
+
+async def test_openai_responses_sends_the_system_prompt_as_instructions(coco_home, monkeypatch):
+    """The Responses API has a top-level ``instructions`` slot; an empty
+    system prompt leaves it unset rather than sending an empty value."""
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m", system="be brief"))
+
+    assert captured["calls"][-1]["instructions"] == "be brief"
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert "instructions" not in captured["calls"][-1]
+
+
+async def test_anthropic_sends_the_system_prompt_top_level(coco_home, monkeypatch):
+    """Anthropic's Messages API takes ``system`` beside the conversation, not
+    as a message; an empty prompt omits the parameter."""
+    _, model, captured = await set_up(AnthropicModel, monkeypatch)
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m", system="be brief"))
+
+    assert captured["calls"][-1]["system"] == "be brief"
+
+    await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert "system" not in captured["calls"][-1]
+
+
 async def test_openai_chat_defaults_the_endpoint_timeout_and_headers(coco_home, monkeypatch):
     _, model, captured = await set_up(OpenAIModel, monkeypatch)
 
@@ -522,13 +563,16 @@ async def test_reserved_params_are_refused_by_name(plugin_cls, coco_home, monkey
     """A parameter the adapter builds itself would be silently overwritten, so
     the spec's parameters may not set it."""
     _, model, captured = await set_up(plugin_cls, monkeypatch)
-    spec = ModelSpec(id="m", params={"model": "other", "messages": [], "timeout": 1})
+    spec = ModelSpec(
+        id="m", params={"model": "other", "messages": [], "timeout": 1, "system": "hijack"}
+    )
 
     with pytest.raises(ProviderError) as exc:
         await model.complete([Message.human("hi")], spec=spec)
 
     message = str(exc.value)
     assert "model" in message and "messages" in message and "timeout" in message
+    assert "system" in message
     assert captured["calls"] == []
 
 
@@ -1143,6 +1187,7 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "context",
         "auto-review",
         "agent-echo",
         "agent-commands",

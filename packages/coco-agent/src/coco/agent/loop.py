@@ -4,6 +4,7 @@ import contextlib
 import json
 import time
 from collections.abc import Sequence
+from pathlib import Path
 
 import msgspec
 from dataclasses import dataclass
@@ -103,7 +104,10 @@ class AgentLoop(Plugin, Loop):
         """One turn: model calls and tool rounds until a plain reply.
 
         ``model`` is the adapter the driver selected; ``spec`` is the resolved
-        call handed to it unchanged -- both are per-turn, never stored.
+        call handed to it -- both are per-turn, never stored. The provider
+        sees the spec carrying the turn's system prompt, joined from the
+        ``system_context`` contributors; the driver's spec is left untouched
+        when they contribute nothing.
 
         The turn exits with a balanced ledger -- every assistant tool_calls
         segment has its tool replies -- so the next provider call never sees
@@ -126,6 +130,11 @@ class AgentLoop(Plugin, Loop):
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
         batch = _Batch()
         try:
+            # The system prompt is the turn's, like the spec it rides on:
+            # rebuilt from the contributors now, so a file edited between
+            # turns is seen. Inside the try: a contributor that raises must
+            # still pop the trace.
+            spec = self._system(ctx, session, spec)
             ctx.emit(Event(kind=EventKind.TURN_STARTED))
             rounds = 0
             while True:
@@ -172,6 +181,25 @@ class AgentLoop(Plugin, Loop):
         finally:
             self._repair(session, batch)
             tracing.pop(token)
+
+    def _system(self, ctx: Context, session: Session, spec: ModelSpec) -> ModelSpec:
+        """The turn's spec, carrying the joined system prompt.
+
+        Every ``system_context`` implementation contributes one fragment; the
+        non-``None`` fragments join with a blank line, in the order pluggy
+        delivers them. The spec is frozen, so a contributing turn gets a copy
+        and a turn with no contributors keeps the driver's spec untouched --
+        the loop stores neither, exactly as it stores no other per-turn state.
+        The working directory is the turn's root: the process runs in the
+        directory the driver was launched from.
+        """
+        caller = getattr(ctx.hook, "system_context", None)
+        if caller is None:
+            return spec
+        fragments = [fragment for fragment in caller(root=Path.cwd(), session=session) if fragment]
+        if not fragments:
+            return spec
+        return msgspec.structs.replace(spec, system="\n\n".join(fragments))
 
     def _toolset(self, ctx: Context) -> tuple[Tool, ...]:
         """The aggregated toolset for one model call, read fresh each round.

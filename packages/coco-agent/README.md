@@ -98,6 +98,16 @@ the core never imports.
   ```
 
   A profile without the plugin runs the same chat with no persistence.
+- Every turn carries a system prompt assembled through the `system_context`
+  extension point (`coco.api.hooks.SystemSpec`): each implementation returns
+  one fragment, and the loop joins the non-`None` fragments into
+  `ModelSpec.system` -- Anthropic's top-level `system`, a leading message on
+  Chat Completions, `instructions` on the Responses API. The shipped
+  implementation is the separate `coco-context` distribution (plugin
+  `context`): standing instructions, optional configured `instructions`, and
+  the `AGENTS.md` / `CLAUDE.md` files found from the working directory
+  upward, re-read every turn so an edit lands on the next one. The prompt is
+  per-call state, never a session message, so nothing about it is persisted.
 - `/compact` folds the conversation through the `session_context` extension
   point (`coco.api.hooks.SessionSpec`, firstresult): the drive offers the
   session's messages plus the current selection's adapter and resolved spec,
@@ -143,6 +153,7 @@ conversation through the `session_context` extension point, `/quit` leaves.
 `--resume <id-prefix>` resumes a saved session, `--new` starts fresh, and the
 default resumes the latest. A message sent before any selection reports that
 no model is selected and runs no turn. The bundled `agent` profile lists the
-tools, loop, session store, compaction and built-in commands plugins; `echo`
+tools, loop, session store, compaction, context and built-in commands
+plugins; `echo`
 adds the echo adapter; the provider packages bundle profiles of their own
 (`coco chat -p openai`).

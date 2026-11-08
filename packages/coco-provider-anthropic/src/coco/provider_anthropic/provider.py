@@ -34,7 +34,7 @@ DEFAULT_MAX_TOKENS = 1024
 DEFAULT_TIMEOUT = 120.0
 
 #: Request keys the adapter builds itself; a spec's ``params`` may not set them.
-_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream"})
+_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream", "system", "instructions"})
 
 #: The SDK requires a key, but a local endpoint speaks no auth.
 _NO_CREDENTIAL = "not-needed"
@@ -162,6 +162,8 @@ class AnthropicModel(FacadePlugin, Model):
         kwargs.setdefault("max_tokens", DEFAULT_MAX_TOKENS)
         kwargs["messages"] = to_messages(messages)
         kwargs["timeout"] = spec.timeout or DEFAULT_TIMEOUT
+        if spec.system:
+            kwargs["system"] = spec.system
         if tools:
             kwargs["tools"] = to_tools(tools)
         if spec.extra_body:

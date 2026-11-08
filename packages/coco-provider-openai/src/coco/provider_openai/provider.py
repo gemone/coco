@@ -39,7 +39,7 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_TIMEOUT = 120.0
 
 #: Request keys the adapter builds itself; a spec's ``params`` may not set them.
-_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream"})
+_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream", "system", "instructions"})
 
 #: The SDK requires a key, but a local endpoint speaks no auth.
 _NO_CREDENTIAL = "not-needed"
@@ -201,6 +201,8 @@ class OpenAIModel(_SharedModel):
     ) -> Message:
         kwargs = self._request(spec)
         kwargs["messages"] = to_chat_messages(messages)
+        if spec.system:
+            kwargs["messages"] = [{"role": "system", "content": spec.system}, *kwargs["messages"]]
         if tools:
             kwargs["tools"] = to_chat_tools(tools)
         client = self._client_for(spec)
@@ -233,6 +235,8 @@ class OpenAIResponsesModel(_SharedModel):
     ) -> Message:
         kwargs = self._request(spec)
         kwargs["input"] = to_responses_input(messages)
+        if spec.system:
+            kwargs["instructions"] = spec.system
         if tools:
             kwargs["tools"] = to_responses_tools(tools)
         client = self._client_for(spec)

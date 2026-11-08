@@ -130,7 +130,11 @@ class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     ``timeout`` are connection settings. ``extra_body`` goes to the SDK's
     provider-specific request body; ``params`` are request parameters such as
     ``max_tokens`` or ``temperature``, forwarded under the names the wire API
-    uses.
+    uses. ``system`` is the turn's system prompt, assembled by the caller from
+    the ``system_context`` extension point; each adapter maps it to its wire
+    slot (Anthropic's top-level ``system``, a leading system message on Chat
+    Completions, ``instructions`` on the Responses API). Empty means the
+    request carries none.
     """
 
     id: str
@@ -140,6 +144,7 @@ class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     timeout: float | None = None
     extra_body: dict[str, Any] = {}
     params: dict[str, Any] = {}
+    system: str = ""
 
 
 class Model(Protocol):

@@ -28,7 +28,14 @@ from coco.api.commands import CommandPlugin
 from coco.api.context import Context
 from coco.api.config import AppConfig
 from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderError
-from coco.api.hooks import PLUGGY_PROJECT, SessionSpec, ToolReviewSpec, ToolVerdict, hookimpl
+from coco.api.hooks import (
+    PLUGGY_PROJECT,
+    SessionSpec,
+    SystemSpec,
+    ToolReviewSpec,
+    ToolVerdict,
+    hookimpl,
+)
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import (
@@ -71,6 +78,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "context",
         "auto-review",
         "agent-commands",
     ]
@@ -79,6 +87,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "context",
         "auto-review",
         "agent-echo",
         "agent-commands",
@@ -156,6 +165,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "context",
         "auto-review",
         "agent-commands",
     ]
@@ -178,6 +188,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "agent-loop",
         "sessions",
         "compaction",
+        "context",
         "auto-review",
         "agent-commands",
         "chat:Extra",
@@ -1793,6 +1804,7 @@ async def scripted_turn(
     tool_plugin: type[ToolPlugin] = ThingTools,
     review: type[Plugin] | None = None,
     second_review: type[Plugin] | None = None,
+    system_plugins: Sequence[type[Plugin]] = (),
     bus: EventBus | None = None,
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
@@ -1833,6 +1845,8 @@ async def scripted_turn(
         found["tool-review"] = entry("tool-review", review)
     if second_review is not None:
         found["tool-review-2"] = entry("tool-review-2", second_review)
+    for index, plugin in enumerate(system_plugins):
+        found[f"system-{index}"] = entry(f"system-{index}", plugin)
     app = AppConfig(plugin_config={"agent-loop": dict(loop_config or {})})
     plan = solve(list(found), found, app, "p")
     outcome = TurnOutcome(Session(id="t"), events, None)
@@ -1850,6 +1864,99 @@ async def scripted_turn(
             outcome.failure = exc
         await bus.drain()
     return outcome
+
+
+class BaseSystem(Plugin):
+    """A ``system_context`` contributor: one fixed fragment."""
+
+    provides = ()
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(SystemSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def system_context(self, root, session):
+        return "BASE RULES"
+
+
+class ExtraSystem(Plugin):
+    """A second contributor, declining or contributing per construction. The
+    spec is one registration: by default this class holds it alone, so the
+    declining test works; the join test passes ``BaseSystem`` as the spec
+    holder and turns the flag off here."""
+
+    provides = ()
+    fragment: ClassVar[str | None] = None
+    register_spec: ClassVar[bool] = True
+
+    async def setup(self, ctx):
+        if ExtraSystem.register_spec:
+            ctx.register_hookspecs(SystemSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def system_context(self, root, session):
+        return ExtraSystem.fragment
+
+
+class BrokenSystem(Plugin):
+    """A contributor that fails: the contract makes that loud, not a decline."""
+
+    provides = ()
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(SystemSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def system_context(self, root, session):
+        raise RuntimeError("boom")
+
+
+async def test_a_broken_system_contributor_fails_the_turn():
+    """Failure and decline are different outcomes: a raising contributor
+    unwinds the turn before any model call."""
+    outcome = await scripted_turn(Message.agent("done"), system_plugins=(BrokenSystem,))
+
+    assert isinstance(outcome.failure, RuntimeError)
+    assert ScriptedModel.specs_seen == [], "no model call happens"
+
+
+async def test_the_system_prompt_reaches_every_model_call_of_the_turn():
+    """The loop joins the ``system_context`` fragments into the spec it hands
+    the provider -- every round of the turn, not only the first."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("done"),
+        system_plugins=(BaseSystem,),
+    )
+
+    assert outcome.failure is None
+    assert [spec.system for spec in ScriptedModel.specs_seen] == ["BASE RULES"] * 2
+
+
+async def test_system_fragments_join_with_a_blank_line():
+    """Two contributors compose: both fragments ride, one blank line apart."""
+    ExtraSystem.fragment = "EXTRA RULES"
+    ExtraSystem.register_spec = False
+    try:
+        await scripted_turn(Message.agent("done"), system_plugins=(BaseSystem, ExtraSystem))
+    finally:
+        ExtraSystem.fragment = None
+        ExtraSystem.register_spec = True
+
+    [spec] = ScriptedModel.specs_seen
+    assert set(spec.system.split("\n\n")) == {"BASE RULES", "EXTRA RULES"}
+
+
+async def test_a_declining_system_contributor_leaves_no_system_prompt():
+    """``None`` contributes nothing; with only a decline the spec is the
+    driver's, untouched."""
+    ExtraSystem.fragment = None
+    await scripted_turn(Message.agent("done"), system_plugins=(ExtraSystem,))
+
+    assert ScriptedModel.specs_seen == [ModelSpec(id="scripted")]
 
 
 async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():

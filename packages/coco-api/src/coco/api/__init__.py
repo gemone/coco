@@ -26,6 +26,7 @@ from coco.api.errors import (
 )
 from coco.api.hooks import (
     PLUGGY_PROJECT,
+    SystemSpec,
     ToolReviewSpec,
     ToolVerdict,
     hookimpl,
@@ -86,6 +87,7 @@ __all__ = [
     "Sessions",
     "ShutdownCallback",
     "Subscription",
+    "SystemSpec",
     "Tool",
     "ToolCall",
     "ToolPlugin",

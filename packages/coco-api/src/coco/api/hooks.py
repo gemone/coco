@@ -28,7 +28,9 @@ from typing import TYPE_CHECKING
 import pluggy
 
 if TYPE_CHECKING:
-    from coco.api.models import Message, ToolCall
+    from pathlib import Path
+
+    from coco.api.models import Message, Session, ToolCall
     from coco.api.provider import Model, ModelSpec
     from coco.api.tools import Tool
 
@@ -38,6 +40,33 @@ PLUGGY_PROJECT = "coco"
 
 hookspec = pluggy.HookspecMarker(PLUGGY_PROJECT)
 hookimpl = pluggy.HookimplMarker(PLUGGY_PROJECT)
+
+
+class SystemSpec:
+    """Extension point: contribute to the turn's system prompt.
+
+    The contract is composition, not any one source: each implementation
+    returns one fragment -- base instructions, a project file's contents, a
+    deployment's house rules -- and the loop joins every non-``None`` fragment
+    with a blank line between them, in the order pluggy delivers them, and
+    hands the result to the model call as ``ModelSpec.system``. ``None``
+    contributes nothing: that is how an implementation declines without an
+    error. The hook is synchronous because fragments are local material --
+    files and configuration; an implementation that needs slower I/O should
+    read it once in ``setup`` and serve the hook from that cache.
+
+    ``root`` is the working directory the turn runs in, passed explicitly so
+    discovery is a stated input rather than an assumption about process
+    state. ``session`` is the conversation the prompt is for, so a
+    contributor may specialize on its history. A failure raises, like
+    ``session_context``'s: failure and decline are different outcomes, so a
+    broken contributor is loud, never a quiet omission. A hook with no
+    implementations means the request carries no system prompt.
+    """
+
+    @hookspec
+    def system_context(self, root: Path, session: Session) -> str | None:
+        ...
 
 
 class SessionSpec:
