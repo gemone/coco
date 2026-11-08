@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,10 +31,10 @@ from coco.api.sessions import SessionInfo, Sessions
 #: a session that already carries a real id is a resumed one and keeps it.
 _PLACEHOLDER = "cli"
 
-#: Ids are stamps -- readable in a listing, sortable without a parse -- unique
-#: within their second by suffix. ``updated`` is the human format the picker
-#: shows and sorts by.
-_STAMP_FORMAT = "%Y%m%d-%H%M%S"
+#: Ids are opaque uuid4 hex: uniqueness is probabilistic in the 128-bit space,
+#: with the begin line's exclusive create as the deterministic backstop.
+#: ``updated`` is the human format the picker shows and sorts by -- ordering
+#: rides on the stamp, the id carries none.
 _UPDATED_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 #: The picker's title: the first user message, clipped. Approximate because
@@ -230,28 +231,29 @@ class SessionStore(Plugin):
         self._keep = int(section.get("keep", _DEFAULT_KEEP))
 
     def begin(self, session: Session) -> None:
-        """Name a new session: the placeholder gets a timestamp id, a resumed
-        one keeps the id it arrived with. Same-second collisions suffix ``-2``,
-        ``-3``, ... against the files on disk, and the id is reserved at once
-        with a begin line -- two chats begun the same second in different
-        processes would otherwise pick the same name and clobber each other.
-        The begin line carries no messages, so listings and loads skip the
-        file until the first ``turn_done`` fills it in."""
+        """Name a new session: the placeholder gets a random uuid4 hex id, a
+        resumed one keeps the id it arrived with. A pick that collides with a
+        file already on disk is regenerated against it, and the id is reserved
+        at once with a begin line -- two processes racing one id cannot both
+        create the file exclusively, so the loser regenerates instead of
+        silently sharing the name. The begin line carries no messages, so
+        listings and loads skip the file until the first ``turn_done`` fills
+        it in."""
         if session.id != _PLACEHOLDER:
             return
         session.id = self._new_id()
         # The begin line is written exclusively ("xb"): two processes racing
-        # one id in the same second cannot both create the file, so the
-        # suffixing loop retries instead of silently sharing the name.
-        line = {"seq": 0, "kind": "begin", "id": session.id, "created": time.strftime(_UPDATED_FORMAT)}
+        # one id cannot both create the file, so the loop regenerates a fresh
+        # id instead of silently sharing the name.
         self._dir.mkdir(parents=True, exist_ok=True)
         while True:
             path = self._dir / f"{session.id}.jsonl"
+            line = {"seq": 0, "kind": "begin", "id": session.id, "created": time.strftime(_UPDATED_FORMAT)}
             try:
                 with path.open("xb") as fh:
                     fh.write(json.dumps(line, ensure_ascii=False).encode() + b"\n")
             except FileExistsError:
-                session.id = self._new_id(but_not=session.id)
+                session.id = self._new_id()
                 continue
             break
         self._live_map[session.id] = _Live(messages=0, lines=1)
@@ -373,19 +375,12 @@ class SessionStore(Plugin):
         self._live_map[session_id] = _Live(messages=len(fold.messages), lines=fold.lines)
         return Session(id=session_id, messages=list(fold.messages))
 
-    def _new_id(self, but_not: str | None = None) -> str:
-        """A fresh timestamp id: the first second that is not already on disk,
-        suffixing ``-2``, ``-3``, ... within one second; ``but_not`` excludes
-        one candidate the exclusive-create race just lost."""
-        stamp = time.strftime(_STAMP_FORMAT)
-        candidate = stamp
-        suffix = 2
-        while (
-            (self._dir / f"{candidate}.jsonl").exists() or candidate == but_not
-        ):
-            candidate = f"{stamp}-{suffix}"
-            suffix += 1
-        return candidate
+    def _new_id(self) -> str:
+        """A fresh opaque id: uuid4 hex, 32 lowercase hex characters. The id
+        orders nothing -- listings sort by the ``updated`` stamp -- and its
+        uniqueness is probabilistic in the 128-bit space, with the exclusive
+        begin-line create as the deterministic backstop."""
+        return uuid.uuid4().hex
 
     def _prune(self, *, exclude: str) -> None:
         """Drop the oldest sessions beyond ``keep``; the current one is

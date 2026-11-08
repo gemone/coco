@@ -1,13 +1,15 @@
 """The session store: naming, persistence, loading, retention.
 
-The wall clock is the store's only nondeterminism -- ids and ``updated``
-stamps come straight out of it -- so these tests pin the clock instead of
-racing one.
+The wall clock is the store's only nondeterminism -- ``updated`` stamps come
+straight out of it -- so these tests pin the clock instead of racing one. Ids
+are uuid4 hex: opaque, so tests script ``uuid.uuid4`` where the shape would
+otherwise matter and compare ids only for equality.
 """
 
 import json
 import re
 import time
+import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -29,7 +31,6 @@ from conftest import entry
 
 pytestmark = pytest.mark.anyio
 
-_STAMP = "%Y%m%d-%H%M%S"
 _UPDATED = "%Y-%m-%d %H:%M:%S"
 
 #: Captured before any fixture patches it: the fakes fall back to it for
@@ -37,14 +38,9 @@ _UPDATED = "%Y-%m-%d %H:%M:%S"
 _REAL_STRFTIME = time.strftime
 
 
-def _stamp(moment: datetime, fmt: str) -> str:
+def _stamp(moment: datetime) -> str:
     """The stamp by hand: ``datetime.strftime`` routes through ``time.strftime``
     on CPython, and the fake has replaced exactly that."""
-    if fmt == _STAMP:
-        return (
-            f"{moment.year:04d}{moment.month:02d}{moment.day:02d}"
-            f"-{moment.hour:02d}{moment.minute:02d}{moment.second:02d}"
-        )
     return (
         f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}"
         f" {moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}"
@@ -76,16 +72,11 @@ def data_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def frozen(monkeypatch):
-    """Pins the store's clock to one second: same-second collisions and the
-    suffix chain become deterministic, and every write shares one stamp."""
+    """Pins the store's clock: every write shares one ``updated`` stamp."""
 
     def fake(fmt: str, *args: object) -> str:
-        table = {
-            _STAMP: "20240101-090000",
-            _UPDATED: "2024-01-01 09:00:00",
-        }
-        if fmt in table:
-            return table[fmt]
+        if fmt == _UPDATED:
+            return "2024-01-01 09:00:00"
         return _REAL_STRFTIME(fmt)
 
     monkeypatch.setattr(time, "strftime", fake)
@@ -97,11 +88,11 @@ def steps(monkeypatch):
     ordered stamps, so ``updated`` ordering is observable without a sleep."""
 
     def fake(fmt: str, *args: object) -> str:
-        if fmt in (_STAMP, _UPDATED):
+        if fmt == _UPDATED:
             moment = datetime(2024, 1, 1, 9, 0, tzinfo=UTC) + timedelta(
                 minutes=next(_MINUTES)
             )
-            return _stamp(moment, fmt)
+            return _stamp(moment)
         return _REAL_STRFTIME(fmt)
 
     monkeypatch.setattr(time, "strftime", fake)
@@ -132,65 +123,48 @@ def write_session(store: SessionStore, session: Session) -> None:
 # --- naming -------------------------------------------------------------------
 
 
-async def test_a_new_session_gets_a_stamp_and_a_resumed_one_keeps_its_id(data_home):
+async def test_a_new_session_gets_a_uuid_and_a_resumed_one_keeps_its_id(data_home):
     """The placeholder id is the drive's, not the session's: ``begin`` names a
-    new session with a timestamp and leaves a resumed one alone."""
+    new session with uuid4 hex and leaves a resumed one alone."""
     store = await store_for()
 
     new = Session(id="cli")
     store.begin(new)
-    assert re.fullmatch(r"\d{8}-\d{6}", new.id)
+    assert re.fullmatch(r"[0-9a-f]{32}", new.id)
 
     resumed = Session(id="20240101-090000")
     store.begin(resumed)
     assert resumed.id == "20240101-090000"
 
 
-async def test_same_second_collisions_suffix_the_id(data_home, frozen):
-    """Two sessions begun in one second cannot share an id: the second gets
-    ``-2``, the third ``-3`` -- and the suffixes come out of the files already
-    on disk, so a write never lands on another session's file."""
+async def test_a_colliding_pick_regenerates_instead_of_sharing(data_home, monkeypatch):
+    """Two chats whose naming picked the same id -- or whose pick already
+    belongs to a file on disk -- still cannot share a file: the begin line is
+    created exclusively, the loser's write raises ``FileExistsError``, and the
+    pick regenerates a fresh id instead of overwriting the winner."""
     store = await store_for()
+    collision = uuid.uuid4().hex
+    fresh = uuid.uuid4().hex
+    assert fresh != collision
+    picks = iter([collision, fresh])
+    monkeypatch.setattr(sessions_module.uuid, "uuid4", lambda: uuid.UUID(next(picks)))
 
-    ids = []
-    for _ in range(3):
-        session = Session(id="cli")
-        store.begin(session)
-        session.append(Message.human("q"))
-        store.turn_done(session)
-        ids.append(session.id)
+    (data_home / "sessions").mkdir(parents=True)
+    (data_home / "sessions" / f"{collision}.jsonl").write_text("")
+    session = Session(id="cli")
+    store.begin(session)
 
-    assert ids[1] == f"{ids[0]}-2"
-    assert ids[2] == f"{ids[0]}-3"
-
-
-async def test_a_lost_create_race_suffixes_instead_of_sharing(data_home, monkeypatch):
-    """Two chats whose naming race picked the same id -- each preflight blind
-    to the other -- still cannot share a file: the begin line is created
-    exclusively, and the loser suffixes around the winner instead of
-    overwriting it."""
-    store = await store_for()
-    picks = iter(["20240101-090000", "20240101-090000-2"])
-    monkeypatch.setattr(store, "_new_id", lambda but_not=None: next(picks))
-
-    first = Session(id="cli")
-    store.begin(first)
-    second = Session(id="cli")
-    store.begin(second)
-
-    assert first.id == "20240101-090000"
-    assert second.id == "20240101-090000-2"
-    for session in (first, second):
-        lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
-        assert lines[0]["kind"] == "begin"
-        assert lines[0]["id"] == session.id
+    assert session.id == fresh
+    lines = _lines(data_home / "sessions" / f"{fresh}.jsonl")
+    assert lines[0]["kind"] == "begin"
+    assert lines[0]["id"] == fresh
 
 
 async def test_begin_reserves_the_id_against_other_processes(data_home):
     """``begin`` writes a begin line the moment it names a session, so two
-    chats begun the same second in different processes suffix instead of
-    sharing one id. The begin line carries no messages, so listings skip the
-    file until ``turn_done`` fills it in."""
+    chats in different processes regenerate instead of sharing one id. The
+    begin line carries no messages, so listings skip the file until
+    ``turn_done`` fills it in."""
     store = await store_for()
     session = Session(id="cli")
     store.begin(session)
@@ -272,7 +246,7 @@ async def test_load_takes_the_file_id_not_the_file_field(data_home):
     (data_home / "sessions" / f"{session.id}.jsonl").rename(
         data_home / "sessions" / "19990101-010101.jsonl"
     )
-    loaded = store.load("1999")
+    loaded = store.load("19990101")
     assert loaded.id == "19990101-010101"
 
 
@@ -351,9 +325,11 @@ async def test_the_listing_is_newest_first_and_latest_picks_the_top(data_home, s
 # --- retention ------------------------------------------------------------------
 
 
-async def test_pruning_drops_the_oldest_beyond_keep(data_home):
+async def test_pruning_drops_the_oldest_beyond_keep(data_home, steps):
     """``keep=2``: three sessions, two files -- the oldest is gone and the
-    current session is never a candidate."""
+    current session is never a candidate. The clock steps per write, so the
+    ``updated`` ordering the prune reads is chronological, no tiebreak
+    involved."""
     store = await store_for({"keep": 2})
 
     ids = []
@@ -397,21 +373,23 @@ async def test_keep_zero_keeps_everything(data_home):
 # --- the load side ----------------------------------------------------------------
 
 
-async def test_an_ambiguous_prefix_names_the_candidates(data_home, frozen):
+async def test_an_ambiguous_prefix_names_the_candidates(data_home, monkeypatch):
     """A prefix matching several sessions is a question for the caller: the
     error lists what matched so the picker can ask. A prefix matching nothing
-    says so."""
+    says so. The ids are scripted uuid4 hex sharing a prefix -- random picks
+    never collide on one."""
     store = await store_for()
+    picks = iter(["cafe" + "0" * 28, "cafe" + "1" * 28])
+    monkeypatch.setattr(sessions_module.uuid, "uuid4", lambda: uuid.UUID(next(picks)))
 
     write_session(store, Session(id="cli"))
-    second = Session(id="cli")
-    write_session(store, second)
+    write_session(store, Session(id="cli"))
 
     with pytest.raises(ValueError, match="matches several"):
-        store.load("2024")
+        store.load("cafe")
 
     with pytest.raises(ValueError, match="no session starts with"):
-        store.load("9999")
+        store.load("beef")
 
 
 def test_the_store_provides_the_capability_under_the_plugin_key():
