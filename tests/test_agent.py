@@ -2045,8 +2045,9 @@ async def test_an_auto_review_allow_lets_the_tool_run():
 
 async def test_an_ask_verdict_re_consults_the_operator_and_approval_runs_the_tool():
     """An ``ask`` verdict is the reviewer being suspicious without certainty:
-    the gate asks again with the reviewer's reason riding the question -- even
-    after the gate itself already approved -- and a yes runs the call."""
+    the gate asks with the reviewer's reason riding the question -- review
+    runs before the gate, so this is the call's only operator prompt -- and a
+    yes runs the call."""
     Reviewer.calls = []
     Reviewer.verdict = ToolVerdict("ask", "why rewrite the session file")
     Reviewer.failure = None
@@ -2058,12 +2059,11 @@ async def test_an_ask_verdict_re_consults_the_operator_and_approval_runs_the_too
     )
 
     assert StubGate.asked == [
-        ("write_thing", 'write_thing {"x": 1}'),
         (
             "write_thing",
             'write_thing {"x": 1} — auto-review: why rewrite the session file',
         ),
-    ], "the gate-approved call still gets the second ask, carrying the concern"
+    ], "the ask is the one and only prompt, carrying the concern"
     assert WriteTool.ran_with == [{"x": 1}]
     assert outcome.session.messages[2].content == "the content"
     assert outcome.failure is None
@@ -2198,6 +2198,63 @@ async def test_a_declining_implementation_falls_through_to_the_next_one():
     assert outcome.failure is None
 
 
+async def test_an_allow_verdict_skips_the_gate_it_is_the_approval():
+    """A reviewer's ``allow`` is the approval: an ``ask``-policy call -- the
+    default for non-read-only tools -- runs with no operator prompt at all."""
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("allow", "routine write")
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        gate=True,
+        review=Reviewer,
+    )
+
+    assert StubGate.asked == [], "the pass replaces the operator prompt"
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert outcome.session.messages[2].content == "the content"
+    assert outcome.failure is None
+
+
+async def test_a_declining_review_falls_back_to_the_normal_gate():
+    """No verdict is no approval: a reviewer answering ``None`` leaves the
+    call on the normal approval path, prompt and all."""
+    Reviewer.calls = []
+    Reviewer.verdict = None
+    Reviewer.failure = None
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        gate=True,
+        review=Reviewer,
+    )
+
+    assert StubGate.asked == [("write_thing", 'write_thing {"x": 1}')]
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert outcome.failure is None
+
+
+async def test_a_failing_review_falls_back_to_the_normal_gate():
+    """Fail-open never means fail-approve: an unavailable reviewer reports,
+    and the normal gate decides in its place."""
+    Reviewer.calls = []
+    Reviewer.verdict = None
+    Reviewer.failure = RuntimeError("the reviewer fell over")
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        gate=True,
+        review=Reviewer,
+    )
+
+    assert StubGate.asked == [("write_thing", 'write_thing {"x": 1}')]
+    assert WriteTool.ran_with == [{"x": 1}]
+    reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert len(reviews) == 1
+    assert outcome.failure is None
+
+
 async def test_a_failing_review_reports_and_proceeds():
     """A review that raises is fail-open: one REVIEW event names the call and
     carries the unavailable text, and the call executes anyway."""
@@ -2240,13 +2297,12 @@ async def test_a_read_only_call_is_never_reviewed():
 
 
 async def test_refusals_never_reach_the_reviewer():
-    """Every refusal returns before the review step: a policy deny, an
-    ``ask`` with no gate, and the operator's no all leave the hook unfired --
-    a refused call never bills a reviewer's model call."""
+    """The refusals that come before review -- a policy deny, a call the tool
+    table does not know, arguments that do not parse -- leave the hook
+    unfired: a refused call never bills a reviewer's model call."""
     cases: list[dict[str, Any]] = [
         {"loop_config": {"permissions": {"write_thing": "deny"}}},
-        {},
-        {"gate": True, "gate_answer": False},
+        {"tool_plugin": HandoffTools},
     ]
     for kwargs in cases:
         Reviewer.calls = []

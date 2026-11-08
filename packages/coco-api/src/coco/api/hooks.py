@@ -86,25 +86,28 @@ class ToolReviewSpec:
     """Extension point: inspect a tool call before it executes.
 
     The scope is every non-read-only call, whatever its approval path -- a
-    gate-approved call, a permissions-config ``allow``, the default policy --
-    after the loop's policy and gate have passed it: review is the last word
-    before execution. Read-only tools skip review entirely. The spec is an
-    ``async def`` -- that is how the core's registration guard knows the
-    implementations may await (the reviewer calls a model). pluggy hands the
-    caller one coroutine per implementation, and the caller awaits them one by
-    one in the order pluggy delivers them, taking the first non-``None`` as
-    the verdict. ``None`` declines: the call proceeds unreviewed by that
-    implementation. Only the exact string ``"deny"`` denies -- its reason
-    becomes the call's result text. Only the exact string ``"ask"`` escalates:
+    permissions-config ``allow``, the default policy, or a gate prompt it
+    would otherwise have shown: review runs before the gate, so a reviewer's
+    ``allow`` is the approval and no operator prompt follows. Read-only tools
+    skip review entirely. The spec is an ``async def`` -- that is how the
+    core's registration guard knows the implementations may await (the
+    reviewer calls a model). pluggy hands the caller one coroutine per
+    implementation, and the caller awaits them one by one in the order pluggy
+    delivers them, taking the first non-``None`` as the verdict. ``None``
+    declines: the call falls through to that implementation's silence and,
+    when every implementation declines, to the normal approval path.
+    Only the exact string ``"deny"`` denies -- its reason becomes the call's
+    result text. Only the exact string ``"ask"`` escalates:
     the caller re-runs the gate with the reviewer's reason riding the
     question, whatever the call's original approval path, and a no-UI
     escalation refuses the call -- an escalation that cannot reach a human
     must not silently pass. ``"allow"``, or any other non-``None`` verdict,
-    proceeds. No later implementation is consulted after the first verdict
-    lands. A failure unwinds, and the caller reports it in-band as a
-    ``REVIEW`` event and proceeds -- review is a safety net, fail-open by
-    contract: a broken reviewer must not stop the agent. A hook with no
-    implementations means nothing is reviewed.
+    is the approval and runs the call. No later implementation is consulted
+    after the first verdict lands. A failure unwinds, and the caller reports
+    it in-band as a ``REVIEW`` event and falls through to the normal
+    approval path -- review is a safety net, fail-open by contract: a broken
+    reviewer must not stop the agent, and it never approves in the agent's
+    place. A hook with no implementations means nothing is reviewed.
     """
 
     @hookspec

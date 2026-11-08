@@ -75,11 +75,14 @@ class AgentLoop(Plugin, Loop):
     of one turn (default 25), and ``permissions`` maps a tool name to
     ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
     ``"allow"`` when ``read_only``, as ``"ask"`` otherwise. When a
-    ``review_tool`` implementation is assembled, every non-read-only call that
-    passed policy and gate is reviewed before it executes: a ``deny`` verdict
-    becomes the call's result text, an ``ask`` verdict re-consults the
-    operator through the gate -- no gate attached, the call refuses -- and a
-    failed review reports and the call proceeds -- review is fail-open.
+    ``review_tool`` implementation is assembled, every non-read-only call is
+    reviewed before the gate: an ``allow`` verdict is the approval, so the
+    operator prompt is skipped; a ``deny`` verdict becomes the call's result
+    text; an ``ask`` verdict re-consults the operator with the reviewer's
+    reason, whatever the policy -- no gate attached, the call refuses; no
+    verdict at all (no reviewer, a declining one) falls through to the normal
+    gate, and a failed review reports and falls through the same way --
+    review is fail-open, it never approves for the operator.
     """
 
     provides = ((Loop, "simple"),)
@@ -274,14 +277,16 @@ class AgentLoop(Plugin, Loop):
     async def _resolve(
         self, ctx: Context, call: ToolCall, tools: Sequence[Tool], model: Model, spec: ModelSpec
     ) -> str | _Plan:
-        """One call through policy, gate and review, without running anything
+        """One call through policy, review and gate, without running anything
         -- the serial phase of a batch. Every refusal -- unknown name, bad
-        arguments, deny, ``ask`` with no gate, the operator's no, a ``deny``
-        review, an ``ask`` review refused or escalated with no gate -- comes
-        back as the final result text; a call that passes
-        everything returns the plan the execution phase runs. Gate asks happen
-        here, strictly one call at a time, and a review likewise, right after
-        the gate."""
+        arguments, policy deny, ``ask`` with no gate, the operator's no, a
+        ``deny`` review, an ``ask`` review refused or escalated with no gate
+        -- comes back as the final result text. A reviewer's pass is the
+        approval: it short-circuits the gate, so an ``ask``-policy call runs
+        with no operator prompt. Anything short of a pass -- no reviewer, a
+        failing one -- falls through to the gate. A call that passes
+        everything returns the plan the execution phase runs. Reviews and
+        gate asks happen here, strictly one call at a time."""
         tool = next((t for t in tools if t.name == call.name), None)
         if tool is None:
             return f"(unknown tool: {call.name})"
@@ -296,16 +301,23 @@ class AgentLoop(Plugin, Loop):
             policy = "allow" if tool.read_only else "ask"
         if policy == "deny":
             return f"(denied: {call.name})"
+        # Review comes before the gate: a reviewer that clears the call is the
+        # approval, so no operator prompt follows. Anything short of a clear
+        # -- no verdict, an unavailable reviewer -- falls back to the normal
+        # approval path below; only the reviewer's own ask consults the gate
+        # itself, carrying its reason.
+        if not tool.read_only:
+            cleared = await self._review(ctx, call, tool, arguments, model, spec)
+            if isinstance(cleared, str):
+                return cleared
+            if cleared:
+                return _Plan(call=call, tool=tool, arguments=arguments)
         if policy == "ask":
             gate = ctx.try_select(Gate)
             if gate is None:
                 return f"(denied: {call.name} needs approval and no UI is attached)"
             if not await gate.ask(call.name, _clip(f"{call.name} {call.arguments}")):
                 return "(denied by operator)"
-        if not tool.read_only:
-            denied = await self._review(ctx, call, tool, arguments, model, spec)
-            if denied is not None:
-                return denied
         return _Plan(call=call, tool=tool, arguments=arguments)
 
     async def _review(
@@ -316,23 +328,25 @@ class AgentLoop(Plugin, Loop):
         arguments: dict[str, Any],
         model: Model,
         spec: ModelSpec,
-    ) -> str | None:
-        """One call through the review extension point, after policy and gate
-        -- fail-open by contract.
+    ) -> str | bool | None:
+        """One call through the review extension point, before the gate --
+        fail-open by contract.
 
         No plugin registered the ``review_tool`` hookspec: nothing is reviewed
-        and this declines silently. Otherwise the coroutines pluggy delivers
-        are awaited one by one, in delivery order, and the first non-``None``
-        verdict wins: ``deny`` is the denial text that becomes the call's
-        result; ``ask`` re-consults the operator through the gate, whatever
-        the call's original approval path -- the reviewer's reason rides the
-        question, and a no-UI escalation refuses the call; ``allow`` -- or
-        anything else -- proceeds and leaves one ``REVIEW`` line, the pass's
-        only visible trace, since a judged call and an unreviewed one would
-        otherwise look alike. ``None`` declines silently, no event. A
-        failure -- a provider error, an unparsable verdict -- emits one
-        ``REVIEW`` report naming the call and the call executes: a broken
-        reviewer reports and gets out of the way, it never stops the agent.
+        and this answers ``None`` -- the normal approval path decides.
+        Otherwise the coroutines pluggy delivers are awaited one by one, in
+        delivery order, and the first non-``None`` verdict wins: ``deny`` is
+        the denial text that becomes the call's result; ``ask`` re-consults
+        the operator through the gate, whatever the call's original approval
+        path -- the reviewer's reason rides the question, a yes answers
+        ``True`` (the gate was consulted, nothing re-asks), a no or a no-UI
+        escalation refuses the call; ``allow`` -- or anything else -- answers
+        ``True`` and leaves one ``REVIEW`` line, the pass's only visible
+        trace, since a judged call and an unreviewed one would otherwise look
+        alike. ``None`` declines silently, no event. A failure -- a provider
+        error, an unparsable verdict -- emits one ``REVIEW`` report naming the
+        call and answers ``None``: a broken reviewer reports and gets out of
+        the way, it never stops the agent and never approves for it.
         """
         caller = getattr(ctx.hook, "review_tool", None)
         if caller is None:
@@ -380,10 +394,11 @@ class AgentLoop(Plugin, Loop):
             )
             if not await gate.ask(tool.name, question):
                 return "(denied by operator)"
-            return None
-        # A pass leaves no other trace -- the call runs, nothing on screen
-        # says it was judged. One REVIEW line makes the verdict visible,
-        # ``allow`` included.
+            # The gate was consulted here; the caller must not ask again.
+            return True
+        # A pass is the approval: the call runs without the operator prompt.
+        # One REVIEW line records it -- the pass leaves no other trace, so
+        # without it a judged call and an unreviewed one would look alike.
         with contextlib.suppress(Exception):
             ctx.emit(
                 Event(
@@ -397,7 +412,7 @@ class AgentLoop(Plugin, Loop):
                     },
                 )
             )
-        return None
+        return True
 
     def _repair(self, session: Session, batch: _Batch) -> None:
         """The interrupted turn's ledger pass: land whatever the in-flight

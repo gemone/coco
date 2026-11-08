@@ -4,35 +4,39 @@ The auto-review plugin for coco: the shipped reviewer on the tool-review
 contract (`coco.api.hooks.ToolReviewSpec.review_tool`).
 
 The contract lets any plugin inspect a tool call before it executes; this
-plugin's strategy is a model judge. Every non-read-only call that passed the
-loop's policy and gate goes to the reviewer as one user-role prompt -- the
-fixed instruction, optional configured instructions, and the call rendered as
-tool name plus arguments JSON -- and the answer is `allow`, `deny` or `ask`
-with a reason. Reviews run inside the loop's strictly serial phase: each
-non-read-only call adds one model round-trip, and N write calls in one round
-pay N sequential round-trips before any of them executes.
+plugin's strategy is a model judge. Review runs before the gate: every
+non-read-only call that passed the policy's deny check goes to the reviewer
+as one user-role prompt -- the fixed instruction, optional configured
+instructions, and the call rendered as tool name plus arguments JSON -- and
+the answer is `allow`, `deny` or `ask` with a reason. Reviews run inside the
+loop's strictly serial phase: each non-read-only call adds one model
+round-trip, and N write calls in one round pay N sequential round-trips
+before any of them executes.
+
+An `allow` verdict is the approval: the call runs with no operator prompt,
+which is what makes review automatic. It leaves one `REVIEW` line before
+execution -- `auto-review allowed <tool>`, the reason appended when there is
+one. Without that line a judged call and an unreviewed one would look alike
+on screen.
 
 Deny semantics follow the loop's existing refusal path: the denial lands as
 the call's result text, `(auto-review denied: <reason>)`. TOOL_STARTED and
 TOOL_FINISHED events flow, the model reads the reason and adapts, the turn
 carries on.
 
-An allow leaves one `REVIEW` line before the call runs -- `auto-review
-allowed <tool>`, the reason appended when there is one. Without that line a
-judged call and an unreviewed one would look alike on screen.
-
-An `ask` verdict escalates to a human: the loop re-asks the operator through
-the gate, whatever the call's original approval path -- a config-allow call
-gets its first operator ask, a gate-approved call gets a second ask carrying
-the reviewer's reason. The operator's yes runs the call; their no lands as
-`(denied by operator)`. With no UI attached the escalation refuses the call
--- an escalation that cannot reach a human must not silently pass.
+An `ask` verdict escalates to a human: the loop asks the operator through
+the gate, carrying the reviewer's reason -- and because review is the first
+step, this is the call's only prompt. The operator's yes runs the call;
+their no lands as `(denied by operator)`. With no UI attached the escalation
+refuses the call -- an escalation that cannot reach a human must not
+silently pass.
 
 The review is fail-open: a provider failure or an unparsable reply raises,
 and the loop turns it into one `REVIEW` report, `(auto-review unavailable:
-...)`; the call executes. A reviewer that cannot answer never stops the
-agent. Read-only tools skip review entirely, and a deployment with no
-reviewer plugin reviews nothing.
+...)` and falls back to the normal approval path -- the gate prompt, or the
+configured policy. A reviewer that cannot answer never stops the agent, and
+it never approves in the operator's place. Read-only tools skip review
+entirely, and a deployment with no reviewer plugin reviews nothing.
 
 The limitations are worth stating plainly. The arguments under review are
 untrusted model-authored text embedded in the judge prompt, and text like
