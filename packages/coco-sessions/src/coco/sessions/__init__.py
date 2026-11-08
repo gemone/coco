@@ -220,6 +220,12 @@ class SessionStore(Plugin):
         self._dir = _user_dir()
         self._keep = _DEFAULT_KEEP
         self._live_map: dict[str, _Live] = {}
+        #: Picker lines, memoized against each file's size and mtime. The
+        #: listing runs on every landing (the retention pass) as well as in
+        #: the picker, and a fold costs the file's bytes; the one file that
+        #: changes per turn is excluded from the pass, so unchanged sessions
+        #: are never folded twice.
+        self._summaries: dict[str, tuple[tuple[int, int], SessionInfo | None]] = {}
 
     async def setup(self, ctx: Context) -> None:
         """Resolve the store's directory and retention from its config section."""
@@ -299,10 +305,22 @@ class SessionStore(Plugin):
         skipped: one damaged transcript must not remove the others from the
         picker.
         """
+        return self._listing()
+
+    def _listing(self, exclude: str | None = None) -> tuple[SessionInfo, ...]:
+        """The picker's rows, optionally without one id.
+
+        The retention pass runs on every landing and never needs the session
+        that just landed -- it is protected from pruning by construction --
+        and that is exactly the file whose bytes changed, so skipping it here
+        keeps a turn's landing cost independent of the conversation's length.
+        """
         infos: list[SessionInfo] = []
         if not self._dir.is_dir():
             return ()
         for entry in sorted(self._dir.glob("*.jsonl")):
+            if exclude is not None and entry.stem == exclude:
+                continue
             try:
                 info = self._summary(entry)
             except (OSError, msgspec.ValidationError):
@@ -314,16 +332,28 @@ class SessionStore(Plugin):
 
     def _summary(self, entry: Path) -> SessionInfo | None:
         """One file's picker line, or ``None`` when it is not a transcript: no
-        turn/compact line, so no ``updated`` stamp."""
+        turn/compact line, so no ``updated`` stamp.
+
+        Memoized on the file's size and mtime: folding is proportional to the
+        session's bytes, and the listing runs on every landing. A changed
+        file (a new landing) misses the signature and folds again.
+        """
+        stamp = entry.stat()
+        signature = (stamp.st_mtime_ns, stamp.st_size)
+        cached = self._summaries.get(entry.stem)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
         fold = _fold(entry)
-        if fold.updated is None:
-            return None
-        return SessionInfo(
-            id=entry.stem,
-            title=_title(fold.messages),
-            updated=fold.updated,
-            turns=sum(1 for m in fold.messages if m.role == "user"),
-        )
+        info = None
+        if fold.updated is not None:
+            info = SessionInfo(
+                id=entry.stem,
+                title=_title(fold.messages),
+                updated=fold.updated,
+                turns=sum(1 for m in fold.messages if m.role == "user"),
+            )
+        self._summaries[entry.stem] = (signature, info)
+        return info
 
     def load(self, id_prefix: str) -> Session:
         """The one session whose id starts with the prefix, rebuilt fresh.
@@ -389,7 +419,8 @@ class SessionStore(Plugin):
         excluded, and ``keep <= 0`` disables the pass entirely."""
         if self._keep <= 0:
             return
-        surplus = [i.id for i in self.list_sessions() if i.id != exclude][self._keep - 1 :]
+        surplus = [i.id for i in self._listing(exclude=exclude)][self._keep - 1 :]
         for session_id in surplus:
             with contextlib.suppress(OSError):
                 (self._dir / f"{session_id}.jsonl").unlink()
+            self._summaries.pop(session_id, None)

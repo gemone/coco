@@ -90,6 +90,30 @@ _ARG_SUMMARY = 24
 #: The ribbon's spinner frames, one per 0.12s tick while a turn runs.
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
+#: A live reply repaints its whole buffer as Markdown, and a paint costs about
+#: the buffer's size -- roughly 10ms at 10k characters, 100ms at 120k. The app
+#: thread also feeds keystrokes and every ``call_from_thread`` from the loop, so
+#: an unthrottled long stream saturates it: input echo measured 0.15s early in a
+#: reply and 2.6s near 100k characters. Below the limit the block paints on
+#: every tick; above it a paint waits ``_LIVE_PAINT_SECONDS`` or long enough
+#: for the redraw to take a fixed share of the thread (``bytes / rate``),
+#: whichever is longer. The finish always renders once more, so nothing
+#: streamed is ever left unpainted.
+_LIVE_PAINT_LIMIT = 12_000
+_LIVE_PAINT_SECONDS = 0.5
+_LIVE_PAINT_RATE = 150_000
+
+
+def _paint_due(last: float, size: int, now: float) -> bool:
+    """Whether a live block of ``size`` characters may repaint now.
+
+    Both the reply and the thinking block render their whole content, and both
+    share the app thread with input; past the limit the same budget applies.
+    """
+    if size <= _LIVE_PAINT_LIMIT:
+        return True
+    return now - last >= max(_LIVE_PAINT_SECONDS, size / _LIVE_PAINT_RATE)
+
 
 def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
     """Clip text to ``width`` characters, marking the cut with an ellipsis."""
@@ -948,6 +972,8 @@ class ChatApp(App[None]):
         self._on_ready = on_ready
         #: The live reply block while model text streams; None between calls.
         self._live: AgentBlock | None = None
+        self._last_live_paint = 0.0
+        self._last_reasoning_paint = 0.0
         #: Reply text streamed but not yet painted; empty when nothing is pending.
         self._pending = ""
         #: The live reasoning block while thinking streams; None between calls.
@@ -1276,23 +1302,45 @@ class ChatApp(App[None]):
             self.show_assistant(reply)
 
     def _paint_live(self) -> None:
-        """Feed the unpainted text to the live block and follow it."""
+        """Feed the unpainted text to the live block and follow it.
+
+        The paint re-renders the whole accumulated reply, so past
+        ``_LIVE_PAINT_LIMIT`` characters it is throttled: an unthrottled long
+        stream spends the app thread's time re-parsing Markdown and starves
+        input. The pending text is not lost -- it accumulates and lands in the
+        next paint, and the finish renders whatever is left.
+        """
         block = self._live
         if block is None or not self._pending:
+            return
+        now = time.monotonic()
+        if not _paint_due(self._last_live_paint, len(block.text) + len(self._pending), now):
             return
         block.extend(self._pending)
         block.repaint()
         self._pending = ""
+        self._last_live_paint = now
         self._transcript().scroll_end(animate=False)
 
     def _paint_reasoning(self) -> None:
-        """Flush the unpainted reasoning into the block, repaint it, follow it."""
+        """Flush the unpainted reasoning into the block, repaint it, follow it.
+
+        Reasoning is plain text, not Markdown, but a long thinking block still
+        lays out its whole content per paint -- a 50k-character stream was
+        measured delaying input by roughly a third of a second. The same budget
+        as the reply applies; the pending text lands in the next paint or the
+        fold.
+        """
         block = self._reasoning
         if block is None or not self._reasoning_pending:
+            return
+        now = time.monotonic()
+        if not _paint_due(self._last_reasoning_paint, len(block.result) + len(self._reasoning_pending), now):
             return
         block.extend(self._reasoning_pending)
         self._reasoning_pending = ""
         block.repaint()
+        self._last_reasoning_paint = now
         self._transcript().scroll_end(animate=False)
 
     def show_tool(self, detail: Mapping[str, str]) -> None:

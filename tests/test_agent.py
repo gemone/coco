@@ -2534,9 +2534,11 @@ async def test_the_round_limit_stops_the_loop_with_a_balanced_ledger():
     assert asked == answered == {"t1", "t2"}, "the ledger stays balanced"
 
 
-async def test_a_provider_failure_interrupts_the_turn_without_finishing_it():
-    """The second model call fails: the exception propagates, the ledger is
-    left balanced and TURN_FINISHED does not fire."""
+async def test_a_provider_failure_interrupts_the_turn_but_still_closes_it():
+    """The second model call fails: the exception propagates and the ledger is
+    left balanced. TURN_FINISHED still fires with an empty reply -- the front's
+    ribbon must leave its live state for a turn that is over, however it
+    ended."""
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
         ProviderError("boom"),
@@ -2544,7 +2546,8 @@ async def test_a_provider_failure_interrupts_the_turn_without_finishing_it():
 
     assert isinstance(outcome.failure, ProviderError)
     assert outcome.session.messages[2].content == "the content"
-    assert EventKind.TURN_FINISHED not in [e.kind for e in outcome.events]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert [e.detail for e in finishes] == [{"reply": ""}]
     asked = {c.id for m in outcome.session.messages if m.role == "assistant" for c in m.tool_calls}
     answered = {m.tool_call_id for m in outcome.session.messages if m.role == "tool"}
     assert asked == answered, "the ledger stays balanced"
@@ -2783,13 +2786,15 @@ async def test_a_failure_flushes_buffered_reasoning_before_the_empty_finish(monk
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 50}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+        (EventKind.TURN_FINISHED, {"reply": ""}),
     ]
 
 
 async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
     """A call that dies mid-stream still closes the front's live block: the
     text it streamed is flushed, one ASSISTANT_FINISHED carries an empty
-    reply, and the original exception propagates without a TURN_FINISHED."""
+    reply, and the original exception propagates. The turn closes with
+    TURN_FINISHED as well -- the ribbon must not keep running for it."""
     outcome = await scripted_turn(Streamed(ProviderError("boom"), body("partial")))
 
     assert isinstance(outcome.failure, ProviderError)
@@ -2797,6 +2802,7 @@ async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_DELTA, {"text": "partial"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+        (EventKind.TURN_FINISHED, {"reply": ""}),
     ]
     assert outcome.session.messages[-1].content == "hi", "the failed reply never lands"
 
@@ -2833,6 +2839,7 @@ async def test_a_refused_flush_does_not_mask_the_model_exception(monkeypatch):
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_DELTA, {"text": "first"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+        (EventKind.TURN_FINISHED, {"reply": ""}),
     ]
 
 
@@ -2877,7 +2884,9 @@ class Cancelled(BaseException):
 async def test_a_cancelled_model_call_flushes_and_closes_with_an_empty_reply():
     """Cancellation is a BaseException, not an Exception: the failure path
     still flushes the streamed text, emits one empty finish, and the original
-    cancellation propagates unmasked."""
+    cancellation propagates unmasked. The turn then closes with TURN_FINISHED
+    too -- without it the ribbon would keep its clock running for a turn no
+    longer behind it, which reads as a hung app."""
     outcome = await scripted_turn(Streamed(Cancelled("cancelled"), body("partial")))
 
     assert isinstance(outcome.failure, Cancelled)
@@ -2885,13 +2894,15 @@ async def test_a_cancelled_model_call_flushes_and_closes_with_an_empty_reply():
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_DELTA, {"text": "partial"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+        (EventKind.TURN_FINISHED, {"reply": ""}),
     ]
     assert outcome.session.messages[-1].content == "hi", "the cancelled reply never lands"
 
 
-async def test_an_interrupt_mid_round_fills_the_open_call_and_skips_the_finish():
+async def test_an_interrupt_mid_round_fills_the_open_call_and_still_closes():
     """A gate dying mid-approval leaves the tool call unanswered; the repair
-    fills it with ``(turn interrupted)`` and the turn does not finish."""
+    fills it with ``(turn interrupted)``. The turn still closes with an empty
+    TURN_FINISHED so the front leaves its live state."""
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
         Message.agent("unreached"),
@@ -2902,7 +2913,8 @@ async def test_an_interrupt_mid_round_fills_the_open_call_and_skips_the_finish()
 
     assert isinstance(outcome.failure, ProviderError)
     assert outcome.session.messages[2].content == "(turn interrupted)"
-    assert EventKind.TURN_FINISHED not in [e.kind for e in outcome.events]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert [e.detail for e in finishes] == [{"reply": ""}]
 
 
 async def test_two_calls_in_a_round_run_concurrently():
@@ -3065,7 +3077,9 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
             tg.cancel_scope.cancel()
         await bus.drain()
 
-    assert EventKind.TURN_FINISHED not in [e.kind for e in events]
+    assert [(e.kind, e.detail) for e in events if e.kind is EventKind.TURN_FINISHED] == [
+        (EventKind.TURN_FINISHED, {"reply": ""})
+    ], "the cancelled turn still closes the front's live state"
     assert [(m.tool_call_id, m.content) for m in outcome.session.messages[2:4]] == [
         ("t2", "the content"),
         ("t1", "(turn interrupted)"),

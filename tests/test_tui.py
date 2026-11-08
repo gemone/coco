@@ -34,6 +34,7 @@ from coco.agent.tui import (
     SessionsPanel,
     ToolBlock,
     UserBlock,
+    _LIVE_PAINT_LIMIT,
     _args_summary,
     _char_count,
     _parse_params,
@@ -576,6 +577,56 @@ async def test_a_streamed_reply_shows_in_one_live_block_before_the_finish():
         assert "plain" not in block_text(live), "a plain fragment waits for the tick"
         app._tick()
         assert "Hello world plain" in block_text(live)
+
+
+async def test_a_long_live_reply_paints_on_a_budget_instead_of_every_tick():
+    """Past the paint limit a tick no longer re-renders the whole buffer: the
+    pending text waits for the spacing, then lands, and the finish still
+    delivers every streamed character. Unthrottled, a 100k-char reply spends
+    the app thread re-parsing Markdown and starves input -- measured as an
+    echo delay growing from 0.15s to 2.6s over one long reply."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_delta("a" * (_LIVE_PAINT_LIMIT + 2_000))
+        app._tick()
+        live = blocks(app)[0]
+        painted = len(live.text)
+        assert painted > _LIVE_PAINT_LIMIT
+
+        app.show_delta("b" * 5_000)
+        app._tick()
+        assert len(live.text) == painted, "inside the spacing nothing repaints"
+
+        app._last_live_paint -= 10.0  # let the spacing elapse
+        app._tick()
+        assert live.text.endswith("b" * 5_000)
+
+        app.show_delta("c" * 5_000)
+        app.finish_assistant("")
+        assert blocks(app)[-1].text.endswith("c" * 5_000), "the finish paints everything pending"
+
+
+async def test_a_long_thinking_block_paints_on_the_same_budget():
+    """The thinking block lays out its whole text per paint, so a long stream
+    is throttled like the reply; the fold flushes whatever the paint budget
+    left pending, so no reasoning is ever lost."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_reasoning("r" * (_LIVE_PAINT_LIMIT + 2_000))
+        app._tick()
+        block = blocks(app)[0]
+        painted = len(block.result)
+        assert painted > _LIVE_PAINT_LIMIT
+
+        app.show_reasoning("s" * 5_000)
+        app._tick()
+        assert len(block.result) == painted, "inside the spacing nothing repaints"
+
+        app.show_reasoning("t" * 1_000)
+        app._collapse_reasoning()  # the fold flushes the unpainted tail
+        assert block.result.endswith("s" * 5_000 + "t" * 1_000)
 
 
 async def test_the_finish_pins_the_authoritative_reply_as_markdown():

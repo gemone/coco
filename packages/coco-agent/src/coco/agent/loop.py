@@ -115,6 +115,9 @@ class AgentLoop(Plugin, Loop):
         though approved calls execute concurrently. The round limit fills
         ``(round limit reached)``; an interrupted turn repairs the ledger with
         ``(turn interrupted)``, keeping whatever completed before the break.
+        However the turn leaves -- plain reply, round limit, failure, cancel --
+        it closes with ``TURN_FINISHED``, so the front's ribbon never keeps a
+        clock running for a turn that is already over.
 
         Every model call streams: its thinking arrives as
         ``ASSISTANT_REASONING`` events and its body text as
@@ -129,6 +132,7 @@ class AgentLoop(Plugin, Loop):
         turn = sum(1 for m in session.messages if m.role == "user") + 1
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
         batch = _Batch()
+        finished = False
         try:
             # The system prompt is the turn's, like the spec it rides on:
             # rebuilt from the contributors now, so a file edited between
@@ -178,8 +182,16 @@ class AgentLoop(Plugin, Loop):
                 (m.content for m in reversed(session.messages) if m.role == "assistant"), ""
             )
             ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
+            finished = True
         finally:
             self._repair(session, batch)
+            if not finished:
+                # Best-effort like the failure path above: the front must
+                # leave its live state even when the turn was cancelled, and a
+                # bus that refuses the event must not mask the unwinding
+                # exception.
+                with contextlib.suppress(Exception):
+                    ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": ""}))
             tracing.pop(token)
 
     def _system(self, ctx: Context, session: Session, spec: ModelSpec) -> ModelSpec:

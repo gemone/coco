@@ -120,6 +120,41 @@ def write_session(store: SessionStore, session: Session) -> None:
     store.turn_done(session)
 
 
+async def test_a_landing_folds_nothing_and_the_picker_folds_only_what_changed(data_home, monkeypatch):
+    """The landing's retention pass lists the store; folding every session
+    each turn makes a turn cost the whole store's bytes. The pass skips the
+    session that just landed -- it is protected by construction -- and other
+    sessions are memoized on size and mtime, so a landing folds nothing. The
+    picker still re-folds the one file that changed, once."""
+    store = await store_for()
+    first = Session(id="cli")
+    write_session(store, first)  # also warms the picker cache for `first`
+    second = Session(id="cli")
+    store.begin(second)
+    second.append(Message.human("later question"))
+    store.list_sessions()  # the picker has seen both: their summaries are cached
+
+    folded: list[str] = []
+    real = sessions_module._fold
+
+    def counting(path):
+        folded.append(path.name)
+        return real(path)
+
+    monkeypatch.setattr(sessions_module, "_fold", counting)
+    store.turn_done(second)
+    store.turn_done(second)
+    assert folded == [], "a landing never folds a transcript"
+
+    infos = {i.id: i for i in store.list_sessions()}
+    assert folded == [f"{second.id}.jsonl"], "the picker folds the changed file once"
+    assert infos[first.id].turns == 1
+    assert infos[second.id].turns == 1, "the changed file's fresh count is visible"
+
+    store.list_sessions()
+    assert folded == [f"{second.id}.jsonl"], "an unchanged listing folds nothing again"
+
+
 # --- naming -------------------------------------------------------------------
 
 
