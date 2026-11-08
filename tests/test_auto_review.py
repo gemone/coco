@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+from coco.api import ReviewGuard
 from coco.auto_review import AutoReview
 from coco.api.config import AppConfig
 from coco.api.hooks import ToolVerdict
@@ -178,6 +179,74 @@ async def test_configured_instructions_join_the_prompt():
     assert prompt.content.index("Never allow anything under /etc.") < prompt.content.index(
         'write_thing {"path": "x"}'
     )
+
+
+async def test_a_disabled_reviewer_declines_without_calling_the_model():
+    """``enabled: false`` takes the reviewer out of the path: the hook declines
+    every call -- read-only or not -- and no model round-trip is paid. The
+    guard reports the state the front badges."""
+    found = {"auto-review": entry("auto-review", AutoReview)}
+    app = AppConfig(plugin_config={"auto-review": {"enabled": False}})
+    plan = solve(list(found), found, app, "p")
+    model = RecordingModel('{"verdict": "deny", "reason": "nope"}')
+
+    async with assembly(plan, config=app) as (ctx, asm):
+        await asm.setup_all()
+        guard = ctx.try_select(ReviewGuard)
+        answers = ctx.hook.review_tool(
+            call=ToolCall(id="t1", name="write_thing"),
+            tool=WriteTool(),
+            arguments={},
+            model=model,
+            spec=ModelSpec(id="wire"),
+        )
+        [verdict] = [await answer for answer in answers]
+
+    assert guard is not None
+    assert guard.enabled is False
+    assert verdict is None
+    assert model.calls == []
+
+
+async def test_the_reviewer_is_enabled_by_default():
+    """The guard reads ``enabled: true`` when the option is absent, and the
+    hook still reviews."""
+    found = {"auto-review": entry("auto-review", AutoReview)}
+    app = AppConfig()
+    plan = solve(list(found), found, app, "p")
+    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+
+    async with assembly(plan, config=app) as (ctx, asm):
+        await asm.setup_all()
+        guard = ctx.try_select(ReviewGuard)
+        answers = ctx.hook.review_tool(
+            call=ToolCall(id="t1", name="write_thing"),
+            tool=WriteTool(),
+            arguments={},
+            model=model,
+            spec=ModelSpec(id="wire"),
+        )
+        [verdict] = [await answer for answer in answers]
+
+    assert guard is not None
+    assert guard.enabled is True
+    assert verdict == ToolVerdict("allow", "fine")
+    assert len(model.calls) == 1
+
+
+async def test_a_junk_enabled_value_falls_back_to_enabled():
+    """A non-boolean switch is junk: it falls back to the default, like junk
+    instructions do, so a misconfigured review never blocks the assembly."""
+    found = {"auto-review": entry("auto-review", AutoReview)}
+    app = AppConfig(plugin_config={"auto-review": {"enabled": "no"}})
+    plan = solve(list(found), found, app, "p")
+
+    async with assembly(plan, config=app) as (ctx, asm):
+        await asm.setup_all()
+        guard = ctx.try_select(ReviewGuard)
+
+    assert guard is not None
+    assert guard.enabled is True
 
 
 async def test_junk_instructions_fall_back_to_the_default():

@@ -15,7 +15,7 @@ import anthropic
 import openai
 import pytest
 from coco.agent.capabilities import Loop
-from coco.api import Sessions
+from coco.api import ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
 from coco.api.errors import ProviderError
@@ -1147,7 +1147,12 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
         "agent-echo",
         "agent-commands",
     ]
-    assert plan.selected == {Model: "echo", Loop: "simple", Sessions: "sessions"}
+    assert plan.selected == {
+        Model: "echo",
+        Loop: "simple",
+        Sessions: "sessions",
+        ReviewGuard: "auto-review",
+    }
 
 
 def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):

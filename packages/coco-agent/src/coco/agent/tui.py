@@ -928,6 +928,8 @@ class ChatApp(App[None]):
         self._draft = ""
         #: The drive's active selection; None means nothing is selected.
         self._selection: str | None = selection
+        #: Whether tool-call review is in effect; the status row badges it.
+        self._review = False
         #: The ribbon's turn state: ready, thinking, running or waiting.
         self._state = "ready"
         self._tool = ""
@@ -1380,6 +1382,12 @@ class ChatApp(App[None]):
         self._selection = selection
         self._paint_ribbon()
 
+    def set_review(self, enabled: bool) -> None:
+        """The drive's review guard state: the status row badges an enabled
+        reviewer and shows nothing when review is off or absent."""
+        self._review = enabled
+        self._paint_ribbon()
+
     def turn_started(self) -> None:
         """A turn opened: the ribbon starts thinking and the clock runs.
 
@@ -1447,7 +1455,11 @@ class ChatApp(App[None]):
         contextual hint line -- the fold hint appears when there is a result
         to fold, and retires with it."""
         right = Text("" if _is_narrow(self.size.width) else self._state_text())
-        slots = _two_column(Text(self._model_label()), right)
+        left = Text(self._model_label())
+        if self._review:
+            left.append("  ")
+            left.append("🛡 auto-review", style=self._token("success", "green"))
+        slots = _two_column(left, right)
         hint = self._fold_hint()
         content: Table | Group = slots if hint is None else Group(slots, Text(hint, style="dim"))
         self.query_one("#status", Static).update(content)
@@ -1912,6 +1924,12 @@ class ChatUI(Plugin, Gate, Console):
             typer.echo("(no model selected)")
         else:
             typer.echo(f"model -> {selection}")
+
+    def set_review(self, enabled: bool) -> None:
+        """The drive's review guard state: the tty front badges it in the
+        status row. Line mode has no status row and does nothing."""
+        if self._app is not None:
+            self._to_app(self._app.set_review, enabled)
 
     def refresh_models(self) -> None:
         """The drive's configuration changed: re-read the catalogue on the app

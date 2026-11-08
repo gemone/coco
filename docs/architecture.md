@@ -135,8 +135,8 @@ packages/
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
       tui.py                # ChatUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
-      cli.py                # coco chat 入口：恢复选择、/model、/reload、/compact、超限提醒
-      commands.py           # agent-commands：内置命令插件
+      cli.py                # coco chat 入口：恢复选择、/model、/reload、/compact、审查徽标、超限提醒
+      commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, agent-commands]
       profiles/echo.yaml    # 同上，另加 agent-echo（测试与开发）
@@ -295,6 +295,8 @@ provider:
 
 `state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。
 
+`/config` 渲染生效的合并配置快照：`core`（profile）、`select`（能力到实现的映射）与每个 `plugin_config` 节逐项列出，空节省略。显示的是配置文件所述的值；某节省略的键由插件的默认值生效。参数被忽略，总是输出整份快照。
+
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
 一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 仍带本回合的 `{"reply"}`。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。
@@ -305,7 +307,7 @@ provider:
 
 `/compact` 把当前会话交给 `session_context` 扩展点修改。契约在 `coco.api.hooks.SessionSpec`：驱动以会话的完整消息列表加当前选择的适配器与已解析 spec 调用 `session_context(messages, model, spec)`；实现是 async 的，pluggy 把各实现的协程一次性交给驱动，驱动按 pluggy 的交付顺序逐个 await，第一个非 None 的回答就是替换列表；`None` 婉拒（上下文不变），实现抛错则向上传播——驱动只上报 `ProviderError`，其余异常与回合失败同路径展开，失败与婉拒是两种结局；没有实现时钩子不存在。装运实现是 `coco-compaction` 发行版（插件 `compaction`，在其 `setup` 里注册 hookspec 与实现）：把最近 `keep_turns`（配置 `compaction: {keep_turns: 2}`）个用户回合之外的旧回合经当前模型摘要。钩子直接 await 模型调用，摘要以 delta 事件流式过总线，折叠收尾发一条空回复的 `ASSISTANT_FINISHED` 关闭前端活动块；provider 失败向上抛出，由驱动上报。压缩是契约的一种装运实现，契约允许任何修改上下文的实现。驱动的流程：无钩子 → 报告 `no compaction plugin in this profile`；全部婉拒 → `nothing folded`；实现抛错 → 以 `(...)` 上报异常；被取消 → `(fold cancelled)`；拿到列表则就地替换会话消息、`turn_done` 落 `compact` 行、前端重放折叠后的记录、报告 `folded N -> M messages`。
 
-自动审查挂在工具调用的执行前。契约在 `coco.api.hooks.ToolReviewSpec`，覆盖每一个非只读调用——门槛放行的、permissions 配置放行的、默认策略放行的，都在通过策略与门槛之后、执行之前接受审查；只读工具整段跳过。实现的规格与 `session_context` 同构：async hookspec，pluggy 按交付顺序逐个 await，第一个非 None 的裁决生效，`None` 婉拒（调用照常执行，不发事件）；实现抛错则由循环兜住，发一条 `REVIEW` 事件携带 `(auto-review unavailable: ...)`，调用照常执行——审查是安全网，fail-open 是契约的一部分，坏掉的审查器只报告、不挡路。`deny` 走循环既有的拒签路径：`(auto-review denied: <理由>)` 成为该调用的结果文本，TOOL_STARTED / TOOL_FINISHED 照发，模型读到理由并调整，回合继续。`ask` 升级：循环带着审查器的理由重问操作者，无论该调用原本走哪条放行路径——配置放行的调用得到它的第一次操作者询问，门槛放行的调用得到带着审查理由的第二次询问；操作者的否落在 `(denied by operator)`，接不到 UI 的升级拒绝调用——无法送达人类的升级不能默默放行。装运实现是 `coco-auto-review` 发行版（插件 `auto-review`）：一次非流式模型调用当裁判，prompt 是一条 user 消息（固定审查指令 + 配置的 `auto-review.instructions` + 工具名与参数 JSON），回复按 JSON 裁决解析，整段不读作 JSON 时取第一个平衡的 `{...}` 块再解析；解析失败与 provider 失败同归 fail-open 路径。没有审查插件时钩子不存在，循环静默跳过。局限要说清：参数是模型生成的文本，直接进入裁判的 prompt，裁判可被其诱导，严格的解析只约束回复的形状，约束不了判断本身；裁判与发起调用的回合共用同一个模型与 spec，且只看见这一次调用，不见会话上下文；审查器补充权限与门槛，从不取代它们。审查也不免费：审查严格串行在阶段一里，一轮里 N 个非只读调用要付 N 次串行的模型往返，全部裁决落地之后才轮到任何调用执行。
+自动审查挂在工具调用的执行前。契约在 `coco.api.hooks.ToolReviewSpec`，覆盖每一个非只读调用——门槛放行的、permissions 配置放行的、默认策略放行的，都在通过策略与门槛之后、执行之前接受审查；只读工具整段跳过。实现的规格与 `session_context` 同构：async hookspec，pluggy 按交付顺序逐个 await，第一个非 None 的裁决生效，`None` 婉拒（调用照常执行，不发事件）；实现抛错则由循环兜住，发一条 `REVIEW` 事件携带 `(auto-review unavailable: ...)`，调用照常执行——审查是安全网，fail-open 是契约的一部分，坏掉的审查器只报告、不挡路。`deny` 走循环既有的拒签路径：`(auto-review denied: <理由>)` 成为该调用的结果文本，TOOL_STARTED / TOOL_FINISHED 照发，模型读到理由并调整，回合继续。`ask` 升级：循环带着审查器的理由重问操作者，无论该调用原本走哪条放行路径——配置放行的调用得到它的第一次操作者询问，门槛放行的调用得到带着审查理由的第二次询问；操作者的否落在 `(denied by operator)`，接不到 UI 的升级拒绝调用——无法送达人类的升级不能默默放行。放行（`allow` 或任何非 deny 词）在执行前发一条 `REVIEW` 事件（`auto-review allowed <工具名>`，有理由时附理由）——放行本身不留别的痕迹，没有这一行，被审查的调用与未审查的调用在屏幕上无从分辨。装运实现是 `coco-auto-review` 发行版（插件 `auto-review`）：一次非流式模型调用当裁判，prompt 是一条 user 消息（固定审查指令 + 配置的 `auto-review.instructions` + 工具名与参数 JSON），回复按 JSON 裁决解析，整段不读作 JSON 时取第一个平衡的 `{...}` 块再解析；解析失败与 provider 失败同归 fail-open 路径。没有审查插件时钩子不存在，循环静默跳过。局限要说清：参数是模型生成的文本，直接进入裁判的 prompt，裁判可被其诱导，严格的解析只约束回复的形状，约束不了判断本身；裁判与发起调用的回合共用同一个模型与 spec，且只看见这一次调用，不见会话上下文；审查器补充权限与门槛，从不取代它们。审查也不免费：审查严格串行在阶段一里，一轮里 N 个非只读调用要付 N 次串行的模型往返，全部裁决落地之后才轮到任何调用执行。`auto-review.enabled`（默认 true）在插件 setup 时读取，与 `instructions` 一样容忍垃圾值：禁用时 `review_tool` 立即婉拒（返回 `None`，零模型调用），改动在进程启动时生效，重载不重建插件。驱动装配后探测 `ReviewGuard` 能力并把状态交给前端；TUI 在审查生效（插件在场且启用）时于状态行模型与回合状态之间显示 `🛡 auto-review` 徽标，缺席或禁用时不显示，行模式没有状态行。
 
 每回合后（和启动时）驱动做一次超限提醒：会话消息内容的字符总数对当前选择的 `meta.context_window` 估算，越过 70% 报告一次 `context ~N% of window — consider /compact`——每次越过只报一次，回落到线下重新武装（一次 `/compact` 折叠到线下即重新武装）；未配置 `context_window` 时全程静默。这是字符近似，不是 token 计数；驱动从不自动压缩，只提醒。
 

@@ -17,7 +17,7 @@ from coco.agent import catalogue, state
 from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
 from coco.agent.tui import ChatUI, session_list
-from coco.api import SessionInfo, Sessions
+from coco.api import ReviewGuard, SessionInfo, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import CapabilityNotFound, CocoError, ProviderError
 from coco.api.models import Message, Session
@@ -220,8 +220,10 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
     through the ``session_context`` hook -- one await under the same cancel
     watcher as a turn, its failure reported instead of mistaken for a decline
     -- and every turn -- interrupted ones included, the persist sits in the
-    turn's ``finally`` -- lands on disk as it finishes. After each turn, and
-    once at startup, the drive estimates the
+    turn's ``finally`` -- lands on disk as it finishes. The drive also probes
+    the ``ReviewGuard`` capability and tells the front whether review is in
+    effect: a front with a status row shows it, a console without one ignores
+    it. After each turn, and once at startup, the drive estimates the
     conversation against the selection's ``context_window`` metadata and
     reports once per crossing, so long chats know when to run ``/compact``.
     An assembly without the plugin runs the same loop with a fresh session and
@@ -230,6 +232,8 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
     console = ctx.select(Console)
     loop = ctx.select(Loop)
     store = ctx.try_select(Sessions)
+    guard = ctx.try_select(ReviewGuard)
+    console.set_review(guard is not None and guard.enabled)
     front = console if isinstance(console, SessionsFront) else None
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}

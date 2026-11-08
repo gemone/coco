@@ -31,6 +31,7 @@ from coco.api.hooks import (
     hookimpl,
     hookspec,
 )
+from coco.api.review import ReviewGuard
 from coco.api.sessions import SessionInfo, Sessions
 from coco.api.models import (
     Event,
@@ -78,6 +79,7 @@ __all__ = [
     "Priority",
     "Provenance",
     "ProviderError",
+    "ReviewGuard",
     "Role",
     "Session",
     "SessionInfo",

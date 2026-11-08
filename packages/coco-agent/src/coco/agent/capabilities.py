@@ -81,6 +81,11 @@ class Console(Protocol):
         business."""
         ...
 
+    def set_review(self, enabled: bool) -> None:
+        """The driver reports whether tool-call review is in effect, so a front
+        with a status row can show it; rendering is the frontend's business."""
+        ...
+
     def refresh_models(self) -> None:
         """The provider configuration changed: re-read the catalogue for the
         menu and repaint. Line mode has no panel and does nothing."""

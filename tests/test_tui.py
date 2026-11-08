@@ -509,6 +509,22 @@ async def test_a_selection_passed_at_construction_paints_the_ribbon():
         assert status_text(app).strip().startswith("glm / glm-5.3 (glm-4.5)")
 
 
+async def test_the_ribbon_badges_review_only_while_enabled():
+    """The status row carries the guard token between the model and the turn
+    state while review is in effect; off or absent paints nothing."""
+    app = chat()
+    async with app.run_test():
+        assert "auto-review" not in status_text(app)
+
+        app.set_review(True)
+        row = status_text(app)
+        assert "🛡 auto-review" in row
+        assert row.index("auto-review") < row.index("ready")
+
+        app.set_review(False)
+        assert "auto-review" not in status_text(app)
+
+
 async def test_render_drives_the_tui_sequence():
     """``ChatUI._render`` emits the exact sequence the TUI paints -- the ribbon
     state per event, the streamed text and each call's finish, the tool lines;
@@ -1632,6 +1648,14 @@ def test_line_mode_echoes_the_selection(capsys):
     assert capsys.readouterr().out.strip() == "model -> glm/fast"
     ui.set_model(None)
     assert capsys.readouterr().out.strip() == "(no model selected)"
+
+
+def test_line_mode_ignores_the_review_badge(capsys):
+    """Line mode has no status row: the guard state prints nothing."""
+    ui = ChatUI()
+    ui.set_review(True)
+    ui.set_review(False)
+    assert capsys.readouterr().out == ""
 
 
 async def test_line_mode_streams_deltas_and_closes_the_line_once(capsys):

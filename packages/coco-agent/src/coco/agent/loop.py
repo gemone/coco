@@ -327,7 +327,9 @@ class AgentLoop(Plugin, Loop):
         result; ``ask`` re-consults the operator through the gate, whatever
         the call's original approval path -- the reviewer's reason rides the
         question, and a no-UI escalation refuses the call; ``allow`` -- or
-        anything else -- proceeds. ``None`` declines silently, no event. A
+        anything else -- proceeds and leaves one ``REVIEW`` line, the pass's
+        only visible trace, since a judged call and an unreviewed one would
+        otherwise look alike. ``None`` declines silently, no event. A
         failure -- a provider error, an unparsable verdict -- emits one
         ``REVIEW`` report naming the call and the call executes: a broken
         reviewer reports and gets out of the way, it never stops the agent.
@@ -378,6 +380,23 @@ class AgentLoop(Plugin, Loop):
             )
             if not await gate.ask(tool.name, question):
                 return "(denied by operator)"
+            return None
+        # A pass leaves no other trace -- the call runs, nothing on screen
+        # says it was judged. One REVIEW line makes the verdict visible,
+        # ``allow`` included.
+        with contextlib.suppress(Exception):
+            ctx.emit(
+                Event(
+                    kind=EventKind.REVIEW,
+                    detail={
+                        "call": call.id,
+                        "text": _clip(
+                            f"auto-review allowed {tool.name}"
+                            + (f" — {verdict.reason}" if verdict.reason else "")
+                        ),
+                    },
+                )
+            )
         return None
 
     def _repair(self, session: Session, batch: _Batch) -> None:

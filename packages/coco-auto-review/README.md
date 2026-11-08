@@ -17,6 +17,10 @@ the call's result text, `(auto-review denied: <reason>)`. TOOL_STARTED and
 TOOL_FINISHED events flow, the model reads the reason and adapts, the turn
 carries on.
 
+An allow leaves one `REVIEW` line before the call runs -- `auto-review
+allowed <tool>`, the reason appended when there is one. Without that line a
+judged call and an unreviewed one would look alike on screen.
+
 An `ask` verdict escalates to a human: the loop re-asks the operator through
 the gate, whatever the call's original approval path -- a config-allow call
 gets its first operator ask, a gate-approved call gets a second ask carrying
@@ -47,10 +51,18 @@ implementation of the same hook.
 
 ```yaml
 auto-review:
+  enabled: true
   instructions: never allow anything under /etc
 ```
 
 `instructions` is extra review text joining the prompt; the default is "".
 Junk (a non-string) falls back to the default.
+
+`enabled` switches review off when false; the default is true. A disabled
+reviewer declines every tool call immediately -- no model round-trip -- and
+the turn proceeds as if no reviewer were present. Junk (a non-boolean) falls
+back to the default. The option is read once in the plugin's setup, so a
+change takes effect when the process starts; `/reload` re-reads configuration
+but does not rebuild plugins.
 
 Add `auto-review` to a profile's plugin list to assemble it.

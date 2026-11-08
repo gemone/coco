@@ -27,6 +27,7 @@ from coco.api.context import Context
 from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Message, Provenance
 from coco.api.plugin import Plugin
+from coco.api.review import ReviewGuard
 
 if TYPE_CHECKING:
     from coco.api.models import ToolCall
@@ -52,23 +53,37 @@ _HEAD = 80
 class AutoReview(Plugin):
     """Provides the shipped reviewer on the ``review_tool`` contract.
 
-    Provides no capability: it contributes one ``@hookimpl`` and reads its one
-    option, ``instructions`` -- extra review instructions joining the prompt.
-    Junk (non-string) falls back to "", like ``keep_turns`` in compaction: a
+    Provides ``ReviewGuard`` so the drive can tell the front whether review is
+    in effect, contributes one ``@hookimpl``, and reads its two options:
+    ``instructions`` -- extra review instructions joining the prompt -- and
+    ``enabled`` -- default true, where false declines every call without a
+    model round-trip. Junk (a non-string instruction, a non-boolean switch)
+    falls back to the defaults, like ``keep_turns`` in compaction: a
     misconfigured review must not block the assembly.
     """
 
+    provides = ((ReviewGuard, "auto-review"),)
+
     def __init__(self) -> None:
         self._instructions = ""
+        self._enabled = True
+
+    @property
+    def enabled(self) -> bool:
+        """Whether review is in effect, as configured at setup."""
+        return self._enabled
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point and this implementation, then read the
-        one option; the spec comes first or the core refuses the implementation."""
+        options; the spec comes first or the core refuses the implementation."""
+        ctx.provide(ReviewGuard, "auto-review", self)
         ctx.register_hookspecs(ToolReviewSpec)
         ctx.register_hooks(self)
         section = ctx.config()
         instructions = section.get("instructions", "")
         self._instructions = instructions if isinstance(instructions, str) else ""
+        enabled = section.get("enabled", True)
+        self._enabled = enabled if isinstance(enabled, bool) else True
 
     @hookimpl
     async def review_tool(
@@ -81,8 +96,10 @@ class AutoReview(Plugin):
     ) -> ToolVerdict | None:
         """Review one non-read-only call with one non-streaming model call.
 
-        Read-only tools decline without a model call -- the loop already
-        skips them, the plugin declines them again. The prompt is one
+        A disabled reviewer declines first, before anything else: the call
+        executes and no model round-trip is paid. Read-only tools decline
+        without a model call too -- the loop already skips them, the plugin
+        declines them again. The prompt is one
         user-role message (provenance ``AGENT`` -- an agent-authored prompt,
         not a conversation message; no timestamp: it never joins the
         conversation), built from the fixed instruction, the configured
@@ -93,7 +110,7 @@ class AutoReview(Plugin):
         error propagates -- the loop turns either into the ``REVIEW``
         unavailable report and proceeds.
         """
-        if tool.read_only:
+        if not self._enabled or tool.read_only:
             return None
         prompt = "\n\n".join(
             part

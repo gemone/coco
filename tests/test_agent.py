@@ -22,7 +22,8 @@ from coco.agent.cli import register
 from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
-from coco.api import Sessions
+from coco.api import ReviewGuard, Sessions
+from coco.auto_review import AutoReview
 from coco.api.commands import CommandPlugin
 from coco.api.context import Context
 from coco.api.config import AppConfig
@@ -48,7 +49,7 @@ from coco.core.plan import plan_for
 from coco.core.resolve import solve
 from coco.core.yaml import read_yaml, write_yaml
 from coco.sessions import SessionStore
-from conftest import assembly, entry
+from conftest import assembly, entry, real_ctx
 from typer.testing import CliRunner
 
 pytestmark = pytest.mark.anyio
@@ -146,8 +147,8 @@ def test_a_broken_profile_package_is_a_discovery_error(monkeypatch, coco_home):
 
 def test_the_agent_profile_assembles_without_a_model(coco_home):
     """The loop no longer requires `Model`, so the chat default profile needs
-    no provider: its solved plan is the four listed plugins, and `Loop` plus
-    the session store are what gets selected."""
+    no provider: its solved plan is the listed plugins, and `Loop`, the session
+    store and the review guard are what gets selected."""
     plan = plan_for(load(), profile="agent")
 
     assert [e.key for e in plan.order] == [
@@ -158,7 +159,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "auto-review",
         "agent-commands",
     ]
-    assert plan.selected == {Loop: "simple", Sessions: "sessions"}
+    assert plan.selected == {Loop: "simple", Sessions: "sessions", ReviewGuard: "auto-review"}
 
 
 def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
@@ -411,8 +412,9 @@ def test_chat_tools_lists_the_builtins(coco_home, monkeypatch):
 
 
 def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatch):
-    """The drive's unknown-command line lists the dispatchable set: the five
-    built-ins plus every plugin command (``tools`` is a plugin command)."""
+    """The drive's unknown-command line lists the dispatchable set: the drive
+    built-ins plus every plugin command (``tools`` and ``config`` are plugin
+    commands)."""
     import typer
 
     monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
@@ -422,7 +424,7 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert (
-        "unknown command /nope; commands: compact, menu, model, quit, reload, sessions, tools"
+        "unknown command /nope; commands: compact, config, menu, model, quit, reload, sessions, tools"
         in result.output
     )
 
@@ -457,6 +459,7 @@ class RecordingConsole(Plugin, Console):
     lines: ClassVar[list[str]] = []
     reports: ClassVar[list[str]] = []
     models: ClassVar[list[str | None]] = []
+    reviews: ClassVar[list[bool]] = []
     menus: ClassVar[int] = 0
     refreshes: ClassVar[int] = 0
     history: ClassVar[list[list[Message]]] = []
@@ -477,6 +480,9 @@ class RecordingConsole(Plugin, Console):
 
     def set_model(self, selection):
         RecordingConsole.models.append(selection)
+
+    def set_review(self, enabled):
+        RecordingConsole.reviews.append(enabled)
 
     def refresh_models(self):
         RecordingConsole.refreshes += 1
@@ -528,6 +534,89 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
         "hello there",
         "unknown command /nope; commands: compact, greet, menu, model, quit, reload, sessions",
     ]
+
+
+async def test_config_renders_the_merged_snapshot(coco_home):
+    """``/config`` prints the effective snapshot: the profile, the capability
+    map and every plugin section, nested values indented verbatim."""
+    from coco.agent.commands import ConfigCommand
+
+    write_yaml(
+        coco_home / "config.yaml",
+        {
+            "core": {"profile": "agent"},
+            "select": {"Console": "ui"},
+            "auto-review": {"enabled": False, "instructions": "never allow /etc"},
+            "compaction": {"keep_turns": 2},
+        },
+    )
+
+    rendered = await ConfigCommand().run(real_ctx(), "")
+
+    assert rendered == (
+        "core:\n"
+        "  profile: agent\n"
+        "select:\n"
+        "  Console: ui\n"
+        "auto-review:\n"
+        "  enabled: false\n"
+        "  instructions: never allow /etc\n"
+        "compaction:\n"
+        "  keep_turns: 2"
+    )
+
+
+async def test_config_omits_empty_sections(coco_home):
+    """A snapshot with no selections and no plugin sections is just the
+    profile; the empty sections are not printed."""
+    from coco.agent.commands import ConfigCommand
+
+    rendered = await ConfigCommand().run(real_ctx(), "")
+
+    assert rendered == "core:\n  profile: default"
+
+
+async def test_the_drive_reports_review_enabled(coco_home, monkeypatch):
+    """The drive probes the guard after assembly and tells the front review is
+    in effect before the first line is read."""
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(
+        [],
+        config=config,
+        monkeypatch=monkeypatch,
+        extra={"auto-review": entry("auto-review", AutoReview)},
+    )
+
+    assert RecordingConsole.reviews == [True]
+
+
+async def test_the_drive_reports_review_disabled(coco_home, monkeypatch):
+    """A reviewer configured off still provides the guard: the front hears
+    false, and the hook would decline every call."""
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    off = AppConfig(
+        plugin_config={**config.plugin_config, "auto-review": {"enabled": False}}
+    )
+
+    await run_drive(
+        [],
+        config=off,
+        monkeypatch=monkeypatch,
+        extra={"auto-review": entry("auto-review", AutoReview)},
+    )
+
+    assert RecordingConsole.reviews == [False]
+
+
+async def test_the_drive_reports_review_off_without_a_reviewer(coco_home, monkeypatch):
+    """No reviewer in the assembly: the guard is absent and the front hears
+    false."""
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive([], config=config, monkeypatch=monkeypatch)
+
+    assert RecordingConsole.reviews == [False]
 
 
 class RecordingLoop(Plugin, Loop):
@@ -608,6 +697,7 @@ async def run_drive(
     RecordingConsole.lines = lines
     RecordingConsole.reports = []
     RecordingConsole.models = []
+    RecordingConsole.reviews = []
     RecordingConsole.menus = 0
     RecordingConsole.refreshes = 0
     RecordingConsole.history = []
@@ -624,7 +714,7 @@ async def run_drive(
     found.update(extra or {})
     plan = solve(list(found), found, AppConfig(), "p")
 
-    async with assembly(plan) as (ctx, asm):
+    async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
         await agent_cli._drive(ctx, new=new, resume=resume)
 
@@ -1934,7 +2024,8 @@ async def test_an_auto_review_deny_becomes_the_result_text_and_the_tool_never_ru
 
 async def test_an_auto_review_allow_lets_the_tool_run():
     """An ``allow`` verdict falls through to the plan: the call executes with
-    the parsed arguments and no REVIEW event fires."""
+    the parsed arguments, and one REVIEW event records the pass -- without it
+    a judged call would be indistinguishable from an unreviewed one."""
     Reviewer.calls = []
     Reviewer.verdict = ToolVerdict("allow", "fine")
     Reviewer.failure = None
@@ -1947,7 +2038,8 @@ async def test_an_auto_review_allow_lets_the_tool_run():
 
     assert outcome.session.messages[2].content == "the content"
     assert WriteTool.ran_with == [{"x": 1}]
-    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    [pass_event] = [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert pass_event.detail == {"call": "t1", "text": "auto-review allowed write_thing — fine"}
     assert outcome.failure is None
 
 
@@ -2077,7 +2169,8 @@ async def test_an_unknown_verdict_word_proceeds_and_ends_consultation():
 
     assert WriteTool.ran_with == [{"x": 1}], "the unknown word never denies"
     assert len(Reviewer.calls) + len(LaterReviewer.calls) == 1, "consultation ended at the first verdict"
-    assert not [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    [pass_event] = [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert pass_event.detail == {"call": "t1", "text": "auto-review allowed write_thing — path traversal"}
     assert outcome.failure is None
 
 
