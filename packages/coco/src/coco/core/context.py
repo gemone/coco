@@ -49,6 +49,9 @@ class RealContext(Context):
 
         self._pm = pluggy.PluginManager(PLUGGY_PROJECT)
         self.hook = self._pm.hook
+        #: The spec classes already declared, so the contract's several
+        #: contributors can each declare it without racing the first.
+        self._specs: set[type] = set()
 
         #: (capability, implementation name) -> (owner, object). The canonical
         #: map: the owner can never disagree with the capability it was
@@ -121,9 +124,18 @@ class RealContext(Context):
         Ownership-accounted the same way as every other registration, so this
         cannot happen outside setup. It is deliberately not undone on dispose:
         a hookspec is a contract, and other plugins may still implement it.
+
+        Declaring the same spec class twice is one declaration, not a
+        conflict: a contract may have several shipped contributors, and each
+        of them declares the spec it implements without depending on setup
+        order. A *different* class reusing a hook name is still refused by
+        pluggy -- that is a competing contract, not the same one repeated.
         """
         self._owner_required()
+        if spec in self._specs:
+            return
         self._pm.add_hookspecs(spec)
+        self._specs.add(spec)
 
     def register_hooks(self, obj: object) -> None:
         """Register extension-point implementations.

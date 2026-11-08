@@ -1,0 +1,42 @@
+# The code agent: a persona fragment plus the profile that ships it. Its
+# import layer depends on the contract alone; the packaging dependencies name
+# the plugins the profile lists, because a profile resolves names, not code.
+
+[project]
+name = "coco-code-agent"
+version = "0.1.0"
+description = "The coco code agent: a coding system-prompt fragment and the profile that ships it, sessions included."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-agent",
+    "coco-api",
+    "coco-auto-review",
+    "coco-compaction",
+    "coco-context",
+    "coco-sessions",
+    "coco-tools",
+]
+
+[project.entry-points."coco.plugins"]
+code-prompt = "coco.code_agent:CodePrompt"
+
+[project.entry-points."coco.profile_packages"]
+code = "coco.code_agent.profiles"
+
+[tool.uv.sources]
+coco-agent = { workspace = true }
+coco-api = { workspace = true }
+coco-auto-review = { workspace = true }
+coco-compaction = { workspace = true }
+coco-context = { workspace = true }
+coco-sessions = { workspace = true }
+coco-tools = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

@@ -1881,18 +1881,14 @@ class BaseSystem(Plugin):
 
 
 class ExtraSystem(Plugin):
-    """A second contributor, declining or contributing per construction. The
-    spec is one registration: by default this class holds it alone, so the
-    declining test works; the join test passes ``BaseSystem`` as the spec
-    holder and turns the flag off here."""
+    """A second contributor, declining or contributing per construction; it
+    declares the spec too, like any independent contributor would."""
 
     provides = ()
     fragment: ClassVar[str | None] = None
-    register_spec: ClassVar[bool] = True
 
     async def setup(self, ctx):
-        if ExtraSystem.register_spec:
-            ctx.register_hookspecs(SystemSpec)
+        ctx.register_hookspecs(SystemSpec)
         ctx.register_hooks(self)
 
     @hookimpl
@@ -1939,12 +1935,10 @@ async def test_the_system_prompt_reaches_every_model_call_of_the_turn():
 async def test_system_fragments_join_with_a_blank_line():
     """Two contributors compose: both fragments ride, one blank line apart."""
     ExtraSystem.fragment = "EXTRA RULES"
-    ExtraSystem.register_spec = False
     try:
         await scripted_turn(Message.agent("done"), system_plugins=(BaseSystem, ExtraSystem))
     finally:
         ExtraSystem.fragment = None
-        ExtraSystem.register_spec = True
 
     [spec] = ScriptedModel.specs_seen
     assert set(spec.system.split("\n\n")) == {"BASE RULES", "EXTRA RULES"}

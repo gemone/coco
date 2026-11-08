@@ -233,6 +233,49 @@ async def test_a_layer_can_declare_its_own_extension_point():
         assert ctx.hook.greeting() == ["hello"]
 
 
+def named_extension_plugin(name: str) -> type[Plugin]:
+    """A distinct class per call, so two contributors can share one plan."""
+
+    class P(Plugin):
+        async def setup(self, ctx):
+            ctx.register_hookspecs(GreetingSpec)
+            ctx.register_hooks(Greeter())
+
+    P.__name__ = name
+    return P
+
+
+async def test_a_spec_declared_by_several_contributors_is_one_contract():
+    """A contract may ship several contributors: each declares the spec it
+    implements, and the duplicate declaration is a no-op -- setup order is
+    nobody's problem."""
+    plan = plan_of(named_extension_plugin("first"), named_extension_plugin("second"))
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+
+        assert ctx.hook.greeting() == ["hello", "hello"]
+
+
+async def test_a_different_spec_reusing_a_hook_name_is_still_refused():
+    """Idempotence covers the same class only: two competing contracts under
+    one hook name stay a loud setup failure."""
+
+    class OtherGreetingSpec:
+        @hookspec
+        def greeting(self) -> str: ...
+
+    class Other(Plugin):
+        async def setup(self, ctx):
+            ctx.register_hookspecs(OtherGreetingSpec)
+            ctx.register_hooks(Greeter())
+
+    plan = plan_of(named_extension_plugin("first"), Other)
+    async with assembly(plan) as (_, asm):
+        with pytest.raises(PluginSetupError) as exc:
+            await asm.setup_all()
+        assert "greeting" in str(exc.value)
+
+
 async def test_an_implementation_without_its_spec_is_refused():
     """pluggy would record the contribution against a spec-less caller and it
     would never fire. A setup-order mistake has to be loud instead."""

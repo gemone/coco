@@ -154,6 +154,7 @@ conversation through the `session_context` extension point, `/quit` leaves.
 default resumes the latest. A message sent before any selection reports that
 no model is selected and runs no turn. The bundled `agent` profile lists the
 tools, loop, session store, compaction, context and built-in commands
-plugins; `echo`
-adds the echo adapter; the provider packages bundle profiles of their own
-(`coco chat -p openai`).
+plugins; `echo` adds the echo adapter; the provider packages bundle profiles
+of their own (`coco chat -p openai`); the separate `coco-code-agent`
+distribution ships a `code` profile that adds its coding prompt fragment to
+the same assembly (`coco chat -p code`).

@@ -138,7 +138,7 @@ packages/
       cli.py                # coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, agent-commands]
+      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, context, auto-review, agent-commands]
       profiles/echo.yaml    # 同上，另加 agent-echo（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
@@ -153,6 +153,7 @@ packages/
   coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
   coco-context/             # 发行版：系统提示词（插件 context，实现 SystemSpec.system_context：基础指令 + AGENTS.md/CLAUDE.md）
+  coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions 与 context）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
 ```
 
@@ -310,7 +311,7 @@ provider:
 
 自动审查挂在工具调用的执行前，位于门槛之前。契约在 `coco.api.hooks.ToolReviewSpec`，覆盖每一个非只读调用——permissions 配置放行的、默认策略放行的，都在策略 deny 判定之后、门槛询问之前接受审查；只读工具整段跳过。实现的规格与 `session_context` 同构：async hookspec，pluggy 按交付顺序逐个 await，第一个非 None 的裁决生效，`None` 婉拒（轮到下一实现，全部婉拒则回落到正常审批路径）；实现抛错则由循环兜住，发一条 `REVIEW` 事件携带 `(auto-review unavailable: ...)`，同样回落正常审批路径——审查是安全网，fail-open 是契约的一部分，坏掉的审查器只报告、不挡路，也绝不在没把握时替人放行。`allow`（或任何非 deny 词）就是批准：调用直接执行，不再弹人工审批，执行前发一条 `REVIEW` 事件（`auto-review allowed <工具名>`，有理由时附理由）——放行本身不留别的痕迹，没有这一行，被审查的调用与未审查的调用在屏幕上无从分辨。`deny` 走循环既有的拒签路径：`(auto-review denied: <理由>)` 成为该调用的结果文本，TOOL_STARTED / TOOL_FINISHED 照发，模型读到理由并调整，回合继续。`ask` 升级：循环带着审查器的理由弹门槛重问操作者，无论该调用原本走哪条放行路径——审查前置，所以这就是它唯一的一次询问；操作者的否落在 `(denied by operator)`，接不到 UI 的升级拒绝调用——无法送达人类的升级不能默默放行。装运实现是 `coco-auto-review` 发行版（插件 `auto-review`）：一次非流式模型调用当裁判，prompt 是一条 user 消息（固定审查指令 + 配置的 `auto-review.instructions` + 工具名与参数 JSON），回复按 JSON 裁决解析，整段不读作 JSON 时取第一个平衡的 `{...}` 块再解析；解析失败与 provider 失败同归 fail-open 路径。没有审查插件时钩子不存在，循环静默跳过。局限要说清：参数是模型生成的文本，直接进入裁判的 prompt，裁判可被其诱导，严格的解析只约束回复的形状，约束不了判断本身；裁判与发起调用的回合共用同一个模型与 spec，且只看见这一次调用，不见会话上下文；审查器补充权限与门槛，从不取代它们。审查也不免费：审查严格串行在阶段一里，一轮里 N 个非只读调用要付 N 次串行的模型往返，全部裁决落地之后才轮到任何调用执行。`auto-review.enabled`（默认 true）在插件 setup 时读取，与 `instructions` 一样容忍垃圾值：禁用时 `review_tool` 立即婉拒（返回 `None`，零模型调用），改动在进程启动时生效，重载不重建插件。驱动装配后探测 `ReviewGuard` 能力并把状态交给前端；TUI 在审查生效（插件在场且启用）时于状态行模型与回合状态之间显示 `🛡 auto-review` 徽标，缺席或禁用时不显示，行模式没有状态行。
 
-系统提示词由 `system_context` 扩展点组装，契约在 `coco.api.hooks.SystemSpec`：每回合开始前，循环以 `root`（进程工作目录）和当前会话调用 `system_context(root, session)`，pluggy 把各实现的片段一次性交付，循环用空行连接所有非 None 片段，放进当回合的 `ModelSpec.system`（frozen，贡献了内容就复制一份；无贡献则原样交还驱动）。失败向上传播，与 `session_context` 同一条路径：失败与婉拒是两种结局。系统提示词不进入会话消息、不落盘：它是每次调用的状态，压缩摘要等一切历史机制都不感知它。适配器按各自线格式安放：Anthropic 的顶层 `system`、Chat Completions 的首条 system 消息、Responses API 的 `instructions`；空串表示请求不带。装运实现是 `coco-context` 发行版（插件 `context`）：固定的一段基础指令（说明 coco 是编码 agent、工作目录、工作方式）+ 可配置的 `instructions` 追加文本 + 从工作目录逐级向上找到的 `AGENTS.md` 与 `CLAUDE.md`（外层先、近层后，同一路径只读一次，读不了的跳过；字符预算 `max_chars` 从前往后花，越界的文件截断并标注）。文件每回合重读，回合之间改动立即生效；配置节 `context: {files, max_chars, instructions}`。
+系统提示词由 `system_context` 扩展点组装，契约在 `coco.api.hooks.SystemSpec`：每回合开始前，循环以 `root`（进程工作目录）和当前会话调用 `system_context(root, session)`，pluggy 把各实现的片段一次性交付，循环用空行连接所有非 None 片段，放进当回合的 `ModelSpec.system`（frozen，贡献了内容就复制一份；无贡献则原样交还驱动）。失败向上传播，与 `session_context` 同一条路径：失败与婉拒是两种结局。系统提示词不进入会话消息、不落盘：它是每次调用的状态，压缩摘要等一切历史机制都不感知它。提示词是组合式的：任何插件都可以贡献一个片段，例如 `coco-code-agent` 发行版的 `code-prompt` 就这样给默认 assembly 加上编码工作方式——profile 把 `context` 排在片段之后，pluggy 后注册先交付，因此基础提示词在前、人格片段续写在后。适配器按各自线格式安放：Anthropic 的顶层 `system`、Chat Completions 的首条 system 消息、Responses API 的 `instructions`；空串表示请求不带。装运实现是 `coco-context` 发行版（插件 `context`）：固定的一段基础指令（说明 coco 是编码 agent、工作目录、工作方式）+ 可配置的 `instructions` 追加文本 + 从工作目录逐级向上找到的 `AGENTS.md` 与 `CLAUDE.md`（外层先、近层后，同一路径只读一次，读不了的跳过；字符预算 `max_chars` 从前往后花，越界的文件截断并标注）。文件每回合重读，回合之间改动立即生效；配置节 `context: {files, max_chars, instructions}`。
 
 每回合后（和启动时）驱动做一次超限提醒：会话消息内容的字符总数对当前选择的 `meta.context_window` 估算，越过 70% 报告一次 `context ~N% of window — consider /compact`——每次越过只报一次，回落到线下重新武装（一次 `/compact` 折叠到线下即重新武装）；未配置 `context_window` 时全程静默。这是字符近似，不是 token 计数；驱动从不自动压缩，只提醒。
 
@@ -329,7 +330,7 @@ provider:
 
 `installing(key)` 之后的所有注册都归 `key`。注册只在 setup 期间允许，且实现名必须先在 `provides` 里声明——这是 `select` 能在 setup 之前校验的前提。
 
-`register_hookspecs` 是唯一不随 dispose 撤销的注册：pluggy 没有移除 spec 的接口，而且 spec 是契约，其他插件可能仍要实现它。它的生命周期是进程。
+`register_hookspecs` 是唯一不随 dispose 撤销的注册：pluggy 没有移除 spec 的接口，而且 spec 是契约，其他插件可能仍要实现它。它的生命周期是进程。同一个 spec 类被多个贡献者声明只算一次（幂等）：一个契约可以有多个装运实现，谁先 setup 谁声明，装配顺序不构成约束；不同的类复用同一 hook 名仍被 pluggy 当场拒绝——那是相竞的契约，不是同一契约的重复。
 
 `dispose(key)` 的固定顺序：取消作用域 → 取消订阅 → 注销钩子 → 执行关闭回调（LIFO，带超时）→ 抹掉它提供的能力名。**钩子注销与关闭回调各自独立 try/except，单个失败不中断后续，错误汇总后一次报出；作用域与订阅的取消只是置标记，不会失败。**
 
@@ -357,4 +358,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-compaction`、`coco-context` 与 `coco-auto-review` 只依赖 `coco-api` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-compaction`、`coco-context`、`coco-code-agent` 与 `coco-auto-review` 只依赖 `coco-api` |
