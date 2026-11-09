@@ -8,9 +8,32 @@ from collections.abc import Sequence
 from typing import Any
 
 from coco.api.errors import ProviderError
-from coco.api.models import Message, ToolCall
+from coco.api.models import ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
+
+
+def _assistant_text(message: Message) -> str:
+    """An assistant turn's text; an image part there is a contract misuse."""
+    if message.images:
+        raise ProviderError("openai: an assistant message may not carry an image part")
+    return message.text
+
+
+def _user_content(content: str | tuple[ContentPart, ...]) -> str | list[dict[str, Any]]:
+    """User content as bare text or the API's text/image_url part list."""
+    if isinstance(content, str):
+        return content
+    parts: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, ImagePart):
+            parts.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{part.media_type};base64,{part.data}"},
+            })
+        else:
+            parts.append({"type": "text", "text": part.text})
+    return parts
 
 
 def to_chat_messages(messages: list[Message]) -> list[dict[str, Any]]:
@@ -21,7 +44,7 @@ def to_chat_messages(messages: list[Message]) -> list[dict[str, Any]]:
         if message.role == "assistant" and message.tool_calls:
             out.append({
                 "role": "assistant",
-                "content": message.content or None,
+                "content": _assistant_text(message) or None,
                 "tool_calls": [
                     {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
                     for c in message.tool_calls
@@ -29,8 +52,10 @@ def to_chat_messages(messages: list[Message]) -> list[dict[str, Any]]:
             })
         elif message.role == "tool":
             out.append({"role": "tool", "tool_call_id": message.tool_call_id, "content": message.content})
+        elif message.role == "assistant":
+            out.append({"role": "assistant", "content": _assistant_text(message)})
         else:
-            out.append({"role": message.role, "content": message.content})
+            out.append({"role": "user", "content": _user_content(message.content)})
     return out
 
 

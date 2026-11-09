@@ -19,7 +19,7 @@ from coco.api import ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
 from coco.api.errors import ProviderError
-from coco.api.models import Message, ToolCall
+from coco.api.models import ImagePart, Message, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, Model, ModelSpec
 from coco.core.config import load
@@ -38,6 +38,9 @@ from coco.runtime.assembly import Assembler
 from conftest import discovered, plan_from, write_credentials
 
 pytestmark = pytest.mark.anyio
+
+#: One inline image, shared by the image-mapping tests.
+_IMAGE = ImagePart(media_type="image/png", data="aGk=", name="shot.png")
 
 #: Every adapter and the async SDK client class it builds.
 _ADAPTERS: dict[type[Plugin], tuple[Any, str]] = {
@@ -189,6 +192,38 @@ def test_openai_mapping_sends_a_tool_session_onto_the_wire():
     ]
 
 
+def test_openai_mapping_expands_user_parts_into_text_and_image_url():
+    session = [Message.human("look", images=(_IMAGE,))]
+    assert to_chat_messages(session) == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}},
+            ],
+        }
+    ]
+
+
+def test_openai_mapping_accepts_an_image_only_user_message():
+    session = [Message.human("", images=(_IMAGE,))]
+    assert to_chat_messages(session) == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}},
+            ],
+        }
+    ]
+
+
+def test_openai_mapping_refuses_an_assistant_image_part():
+    session = [Message(role="assistant", content=(_IMAGE,))]
+    with pytest.raises(ProviderError) as exc:
+        to_chat_messages(session)
+    assert "image" in str(exc.value)
+
+
 def test_openai_chat_tools_serialize_as_function_definitions():
     schema = {"type": "object", "properties": {"q": {"type": "string"}}}
     assert to_chat_tools([StubTool(parameters=schema)]) == [
@@ -255,6 +290,46 @@ def test_responses_input_rejects_malformed_arguments():
     assert "find" in str(exc.value)
 
 
+def test_responses_input_expands_user_parts_into_input_text_and_input_image():
+    session = [Message.human("look", images=(_IMAGE,))]
+    assert to_responses_input(session) == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "look"},
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,aGk=",
+                    "detail": "auto",
+                },
+            ],
+        }
+    ]
+
+
+def test_responses_input_accepts_an_image_only_user_message():
+    session = [Message.human("", images=(_IMAGE,))]
+    assert to_responses_input(session) == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,aGk=",
+                    "detail": "auto",
+                },
+            ],
+        }
+    ]
+
+
+def test_responses_input_refuses_an_assistant_image_part():
+    session = [Message(role="assistant", content=(_IMAGE,))]
+    with pytest.raises(ProviderError) as exc:
+        to_responses_input(session)
+    assert "image" in str(exc.value)
+
+
 def test_responses_tools_serialize_flat():
     schema = {"type": "object", "properties": {"q": {"type": "string"}}}
     assert to_responses_tools([StubTool(parameters=schema)]) == [
@@ -310,6 +385,44 @@ def test_anthropic_mapping_merges_tool_results_into_user_messages():
     with pytest.raises(ProviderError) as exc:
         to_messages([Message.agent("", tool_calls=(ToolCall(id="c1", name="find", arguments="not json"),))])
     assert "find" in str(exc.value)
+
+
+def test_anthropic_mapping_expands_user_parts_into_text_and_image_blocks():
+    session = [Message.human("look", images=(_IMAGE,))]
+    assert to_messages(session) == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "aGk="},
+                },
+            ],
+        }
+    ]
+
+
+def test_anthropic_mapping_accepts_an_image_only_user_message():
+    session = [Message.human("", images=(_IMAGE,))]
+    assert to_messages(session) == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "aGk="},
+                },
+            ],
+        }
+    ]
+
+
+def test_anthropic_mapping_refuses_an_assistant_image_part():
+    session = [Message(role="assistant", content=(_IMAGE,))]
+    with pytest.raises(ProviderError) as exc:
+        to_messages(session)
+    assert "image" in str(exc.value)
 
 
 def test_anthropic_tools_serialize_as_input_schemas():

@@ -10,9 +10,33 @@ from collections.abc import Sequence
 from typing import Any
 
 from coco.api.errors import ProviderError
-from coco.api.models import Message, ToolCall
+from coco.api.models import ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
+
+
+def _assistant_text(message: Message) -> str:
+    """An assistant turn's text; an image part there is a contract misuse."""
+    if message.images:
+        raise ProviderError("openai-responses: an assistant message may not carry an image part")
+    return message.text
+
+
+def _user_content(content: str | tuple[ContentPart, ...]) -> list[dict[str, Any]]:
+    """User content as the API's input_text/input_image part list."""
+    if isinstance(content, str):
+        return [{"type": "input_text", "text": content}]
+    parts: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, ImagePart):
+            parts.append({
+                "type": "input_image",
+                "image_url": f"data:{part.media_type};base64,{part.data}",
+                "detail": "auto",
+            })
+        else:
+            parts.append({"type": "input_text", "text": part.text})
+    return parts
 
 
 def to_responses_input(messages: list[Message]) -> list[dict[str, Any]]:
@@ -23,9 +47,9 @@ def to_responses_input(messages: list[Message]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for message in messages:
         if message.role == "assistant" and message.tool_calls:
-            if message.content:
-                text = {"role": "assistant", "content": [{"type": "output_text", "text": message.content}]}
-                out.append(text)
+            text = _assistant_text(message)
+            if text:
+                out.append({"role": "assistant", "content": [{"type": "output_text", "text": text}]})
             for call in message.tool_calls:
                 try:
                     json.loads(call.arguments)
@@ -38,9 +62,12 @@ def to_responses_input(messages: list[Message]) -> list[dict[str, Any]]:
         elif message.role == "tool":
             out.append({"type": "function_call_output", "call_id": message.tool_call_id, "output": message.content})
         elif message.role == "assistant":
-            out.append({"role": "assistant", "content": [{"type": "output_text", "text": message.content}]})
+            out.append({
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": _assistant_text(message)}],
+            })
         else:
-            out.append({"role": "user", "content": [{"type": "input_text", "text": message.content}]})
+            out.append({"role": "user", "content": _user_content(message.content)})
     return out
 
 

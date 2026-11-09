@@ -9,9 +9,32 @@ from collections.abc import Sequence
 from typing import Any
 
 from coco.api.errors import ProviderError
-from coco.api.models import Message, ToolCall
+from coco.api.models import ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
+
+
+def _content(content: str | tuple[ContentPart, ...], role: str) -> str | list[dict[str, Any]]:
+    """Expand content parts into the Messages API's block list.
+
+    A bare string passes through untouched, so text-only history keeps its
+    original shape. An assistant turn may carry only text: an image there is a
+    contract misuse, not something to forward.
+    """
+    if isinstance(content, str):
+        return content
+    blocks: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, ImagePart):
+            if role == "assistant":
+                raise ProviderError("anthropic: an assistant message may not carry an image part")
+            blocks.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": part.media_type, "data": part.data},
+            })
+        else:
+            blocks.append({"type": "text", "text": part.text})
+    return blocks
 
 
 def to_messages(messages: list[Message]) -> list[dict[str, Any]]:
@@ -31,8 +54,12 @@ def to_messages(messages: list[Message]) -> list[dict[str, Any]]:
             buffered = []
         if message.role == "assistant" and message.tool_calls:
             content: list[dict[str, Any]] = []
-            if message.content:
-                content.append({"type": "text", "text": message.content})
+            blocks = _content(message.content, "assistant")
+            if isinstance(blocks, str):
+                if blocks:
+                    content.append({"type": "text", "text": blocks})
+            else:
+                content.extend(blocks)
             for call in message.tool_calls:
                 try:
                     arguments = json.loads(call.arguments)
@@ -44,7 +71,7 @@ def to_messages(messages: list[Message]) -> list[dict[str, Any]]:
                 content.append(block)
             out.append({"role": "assistant", "content": content})
             continue
-        out.append({"role": message.role, "content": message.content})
+        out.append({"role": message.role, "content": _content(message.content, message.role)})
     if buffered:
         out.append({"role": "user", "content": buffered})
     return out
