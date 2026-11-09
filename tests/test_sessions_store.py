@@ -6,6 +6,8 @@ are uuid4 hex: opaque, so tests script ``uuid.uuid4`` where the shape would
 otherwise matter and compare ids only for equality.
 """
 
+import base64
+import hashlib
 import json
 import re
 import time
@@ -19,7 +21,8 @@ from typing import Any
 import pytest
 import coco.sessions as sessions_module
 from coco.api.config import AppConfig
-from coco.api.models import Message, Session, ToolCall
+from coco.api.errors import CocoError
+from coco.api.models import ImagePart, Message, Session, TextPart, ToolCall
 from coco.api.sessions import Sessions
 from coco.sessions import SessionStore
 from coco.core.context import RealContext
@@ -649,3 +652,295 @@ async def test_a_thinking_message_round_trips_through_load(data_home):
     loaded = store.load(session.id)
     assert list(loaded.messages) == list(session.messages)
     assert loaded.messages[0].reasoning == "pondering"
+
+
+# --- sidecar image assets ---------------------------------------------------------
+
+
+#: Not a real PNG: the store treats image bytes as opaque, so any payload proves
+#: the round trip. Only the media type picks the extension.
+_PAYLOAD = b"\x89PNG\r\n\x1a\n not actually a png"
+
+
+def _image(
+    name: str = "shot.png",
+    media_type: str = "image/png",
+    payload: bytes = _PAYLOAD,
+) -> ImagePart:
+    """One inline image, base64-encoded the way the attachment parser hands it
+    over."""
+    return ImagePart(media_type=media_type, data=base64.b64encode(payload).decode(), name=name)
+
+
+async def test_an_image_lands_as_a_sidecar_asset_and_round_trips(data_home):
+    """The JSONL keeps a ref, the bytes live beside it: the asset's name is the
+    payload's sha256 plus the media type's extension, and loading fills the
+    ``data`` back in from the file rather than from the line."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("look", images=(_image(),)))
+    store.turn_done(session)
+
+    digest = hashlib.sha256(_PAYLOAD).hexdigest()
+    asset = data_home / "sessions" / "assets" / session.id / f"{digest}.png"
+    assert asset.read_bytes() == _PAYLOAD
+
+    line = _lines(data_home / "sessions" / f"{session.id}.jsonl")[1]["messages"][0]
+    assert line["content"][0] == {"type": "text", "text": "look"}
+    assert line["content"][1] == {
+        "type": "image",
+        "media_type": "image/png",
+        "name": "shot.png",
+        "ref": f"{digest}.png",
+    }
+
+    loaded = store.load(session.id)
+    image = loaded.messages[0].images[0]
+    assert image.data == _image().data
+    assert image.media_type == "image/png"
+    assert image.name == "shot.png"
+    assert loaded.messages[0].text == "look"
+
+
+async def test_the_same_image_lands_once_per_session(data_home):
+    """A repeated image is deduplicated by content: one asset file, referenced
+    by every message that carries it."""
+    store = await store_for()
+
+    image = _image()
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("one", images=(image,)))
+    session.append(Message.human("two", images=(image,)))
+    store.turn_done(session)
+
+    assets = data_home / "sessions" / "assets" / session.id
+    assert sorted(p.name for p in assets.iterdir()) == [f"{hashlib.sha256(_PAYLOAD).hexdigest()}.png"]
+    loaded = store.load(session.id)
+    assert [m.images[0].data for m in loaded.messages] == [image.data, image.data]
+
+
+async def test_a_text_only_transcript_keeps_the_bare_string_shape(data_home):
+    """No image, no part list and no assets directory: the line is exactly what
+    it was before the contract grew a content union."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    write_session(store, session)
+
+    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    assert lines[1]["messages"] == [
+        {"role": "user", "provenance": "human", "content": f"question {session.id}"}
+    ]
+    assert not (data_home / "sessions" / "assets").exists()
+
+
+async def test_listing_and_titles_never_resolve_assets(data_home, monkeypatch):
+    """The picker needs structure, not pixels: folding for the listing reads no
+    asset, and a message with no text titles by its first image's name."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("", images=(_image(),)))
+    store.turn_done(session)
+
+    def boom(*args: object, **kwargs: object) -> dict[str, Any]:
+        raise AssertionError("a listing must not resolve an asset")
+
+    monkeypatch.setattr(sessions_module, "_resolve_image", boom)
+    infos = store.list_sessions()
+    assert [i.id for i in infos] == [session.id]
+    assert infos[0].title == "shot.png"
+
+
+async def test_pruning_removes_the_session_assets(data_home):
+    """Dropping a transcript drops its sidecar directory with it: an asset
+    directory with no transcript is dead weight."""
+    store = await store_for({"keep": 1})
+
+    first = Session(id="cli")
+    store.begin(first)
+    first.append(Message.human("", images=(_image(),)))
+    store.turn_done(first)
+    assets = data_home / "sessions" / "assets" / first.id
+    assert assets.is_dir()
+
+    write_session(store, Session(id="cli"))
+
+    assert not (data_home / "sessions" / f"{first.id}.jsonl").exists()
+    assert not assets.exists()
+
+
+async def test_a_missing_asset_degrades_to_a_placeholder(data_home):
+    """An asset deleted behind the store's back costs its image, not the
+    session: that part reads as text naming what is gone."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("look", images=(_image(),)))
+    store.turn_done(session)
+    assets = data_home / "sessions" / "assets" / session.id
+    for asset in assets.iterdir():
+        asset.unlink()
+
+    loaded = store.load(session.id)
+    content = loaded.messages[0].content
+    assert isinstance(content, tuple)
+    assert [type(part) for part in content] == [TextPart, TextPart]
+    assert isinstance(content[1], TextPart)
+    assert content[1].text == "[image missing: shot.png]"
+    assert loaded.messages[0].images == ()
+    assert loaded.messages[0].text == "look[image missing: shot.png]"
+
+
+async def test_a_renamed_transcript_degrades_its_images(data_home):
+    """Assets are keyed by the transcript's stem. Rename the file and the
+    sidecar directory no longer matches, so the images degrade while the
+    session still loads under its new name -- the filename is the id."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("look", images=(_image(),)))
+    store.turn_done(session)
+    (data_home / "sessions" / f"{session.id}.jsonl").rename(
+        data_home / "sessions" / "19990101-010101.jsonl"
+    )
+
+    loaded = store.load("19990101")
+    assert loaded.id == "19990101-010101"
+    assert loaded.messages[0].images == ()
+    assert loaded.messages[0].text == "look[image missing: shot.png]"
+
+
+async def test_an_invalid_ref_degrades_instead_of_escaping(data_home):
+    """A ref must be exactly 64 lowercase hex characters plus a known image
+    extension, and its resolved path must stay inside the session's asset
+    directory. A traversal segment, uppercase hex, an unknown extension, and a
+    symlink pointing outside all degrade to the placeholder."""
+    store = await store_for()
+
+    stem = "20240101-090000"
+    sessions_dir = data_home / "sessions"
+    assets = sessions_dir / "assets" / stem
+    assets.mkdir(parents=True)
+    outside = sessions_dir / "assets" / "secret.png"
+    outside.write_bytes(b"secret")
+    digest = "0" * 63 + "1"
+    (assets / f"{digest}.png").symlink_to(outside)
+
+    def message(ref: str) -> dict[str, Any]:
+        return {
+            "role": "user",
+            "provenance": "human",
+            "content": [{"type": "image", "media_type": "image/png", "name": "evil.png", "ref": ref}],
+        }
+
+    (sessions_dir / f"{stem}.jsonl").write_text(
+        json.dumps(
+            {
+                "seq": 1,
+                "kind": "turn",
+                "updated": "2024-01-01 09:00:00",
+                "messages": [
+                    message("../../secret.png"),
+                    message("A" * 64 + ".png"),
+                    message("0" * 64 + ".svg"),
+                    message(f"{digest}.png"),
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = store.load(stem)
+    assert loaded.id == stem
+    assert [m.images for m in loaded.messages] == [(), (), (), ()]
+    assert [m.text for m in loaded.messages] == ["[image missing: evil.png]"] * 4
+
+
+async def test_a_symlinked_session_asset_dir_degrades(data_home):
+    """A ref is contained by the session's own directory, reached through the
+    assets root's real path: an asset directory symlinked elsewhere serves
+    nothing and its images degrade like missing assets."""
+    store = await store_for()
+
+    stem = "20240101-090001"
+    sessions_dir = data_home / "sessions"
+    outside = data_home / "outside"
+    outside.mkdir()
+    digest = "1" * 64
+    (outside / f"{digest}.png").write_bytes(_PAYLOAD)
+    assets = sessions_dir / "assets"
+    assets.mkdir(parents=True)
+    (assets / stem).symlink_to(outside)
+
+    (sessions_dir / f"{stem}.jsonl").write_text(
+        json.dumps(
+            {
+                "seq": 1,
+                "kind": "turn",
+                "updated": "2024-01-01 09:00:01",
+                "messages": [
+                    {
+                        "role": "user",
+                        "provenance": "human",
+                        "content": [
+                            {
+                                "type": "image",
+                                "media_type": "image/png",
+                                "name": "evil.png",
+                                "ref": f"{digest}.png",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = store.load(stem)
+    assert loaded.messages[0].images == ()
+    assert loaded.messages[0].text == "[image missing: evil.png]"
+
+
+async def test_invalid_base64_is_a_caught_store_error(data_home):
+    """A contract-level image whose payload is not base64 fails the landing as
+    a ``CocoError`` -- what the drive catches -- instead of escaping as an
+    uncaught ``binascii`` error from the store's append path."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(
+        Message.human(
+            "look",
+            images=(ImagePart(media_type="image/png", data="aGk", name="bad.png"),),
+        )
+    )
+    with pytest.raises(CocoError, match="invalid base64"):
+        store.turn_done(session)
+
+
+async def test_a_session_id_must_be_one_path_segment(data_home):
+    """A caller-supplied id names the transcript and the asset directory, so a
+    dot segment or a separator is refused before any path is composed."""
+    store = await store_for()
+
+    with pytest.raises(ValueError, match="single path segment"):
+        store.begin(Session(id="../../escape"))
+
+    session = Session(id="ok")
+    store.begin(session)
+    session.id = "../../escape"
+    session.append(Message.human("hi"))
+    with pytest.raises(ValueError, match="single path segment"):
+        store.turn_done(session)
+    assert not (data_home.parent / "escape.jsonl").exists()

@@ -9,9 +9,14 @@ the real ``Message`` struct, so a line that does not match the contract is
 corrupt, not creative.
 """
 
+import base64
 import contextlib
+import hashlib
 import json
 import os
+import re
+import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator
@@ -23,7 +28,8 @@ import msgspec
 from platformdirs import PlatformDirs
 
 from coco.api.context import Context
-from coco.api.models import Message, Session
+from coco.api.errors import CocoError
+from coco.api.models import ContentPart, ImagePart, Message, Session, TextPart
 from coco.api.plugin import Plugin
 from coco.api.sessions import SessionInfo, Sessions
 
@@ -49,6 +55,52 @@ _DEFAULT_KEEP = 20
 #: application, so the app name is pinned here to the core's.
 _APP_NAME = "coco"
 
+#: Extensions for the media types the contract accepts. An unknown type is not
+#: the store's error to raise, but its ref never validates back, so reading
+#: degrades it to a placeholder instead of serving arbitrary bytes.
+_IMAGE_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+
+#: A stored ref: the payload's sha256 hex plus the extension its media type
+#: names. Anchored to the whole name, so neither a traversal segment nor an
+#: unknown extension can name an asset.
+_REF = re.compile(r"[0-9a-f]{64}\.(?:png|jpg|webp|gif)")
+
+#: The media type a ref's extension names, the read side's source of truth.
+_EXTENSION_MEDIA = {extension: media for media, extension in _IMAGE_EXTENSIONS.items()}
+
+#: The read-side cap on one stored asset. The writer caps at the same value,
+#: but a tampered store or a cloned project-scope session could hold more, and
+#: resolving it must cost a placeholder, not an unbounded allocation.
+_ASSET_LIMIT = 5 * 1024 * 1024
+
+
+def _segment(value: str) -> str:
+    """Reject an id that is not one path segment.
+
+    ``begin`` accepts a caller-supplied id (a resumed session keeps it), and
+    that id names both the transcript file and the asset directory. A plugin
+    passing an id with a separator or a dot segment must fail here, before any
+    path is composed, rather than write outside the store.
+    """
+    if (
+        not value
+        or value in (".", "..")
+        or "/" in value
+        or "\\" in value
+        or Path(value).name != value
+    ):
+        raise ValueError(f"session id is not a single path segment: {value!r}")
+    return value
+
+#: What an image that cannot be read back reads as: its display name, so a
+#: human sees which image vanished instead of an unexplained gap.
+_IMAGE_MISSING = "[image missing: {name}]"
+
 
 def _user_dir() -> Path:
     """The user-scope store: ``<data home>/sessions``.
@@ -73,23 +125,152 @@ def _project_dir() -> Path:
 
 
 def _title(messages: list[Message]) -> str:
-    """The picker's title: the first user message, clipped; a session with no
-    user text yet is ``(empty)``."""
+    """The picker's title: the first user message's text, clipped; when that
+    message carries no text but has an image, the image's display name; a
+    session with neither yet is ``(empty)``."""
     first = next((m for m in messages if m.role == "user"), None)
-    text = first.content.strip() if first is not None else ""
+    text = first.text.strip() if first is not None else ""
+    if not text and first is not None and first.images:
+        text = first.images[0].name.strip()
     if not text:
         return "(empty)"
     return text if len(text) <= _TITLE_CLIP else text[:_TITLE_CLIP] + "…"
 
 
-def _raw(message: Message) -> dict[str, Any]:
+def _store_asset(assets_dir: Path, part: ImagePart) -> str:
+    """Write one image's bytes beside the transcript and return its ref.
+
+    The name is the payload's sha256, so the same bytes land once per session:
+    a repeated image is skipped, not duplicated. The write is a temp file in
+    the same directory renamed into place, so a reader never observes a torn
+    asset. A failed append leaves at most an unreferenced asset, never a
+    dangling ref, because assets land before the line that names them.
+    """
+    try:
+        payload = base64.b64decode(part.data, validate=True)
+    except ValueError as exc:
+        raise CocoError(
+            f"image {part.name or '(unnamed)'} carries invalid base64: {exc}"
+        ) from exc
+    digest = hashlib.sha256(payload).hexdigest()
+    ref = f"{digest}.{_IMAGE_EXTENSIONS.get(part.media_type, 'bin')}"
+    target = assets_dir / ref
+    if target.exists():
+        return ref
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=assets_dir, prefix=".tmp-")
+    temp_path = Path(temp)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        temp_path.replace(target)
+    finally:
+        with contextlib.suppress(OSError):
+            temp_path.unlink()
+    return ref
+
+
+def _content(content: str | tuple[ContentPart, ...], assets_dir: Path) -> Any:
+    """A message's content spelled out for JSON: bare text keeps the bare
+    string shape, a part tuple becomes tagged objects, and each image's bytes
+    land as an asset referenced by name. ``json.dumps`` cannot serialize the
+    structs, so the tuple is expanded here, never handed over."""
+    if isinstance(content, str):
+        return content
+    parts: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, TextPart):
+            parts.append({"type": "text", "text": part.text})
+        else:
+            parts.append(
+                {
+                    "type": "image",
+                    "media_type": part.media_type,
+                    "name": part.name,
+                    "ref": _store_asset(assets_dir, part),
+                }
+            )
+    return parts
+
+
+def _missing(name: str) -> dict[str, str]:
+    """The placeholder an unreadable image degrades to."""
+    return {"type": "text", "text": _IMAGE_MISSING.format(name=name)}
+
+
+def _resolve_image(part: dict[str, Any], assets_dir: Path) -> dict[str, Any]:
+    """One stored image back to its inline form: the ref names the asset under
+    the session's directory, whose bytes are base64-encoded into ``data``.
+
+    A ref outside the accepted shape -- a traversal segment, an unknown
+    extension, uppercase hex -- never names a file. A named file that is
+    missing, unreadable, oversized, or resolves outside the assets directory
+    degrades to the same placeholder, so a damaged or moved asset costs its
+    image, not the session. The extension is the media type's source of truth:
+    the ref's shape already fixes it, and trusting the stored type could label
+    bytes with a format the extension never named.
+    """
+    name = part.get("name", "")
+    ref = part.get("ref")
+    if not isinstance(ref, str) or not _REF.fullmatch(ref):
+        return _missing(name)
+    try:
+        # Contain against the session's own directory, reached through the
+        # assets root's real path: a symlinked file, or a symlinked
+        # assets/<stem>, resolves elsewhere and must not pass, while a store
+        # that itself sits under a symlink still works.
+        expected = assets_dir.parent.resolve() / assets_dir.name
+        resolved = (assets_dir / ref).resolve()
+        if not resolved.is_relative_to(expected):
+            return _missing(name)
+        if resolved.stat().st_size > _ASSET_LIMIT:
+            return _missing(name)
+        payload = resolved.read_bytes()
+    except (OSError, ValueError):
+        return _missing(name)
+    return {
+        "type": "image",
+        "media_type": _EXTENSION_MEDIA[ref.rsplit(".", 1)[1]],
+        "name": name,
+        "data": base64.b64encode(payload).decode("ascii"),
+    }
+
+
+def _parts(parts: Any, assets_dir: Path, *, resolve_assets: bool) -> Any:
+    """A stored content list in inline form. With ``resolve_assets`` each image
+    ref is read back into ``data``; without it -- listing, titling, counting --
+    the image keeps its metadata and an empty payload, so a structural fold
+    never touches the asset directory."""
+    if not isinstance(parts, list):
+        return parts
+    rebuilt: list[Any] = []
+    for part in parts:
+        if isinstance(part, dict) and part.get("type") == "image":
+            if resolve_assets:
+                rebuilt.append(_resolve_image(part, assets_dir))
+            else:
+                rebuilt.append(
+                    {
+                        "type": "image",
+                        "media_type": part.get("media_type", ""),
+                        "name": part.get("name", ""),
+                        "data": "",
+                    }
+                )
+        else:
+            rebuilt.append(part)
+    return rebuilt
+
+
+def _raw(message: Message, assets_dir: Path) -> dict[str, Any]:
     """One message dict-ified for the file: provenance spelled out, the tool
     fields only when they carry data, the drive's stamp as ``ts`` and the
-    model's thinking as ``reasoning`` only when there is one."""
+    model's thinking as ``reasoning`` only when there is one. ``assets_dir``
+    receives the content's images; the caller lands them before the line."""
     raw: dict[str, Any] = {
         "role": message.role,
         "provenance": message.provenance.value,
-        "content": message.content,
+        "content": _content(message.content, assets_dir),
     }
     if message.tool_calls:
         raw["tool_calls"] = [
@@ -105,20 +286,30 @@ def _raw(message: Message) -> dict[str, Any]:
     return raw
 
 
-def _messages(entries: Any) -> list[Message]:
+def _messages(
+    entries: Any, assets_dir: Path, *, resolve_assets: bool = False
+) -> list[Message]:
     """The fold's messages, rebuilt against the real ``Message`` struct: the
     line's short ``ts`` rides back onto ``timestamp`` first, so the file
-    carries the short key while the struct keeps its contract name. A payload
-    that is not a list reads as none; a mismatched message raises
-    ``ValidationError``, which the caller treats as a corrupt file."""
+    carries the short key while the struct keeps its contract name. Content
+    lists are converted first -- image refs become inline parts when
+    ``resolve_assets`` is set, and empty payloads otherwise. A payload that is
+    not a list reads as none; a mismatched message raises ``ValidationError``,
+    which the caller treats as a corrupt file."""
     if not isinstance(entries, list):
         return []
     rebuilt = []
     for raw in entries:
-        if isinstance(raw, dict) and "ts" in raw:
-            stamped = {k: v for k, v in raw.items() if k != "ts"}
-            stamped["timestamp"] = raw["ts"]
-            raw = stamped
+        if isinstance(raw, dict):
+            if "ts" in raw:
+                stamped = {k: v for k, v in raw.items() if k != "ts"}
+                stamped["timestamp"] = raw["ts"]
+                raw = stamped
+            if "content" in raw and not isinstance(raw["content"], str):
+                raw = {
+                    **raw,
+                    "content": _parts(raw["content"], assets_dir, resolve_assets=resolve_assets),
+                }
         rebuilt.append(raw)
     return msgspec.convert(rebuilt, list[Message], strict=False)
 
@@ -148,24 +339,31 @@ def _lines(path: Path) -> Iterator[dict[str, Any]]:
         return
 
 
-def _fold(path: Path) -> _Fold:
+def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
     """Fold a file's lines into the conversation: turn lines accumulate their
     messages, a compact line resets the accumulated list to its own payload,
     and a torn or undecodable line is skipped, so a crash mid-append costs at
     most the turn it was landing. ``updated`` is the last turn/compact stamp --
     a file with none is a begin-line reservation, invisible to listings and
     loads. ``lines`` is the decodable line count: the seq the next landing
-    numbers itself by."""
+    numbers itself by. Assets are read only when ``resolve_assets`` is set:
+    the other callers need the conversation's structure, not its pixels."""
     messages: list[Message] = []
     updated: str | None = None
     lines = 0
+    # The asset directory is keyed by the file's stem, so a renamed transcript
+    # looks for assets under its new name and degrades the images it cannot
+    # find -- the "filename is the id" rule, applied to its sidecar directory.
+    assets_dir = path.parent / "assets" / path.stem
     for line in _lines(path):
         lines += 1
         kind = line.get("kind")
         if kind == "turn":
-            messages.extend(_messages(line.get("messages")))
+            messages.extend(
+                _messages(line.get("messages"), assets_dir, resolve_assets=resolve_assets)
+            )
         elif kind == "compact":
-            messages = _messages(line.get("messages"))
+            messages = _messages(line.get("messages"), assets_dir, resolve_assets=resolve_assets)
         stamp = line.get("updated")
         if kind in ("turn", "compact") and isinstance(stamp, str) and stamp:
             updated = stamp
@@ -248,6 +446,7 @@ class SessionStore(Plugin):
         listings and loads skip the file until the first ``turn_done`` fills
         it in."""
         if session.id != _PLACEHOLDER:
+            _segment(session.id)
             return
         session.id = self._new_id()
         # The begin line is written exclusively ("xb"): two processes racing
@@ -279,20 +478,30 @@ class SessionStore(Plugin):
         caller, like ``write_selection``'s: a finished turn that cannot be
         remembered still happened.
         """
+        _segment(session.id)
         live = self._live(session.id)
         now = time.strftime(_UPDATED_FORMAT)
         folded = len(session.messages) <= live.messages
+        assets_dir = self._dir / "assets" / session.id
+        # An id is one segment, and the per-session directory must resolve to
+        # exactly the one the store names: a symlink there would redirect the
+        # writes.
+        expected = (self._dir / "assets").resolve() / session.id
+        if assets_dir.resolve() != expected:
+            raise ValueError(f"session {session.id!r} escapes the assets directory")
         line = {
             "seq": live.lines,
             "kind": "compact" if folded else "turn",
             "updated": now,
             "messages": [
-                _raw(m)
+                _raw(m, assets_dir)
                 for m in (session.messages if folded else session.messages[live.messages :])
             ],
         }
         # The live cursor moves only after the line is on disk: a failed
-        # append must leave the next turn carrying what this one lost.
+        # append must leave the next turn carrying what this one lost. The
+        # images are already written by ``_raw``: a dangling ref is impossible,
+        # an unreferenced asset is harmless.
         _append(self._dir / f"{session.id}.jsonl", line)
         live.messages = len(session.messages)
         live.lines += 1
@@ -401,7 +610,7 @@ class SessionStore(Plugin):
         file renamed on disk still loads under the name it is listed under.
         """
         try:
-            fold = _fold(self._dir / f"{session_id}.jsonl")
+            fold = _fold(self._dir / f"{session_id}.jsonl", resolve_assets=True)
         except (OSError, msgspec.ValidationError) as exc:
             raise ValueError(f"session {session_id!r} is unreadable: {exc}") from None
         self._live_map[session_id] = _Live(messages=len(fold.messages), lines=fold.lines)
@@ -423,4 +632,5 @@ class SessionStore(Plugin):
         for session_id in surplus:
             with contextlib.suppress(OSError):
                 (self._dir / f"{session_id}.jsonl").unlink()
+            shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
             self._summaries.pop(session_id, None)
