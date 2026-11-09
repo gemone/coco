@@ -266,11 +266,37 @@ def test_chat_replies_through_the_whole_stack(coco_home, monkeypatch):
     )
     chat_app = typer.Typer()
     register(chat_app)
-    result = runner.invoke(chat_app, [], input="/model local/fast\nhi\n")
+    result = runner.invoke(chat_app, ["chat"], input="/model local/fast\nhi\n")
 
     assert result.exit_code == 0, result.output
     assert "model -> local/fast" in result.output
     assert "echo: hi" in result.output
+
+
+def test_register_attaches_agent_and_chat():
+    """The distribution contributes both entries: the terminal front and the
+    print front."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    assert {command.name for command in chat_app.registered_commands} == {"agent", "chat"}
+
+
+def test_agent_refuses_a_non_terminal_and_points_at_chat(coco_home):
+    """`coco agent` opens the TUI only on a tty. Piped or captured input is an
+    error naming the print entry, not a silent switch to line mode."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["agent"], input="hi\n")
+
+    assert result.exit_code == 2
+    assert "needs a terminal" in result.stderr
+    assert "coco chat" in result.stderr
 
 
 def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home, monkeypatch):
@@ -283,7 +309,7 @@ def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home, 
     monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
-    result = runner.invoke(chat_app, [], input="hi\n")
+    result = runner.invoke(chat_app, ["chat"], input="hi\n")
 
     assert result.exit_code == 0, result.output
     assert "no model selected — open the menu with /menu or run /model <provider>/<model>" in result.output
@@ -297,7 +323,7 @@ def test_a_bare_model_command_prints_the_usage_line(coco_home, monkeypatch):
     monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
-    result = runner.invoke(chat_app, [], input="/model\n")
+    result = runner.invoke(chat_app, ["chat"], input="/model\n")
 
     assert result.exit_code == 0, result.output
     assert "usage: /model <provider>/<model>" in result.output
@@ -342,7 +368,7 @@ def test_chat_exits_cleanly_on_both_quit_spellings(coco_home, monkeypatch):
     chat_app = typer.Typer()
     register(chat_app)
     for farewell in ("/quit\n", "quit\n"):
-        result = runner.invoke(chat_app, [], input=farewell)
+        result = runner.invoke(chat_app, ["chat"], input=farewell)
 
         assert result.exit_code == 0, result.output
 
@@ -382,7 +408,7 @@ async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home
     session = sessions[0]
     assert session["profile"] == "agent"
     assert session["drive"] is not None
-    assert {"adapter", "chat:ChatUI"} <= set(session["extra"])
+    assert {"adapter", "ui:ChatUI"} <= set(session["extra"])
     assert "shadowed" not in session["extra"], "the profile's own adapter is not re-added"
     assert "unrelated" not in session["extra"], "only Model adapters are injected"
 
@@ -414,7 +440,7 @@ def test_chat_tools_lists_the_builtins(coco_home, monkeypatch):
     monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
-    result = runner.invoke(chat_app, [], input="/tools\n")
+    result = runner.invoke(chat_app, ["chat"], input="/tools\n")
 
     assert result.exit_code == 0, result.output
     for name in ("read_file", "write_file", "edit_file", "run_command", "glob", "grep"):
@@ -432,7 +458,7 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
     monkeypatch.setenv("COCO_DATA_HOME", str(coco_home))
     chat_app = typer.Typer()
     register(chat_app)
-    result = runner.invoke(chat_app, [], input="/nope\n")
+    result = runner.invoke(chat_app, ["chat"], input="/nope\n")
 
     assert result.exit_code == 0, result.output
     assert (

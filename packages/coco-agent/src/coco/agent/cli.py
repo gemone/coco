@@ -5,6 +5,7 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 ``coco.commands`` entry-point group -- the core neither knows nor imports it.
 """
 
+import sys
 import time
 from collections.abc import Sequence
 from functools import partial
@@ -16,7 +17,7 @@ import typer
 from coco.agent import attachments, catalogue, state
 from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
-from coco.agent.tui import ChatUI, session_list
+from coco.agent.tui import AgentUI, ChatUI, LineUI, session_list
 from coco.api import ReviewGuard, SessionInfo, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import CapabilityNotFound, CocoError, ProviderError
@@ -43,8 +44,28 @@ _IMAGE_CONTEXT_CHARS = 6000
 
 
 def register(app: typer.Typer) -> None:
-    """Attach ``chat`` to the core CLI (discovered via coco.commands)."""
+    """Attach ``agent`` and ``chat`` to the core CLI (discovered via coco.commands)."""
+    app.command(name="agent")(agent)
     app.command(name="chat")(chat)
+
+
+def agent(
+    profile: str = PROFILE,
+    new: bool = NEW,
+    resume: str | None = RESUME,
+) -> None:
+    """Open the interactive terminal front; it requires a tty.
+
+    Every installed model adapter joins the assembly, so ``/model`` can switch
+    in place. Sessions persist: the latest resumes by default, ``--new``
+    starts fresh, ``--resume <prefix>`` picks one by id, and ``/sessions``
+    lists or switches. Off a tty this entry fails and points at ``coco chat``.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # Checked before assembly so the refusal is the CLI's own message, not
+        # a plugin-setup wrapper.
+        _fail(CocoError("coco agent needs a terminal; use `coco chat` for line mode"))
+    _launch(profile, new=new, resume=resume, ui=AgentUI)
 
 
 def chat(
@@ -52,50 +73,61 @@ def chat(
     new: bool = NEW,
     resume: str | None = RESUME,
 ) -> None:
-    """Read lines from stdin; each line is one turn against the selected model.
+    """Read lines from stdin and print each turn's output; never the TUI.
 
-    Defaults to this distribution's own ``agent`` profile; the core's config
-    default names an empty assembly and is not what a chat session means.
-    When the ``sessions`` plugin is in the profile the conversation persists:
-    the latest session resumes by default (``--new`` starts fresh),
-    ``--resume <prefix>`` loads one by id prefix, ``/sessions`` lists, opens
-    the picker or switches in place, and every finished turn lands on disk.
-    ``/compact`` folds the conversation through the ``session_context``
-    extension point -- the shipped ``compaction`` plugin summarizes the old
-    turns through the session's model -- and ``/model <provider>/<model>``
-    switches models in place: the session, its transcript and the assembly
-    carry over. The UI plugin does the rendering -- replies and tool flow
-    arrive off the bus; the drive below only reads, dispatches and reports
-    out-of-band lines.
+    The print front shares everything with ``coco agent``: the same assembly,
+    the same session store and resume flags (``--new``, ``--resume <prefix>``),
+    ``/model``, ``/compact`` and ``/sessions``. It is the entry for pipes,
+    scripts and debugging where the terminal front is not wanted.
+    """
+    _launch(profile, new=new, resume=resume, ui=LineUI)
+
+
+def _launch(
+    profile: str | None,
+    *,
+    new: bool,
+    resume: str | None,
+    ui: type[ChatUI],
+) -> None:
+    """Run one session with ``ui`` as the injected front.
+
+    ``CocoError`` is the session reporting its own failure. The nursery wraps
+    Ctrl-C; a pure ``KeyboardInterrupt`` group is the user leaving, so exit 130
+    like a shell does, silently -- no traceback.
     """
     try:
-        anyio.run(partial(_run, profile, new=new, resume=resume), backend="trio")
+        anyio.run(partial(_run, profile, new=new, resume=resume, ui=ui), backend="trio")
     except CocoError as exc:
         _fail(exc)
     except BaseExceptionGroup as group:
-        # The nursery wraps Ctrl-C; a pure KeyboardInterrupt group is the user
-        # leaving, so exit 130 like a shell does, silently -- no traceback.
         interrupted, rest = group.split(KeyboardInterrupt)
         if interrupted is not None and rest is None:
             raise SystemExit(130) from None
         raise
 
 
-async def _run(profile: str | None, *, new: bool = False, resume: str | None = None) -> None:
-    """Run one chat session against ``profile``.
+async def _run(
+    profile: str | None,
+    *,
+    new: bool = False,
+    resume: str | None = None,
+    ui: type[ChatUI] = ChatUI,
+) -> None:
+    """Run one session against ``profile`` with the injected ``ui`` front.
 
     Config is loaded once and the session never restarts. Every installed
     ``Model`` adapter the profile does not already list joins the assembly as
     a driver-injected extra, so ``/model`` can reach any of them in place.
-    ``ChatUI`` is injected the same way: ``run_session`` instantiates its
-    plugins itself, and the chat front joins the plan under this caller's key
-    and distribution name. ``new`` and ``resume`` ride the drive as keyword
+    ``ui`` is injected the same way: ``run_session`` instantiates its plugins
+    itself, and the front joins the plan under this caller's key and
+    distribution name. ``new`` and ``resume`` ride the drive as keyword
     arguments: the CLI flag is the session choice, the drive is where it acts.
     """
     config = load()
     plugins = _provider_plugins(config, profile)
-    key = f"chat:{ChatUI.__name__}"
-    plugins[key] = Discovered(key=key, cls=ChatUI, dist="coco-agent")
+    key = f"ui:{ui.__name__}"
+    plugins[key] = Discovered(key=key, cls=ui, dist="coco-agent")
     await run_session(config, profile=profile, extra=plugins, drive=partial(_drive, new=new, resume=resume))
 
 

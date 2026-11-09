@@ -899,7 +899,7 @@ class ChatApp(App[None]):
     """
 
     #: The terminal window title; the app draws no header bar of its own.
-    TITLE = "coco chat"
+    TITLE = "coco agent"
 
     CSS = """
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
@@ -1779,9 +1779,18 @@ class ChatUI(Plugin, Gate, Console):
     reads stdin lines in a worker thread (a blocking read must not park the
     loop), reports through ``typer.echo``, and owns the cancel wake the
     drive's watcher awaits.
+
+    ``front`` names the entry's contract: ``"tui"`` requires a terminal and
+    refuses to start without one, ``"line"`` never starts the TUI, and
+    ``"auto"`` keeps the tty probe. The ``coco agent`` and ``coco chat``
+    commands inject the two fixed-front subclasses; ``ChatUI`` itself stays
+    automatic for direct use and tests.
     """
 
     provides = ((Gate, "ui"), (Console, "ui"))
+
+    #: ``"auto"``, ``"tui"`` or ``"line"``; see the class docstring.
+    front: ClassVar[str] = "auto"
 
     def __init__(self) -> None:
         self._wake = anyio.Event()
@@ -1801,7 +1810,7 @@ class ChatUI(Plugin, Gate, Console):
         ctx.provide(Gate, "ui", self)
         ctx.provide(Console, "ui", self)
         front = self._front(self._types())
-        if sys.stdin.isatty() and sys.stdout.isatty():
+        if self._use_tui():
             await self._start_tui(ctx, front)
         else:
             self._line_notice(front)
@@ -1822,6 +1831,22 @@ class ChatUI(Plugin, Gate, Console):
             capacity=1024,
             name="render",
         )
+
+    def _use_tui(self) -> bool:
+        """Whether this plugin starts the TUI.
+
+        ``coco agent`` declares ``front = "tui"``: without a terminal it fails
+        loud, pointing at the print entry, instead of silently degrading into
+        a mode the user did not ask for. ``coco chat`` declares ``"line"`` and
+        never probes the terminal. The automatic default keeps the historical
+        behavior for direct use.
+        """
+        if self.front == "line":
+            return False
+        tty = sys.stdin.isatty() and sys.stdout.isatty()
+        if self.front == "tui" and not tty:
+            raise CocoError("coco agent needs a terminal; use `coco chat` for line mode")
+        return tty
 
     @staticmethod
     def _line_notice(front: Front) -> None:
@@ -2121,7 +2146,7 @@ class ChatUI(Plugin, Gate, Console):
             self._to_app(self._app.toggle_menu)
         else:
             typer.echo(
-                "coco: the menu needs the terminal front; edit config or run `coco chat` in a terminal"
+                "coco: the menu needs the terminal front; edit config or run `coco agent` in a terminal"
             )
 
     def load_history(self, messages: Sequence[Message]) -> None:
@@ -2145,3 +2170,15 @@ class ChatUI(Plugin, Gate, Console):
         if self._bridge is not None:
             return await self._bridge.ask(preview)
         return False
+
+
+class AgentUI(ChatUI):
+    """The ``coco agent`` front: the TUI, and only the TUI."""
+
+    front = "tui"
+
+
+class LineUI(ChatUI):
+    """The ``coco chat`` front: stdin lines and plain output, never the TUI."""
+
+    front = "line"
