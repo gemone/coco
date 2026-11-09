@@ -81,7 +81,7 @@ uv run coco doctor                      # solve every profile, run none
 uv run coco explain -p default          # what would be assembled, and in what order
 uv run coco run -p default              # assemble, host the bus, shut down
 uv run coco explain -p echo             # the tool loop, wired to the offline echo model
-uv run coco chat -p echo                # print mode: a real session, no network
+uv run coco chat -p echo                # print mode: one turn per stdin line, reply on stdout
 ```
 
 The bundled `default` profile lists no plugins. That is the point: it is how the

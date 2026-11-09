@@ -160,3 +160,11 @@ plugins; `echo` adds the echo adapter; the provider packages bundle profiles
 of their own (`coco agent -p openai`); the separate `coco-code-agent`
 distribution ships a `code` profile that adds its coding prompt fragment to
 the same assembly (`coco agent -p code`, or `coco chat -p code` for print).
+
+`coco chat` is pipe-clean: each stdin line is one turn, only the assistant's
+reply text goes to stdout, and model notices, session reports, tool lines and
+errors go to stderr. The conversation continues by default (latest session,
+`--new`, `--resume <prefix>`); `--ephemeral` keeps it in memory and touches no
+session file, and cannot be combined with `--resume`. `--model
+<provider>/<model>` selects the model for that run only and leaves the
+remembered selection alone.

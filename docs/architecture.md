@@ -274,7 +274,7 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 
 ## chat 驱动
 
-`coco agent`（TUI）与 `coco chat`（print）共用同一驱动，各自加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配，`agent` 注入要求终端的子类、`chat` 注入只走行模式的子类。
+`coco agent`（TUI）与 `coco chat`（print）共用同一驱动，各自加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配，`agent` 注入要求终端的子类、`chat` 注入只走行模式的子类。行模式把 stdout 留给回复正文：`model -> ...`、通知、工具轨迹与审查报告全部写 stderr，因此 `coco chat > out` 只有回答。`chat --model <provider>/<model>` 在装配前解析，仅本次生效、不写 `state.yaml`；`chat --ephemeral` 让驱动不选 `Sessions`，会话只存在于进程内，不读也不写存储（与 `--resume` 互斥）。
 
 模型目录在 `coco.agent.catalogue`：`provider` 节严格解析为 `provider/model` 选择项与对应的 `ModelSpec`。provider 键与模型条目的键都是封闭集，未知键、缺 `id` 的模型条目都在读取时报错。模型条目的键限于 `id`、`params`、`meta`：`params` 是唯一的请求参数表，原样透传给 SDK；`meta` 是自由元数据，从不发给 API，由 `ModelChoice.meta` 携带。驱动按选择项的 `type` 取适配器，把 `spec` 传给一次调用。
 
