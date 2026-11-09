@@ -5,6 +5,7 @@ through the standard contracts -- provides/requires ordering, ownership, the
 bus -- and the tests pin that the wiring holds end to end.
 """
 
+import base64
 import gc
 import json
 import warnings
@@ -36,7 +37,7 @@ from coco.api.hooks import (
     ToolVerdict,
     hookimpl,
 )
-from coco.api.models import Event, EventKind, Message, Session, ToolCall
+from coco.api.models import Event, EventKind, ImagePart, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import (
     Delta,
@@ -638,12 +639,14 @@ class RecordingLoop(Plugin, Loop):
     provides = ((Loop, "recording"),)
 
     turns: ClassVar[list[tuple[int, int, str]]] = []
+    messages: ClassVar[list[list[Message]]] = []
 
     async def setup(self, ctx):
         ctx.provide(Loop, "recording", self)
 
     async def run_turn(self, ctx, session, *, model, spec):
         RecordingLoop.turns.append((id(session), len(session.messages), spec.id))
+        RecordingLoop.messages.append(list(session.messages))
 
 
 def model_config(*models: tuple[str, str, str, str]) -> AppConfig:
@@ -714,6 +717,7 @@ async def run_drive(
     RecordingConsole.history = []
     RecordingConsole.pickers = []
     RecordingLoop.turns = []
+    RecordingLoop.messages = []
     monkeypatch.setattr(agent_cli, "load", scripted_load)
     found = {
         "console": entry("console", RecordingConsole),
@@ -754,6 +758,170 @@ async def test_the_remembered_selection_is_restored_and_used(coco_home, monkeypa
     assert RecordingConsole.models == ["local/fast"]
     [(_, messages, wire)] = RecordingLoop.turns
     assert (messages, wire) == (1, "wire-fast")
+
+
+async def test_a_text_only_turn_keeps_the_bare_string_content(coco_home, monkeypatch):
+    """No attachment syntax: the message keeps the plain-string shape every
+    old transcript and provider adapter expects."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["hi"], config=config, monkeypatch=monkeypatch)
+
+    [messages] = RecordingLoop.messages
+    [user] = messages
+    assert user.content == "hi"
+    assert user.images == ()
+    assert RecordingConsole.reports == []
+
+
+#: Magic bytes only: attachment loading sniffs the header, so a header is a PNG.
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+
+
+async def test_an_at_path_attachment_reaches_the_loop(coco_home, monkeypatch, tmp_path):
+    """``@path`` is an explicit attachment request: the line keeps its text and
+    the turn sees one human message carrying the image part."""
+    remember(coco_home, "local/fast")
+    image = tmp_path / "shot.png"
+    image.write_bytes(PNG_BYTES)
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive([f"look @{image}"], config=config, monkeypatch=monkeypatch)
+
+    [messages] = RecordingLoop.messages
+    [user] = messages
+    assert user.text == f"look @{image}"
+    [part] = user.images
+    assert isinstance(part, ImagePart)
+    assert (part.media_type, part.name) == ("image/png", "shot.png")
+    assert base64.b64decode(part.data) == PNG_BYTES
+    assert RecordingConsole.reports == []
+
+
+async def test_a_missing_or_invalid_attachment_is_reported_and_runs_no_turn(
+    coco_home, monkeypatch, tmp_path
+):
+    """An explicit ``@path`` that names nothing, or a file that is not an
+    image, is a report: no message is appended and no provider is called."""
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    missing = tmp_path / "ghost.png"
+    bogus = tmp_path / "notes.png"
+    bogus.write_text("this is not an image")
+
+    await run_drive([f"look @{missing}"], config=config, monkeypatch=monkeypatch)
+    assert RecordingConsole.reports == [f"(no such file: {missing})"]
+    assert RecordingLoop.turns == []
+
+    await run_drive([f"look @{bogus}"], config=config, monkeypatch=monkeypatch)
+    [report] = RecordingConsole.reports
+    assert "not a supported image" in report
+    assert RecordingLoop.turns == []
+
+
+def test_a_slash_command_line_is_not_parsed_as_an_image_path():
+    """A line whose first non-space character is ``/`` is a command, so the
+    ``a/b`` in ``/model a/b`` never becomes an attachment."""
+    from coco.agent import attachments
+
+    line = " /model a/b"
+    assert attachments.parse(line) == (line, ())
+
+
+def test_attachment_parsing_handles_quotes_caps_and_oversized_bare_paths(tmp_path):
+    """Quoted paths attach; a bare path that is an image but over the cap stays
+    prose, while an explicit ``@`` request reports the real error; the count
+    cap reports itself only after each explicit path resolved."""
+    from coco.agent import attachments
+
+    spaced = tmp_path / "a shot.png"
+    spaced.write_bytes(PNG_BYTES)
+    text, images = attachments.parse(f'look @"{spaced}"')
+    assert [image.name for image in images] == ["a shot.png"]
+    assert f'@"{spaced}"' in text
+
+    big = tmp_path / "big.png"
+    big.write_bytes(PNG_BYTES + b"\x00" * (5 * 1024 * 1024))
+    assert attachments.parse(f"see {big}")[1] == ()
+    with pytest.raises(attachments.AttachmentError, match="5 MiB"):
+        attachments.parse(f"see @{big}")
+
+    many = []
+    for index in range(9):
+        path = tmp_path / f"img-{index}.png"
+        path.write_bytes(PNG_BYTES)
+        many.append(path)
+    with pytest.raises(attachments.AttachmentError, match="too many"):
+        attachments.parse(" ".join(f"@{path}" for path in many))
+    # The ninth explicit path reports its own failure before the count cap:
+    # the read comes first, so a typo is not disguised as "too many".
+    with pytest.raises(attachments.AttachmentError, match="no such file"):
+        attachments.parse(
+            " ".join([f"@{path}" for path in many[:8]] + [f"@{tmp_path / 'gone.png'}"])
+        )
+
+
+def test_materialize_is_content_addressed_and_refuses_a_planted_symlink(tmp_path, monkeypatch):
+    """The paste file is named by content and reused; a symlink planted at
+    that name is refused, so it cannot redirect what the turn sends."""
+    from coco.agent import attachments
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    image = ImagePart(
+        media_type="image/png",
+        data=base64.b64encode(PNG_BYTES).decode(),
+        name="clip.png",
+    )
+    first = attachments.materialize(image)
+    second = attachments.materialize(image)
+    assert first == second
+    assert first.read_bytes() == PNG_BYTES
+
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"not the paste")
+    first.unlink()
+    first.symlink_to(outside)
+    with pytest.raises(attachments.AttachmentError, match="refusing"):
+        attachments.materialize(image)
+
+
+async def test_a_model_without_vision_capability_gets_a_notice(coco_home, monkeypatch, tmp_path):
+    """A declared capability list without ``vision`` earns one non-blocking
+    notice; a model that declares vision sends silently."""
+    remember(coco_home, "local/fast")
+    image = tmp_path / "shot.png"
+    image.write_bytes(PNG_BYTES)
+    without = AppConfig(
+        plugin_config={
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "wire-fast", "meta": {"capabilities": ["text"]}}},
+                }
+            }
+        }
+    )
+    with_vision = AppConfig(
+        plugin_config={
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "wire-fast", "meta": {"capabilities": ["vision"]}}},
+                }
+            }
+        }
+    )
+
+    await run_drive([f"look @{image}"], config=without, monkeypatch=monkeypatch)
+    assert RecordingConsole.reports == [
+        "(model local/fast does not declare vision support; sending image anyway)"
+    ]
+    assert len(RecordingLoop.turns) == 1
+
+    await run_drive([f"look @{image}"], config=with_vision, monkeypatch=monkeypatch)
+    assert RecordingConsole.reports == []
+    assert len(RecordingLoop.turns) == 1
 
 
 async def test_an_unknown_remembered_selection_is_cleared(coco_home, monkeypatch):

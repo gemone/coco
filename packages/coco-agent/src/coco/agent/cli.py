@@ -13,7 +13,7 @@ from typing import Protocol, runtime_checkable
 import anyio
 import msgspec
 import typer
-from coco.agent import catalogue, state
+from coco.agent import attachments, catalogue, state
 from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
 from coco.agent.tui import ChatUI, session_list
@@ -36,6 +36,10 @@ NEW = typer.Option(False, "--new", help="Start a new session instead of resuming
 
 #: ``--resume <prefix>``: one saved session by id prefix.
 RESUME = typer.Option(None, "--resume", help="Resume a saved session by id prefix.")
+
+#: Nominal characters one image adds to the context estimate. Real cost is the
+#: provider's image tokenization; this is a rough equivalent, not a measurement.
+_IMAGE_CONTEXT_CHARS = 6000
 
 
 def register(app: typer.Typer) -> None:
@@ -217,7 +221,9 @@ def _context_reminder(
     window = choice.meta.get("context_window") if choice is not None else None
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
         return reminded
-    estimate = sum(len(m.content) for m in session.messages)
+    estimate = sum(
+        len(m.text) + _IMAGE_CONTEXT_CHARS * len(m.images) for m in session.messages
+    )
     if estimate <= 0.7 * window:
         return False  # back below the line: the next crossing reports again
     if reminded:
@@ -486,7 +492,21 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
         except CapabilityNotFound:
             console.report(f"provider type {choice.type!r} is not installed")
             continue
-        session.append(msgspec.structs.replace(Message.human(text), timestamp=time.time()))
+        try:
+            text, images = attachments.parse(text)
+        except attachments.AttachmentError as exc:
+            console.report(f"({exc})")
+            continue
+        if images:
+            capabilities = choice.meta.get("capabilities")
+            if isinstance(capabilities, list) and "vision" not in capabilities:
+                console.report(
+                    f"(model {choice.selection} does not declare vision support; "
+                    "sending image anyway)"
+                )
+        session.append(
+            msgspec.structs.replace(Message.human(text, images=images), timestamp=time.time())
+        )
         async with anyio.create_task_group() as tg:
             tg.start_soon(_watch_cancel, console, tg.cancel_scope)
             try:
