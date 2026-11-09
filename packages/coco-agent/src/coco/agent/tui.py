@@ -7,6 +7,7 @@ and approvals across the thread boundary. Off a tty this file is the line-mode
 implementation: stdin lines, typer.echo rendering, no prompts.
 """
 
+import asyncio
 import contextlib
 import json
 import math
@@ -23,6 +24,7 @@ from typing import Any, ClassVar, Protocol
 
 import anyio
 import typer
+from coco.agent import attachments
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
@@ -31,7 +33,7 @@ from coco.agent.state import read_selection
 from coco.api import SessionInfo
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
-from coco.api.models import Event, EventKind, Message
+from coco.api.models import Event, EventKind, ImagePart, Message
 from coco.api.plugin import Plugin
 from coco.api.provider import Model
 from coco.core.config import load
@@ -102,6 +104,11 @@ _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _LIVE_PAINT_LIMIT = 12_000
 _LIVE_PAINT_SECONDS = 0.5
 _LIVE_PAINT_RATE = 150_000
+
+#: How long the clipboard probe may run off the app thread before the action
+#: gives up. The tool itself has its own timeout inside ``attachments``; this
+#: bounds the whole hop.
+_PASTE_TIMEOUT = 6.0
 
 
 def _paint_due(last: float, size: int, now: float) -> bool:
@@ -291,12 +298,50 @@ def _parse_value(value: str) -> Any:
 #: reads the literal as ambiguous.
 _USER_GLYPH = chr(0x276F)
 
+#: The attached-image glyph (U+25B8), likewise built from its code point.
+_IMAGE_GLYPH = chr(0x25B8)
+
+
+def _image_size(image: ImagePart) -> int:
+    """The image's raw byte count, derived from its base64 payload."""
+    padding = len(image.data) - len(image.data.rstrip("="))
+    return len(image.data) * 3 // 4 - padding
+
+
+def _human_size(size: int) -> str:
+    """A short size label: ``342 KB``, ``12 B``, ``1.4 MB``."""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{round(size / 1024)} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
 
 class UserBlock(Static):
-    """A user turn: the accent glyph and the plain text, never markup."""
+    """A user turn: the accent glyph and the plain text, never markup.
 
-    def __init__(self, text: str, *, accent: str) -> None:
-        super().__init__(Text.assemble(Text(f"{_USER_GLYPH} ", style=accent), Text(text)))
+    Attached images add a dim line per image under the question -- the
+    terminal renders no pixels, so it names each image and its size instead.
+    """
+
+    def __init__(
+        self,
+        text: str,
+        *,
+        accent: str,
+        images: Sequence[ImagePart] = (),
+        muted: str = "dim",
+    ) -> None:
+        rendered = Text()
+        rendered.append(f"{_USER_GLYPH} ", style=accent)
+        rendered.append(text)
+        for image in images:
+            label = image.name or "image"
+            rendered.append(
+                f"\n  {_IMAGE_GLYPH} {label} · {_human_size(_image_size(image))}",
+                style=muted,
+            )
+        super().__init__(rendered)
 
 
 class AgentBlock(Static):
@@ -858,6 +903,7 @@ class ChatApp(App[None]):
 
     CSS = """
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
+    #attachment-hint { height: 1; width: 1fr; padding: 0 2; }
     #prompt-row { height: auto; width: 1fr; margin-top: 1; border: round $panel; padding: 0 1; }
     MenuPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; background: transparent; }
@@ -917,6 +963,9 @@ class ChatApp(App[None]):
         Binding("ctrl+p", "history_prev", "prev", priority=True),
         Binding("ctrl+n", "history_next", "next", priority=True),
         Binding("ctrl+t", "toggle_detail", "expand", priority=True),
+        # alt+v attaches the clipboard's image; the editor does not bind it, and
+        # the priority lane keeps it out of the focused widget's way.
+        Binding("alt+v", "paste_image", "image", priority=True),
     ]
 
     def __init__(
@@ -983,6 +1032,8 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
+        # The row is hidden until the line names a parseable image.
+        yield Static("", id="attachment-hint")
         with Horizontal(id="prompt-row"):
             yield Static(f"{_USER_GLYPH} ", id="prompt")
             yield TextArea(placeholder="message", id="prompt-editor")
@@ -990,6 +1041,7 @@ class ChatApp(App[None]):
 
     def on_mount(self) -> None:
         self.set_interval(0.12, self._tick)
+        self.query_one("#attachment-hint", Static).display = False
         self._paint_ribbon()
         if self._notice:
             self.show_notice(self._notice)
@@ -1138,7 +1190,7 @@ class ChatApp(App[None]):
         holds it, enter and shift+enter stay theirs."""
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
-        if action in ("submit_prompt", "prompt_newline"):
+        if action in ("submit_prompt", "prompt_newline", "paste_image"):
             return not isinstance(self.screen, ModalScreen) and self._menu is None and self._sessions is None
         return True
 
@@ -1146,7 +1198,14 @@ class ChatApp(App[None]):
         """enter: the raw editor text crosses the bridge as one line; the
         drive owns what it means -- except ``/menu``, which opens the front's
         own panel, and an accept of the highlighted completion, which only
-        fills the editor."""
+        fills the editor.
+
+        A non-command line is parsed here once, before the send, so a bad
+        attachment reports while the editor still holds the text and the echo
+        can name the images. The parse runs on the app thread; the attachment
+        caps (8 images, 20 MiB) bound the read, and the drive parses again
+        as the authoritative pass.
+        """
         editor = self.query_one("#prompt-editor", TextArea)
         text = editor.text
         # A line ending in an odd run of backslashes escapes the enter: the
@@ -1161,18 +1220,56 @@ class ChatApp(App[None]):
             editor.clear()
             self._remember(text)
             self.close_commands()
+            self._clear_attachment_hint()
             self.toggle_menu()
             return
         if self._accept_command():
             return
-        self._bridge.send(text)
+        if text.startswith("/"):
+            # A slash command is never parsed for attachments: ``/model a/b``
+            # names no image, whatever follows the command.
+            self._bridge.send(text)
+        else:
+            try:
+                _, images = attachments.parse(text)
+            except attachments.AttachmentError as exc:
+                # The line stays in the editor: the user can fix the path and
+                # submit again instead of retyping it.
+                self.show_notice(f"({exc})")
+                return
+            # The editor clears on submit, so the transcript would lose the
+            # question; echoing it here is the front's own rendering. The
+            # bridge still carries the raw line -- the drive parses it
+            # authoritatively.
+            if text:
+                self.show_user(text, images=images)
+            self._bridge.send(text)
         self._remember(text)
-        # The editor clears on submit, so the transcript would lose the
-        # question; echoing it here is the front's own rendering. Slash
-        # commands stay out -- the drive answers them with notices.
-        if text and not text.startswith("/"):
-            self.show_user(text)
         editor.clear()
+        self._clear_attachment_hint()
+
+    async def action_paste_image(self) -> None:
+        """alt+v: attach the clipboard's image to the line as ``@path``.
+
+        The clipboard carries bytes while the input line carries paths, so
+        the image lands in a temp file first and its path is inserted at the
+        cursor. Both the probe and the write run off the app thread: a
+        clipboard tool that hangs must not freeze the UI. A failure is a
+        notice and leaves the editor exactly as it was.
+        """
+        try:
+            image = await asyncio.wait_for(
+                asyncio.to_thread(attachments.clipboard_image, _PASTE_TIMEOUT),
+                timeout=_PASTE_TIMEOUT,
+            )
+            path = await asyncio.to_thread(attachments.materialize, image)
+        except (attachments.AttachmentError, TimeoutError) as exc:
+            self.show_notice(f"({exc})")
+            return
+        editor = self.query_one("#prompt-editor", TextArea)
+        editor.insert(f"@{path} ", maintain_selection_offset=False)
+        editor.focus()
+        self._refresh_attachment_hint(editor.text)
 
     def action_prompt_newline(self) -> None:
         """shift+enter: put a newline in the editor, whose height follows the
@@ -1185,6 +1282,30 @@ class ChatApp(App[None]):
         editor = self.query_one("#prompt-editor", TextArea)
         editor.text = text
         editor.move_cursor(editor.document.end)
+
+    def _refresh_attachment_hint(self, text: str) -> None:
+        """Show the images the editor's line names, or hide the row when none
+        parse. Parsing reads the image files, so it runs on paste and submit
+        rather than on every keystroke."""
+        try:
+            _, images = attachments.parse(text)
+        except attachments.AttachmentError:
+            images = ()
+        hint = self.query_one("#attachment-hint", Static)
+        if not images:
+            self._clear_attachment_hint()
+            return
+        summary = ", ".join(
+            f"{image.name or 'image'} · {_human_size(_image_size(image))}" for image in images
+        )
+        hint.update(Text(f"images: {summary}", style=self._token("text-muted", "dim")))
+        hint.display = True
+
+    def _clear_attachment_hint(self) -> None:
+        """Empty the attachment row and hide it."""
+        hint = self.query_one("#attachment-hint", Static)
+        hint.update("")
+        hint.display = False
 
     def _remember(self, line: str) -> None:
         """Ring the submitted lines: adjacent dupes collapse, the cursor resets."""
@@ -1231,8 +1352,15 @@ class ChatApp(App[None]):
         self.approval_answered()
         self._bridge.answer(bool(ok))
 
-    def show_user(self, text: str) -> None:
-        self._append(UserBlock(text, accent=self._token("accent", "cyan")))
+    def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
+        self._append(
+            UserBlock(
+                text,
+                accent=self._token("accent", "cyan"),
+                images=images,
+                muted=self._token("text-muted", "dim"),
+            )
+        )
 
     def show_assistant(self, text: str) -> None:
         self._append(AgentBlock(text))
@@ -1412,14 +1540,14 @@ class ChatApp(App[None]):
                 self._append(block)
                 self._remember_detail(block)
             if message.role == "user":
-                self.show_user(message.content)
+                self.show_user(message.text, images=message.images)
             elif message.role == "assistant":
                 # A tool round's assistant message carries only tool calls --
                 # nothing to say, so it would land as a stray blank bubble.
-                if message.content:
-                    self.show_assistant(message.content)
+                if message.text:
+                    self.show_assistant(message.text)
             elif message.role == "tool":
-                detail: dict[str, str] = {"result": message.content}
+                detail: dict[str, str] = {"result": message.text}
                 if message.tool_call_id is not None:
                     detail["call"] = message.tool_call_id
                 self.show_tool(detail)

@@ -7,6 +7,7 @@ handlers). The thread crossing itself lives in ``ChatUI`` and ``Bridge``,
 covered by their own tests.
 """
 
+import base64
 import io
 import sys
 from collections.abc import Callable
@@ -17,8 +18,13 @@ from typing import Any, cast
 #: reads the literal as ambiguous.
 USER_GLYPH = chr(0x276F)
 
+#: A minimal PNG: the magic the attachment loader sniffs, plus padding to
+#: give it a size worth rendering.
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 4
+
 import pytest
 from msgspec.structs import replace
+from coco.agent import attachments
 from coco.agent.bridge import Bridge
 from coco.agent.catalogue import choices, providers
 from coco.agent.tui import (
@@ -41,7 +47,7 @@ from coco.agent.tui import (
     session_list,
 )
 from coco.api import SessionInfo
-from coco.api.models import Event, EventKind, Message, ToolCall
+from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
 from coco.core.paths import config_file, credentials_file
 from coco.core.yaml import read_yaml, write_yaml
 from conftest import RecordingFront
@@ -214,15 +220,23 @@ async def test_compose_mounts_the_transcript_and_prompt():
 
 
 async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar():
-    """Top to bottom: the conversation owns the head, then the framed editor,
-    then the status bar -- three distinct zones, no rule or hint furniture."""
+    """Top to bottom: the conversation owns the head, then the attachment hint
+    row (hidden until an image is attached), the framed editor, then the
+    status bar -- distinct zones, no rule furniture."""
     app = ChatApp(Bridge())
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         children = list(app.screen.children)
-        assert [child.id for child in children] == ["log", "prompt-row", "status"]
+        assert [child.id for child in children] == [
+            "log",
+            "attachment-hint",
+            "prompt-row",
+            "status",
+        ]
         assert isinstance(children[0], VerticalScroll)
-        assert isinstance(children[1], Horizontal)
+        assert isinstance(children[1], Static)
+        assert isinstance(children[2], Horizontal)
+        assert not children[1].display, "the hint row stays hidden until an image is attached"
         assert not app.query("#hints") and not app.query("Footer")
 
 
@@ -356,6 +370,105 @@ async def test_a_submitted_line_echoes_into_the_transcript():
         await pilot.press("enter")
         # the banner legitimately names /tools; the echo (a user block) must not exist
         assert not any(block_text(block) == f"{USER_GLYPH} /tools" for block in blocks(app))
+
+
+async def test_an_image_path_submits_the_raw_line_and_renders_the_image(tmp_path):
+    """An ``@path`` line crosses the bridge unchanged -- the drive parses it
+    authoritatively -- while the echo names the image under the question."""
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(PNG_BYTES)
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        line = f"看看 @{shot}"
+        editor.text = line
+        await pilot.press("enter")
+        assert queued(bridge) == [("line", line)]
+        assert editor.text == ""
+        echoed = blocks(app)[-1]
+        assert isinstance(echoed, UserBlock)
+        rendered = block_text(echoed)
+        assert line in rendered, "the raw line keeps its path"
+        assert "▸ shot.png · 12 B" in rendered
+        assert not app.query_one("#attachment-hint", Static).display
+
+
+async def test_an_unreadable_image_keeps_the_editor_and_sends_nothing(tmp_path):
+    """A typo in an explicit ``@path`` is a notice; the line stays put so the
+    user can fix it, and nothing reaches the drive."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        line = f"look @{tmp_path / 'gone.png'}"
+        editor.text = line
+        await pilot.press("enter")
+        assert queued(bridge) == []
+        assert editor.text == line
+        notices = [block_text(block) for block in blocks(app) if isinstance(block, NoticeBlock)]
+        assert any("no such file" in text for text in notices)
+
+
+async def test_a_slash_command_never_parses_image_looking_tokens(tmp_path):
+    """``/model a/b`` must not treat its arguments as attachments: a slash
+    line goes to the drive verbatim, with no parse and no notice."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        line = f"/model look @{tmp_path / 'gone.png'}"
+        editor.text = line
+        await pilot.press("enter")
+        assert queued(bridge) == [("line", line)]
+        assert not any(isinstance(block, NoticeBlock) for block in blocks(app))
+        assert editor.text == ""
+
+
+async def test_alt_v_pastes_a_clipboard_image_as_a_path_token(monkeypatch):
+    """The clipboard's bytes become a temp file; its path joins the line at
+    the cursor and the hint row names it with a human size."""
+    image = ImagePart(
+        media_type="image/png",
+        data=base64.b64encode(PNG_BYTES).decode("ascii"),
+        name="clipboard.png",
+    )
+    monkeypatch.setattr(attachments, "clipboard_image", lambda *_timeout: image)
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = "look "
+        editor.move_cursor(editor.document.end)
+        await pilot.press("alt+v")
+        assert editor.text.startswith("look @"), "the token lands at the cursor"
+        assert app.focused is editor, "the editor keeps the focus"
+        _, images = attachments.parse(editor.text)
+        assert len(images) == 1
+        assert images[0].name.startswith("coco-paste-")
+        hint = app.query_one("#attachment-hint", Static)
+        assert hint.display
+        rendered = block_text(hint)
+        assert rendered.startswith("images: coco-paste-")
+        assert "12 B" in rendered
+
+
+async def test_a_failed_clipboard_read_is_a_notice_and_keeps_the_editor(monkeypatch):
+    """No clipboard image: a notice, and the line the user was typing is
+    left exactly as it was."""
+
+    def no_image(_timeout=None) -> ImagePart:
+        raise attachments.AttachmentError("no image on the clipboard")
+
+    monkeypatch.setattr(attachments, "clipboard_image", no_image)
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = "draft"
+        await pilot.press("alt+v")
+        assert editor.text == "draft"
+        notices = [block_text(block) for block in blocks(app) if isinstance(block, NoticeBlock)]
+        assert any("no image on the clipboard" in text for text in notices)
+        assert not app.query_one("#attachment-hint", Static).display
 
 
 async def test_show_methods_append_to_the_transcript():
@@ -591,6 +704,7 @@ async def test_a_long_live_reply_paints_on_a_budget_instead_of_every_tick():
         app.show_delta("a" * (_LIVE_PAINT_LIMIT + 2_000))
         app._tick()
         live = blocks(app)[0]
+        assert isinstance(live, AgentBlock)
         painted = len(live.text)
         assert painted > _LIVE_PAINT_LIMIT
 
@@ -604,7 +718,9 @@ async def test_a_long_live_reply_paints_on_a_budget_instead_of_every_tick():
 
         app.show_delta("c" * 5_000)
         app.finish_assistant("")
-        assert blocks(app)[-1].text.endswith("c" * 5_000), "the finish paints everything pending"
+        final = blocks(app)[-1]
+        assert isinstance(final, AgentBlock)
+        assert final.text.endswith("c" * 5_000), "the finish paints everything pending"
 
 
 async def test_a_long_thinking_block_paints_on_the_same_budget():
@@ -617,6 +733,7 @@ async def test_a_long_thinking_block_paints_on_the_same_budget():
         app.show_reasoning("r" * (_LIVE_PAINT_LIMIT + 2_000))
         app._tick()
         block = blocks(app)[0]
+        assert isinstance(block, ReasoningBlock)
         painted = len(block.result)
         assert painted > _LIVE_PAINT_LIMIT
 
@@ -1989,6 +2106,24 @@ async def test_load_history_replays_the_stored_blocks_in_order():
         assert tool.tool == "", "the stored transcript has no tool name"
         assert tool.result == "the content", "the result rides the block for ctrl+t"
         assert "done" in block_text(blocks(app)[-1])
+
+
+async def test_load_history_replays_a_stored_user_image():
+    """A stored user turn replays its text and names each image, the same
+    second line the live echo renders."""
+    image = ImagePart(
+        media_type="image/png",
+        data=base64.b64encode(PNG_BYTES).decode("ascii"),
+        name="shot.png",
+    )
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.load_history([Message.human("look", images=(image,))])
+        await pilot.pause()
+        assert [type(block) for block in blocks(app)] == [UserBlock]
+        rendered = block_text(blocks(app)[0])
+        assert "look" in rendered
+        assert "▸ shot.png · 12 B" in rendered
 
 
 async def test_load_history_replays_a_stored_thinking_block():
