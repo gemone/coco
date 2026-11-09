@@ -7,7 +7,16 @@ classmethods that stamp it are contracts, not implementation details.
 
 import msgspec
 import pytest
-from coco.api.models import Event, EventKind, Message, Provenance, Session, ToolCall
+from coco.api.models import (
+    Event,
+    EventKind,
+    ImagePart,
+    Message,
+    Provenance,
+    Session,
+    TextPart,
+    ToolCall,
+)
 
 
 def test_message_classmethods_stamp_provenance():
@@ -67,3 +76,44 @@ def test_message_encoding_omits_default_fields():
     """``omit_defaults`` keeps the wire form minimal: a field equal to its
     default is not sent, so an unlabelled user message encodes to its role."""
     assert msgspec.json.encode(Message(role="user")) == b'{"role":"user"}'
+
+
+def test_message_human_without_images_keeps_the_bare_string_shape():
+    """Text alone stays a string, so old transcripts and text-only consumers
+    keep reading the same field."""
+    message = Message.human("look")
+
+    assert message.content == "look"
+    assert (message.text, message.images) == ("look", ())
+
+
+def test_message_human_with_images_builds_a_text_first_part_tuple():
+    """Images upgrade the content to a part tuple, text first; the display
+    name never reaches a provider."""
+    image = ImagePart(media_type="image/png", data="aGk=", name="shot.png")
+
+    message = Message.human("look", images=(image,))
+
+    assert message.content == (TextPart(text="look"), image)
+    assert message.text == "look"
+    assert message.images == (image,)
+
+
+def test_message_text_joins_text_parts_and_ignores_images():
+    image = ImagePart(media_type="image/png", data="aGk=")
+    message = Message(role="user", content=(TextPart(text="a"), image, TextPart(text="b")))
+
+    assert message.text == "ab"
+    assert message.images == (image,)
+
+
+def test_a_part_tuple_round_trips_through_strict_false_conversion():
+    """The builtins keep the tagged parts; ``strict=False`` restores the tuple
+    from the array of dicts."""
+    image = ImagePart(media_type="image/png", data="aGk=", name="shot.png")
+    message = Message.human("look", images=(image,))
+
+    restored = msgspec.convert(msgspec.to_builtins(message), Message, strict=False)
+
+    assert restored == message
+    assert restored.content == (TextPart(text="look"), image)

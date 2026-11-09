@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 
 import pytest
 from coco.api.config import AppConfig
-from coco.api.models import Event, EventKind, Message, Provenance
+from coco.api.models import Event, EventKind, ImagePart, Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, ModelSpec
 from coco.compaction import Compaction
@@ -123,8 +123,8 @@ async def test_folds_all_but_the_last_two_turns() -> None:
     summary, *kept = out
     assert summary.role == "user"
     assert summary.provenance is Provenance.AGENT
-    assert summary.content.startswith("[conversation summary]\n")
-    assert summary.content.endswith("the work so far")
+    assert summary.text.startswith("[conversation summary]\n")
+    assert summary.text.endswith("the work so far")
     assert isinstance(summary.timestamp, float)
     assert kept == messages[1:]
     assert kept[0] is messages[1]
@@ -134,10 +134,28 @@ async def test_folds_all_but_the_last_two_turns() -> None:
     assert prompt[0] is messages[0]
     assert prompt[-1].role == "user"
     assert prompt[-1].provenance is Provenance.AGENT
-    assert prompt[-1].content == compaction_module._INSTRUCTION
+    assert prompt[-1].text == compaction_module._INSTRUCTION
     assert [(e.kind, e.detail) for e in Audit.seen] == [
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
     ], "the fold closes the front's live block with one empty-reply finish"
+
+
+async def test_an_image_message_reaches_the_summarizer_unchanged() -> None:
+    """The fold forwards the old turns as they are: a message with an image
+    part reaches the summarizing model with its content tuple intact."""
+    image = ImagePart(media_type="image/png", data="aGk=", name="shot.png")
+    messages = [Message.human("look", images=(image,)), *_turns(2)]
+    model = RecordingModel("the work so far")
+
+    out = await _fold(messages, model)
+
+    assert out is not None
+    prompt = model.calls[0]
+    assert prompt[0] is messages[0]
+    assert isinstance(prompt[0].content, tuple)
+    assert prompt[0].content == messages[0].content
+    assert prompt[0].images == (image,)
+    assert out[0].text.endswith("the work so far")
 
 
 async def test_declines_on_empty_reply() -> None:
@@ -187,7 +205,7 @@ async def test_the_summary_carries_the_folds_reasoning() -> None:
     summary = out[0]
     assert summary.role == "user"
     assert summary.reasoning == "pondering"
-    assert summary.content.endswith("the work so far")
+    assert summary.text.endswith("the work so far")
 
     plain = await _fold(_turns(3), RecordingModel("the work so far"))
     assert plain is not None
@@ -220,7 +238,7 @@ async def test_keep_turns_one_folds_a_two_turn_chat() -> None:
     assert out is not None
     assert len(out) == 2
     assert out[1] is messages[1]
-    assert out[0].content.startswith("[conversation summary]")
+    assert out[0].text.startswith("[conversation summary]")
 
 
 async def test_junk_keep_turns_falls_back_to_the_default() -> None:
@@ -251,7 +269,7 @@ async def test_keep_turns_zero_folds_everything() -> None:
     assert len(out) == 1
     assert out[0].role == "user"
     assert out[0].provenance is Provenance.AGENT
-    assert out[0].content.startswith("[conversation summary]")
+    assert out[0].text.startswith("[conversation summary]")
     assert len(model.calls) == 1
     assert model.calls[0][:-1] == messages
-    assert model.calls[0][-1].content == compaction_module._INSTRUCTION
+    assert model.calls[0][-1].text == compaction_module._INSTRUCTION

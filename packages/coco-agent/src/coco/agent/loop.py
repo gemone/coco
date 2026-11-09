@@ -123,7 +123,7 @@ class AgentLoop(Plugin, Loop):
         ``ASSISTANT_REASONING`` events and its body text as
         ``ASSISTANT_DELTA`` events, coalesced per kind by the sink, and the
         call closes with one ``ASSISTANT_FINISHED`` carrying the authoritative
-        ``reply.content``. The reply that lands carries the call's thinking in
+        ``reply.text``. The reply that lands carries the call's thinking in
         ``reply.reasoning`` -- the sink's full accumulation, ``None`` when none
         streamed -- so the transcript keeps what the model thought. A call that
         raises or is cancelled flushes what it streamed, emits the finish with
@@ -169,7 +169,7 @@ class AgentLoop(Plugin, Loop):
                 )
                 session.append(reply)
                 ctx.emit(
-                    Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.content})
+                    Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.text})
                 )
                 if not reply.tool_calls:
                     break
@@ -179,7 +179,7 @@ class AgentLoop(Plugin, Loop):
                 rounds += 1
                 await self._run_batch(ctx, session, reply.tool_calls, tools, batch, model, spec)
             reply_text = next(
-                (m.content for m in reversed(session.messages) if m.role == "assistant"), ""
+                (m.text for m in reversed(session.messages) if m.role == "assistant"), ""
             )
             ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
             finished = True

@@ -95,14 +95,29 @@ async def test_a_clean_json_reply_maps_to_the_verdicts():
     assert prompt.role == "user"
     assert prompt.provenance is Provenance.AGENT
     assert prompt.timestamp is None
-    assert prompt.content.startswith("You are reviewing a tool call")
-    assert prompt.content.endswith('write_thing {"path": "x"}')
+    assert prompt.text.startswith("You are reviewing a tool call")
+    assert prompt.text.endswith('write_thing {"path": "x"}')
 
     allow = await review(RecordingModel('{"verdict": "allow", "reason": "fine"}'), tool=WriteTool())
     assert allow == ToolVerdict("allow", "fine")
 
     ask = await review(RecordingModel('{"verdict": "ask", "reason": "why touch /etc"}'), tool=WriteTool())
     assert ask == ToolVerdict("ask", "why touch /etc")
+
+
+async def test_the_tool_prompt_stays_plain_text():
+    """The prompt is text-only: no images enter the review round-trip, so the
+    content keeps the bare-string shape and the verdict reads the reply text."""
+    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+
+    verdict = await review(model, tool=WriteTool(), arguments={"path": "x"})
+
+    assert verdict == ToolVerdict("allow", "fine")
+    [prompt] = model.calls[0]
+    assert isinstance(prompt.content, str)
+    assert prompt.text == prompt.content
+    assert prompt.text.startswith("You are reviewing a tool call")
+    assert prompt.text.endswith('write_thing {"path": "x"}')
 
 
 async def test_a_reply_wrapped_in_prose_or_a_fence_still_yields_the_verdict():
@@ -173,10 +188,10 @@ async def test_configured_instructions_join_the_prompt():
 
     assert verdict == ToolVerdict("allow", "ok")
     [prompt] = model.calls[0]
-    assert prompt.content.index("You are reviewing a tool call") < prompt.content.index(
+    assert prompt.text.index("You are reviewing a tool call") < prompt.text.index(
         "Never allow anything under /etc."
     )
-    assert prompt.content.index("Never allow anything under /etc.") < prompt.content.index(
+    assert prompt.text.index("Never allow anything under /etc.") < prompt.text.index(
         'write_thing {"path": "x"}'
     )
 
@@ -270,4 +285,4 @@ async def test_junk_instructions_fall_back_to_the_default():
 
     assert verdict == ToolVerdict("deny", "no")
     [prompt] = model.calls[0]
-    assert "42" not in prompt.content
+    assert "42" not in prompt.text

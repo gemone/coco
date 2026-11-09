@@ -9,7 +9,7 @@ Types nothing produces yet are absent on purpose: ``Usage``, ``ToolResult`` and
 code fills in is a field plugins may start depending on for free.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import IntEnum, StrEnum
 from typing import Annotated, Literal
 
@@ -37,6 +37,30 @@ class Provenance(StrEnum):
 Role = Literal["user", "assistant", "tool"]
 
 
+class TextPart(msgspec.Struct, tag="text", frozen=True, forbid_unknown_fields=True):
+    """One text fragment of a message's content."""
+
+    text: str = ""
+
+
+class ImagePart(msgspec.Struct, tag="image", frozen=True, forbid_unknown_fields=True):
+    """One inline image: base64-encoded bytes and the media type they carry.
+
+    ``data`` is the raw base64 payload without a ``data:`` prefix; the wire
+    adapters add whatever envelope their API wants. ``name`` is display-only:
+    it names the image to a human, never to a model.
+    """
+
+    media_type: str = ""
+    data: str = ""
+    name: str = ""
+
+
+#: A message's content is either bare text or a sequence of text/image parts.
+#: Text-only producers keep the ``str`` shape, so old transcripts stay valid.
+ContentPart = TextPart | ImagePart
+
+
 class ToolCall(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """A model's request to run a tool.
 
@@ -56,11 +80,16 @@ class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defa
     Build via the classmethods: the field default is ``Provenance.TOOL`` (the
     deny-by-default value for an unlabelled message), so constructing a user
     message directly would mislabel it.
+
+    ``content`` is bare text for every text-only producer -- which is most of
+    them -- and a tuple of :class:`TextPart` / :class:`ImagePart` when a turn
+    carries images. Read :attr:`text` for the text alone; providers read the
+    parts and map them to their wire shape.
     """
 
     role: Role
     provenance: Provenance = Provenance.TOOL
-    content: str = ""
+    content: str | tuple[ContentPart, ...] = ""
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     #: Epoch seconds when the message entered the conversation; None when the
@@ -73,9 +102,29 @@ class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defa
     #: when set).
     reasoning: str | None = None
 
+    @property
+    def text(self) -> str:
+        """The message's text: the bare content, or its text parts joined."""
+        if isinstance(self.content, str):
+            return self.content
+        return "".join(part.text for part in self.content if isinstance(part, TextPart))
+
+    @property
+    def images(self) -> tuple[ImagePart, ...]:
+        """The message's image parts, in content order; empty for plain text."""
+        if isinstance(self.content, str):
+            return ()
+        return tuple(part for part in self.content if isinstance(part, ImagePart))
+
     @classmethod
-    def human(cls, content: str) -> Message:
-        return cls(role="user", content=content, provenance=Provenance.HUMAN)
+    def human(cls, content: str = "", images: Sequence[ImagePart] = ()) -> Message:
+        """A human turn. Text alone keeps the bare-string shape; images make
+        the content a part tuple, text part first."""
+        if not images:
+            return cls(role="user", content=content, provenance=Provenance.HUMAN)
+        parts: list[ContentPart] = [TextPart(text=content)] if content else []
+        parts.extend(images)
+        return cls(role="user", content=tuple(parts), provenance=Provenance.HUMAN)
 
     @classmethod
     def agent(cls, content: str = "", tool_calls: tuple[ToolCall, ...] = ()) -> Message:

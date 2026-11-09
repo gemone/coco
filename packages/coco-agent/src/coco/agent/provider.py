@@ -30,7 +30,7 @@ class EchoModel(FacadePlugin, Model):
         on_delta: DeltaSink | None = None,
     ) -> Message:
         last = next((m for m in reversed(messages) if m.role == "user"), None)
-        text = f"echo: {last.content}" if last is not None else "echo: (nothing to echo)"
+        text = f"echo: {last.text}" if last is not None else "echo: (nothing to echo)"
         if on_delta is not None:
             on_delta(Delta(kind=DeltaKind.TEXT, text=text))
         return Message.agent(text)

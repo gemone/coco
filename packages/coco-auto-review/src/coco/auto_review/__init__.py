@@ -121,7 +121,7 @@ class AutoReview(Plugin):
             [Message(role="user", content=prompt, provenance=Provenance.AGENT)],
             spec=spec,
         )
-        return _parse(reply.content)
+        return _parse(reply.text)
 
 
 def _parse(reply: str) -> ToolVerdict:

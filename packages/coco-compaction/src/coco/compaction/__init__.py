@@ -135,11 +135,11 @@ class Compaction(Plugin):
             # The fold is over however it lands: the front's live block closes
             # even when the answer declines.
             ctx.emit(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
-            if not reply.content.strip():
+            if not reply.text.strip():
                 return None
             summary = Message(
                 role="user",
-                content=_SUMMARY_PREFIX + reply.content,
+                content=_SUMMARY_PREFIX + reply.text,
                 provenance=Provenance.AGENT,
                 reasoning=sink.reasoning or None,
                 timestamp=time.time(),

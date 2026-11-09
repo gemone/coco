@@ -35,13 +35,16 @@ from coco.api.hooks import (
 from coco.api.review import ReviewGuard
 from coco.api.sessions import SessionInfo, Sessions
 from coco.api.models import (
+    ContentPart,
     Event,
     EventKind,
+    ImagePart,
     Message,
     Priority,
     Provenance,
     Role,
     Session,
+    TextPart,
     ToolCall,
 )
 from coco.api.plugin import Plugin
@@ -59,6 +62,7 @@ __all__ = [
     "CommandPlugin",
     "CommandsSpec",
     "ConfigError",
+    "ContentPart",
     "Context",
     "ContractViolation",
     "CoreConfig",
@@ -72,6 +76,7 @@ __all__ = [
     "Event",
     "EventHandler",
     "EventKind",
+    "ImagePart",
     "Message",
     "Model",
     "ModelSpec",
@@ -88,6 +93,7 @@ __all__ = [
     "ShutdownCallback",
     "Subscription",
     "SystemSpec",
+    "TextPart",
     "Tool",
     "ToolCall",
     "ToolPlugin",
