@@ -33,8 +33,9 @@ from coco.api.models import ContentPart, ImagePart, Message, Session, TextPart
 from coco.api.plugin import Plugin
 from coco.api.sessions import SessionInfo, Sessions
 
-#: The id ``coco chat`` starts with before the store module names the session:
-#: a session that already carries a real id is a resumed one and keeps it.
+#: The id a chat entry (``coco agent`` / ``coco chat``) starts with before the
+#: store module names the session: a session that already carries a real id is
+#: a resumed one and keeps it.
 _PLACEHOLDER = "cli"
 
 #: Ids are opaque uuid4 hex: uniqueness is probabilistic in the 128-bit space,

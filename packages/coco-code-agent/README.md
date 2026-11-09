@@ -26,7 +26,7 @@ plugins: [tools, agent-loop, sessions, compaction, code-prompt, context, auto-re
 
 `sessions` is what makes a code-agent conversation survive a restart: the
 `code` profile persists turns to the session store like the default `agent`
-profile, so `coco chat -p code` resumes where it left off, `/sessions`
+profile, so `coco agent -p code` resumes where it left off, `/sessions`
 switches, and `/compact` folds. `context` is listed beside the fragment
 because the base prompt and the `AGENTS.md` / `CLAUDE.md` files are its job --
 the fragment assumes them.
@@ -37,6 +37,6 @@ actually constrain what runs. A deployment that wants different instructions
 configures the `context` plugin's `instructions`, which joins after this
 fragment.
 
-Run it with `coco chat -p code`. The driver injects every installed model
+Run it with `coco agent -p code` (or `coco chat -p code` for print). The driver injects every installed model
 adapter into whichever profile is selected, so the code profile needs no
 provider plugins of its own; pick the provider with `/model` as usual.

@@ -67,14 +67,14 @@ Setup:
            id: gpt-5-mini
    ```
 
-3. Select a model by `provider/model`. `coco chat` injects every installed
+3. Select a model by `provider/model`. `coco agent` injects every installed
    adapter the profile does not already list, so the bundled `agent` profile
    reaches both types. The bundled `openai` and `openai-responses` profiles
    list one adapter each alongside the agent loop:
 
    ```bash
-   coco chat -p openai
-   coco chat -p openai-responses
+   coco agent -p openai
+   coco agent -p openai-responses
    ```
 
    Inside the session:

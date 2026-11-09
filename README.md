@@ -47,7 +47,7 @@ down whatever the plugins registered.
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
 | plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic` |
-| cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco chat`) |
+| cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
 plugin's `setup`. Discovery does import plugin modules to read their
@@ -81,7 +81,7 @@ uv run coco doctor                      # solve every profile, run none
 uv run coco explain -p default          # what would be assembled, and in what order
 uv run coco run -p default              # assemble, host the bus, shut down
 uv run coco explain -p echo             # the tool loop, wired to the offline echo model
-uv run coco chat -p echo                # a real session, no network
+uv run coco chat -p echo                # print mode: a real session, no network
 ```
 
 The bundled `default` profile lists no plugins. That is the point: it is how the
@@ -89,8 +89,8 @@ claim "the core holds no business capability of its own" stays checkable, even
 with the four plugin distributions installed beside it.
 
 Configure a real provider by writing `provider:` sections into `config.yaml`,
-store keys with `coco secret set <name>`, then `coco chat` picks the model from
-the `/menu`.
+store keys with `coco secret set <name>`, then `coco agent` picks the model from
+the `/menu` (or `/model` in either entry).
 
 ## Gates
 

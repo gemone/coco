@@ -40,7 +40,7 @@ the core never imports.
   finishes, and reasoning stays off stdout. The driver injects it through
   `run_session`'s `extra` parameter, which registers it under the driver's own
   key and distribution name.
-- Selection is explicit. `coco chat` injects every installed `Model` adapter
+- Selection is explicit. `coco agent` and `coco chat` inject every installed `Model` adapter
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing
   configured the menu is the first surface of a chat session.
@@ -79,7 +79,7 @@ the core never imports.
   (`turn` for the messages a turn added, `compact` for a folded list), and a
   torn line is skipped on read. The persist runs in the turn's `finally`, so
   an interrupted turn still lands what it recorded, and each landed message
-  carries its clock as `ts`. `coco chat` resumes the latest session by default
+  carries its clock as `ts`. Both entries resume the latest session by default
   (`--new` starts fresh), `--resume <id-prefix>` loads one by unique id
   prefix, and `/sessions` is the hot switch: with no argument the terminal
   front docks the session panel -- `(new session)` first, then
@@ -144,17 +144,19 @@ the core never imports.
   `tools` extension point (`coco.api.tools`) fresh each round, so a
   third-party toolset joins the same way.
 
-`coco chat` -- a `coco.commands` entry point the core CLI discovers at
-startup -- drives the session: each line is one turn, `/model
-<provider>/<model>` selects a configured model, `/reload` re-reads
-configuration and credentials, `/tools` (a plugin command) lists the
-aggregated toolset, `/sessions` switches saved sessions, `/compact` folds the
-conversation through the `session_context` extension point, `/quit` leaves.
-`--resume <id-prefix>` resumes a saved session, `--new` starts fresh, and the
-default resumes the latest. A message sent before any selection reports that
-no model is selected and runs no turn. The bundled `agent` profile lists the
+`coco agent` opens the terminal front and `coco chat` runs the print front --
+both `coco.commands` entry points the core CLI discovers at startup -- against
+the same session. `coco chat` reads one turn per line and prints each reply;
+`/model <provider>/<model>` selects a configured model in either entry,
+`/reload` re-reads configuration and credentials, `/tools` (a plugin command)
+lists the aggregated toolset, `/sessions` switches saved sessions, `/compact`
+folds the conversation through the `session_context` extension point, `/quit`
+leaves. `--resume <id-prefix>` resumes a saved session, `--new` starts fresh,
+and the default resumes the latest. `coco agent` refuses to start off a tty and
+points at `coco chat`. A message sent before any selection reports that no
+model is selected and runs no turn. The bundled `agent` profile lists the
 tools, loop, session store, compaction, context and built-in commands
 plugins; `echo` adds the echo adapter; the provider packages bundle profiles
-of their own (`coco chat -p openai`); the separate `coco-code-agent`
+of their own (`coco agent -p openai`); the separate `coco-code-agent`
 distribution ships a `code` profile that adds its coding prompt fragment to
-the same assembly (`coco chat -p code`).
+the same assembly (`coco agent -p code`, or `coco chat -p code` for print).

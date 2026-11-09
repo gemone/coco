@@ -1,4 +1,4 @@
-Title: coco chat TUI 设计（Rail）
+Title: coco agent TUI 设计（Rail）
 Author(s): gemo
 Last updated: 2026-11-08
 Status: 已实现

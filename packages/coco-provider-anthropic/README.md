@@ -50,13 +50,13 @@ Setup:
    the keys it builds itself (`model`, `messages`, `input`, `tools`, `timeout`,
    `extra_body`, `stream`).
 
-3. Select a model by `provider/model`. `coco chat` injects every installed
+3. Select a model by `provider/model`. `coco agent` injects every installed
    adapter the profile does not already list, so the bundled `agent` profile
    reaches this adapter. The bundled `anthropic` profile lists it alongside the
    agent loop:
 
    ```bash
-   coco chat -p anthropic
+   coco agent -p anthropic
    ```
 
    Inside the session:
