@@ -38,6 +38,14 @@ NEW = typer.Option(False, "--new", help="Start a new session instead of resuming
 #: ``--resume <prefix>``: one saved session by id prefix.
 RESUME = typer.Option(None, "--resume", help="Resume a saved session by id prefix.")
 
+#: ``--model <provider>/<model>``: the run's selection, not remembered.
+MODEL = typer.Option(None, "--model", help="provider/model for this run only; not remembered.")
+
+#: ``--ephemeral``: a conversation that reads and writes no session.
+EPHEMERAL = typer.Option(
+    False, "--ephemeral", help="Keep the conversation in memory: resume nothing, persist nothing."
+)
+
 #: Nominal characters one image adds to the context estimate. Real cost is the
 #: provider's image tokenization; this is a rough equivalent, not a measurement.
 _IMAGE_CONTEXT_CHARS = 6000
@@ -72,15 +80,23 @@ def chat(
     profile: str = PROFILE,
     new: bool = NEW,
     resume: str | None = RESUME,
+    model: str | None = MODEL,
+    ephemeral: bool = EPHEMERAL,
 ) -> None:
-    """Read lines from stdin and print each turn's output; never the TUI.
+    """Read lines from stdin and print each turn's reply on stdout; never the TUI.
 
-    The print front shares everything with ``coco agent``: the same assembly,
-    the same session store and resume flags (``--new``, ``--resume <prefix>``),
-    ``/model``, ``/compact`` and ``/sessions``. It is the entry for pipes,
-    scripts and debugging where the terminal front is not wanted.
+    One stdin line is one turn. Only the assistant's reply text goes to stdout;
+    model notices, session reports, tool lines and errors go to stderr, so
+    ``coco chat > out`` is pipe-clean. By default the conversation continues:
+    the latest stored session resumes, every turn lands, and ``--new`` /
+    ``--resume <prefix>`` choose another. ``--ephemeral`` keeps the conversation
+    in memory and touches no session file; it cannot be combined with
+    ``--resume``. ``--model <provider>/<model>`` selects the model for this run
+    only and leaves the remembered selection alone.
     """
-    _launch(profile, new=new, resume=resume, ui=LineUI)
+    if ephemeral and resume is not None:
+        _fail(CocoError("--ephemeral cannot be combined with --resume"))
+    _launch(profile, new=new, resume=resume, model=model, ephemeral=ephemeral, ui=LineUI)
 
 
 def _launch(
@@ -89,6 +105,8 @@ def _launch(
     new: bool,
     resume: str | None,
     ui: type[ChatUI],
+    model: str | None = None,
+    ephemeral: bool = False,
 ) -> None:
     """Run one session with ``ui`` as the injected front.
 
@@ -97,7 +115,18 @@ def _launch(
     like a shell does, silently -- no traceback.
     """
     try:
-        anyio.run(partial(_run, profile, new=new, resume=resume, ui=ui), backend="trio")
+        anyio.run(
+            partial(
+                _run,
+                profile,
+                new=new,
+                resume=resume,
+                ui=ui,
+                model=model,
+                ephemeral=ephemeral,
+            ),
+            backend="trio",
+        )
     except CocoError as exc:
         _fail(exc)
     except BaseExceptionGroup as group:
@@ -113,6 +142,8 @@ async def _run(
     new: bool = False,
     resume: str | None = None,
     ui: type[ChatUI] = ChatUI,
+    model: str | None = None,
+    ephemeral: bool = False,
 ) -> None:
     """Run one session against ``profile`` with the injected ``ui`` front.
 
@@ -123,12 +154,32 @@ async def _run(
     itself, and the front joins the plan under this caller's key and
     distribution name. ``new`` and ``resume`` ride the drive as keyword
     arguments: the CLI flag is the session choice, the drive is where it acts.
+    ``model`` is resolved here, before assembly, so a bad selection fails the
+    command instead of starting a session that cannot run; the resolved choice
+    rides the drive and is never written to the remembered state.
     """
     config = load()
+    choice_override: ModelChoice | None = None
+    if model:
+        try:
+            choice_override = catalogue.resolve(config.plugin_config, model)
+        except (SelectionError, CatalogueError) as exc:
+            raise CocoError(str(exc)) from exc
     plugins = _provider_plugins(config, profile)
     key = f"ui:{ui.__name__}"
     plugins[key] = Discovered(key=key, cls=ui, dist="coco-agent")
-    await run_session(config, profile=profile, extra=plugins, drive=partial(_drive, new=new, resume=resume))
+    await run_session(
+        config,
+        profile=profile,
+        extra=plugins,
+        drive=partial(
+            _drive,
+            new=new,
+            resume=resume,
+            choice_override=choice_override,
+            ephemeral=ephemeral,
+        ),
+    )
 
 
 def _provider_plugins(config: AppConfig, profile: str | None) -> dict[str, Discovered]:
@@ -264,7 +315,14 @@ def _context_reminder(
     return True
 
 
-async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = None) -> None:
+async def _drive(
+    ctx: RealContext,
+    *,
+    new: bool = False,
+    resume: str | None = None,
+    choice_override: ModelChoice | None = None,
+    ephemeral: bool = False,
+) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
 
     The session persists across model switches: ``/model`` resolves a new
@@ -290,27 +348,37 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
     """
     console = ctx.select(Console)
     loop = ctx.select(Loop)
-    store = ctx.try_select(Sessions)
+    # ``--ephemeral``: the conversation lives in this process only. Passing no
+    # store is exactly the assembly-without-sessions path the drive already
+    # handles -- no begin, no resume, no turn_done.
+    store = None if ephemeral else ctx.try_select(Sessions)
     guard = ctx.try_select(ReviewGuard)
     console.set_review(guard is not None and guard.enabled)
-    front = console if isinstance(console, SessionsFront) else None
+    front = console if store is not None and isinstance(console, SessionsFront) else None
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
 
-    selection: str | None = state.read_selection()
+    selection: str | None = None
     choice: ModelChoice | None = None
-    if selection is not None:
-        try:
-            choice = catalogue.resolve(load().plugin_config, selection)
-        except SelectionError:
-            selection = None
-            _remember(console, None)
-        except CatalogueError:
-            # The front reports the unreadable catalogue at setup. Keep the
-            # remembered selection so /reload can pick it up after a fix.
-            pass
-        else:
-            console.set_model(selection)
+    if choice_override is not None:
+        # ``--model``: this run's selection, never written to the state file.
+        selection = choice_override.selection
+        choice = choice_override
+        console.set_model(selection)
+    else:
+        selection = state.read_selection()
+        if selection is not None:
+            try:
+                choice = catalogue.resolve(load().plugin_config, selection)
+            except SelectionError:
+                selection = None
+                _remember(console, None)
+            except CatalogueError:
+                # The front reports the unreadable catalogue at setup. Keep the
+                # remembered selection so /reload can pick it up after a fix.
+                pass
+            else:
+                console.set_model(selection)
 
     session = _open_session(store, console, front, new=new, resume=resume)
     reminded = _context_reminder(console, choice, session, False)
@@ -358,7 +426,11 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                 continue
             if name == "sessions":
                 if store is None:
-                    console.report("sessions plugin is not in this profile")
+                    console.report(
+                        "session persistence is off in this run (--ephemeral)"
+                        if ephemeral
+                        else "sessions plugin is not in this profile"
+                    )
                     continue
                 if not args:
                     if front is None:
@@ -385,7 +457,11 @@ async def _drive(ctx: RealContext, *, new: bool = False, resume: str | None = No
                 continue
             if name == "compact":
                 if store is None:
-                    console.report("sessions plugin is not in this profile")
+                    console.report(
+                        "session persistence is off in this run (--ephemeral)"
+                        if ephemeral
+                        else "sessions plugin is not in this profile"
+                    )
                     continue
                 if choice is None:
                     if selection is None:

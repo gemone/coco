@@ -2073,11 +2073,11 @@ class ChatUI(Plugin, Gate, Console):
             self._streamed = False
         elif tool_line:
             if event.kind is EventKind.TOOL_STARTED:
-                typer.echo(f"● {detail['tool']} {detail['args']}")
+                typer.echo(f"● {detail['tool']} {detail['args']}", err=True)
             else:
-                typer.echo(f"  └ {detail['result']}")
+                typer.echo(f"  └ {detail['result']}", err=True)
         elif event.kind is EventKind.REVIEW:
-            typer.echo(detail["text"])
+            typer.echo(detail["text"], err=True)
         # TURN_FINISHED prints nothing -- the reply already streamed or landed
         # -- and reasoning has no line-mode branch: thinking stays off stdout.
 
@@ -2116,16 +2116,18 @@ class ChatUI(Plugin, Gate, Console):
         if self._app is not None:
             self._to_app(self._app.show_notice, text)
         else:
-            typer.echo(text)
+            # Line mode keeps stdout for the reply: out-of-band reports ride
+            # stderr so `coco chat > out` stays pipe-clean.
+            typer.echo(text, err=True)
 
     def set_model(self, selection: str | None) -> None:
         """The drive's active ``provider/model`` selection; None clears it."""
         if self._app is not None:
             self._to_app(self._app.show_model, selection)
         elif selection is None:
-            typer.echo("(no model selected)")
+            typer.echo("(no model selected)", err=True)
         else:
-            typer.echo(f"model -> {selection}")
+            typer.echo(f"model -> {selection}", err=True)
 
     def set_review(self, enabled: bool) -> None:
         """The drive's review guard state: the tty front badges it in the
@@ -2146,7 +2148,8 @@ class ChatUI(Plugin, Gate, Console):
             self._to_app(self._app.toggle_menu)
         else:
             typer.echo(
-                "coco: the menu needs the terminal front; edit config or run `coco agent` in a terminal"
+                "coco: the menu needs the terminal front; edit config or run `coco agent` in a terminal",
+                err=True,
             )
 
     def load_history(self, messages: Sequence[Message]) -> None:
@@ -2161,7 +2164,7 @@ class ChatUI(Plugin, Gate, Console):
         if self._app is not None:
             self._to_app(self._app.open_sessions, list(infos))
         else:
-            typer.echo(session_list(infos))
+            typer.echo(session_list(infos), err=True)
 
     async def ask(self, tool: str, preview: str) -> bool:
         """One approval. The tty front asks its modal; line mode has no prompt

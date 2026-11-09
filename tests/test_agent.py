@@ -299,6 +299,101 @@ def test_agent_refuses_a_non_terminal_and_points_at_chat(coco_home):
     assert "coco chat" in result.stderr
 
 
+def test_chat_model_flag_selects_for_this_run_without_remembering(coco_home, monkeypatch):
+    """`--model` drives the run and leaves state.yaml untouched: the next entry
+    keeps whatever was remembered. Only the reply reaches stdout."""
+    import typer
+    from coco.core.paths import config_file
+
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
+    write_yaml(config_file(), model_config(("local", "fast", "echo", "wire-fast")).plugin_config)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat", "--model", "local/fast"], input="hi\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "echo: hi\n", "stdout carries the reply alone"
+    assert "model -> local/fast" in result.stderr
+    assert not (coco_home / "state.yaml").exists(), "the flag is not remembered"
+
+
+def test_chat_model_flag_fails_before_any_turn(coco_home, monkeypatch):
+    """A bad `--model` stops the command before assembly, naming the models
+    that are configured."""
+    import typer
+    from coco.core.paths import config_file
+
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
+    write_yaml(config_file(), model_config(("local", "fast", "echo", "wire-fast")).plugin_config)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat", "--model", "nope/nope"], input="hi\n")
+
+    assert result.exit_code == 2
+    assert "unknown model" in result.stderr
+    assert "echo: hi" not in result.stdout
+
+
+def test_chat_ephemeral_touches_no_session_file(coco_home, monkeypatch):
+    """`--ephemeral` keeps the conversation in memory: the turn runs, nothing
+    is read or written, and the reply still reaches stdout."""
+    import typer
+    from coco.core.paths import config_file
+
+    data = coco_home / "data"
+    monkeypatch.setenv("COCO_DATA_HOME", str(data))
+    write_yaml(config_file(), model_config(("local", "fast", "echo", "wire-fast")).plugin_config)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(
+        chat_app, ["chat", "--model", "local/fast", "--ephemeral"], input="hi\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "echo: hi\n"
+    assert not list((data / "sessions").glob("*.jsonl")), "nothing was persisted"
+
+
+def test_ephemeral_and_resume_are_mutually_exclusive(coco_home):
+    """A run that touches no session cannot resume one."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat", "--ephemeral", "--resume", "abc"], input="hi\n")
+
+    assert result.exit_code == 2
+    assert "cannot be combined" in result.stderr
+
+
+def test_chat_resumes_the_latest_session_across_invocations(coco_home, monkeypatch):
+    """Continuity across processes is the store's: the second invocation
+    resumes the latest and the transcript carries both turns."""
+    import typer
+    from coco.core.paths import config_file
+
+    data = coco_home / "data"
+    monkeypatch.setenv("COCO_DATA_HOME", str(data))
+    write_yaml(config_file(), model_config(("local", "fast", "echo", "wire-fast")).plugin_config)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    first = runner.invoke(chat_app, ["chat", "--model", "local/fast"], input="one\n")
+    second = runner.invoke(chat_app, ["chat", "--model", "local/fast"], input="two\n")
+
+    assert first.exit_code == 0, first.output
+    assert second.exit_code == 0, second.output
+    assert "resumed" in second.stderr
+    [session] = list((data / "sessions").glob("*.jsonl"))
+    transcript = session.read_text()
+    assert '"one"' in transcript
+    assert '"two"' in transcript
+
+
 def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home, monkeypatch):
     """No configuration default exists: with no remembered selection the drive
     reports how to select one and runs no turn -- an injected echo adapter

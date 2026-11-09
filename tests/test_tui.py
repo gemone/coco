@@ -1810,12 +1810,13 @@ def test_line_mode_reports_a_broken_catalogue(coco_home, capsys):
 
 
 def test_line_mode_echoes_the_selection(capsys):
-    """``Console.set_model`` in line mode is one plain line, clearing included."""
+    """``Console.set_model`` in line mode is one plain line on stderr --
+    stdout carries replies only; clearing is included."""
     ui = ChatUI()
     ui.set_model("glm/fast")
-    assert capsys.readouterr().out.strip() == "model -> glm/fast"
+    assert capsys.readouterr().err.strip() == "model -> glm/fast"
     ui.set_model(None)
-    assert capsys.readouterr().out.strip() == "(no model selected)"
+    assert capsys.readouterr().err.strip() == "(no model selected)"
 
 
 def test_line_mode_ignores_the_review_badge(capsys):
@@ -2222,17 +2223,18 @@ async def test_the_pickers_first_row_starts_a_new_session():
 
 
 def test_the_line_mode_sessions_reports_the_numbered_list(capsys):
-    """Line mode has no panel: ``open_sessions`` prints the same rows with the
-    ids the ``/sessions <id>`` switch needs to name."""
+    """Line mode has no panel: ``open_sessions`` prints the same rows on stderr
+    -- stdout stays reply-only -- with the ids the ``/sessions <id>`` switch
+    needs to name."""
     ChatUI().open_sessions(
         (
             info("20261108-150001", "hello there", "2026-11-08 15:30:12", 2),
             info("20261107-090005", "earlier", "2026-11-07 09:00:05", 1),
         )
     )
-    out = capsys.readouterr().out
-    assert "1. 20261108-150001  hello there (2 turns)" in out
-    assert "2. 20261107-090005  earlier (1 turn)" in out
+    err = capsys.readouterr().err
+    assert "1. 20261108-150001  hello there (2 turns)" in err
+    assert "2. 20261107-090005  earlier (1 turn)" in err
 
 
 def test_session_list_names_an_empty_store():
