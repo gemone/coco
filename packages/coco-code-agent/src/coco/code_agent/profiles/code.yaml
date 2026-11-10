@@ -2,4 +2,4 @@
 # the code persona's prompt fragment. `sessions` is what makes a code-agent
 # conversation survive a restart; `context` supplies the base prompt and the
 # project's AGENTS.md / CLAUDE.md files this plugin's fragment builds on.
-plugins: [tools, agent-loop, sessions, compaction, code-prompt, context, auto-review, agent-commands]
+plugins: [tools, agent-loop, sessions, compaction, code-prompt, clock, context, auto-review, agent-commands]
