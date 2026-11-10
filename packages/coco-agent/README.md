@@ -106,8 +106,11 @@ the core never imports.
   implementation is the separate `coco-context` distribution (plugin
   `context`): standing instructions, optional configured `instructions`, and
   the `AGENTS.md` / `CLAUDE.md` files found from the working directory
-  upward, re-read every turn so an edit lands on the next one. The prompt is
-  per-call state, never a session message, so nothing about it is persisted.
+  upward, re-read every turn so an edit lands on the next one. The `coco-clock`
+  distribution (plugin `clock`) contributes one more fragment each turn: the
+  current local time as ISO 8601 with its weekday, read when the turn begins.
+  The prompt is per-call state, never a session message, so nothing about it is
+  persisted.
 - `/compact` folds the conversation through the `session_context` extension
   point (`coco.api.hooks.SessionSpec`, firstresult): the drive offers the
   session's messages plus the current selection's adapter and resolved spec,
