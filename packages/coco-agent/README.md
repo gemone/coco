@@ -148,8 +148,8 @@ the core never imports.
   third-party toolset joins the same way.
 
 `coco agent` opens the terminal front and `coco chat` runs the print front --
-both `coco.commands` entry points the core CLI discovers at startup -- against
-the same session. `coco chat` reads one turn per line and prints each reply;
+one `coco.commands` entry point the core CLI discovers at startup registers
+both -- against the same session. `coco chat` reads one turn per line and prints each reply;
 `/model <provider>/<model>` selects a configured model in either entry,
 `/reload` re-reads configuration and credentials, `/tools` (a plugin command)
 lists the aggregated toolset, `/sessions` switches saved sessions, `/compact`
@@ -158,7 +158,7 @@ leaves. `--resume <id-prefix>` resumes a saved session, `--new` starts fresh,
 and the default resumes the latest. `coco agent` refuses to start off a tty and
 points at `coco chat`. A message sent before any selection reports that no
 model is selected and runs no turn. The bundled `agent` profile lists the
-tools, loop, session store, compaction, context and built-in commands
+tools, loop, session store, compaction, clock, context and built-in commands
 plugins; `echo` adds the echo adapter; the provider packages bundle profiles
 of their own (`coco agent -p openai`); the separate `coco-code-agent`
 distribution ships a `code` profile that adds its coding prompt fragment to

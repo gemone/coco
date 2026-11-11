@@ -13,5 +13,4 @@ Current local time: 2026-11-11T14:23:05+08:00 (Wednesday).
 
 The fragment is not a session message and is never persisted. No configuration.
 
-Install it by listing `clock` in a profile, ahead of `context`; the three
-shipped profiles do.
+Install it by listing `clock` in a profile, ahead of `context`.

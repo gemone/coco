@@ -73,7 +73,7 @@ flowchart TD
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
-| `coco.agent` | 应用层：agent 循环（工具回合）、ChatUI（TUI / 行模式）、chat 入口 | 全部 |
+| `coco.agent` | 应用层：agent 循环（工具回合）、ChatUI（TUI / 行模式）、`coco agent` / `coco chat` 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
 
@@ -134,11 +134,11 @@ packages/
       bridge.py             # trio 宿主与 TUI 线程的交接
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
-      tui.py                # ChatUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
+      tui.py                # ChatUI / AgentUI / LineUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
       cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, context, auto-review, agent-commands]
+      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, clock, context, auto-review, agent-commands]
       profiles/echo.yaml    # 同上，另加 agent-echo（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
@@ -154,7 +154,7 @@ packages/
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
   coco-context/             # 发行版：系统提示词（插件 context，实现 SystemSpec.system_context：基础指令 + AGENTS.md/CLAUDE.md）
   coco-clock/               # 发行版：每回合注入当前本地时间（插件 clock，实现 SystemSpec.system_context）
-  coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions 与 context）
+  coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions、clock 与 context）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
 ```
 
