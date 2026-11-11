@@ -236,7 +236,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 | 全局 | `<config>/config.yaml` |
 | 项目 | `.coco/config.yaml`（相对工作树，随仓库走） |
 
-`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`state.yaml` 与 `profiles/*.yaml`，同样随 `COCO_CONFIG_HOME` 搬迁。
+`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`state.yaml`、`keymap.yaml` 与 `profiles/*.yaml`，同样随 `COCO_CONFIG_HOME` 搬迁。
 
 每个节对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完。结构一律 `frozen=True`，配置因此天然是只读快照。
 
@@ -298,7 +298,7 @@ provider:
 
 `/menu` 由前端打开内联菜单：已配置模型逐行列出，当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即向驱动发 `/model provider/model`。添加表单写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值；`secret` 只是凭据条目名。
 
-`state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。
+`state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。`keymap.yaml` 也在此目录：按动作名覆盖终端前端的键位，未知动作与非法值在启动时报告并忽略，文件缺失即默认值。
 
 `/config` 渲染生效的合并配置快照：`core`（profile）、`select`（能力到实现的映射）与每个 `plugin_config` 节逐项列出，空节省略。显示的是配置文件所述的值；某节省略的键由插件的默认值生效。参数被忽略，总是输出整份快照。
 

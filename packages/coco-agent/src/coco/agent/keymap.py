@@ -1,0 +1,125 @@
+"""The terminal front's keymap: defaults, and ``keymap.yaml`` overrides.
+
+The bindings live in one table so a user can rebind the front without a code
+change. The file is the agent's own, beside ``state.yaml``: absent means the
+defaults, and a malformed entry is reported and ignored rather than keeping
+the app from starting. Only actions are overridable -- each maps to one key or
+a list of keys, replacing the default chords for that action.
+"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from coco.api.errors import CocoError
+from coco.core.paths import keymap_file
+from coco.core.yaml import read_yaml
+from textual.binding import Binding, BindingType
+
+
+@dataclass(frozen=True)
+class Action:
+    """One bindable action and its defaults."""
+
+    action: str
+    keys: tuple[str, ...]
+    description: str = ""
+    priority: bool = False
+    show: bool = False
+
+
+#: The default table, in binding order. A ``keymap.yaml`` entry names one of
+#: these actions and replaces its chords.
+#:
+#: The priority lane matters: while the prompt is focused, a key the editor or
+#: screen also handles (ctrl+c for copy, arrows for cursor movement, tab for
+#: focus traversal) would otherwise reach the focused widget first.
+#: ``prompt_newline`` carries three chords because terminals differ: kitty
+#: sends shift+enter distinctly, legacy terminals send ctrl+j as the LF key,
+#: and alt+enter is the portable third.
+DEFAULTS: tuple[Action, ...] = (
+    Action("swallow_tab", ("tab",), priority=True),
+    Action("command_down", ("down",), priority=True),
+    Action("command_up", ("up",), priority=True),
+    Action("close_commands", ("escape",)),
+    Action("submit_prompt", ("enter",), "send", priority=True, show=True),
+    Action("prompt_newline", ("shift+enter", "ctrl+j", "alt+enter")),
+    Action("cancel_turn", ("ctrl+c",), "cancel", priority=True, show=True),
+    Action("quit", ("ctrl+d",), "quit", priority=True, show=True),
+    Action("history_prev", ("ctrl+p",), "prev", priority=True, show=True),
+    Action("history_next", ("ctrl+n",), "next", priority=True, show=True),
+    Action("toggle_detail", ("ctrl+t",), "expand", priority=True, show=True),
+    Action("paste_image", ("alt+v",), "image", priority=True, show=True),
+)
+
+_ACTIONS = {entry.action: entry for entry in DEFAULTS}
+
+
+def bindings(overrides: Mapping[str, Sequence[str]] | None = None) -> list[BindingType]:
+    """The binding list, with each overridden action's chords replaced."""
+    chosen = overrides or {}
+    return [
+        Binding(
+            key,
+            entry.action,
+            entry.description,
+            show=entry.show,
+            priority=entry.priority,
+        )
+        for entry in DEFAULTS
+        for key in chosen.get(entry.action, entry.keys)
+    ]
+
+
+def default_bindings() -> list[BindingType]:
+    """The shipped bindings, with no file read."""
+    return bindings()
+
+
+def read(path: Path | None = None) -> tuple[list[BindingType], tuple[str, ...]]:
+    """The bindings and the problems found in ``keymap.yaml``.
+
+    A missing file is the defaults. An unreadable or malformed file is one
+    problem and the defaults; a bad entry is one problem and that entry is
+    ignored, so a typo costs its line, not the front.
+    """
+    path = path or keymap_file()
+    try:
+        raw = read_yaml(path, what="keymap")
+    except (CocoError, OSError) as exc:
+        return default_bindings(), (f"cannot read {path}: {exc}",)
+    overrides, problems = parse(raw)
+    return bindings(overrides), problems
+
+
+def parse(raw: Any) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+    """Validate the file's mapping, answering the overrides and the problems."""
+    if raw is None:
+        return {}, ()
+    if not isinstance(raw, Mapping):
+        return {}, ("keymap: the file must be a table of action -> key(s)",)
+    overrides: dict[str, tuple[str, ...]] = {}
+    problems: list[str] = []
+    for name, value in raw.items():
+        action = str(name)
+        if action not in _ACTIONS:
+            problems.append(f"keymap: unknown action {action!r}")
+            continue
+        keys = _keys(value)
+        if keys is None:
+            problems.append(f"keymap: {action} must be a key or a list of keys")
+            continue
+        overrides[action] = keys
+    return overrides, tuple(problems)
+
+
+def _keys(value: Any) -> tuple[str, ...] | None:
+    """One action's configured keys, or None when the value is unusable."""
+    if isinstance(value, str):
+        key = value.strip()
+        return (key,) if key else None
+    if isinstance(value, (list, tuple)):
+        keys = tuple(str(item).strip() for item in value)
+        return keys if keys and all(keys) else None
+    return None

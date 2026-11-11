@@ -180,6 +180,12 @@ class FakeApp(RecordingFront):
         self.bridge = bridge
         self.questions: list[str] = []
 
+    @classmethod
+    def configured(cls, _bindings: object) -> type[FakeApp]:
+        """The real ChatApp builds a binding-carrying subclass; the fake has
+        no bindings to carry."""
+        return cls
+
     def run(self) -> None:
         while not self.bridge.closed():
             time.sleep(0.01)

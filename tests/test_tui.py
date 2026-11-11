@@ -369,6 +369,23 @@ async def test_enter_submits_multiline_text_as_one_message():
         assert block_text(echoed[0]) == f"{USER_GLYPH} one\ntwo"
 
 
+async def test_a_configured_app_uses_the_overridden_submit_key():
+    """`keymap.yaml`'s overrides reach the app: the configured key submits and
+    the default enter no longer does."""
+    from coco.agent import keymap
+
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.bindings({"submit_prompt": ("f2",)}))(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = "hi"
+        await pilot.press("f2")
+        assert queued(bridge) == [("line", "hi")]
+        editor.text = "again"
+        await pilot.press("enter")
+        assert queued(bridge) == [("line", "hi")], "the default submit chord is gone"
+
+
 async def test_ctrl_j_breaks_the_line_like_shift_enter():
     """ctrl+j is the LF key: it is the newline chord that survives tmux and
     every legacy terminal, landing in the editor like shift+enter."""
@@ -378,6 +395,21 @@ async def test_ctrl_j_breaks_the_line_like_shift_enter():
         editor = app.query_one("#prompt-editor", TextArea)
         await pilot.press(*"part")
         await pilot.press("ctrl+j")
+        await pilot.press(*"two")
+        await pilot.pause()
+        assert editor.text == "part\ntwo"
+        assert editor.size.height == 2
+
+
+async def test_alt_enter_breaks_the_line_like_shift_enter():
+    """alt+enter is the third chord: it needs no kitty protocol and stays
+    distinct where ctrl+j folds into enter."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        await pilot.press(*"part")
+        await pilot.press("alt+enter")
         await pilot.press(*"two")
         await pilot.pause()
         assert editor.text == "part\ntwo"

@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,7 +25,7 @@ from typing import Any, ClassVar, Literal, Protocol
 
 import anyio
 import typer
-from coco.agent import attachments
+from coco.agent import attachments, keymap
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
@@ -945,40 +946,28 @@ class ChatApp(App[None]):
     #add-model { border: round $primary; background: $panel; padding: 1 2; width: 46; }
     """
 
-    # Priority: the input owns ctrl+c/ctrl+d for copy/delete otherwise. The
-    # history keys are the readline pair -- arrows stay with cursor movement
-    # inside the editor; walking submitted lines rides ctrl+p/ctrl+n instead.
-    # enter and shift+enter are app keys so the editor's own enter never
-    # breaks a line; the app keys ride the priority lane: with the prompt
-    # focused it would otherwise land as the screen's focus-next.
-    BINDINGS: ClassVar[list[BindingType]] = [
-        # tab is not an entry: swallow it so focus traversal cannot move the
-        # cursor off the prompt mid-typing.
-        Binding("tab", "swallow_tab", "", priority=True, show=False),
-        # Down/up move the completion highlight; the guard in ``check_action``
-        # keeps them out of the way whenever the panel is down, so the menu's
-        # own list and the editor keep their behaviour. They ride the priority
-        # lane because the editor binds the arrows for its own cursor.
-        Binding("down", "command_down", "", show=False, priority=True),
-        Binding("up", "command_up", "", show=False, priority=True),
-        Binding("escape", "close_commands", "", show=False),
-        # enter submits; shift+enter breaks the line. Kitty-protocol terminals
-        # send the distinct shift+enter key, everywhere else it degrades to
-        # enter and submits.
-        Binding("enter", "submit_prompt", "send", priority=True),
-        Binding("shift+enter", "prompt_newline", "", show=False),
-        # ctrl+j is the LF key: it arrives through tmux and every other
-        # legacy terminal as itself, where shift+enter cannot.
-        Binding("ctrl+j", "prompt_newline", "", show=False),
-        Binding("ctrl+c", "cancel_turn", "cancel", priority=True),
-        Binding("ctrl+d", "quit", "quit", priority=True),
-        Binding("ctrl+p", "history_prev", "prev", priority=True),
-        Binding("ctrl+n", "history_next", "next", priority=True),
-        Binding("ctrl+t", "toggle_detail", "expand", priority=True),
-        # alt+v attaches the clipboard's image; the editor does not bind it, and
-        # the priority lane keeps it out of the focused widget's way.
-        Binding("alt+v", "paste_image", "image", priority=True),
-    ]
+    #: The default chords. ``keymap.yaml`` replaces them per action; the
+    #: table, the override schema and the rationale for each chord live in
+    #: ``coco.agent.keymap``.
+    BINDINGS: ClassVar[list[BindingType]] = keymap.default_bindings()
+
+    @classmethod
+    def configured(cls, bindings: Sequence[BindingType]) -> type[ChatApp]:
+        """A subclass carrying the given binding list.
+
+        Textual merges bindings per class and caches the map at class
+        creation. The subclass passes ``inherit_bindings=False`` so its list
+        replaces the default one -- a remapped chord must remove its old key,
+        not leave both active -- and the default class stays untouched for
+        every other app in the process. ``types.new_class`` is how a class
+        keyword reaches ``__init_subclass__``.
+        """
+        return types.new_class(
+            cls.__name__,
+            (cls,),
+            {"inherit_bindings": False},
+            lambda namespace: namespace.update({"BINDINGS": list(bindings)}),
+        )
 
     def __init__(
         self,
@@ -1854,8 +1843,14 @@ class ChatUI(Plugin, Gate, Console):
         self._pending: list[tuple[Callable[..., None], tuple[object, ...]]] = []
         #: Whether the current model call has streamed in line mode.
         self._streamed = False
+        #: The TUI's binding list; ``setup`` replaces it with ``keymap.yaml``'s
+        #: overrides. Line mode never uses it.
+        self._bindings: list[BindingType] = keymap.default_bindings()
 
     async def setup(self, ctx: Context) -> None:
+        self._bindings, problems = keymap.read()
+        for problem in problems:
+            typer.echo(f"coco: {problem}", err=True)
         ctx.provide(Gate, "ui", self)
         ctx.provide(Console, "ui", self)
         front = self._front(self._types())
@@ -1915,7 +1910,7 @@ class ChatUI(Plugin, Gate, Console):
         """The tty branch: build the bridge, start the app on its own thread."""
         bridge = Bridge()
         await bridge.start()
-        app = ChatApp(
+        app = ChatApp.configured(self._bindings)(
             bridge,
             choices=front.choices,
             providers=front.providers,

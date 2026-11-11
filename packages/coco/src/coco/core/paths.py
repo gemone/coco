@@ -12,7 +12,7 @@ three and would ignore a user's XDG settings on the third.
 The user-side locations take an environment override, so a test or a container
 can relocate them without touching ``$HOME``:
 
-    COCO_CONFIG_HOME   config.yaml, profiles/, credentials.yaml, state.yaml
+    COCO_CONFIG_HOME   config.yaml, profiles/, credentials.yaml, state.yaml, keymap.yaml
 
 The project config does *not*: it is relative to the working tree and travels
 with the repository, so relocating the user's directories must not move it.
@@ -73,6 +73,11 @@ def credentials_file() -> Path:
 def state_file() -> Path:
     """The chat front's remembered state, kept apart from configuration."""
     return config_home() / "state.yaml"
+
+
+def keymap_file() -> Path:
+    """The terminal front's key overrides, kept apart from configuration."""
+    return config_home() / "keymap.yaml"
 
 
 def keyfile() -> Path:

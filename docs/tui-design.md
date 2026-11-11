@@ -128,6 +128,7 @@ Status: 已实现
 | `enter` | 提交输入；补全面板打开时接受高亮命令填入编辑框；`/menu` 打开/关闭统一菜单；会话面板打开时选中高亮行（发 `/sessions <id>` 或 `/sessions new`）。行尾奇数个反斜杠时反斜杠转义本次换行：去掉一个反斜杠插入换行而非提交（`\\` 仍按字面提交） |
 | `shift+enter` | 插入换行，编辑框随行数增高，超过上限后内部滚动（终端支持 kitty 键盘协议且不经 tmux 时可用；tmux 内无法区分，按 `enter` 提交） |
 | `ctrl+j` | 插入换行；tmux 与所有传统终端下都可用（LF 键本身可区分） |
+| `alt+enter` | 插入换行；不需要 kitty 协议，在把 `ctrl+j` 并成 `enter` 的终端里仍可区分 |
 | `tab` | 接受补全；补全面板关闭时无动作，只吞掉焦点切换 |
 | `up` / `down` | 补全面板或会话面板打开时移动高亮；面板关闭时无动作 |
 | `escape` | 补全面板打开时关闭面板；否则交给当前模态（审批、菜单、表单、会话面板） |
@@ -136,6 +137,18 @@ Status: 已实现
 | `ctrl+d` | 结束会话 |
 | `ctrl+p` / `ctrl+n` | 输入历史 |
 | `alt+v` | 从剪贴板取图，路径以 `@<path>` 插入光标处 |
+
+### 键位配置
+
+键位可在 `<config>/keymap.yaml` 覆盖：按动作名替换默认键，文件不存在即默认值；重映射会移除该动作的旧键。值是一个键名或键名列表：
+
+```yaml
+submit_prompt: f2
+prompt_newline: [alt+enter, f3]
+paste_image: alt+v
+```
+
+可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`toggle_detail`、`paste_image`。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
 
 ## 令牌
 
