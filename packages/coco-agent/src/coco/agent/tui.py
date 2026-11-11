@@ -551,9 +551,20 @@ class _Foldable(Protocol):
     def toggle(self) -> None: ...
 
 
+def _size_panel(panel: Container, rows: int, cap: int) -> None:
+    """Give a floating panel an explicit height: its border plus the rows.
+
+    The panel is an overlay inside the prompt row, where an ``auto`` height
+    cannot measure the option list (the row's layout has no space to hand
+    down): the list would collapse to zero rows. The height is the list's
+    content height, capped, plus the one-cell border on each side.
+    """
+    panel.styles.height = min(rows, cap) + 2
+
+
 class MenuPanel(Container):
-    """The unified menu: an inline panel docked above the editor, toggled by
-    ``/menu`` line -- it never covers the conversation.
+    """The unified menu: a floating panel above the editor, toggled by the
+    ``/menu`` line -- it overlays the transcript without reflowing it.
 
     Rows: every configured model, the active one marked as such (a selection
     reuses the drive's ``/model <provider>/<model>`` line over the bridge),
@@ -569,6 +580,11 @@ class MenuPanel(Container):
         # typed ``App``, and the screens need the concrete front.
         super().__init__()
         self._chat = chat
+        # The height must be explicit before the first layout: as an overlay
+        # in the prompt row, an auto height cannot measure the list.
+        selectable = [choice for choice in chat.choices if choice.type != ECHO_IMPL]
+        configurable = [provider for provider in chat.providers if provider.type != ECHO_IMPL]
+        _size_panel(self, len(selectable) + len(configurable) + 1, 12)
 
     def compose(self) -> ComposeResult:
         app = self._chat
@@ -628,6 +644,7 @@ class SessionsPanel(Container):
         self._chat = chat
         self._infos = tuple(infos)
         self._ids = [info.id for info in infos]
+        _size_panel(self, len(infos) + 1, 12)
 
     def compose(self) -> ComposeResult:
         options = [Option("(new session)", id="new")]
@@ -670,6 +687,7 @@ class CommandPanel(Container):
     def __init__(self, commands: Sequence[tuple[str, str]]) -> None:
         super().__init__()
         self.commands: list[tuple[str, str]] = list(commands)
+        _size_panel(self, len(self.commands), 6)
 
     def compose(self) -> ComposeResult:
         yield OptionList(*self._options(), id="menu", markup=False)
@@ -688,6 +706,8 @@ class CommandPanel(Container):
         options.clear_options()
         options.add_options(self._options())
         options.highlighted = 0
+        _size_panel(self, len(self.commands), 6)
+        self.refresh(layout=True)
 
     def selected(self) -> str | None:
         """The highlighted command's bare name."""
@@ -918,14 +938,14 @@ class ChatApp(App[None]):
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
     #attachment-hint { height: 1; width: 1fr; padding: 0 2; }
     #prompt-row { height: auto; width: 1fr; margin-top: 1; border: round $panel; padding: 0 1; }
-    MenuPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 1fr; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
-    MenuPanel #menu { border: none; width: 1fr; background: transparent; }
+    MenuPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
+    MenuPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     MenuPanel #menu:focus { border: none; }
-    SessionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 1fr; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
-    SessionsPanel #menu { border: none; width: 1fr; background: transparent; }
+    SessionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
+    SessionsPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     SessionsPanel #menu:focus { border: none; }
-    CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 1fr; height: auto; max-height: 8; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
-    CommandPanel #menu { border: none; width: 1fr; background: transparent; }
+    CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; max-height: 8; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
+    CommandPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
     #log { height: 1fr; padding: 0 2; }
     #log Static { width: 1fr; }

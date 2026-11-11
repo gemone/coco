@@ -276,6 +276,37 @@ async def test_the_menu_floats_without_reflowing_the_transcript():
         assert panel.region.bottom <= app.query_one("#prompt-row").region.y
 
 
+async def test_the_menu_panel_renders_its_rows():
+    """The floating panel gives the option list a real box: the rows are laid
+    out with height and render their labels (a collapsed list shows nothing)."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.toggle_menu()
+        await pilot.pause()
+        await pilot.pause()
+        options = menu_options(app)
+        assert options.size.height == len(options.options) >= 1
+        assert "add provider" in options.render_line(0).text
+
+
+async def test_the_completion_panel_renders_its_rows():
+    """The completion list gets the same real box: its candidates are visible,
+    not a zero-height overlay."""
+    app = ChatApp(
+        Bridge(), commands=(("menu", "open the menu"), ("model", "switch model"))
+    )
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.query_one("#prompt-editor", TextArea).focus()
+        await pilot.press("/")
+        await pilot.pause()
+        await pilot.pause()
+        panel = command_panel(app)
+        assert panel is not None
+        options = panel.query_one(OptionList)
+        assert options.size.height == 2
+        assert "/menu" in options.render_line(0).text
+
+
 async def test_resizing_reanchors_the_menu_above_the_prompt():
     """A terminal resize moves the prompt row: the open panel follows it
     instead of drifting over the editor."""
