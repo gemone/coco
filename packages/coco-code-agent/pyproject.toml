@@ -11,6 +11,7 @@ requires-python = ">=3.14"
 dependencies = [
     "coco-agent",
     "coco-api",
+    "coco-clock",
     "coco-auto-review",
     "coco-compaction",
     "coco-context",
@@ -27,6 +28,7 @@ code = "coco.code_agent.profiles"
 [tool.uv.sources]
 coco-agent = { workspace = true }
 coco-api = { workspace = true }
+coco-clock = { workspace = true }
 coco-auto-review = { workspace = true }
 coco-compaction = { workspace = true }
 coco-context = { workspace = true }
