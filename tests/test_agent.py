@@ -398,6 +398,36 @@ def test_chat_resumes_the_latest_session_across_invocations(coco_home, monkeypat
     assert '"two"' in transcript
 
 
+def test_a_reload_failure_keeps_the_remembered_model_under_the_model_flag(coco_home, monkeypatch):
+    """`--model` never owns the remembered selection: when /reload can no
+    longer resolve it, the run drops its in-memory choice but leaves
+    state.yaml exactly as the user had it."""
+    import typer
+    from coco.agent import cli as agent_cli
+    from coco.core.paths import config_file
+
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
+    write_yaml(coco_home / "state.yaml", {"chat": {"model": "local/slow"}})
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    write_yaml(config_file(), config.plugin_config)
+    loads = {"n": 0}
+
+    def load_twice():
+        """The startup read sees the model; the /reload read does not."""
+        loads["n"] += 1
+        return config if loads["n"] == 1 else AppConfig()
+
+    monkeypatch.setattr(agent_cli, "load", load_twice)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat", "--model", "local/fast"], input="/reload\n")
+
+    assert result.exit_code == 0, result.output
+    assert "no longer configured" in result.stderr
+    assert read_yaml(coco_home / "state.yaml")["chat"]["model"] == "local/slow"
+
+
 def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home, monkeypatch):
     """No configuration default exists: with no remembered selection the drive
     reports how to select one and runs no turn -- an injected echo adapter

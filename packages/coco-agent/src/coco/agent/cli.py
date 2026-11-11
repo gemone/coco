@@ -1,8 +1,9 @@
-"""The agent facade: a chat command the core CLI discovers via entry points.
+"""The agent facade: the ``agent`` and ``chat`` entries the core CLI discovers.
 
 The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
-/ secret); this distribution contributes ``chat`` through the
-``coco.commands`` entry-point group -- the core neither knows nor imports it.
+/ secret); this distribution registers both entries through one
+``coco.commands`` entry point -- the core neither knows nor imports it.
+``agent`` opens the terminal front; ``chat`` runs the print front.
 """
 
 import sys
@@ -17,7 +18,7 @@ import typer
 from coco.agent import attachments, catalogue, state
 from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
-from coco.agent.tui import AgentUI, ChatUI, LineUI, session_list
+from coco.agent.tui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
 from coco.api import ReviewGuard, SessionInfo, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import CapabilityNotFound, CocoError, ProviderError
@@ -72,7 +73,7 @@ def agent(
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # Checked before assembly so the refusal is the CLI's own message, not
         # a plugin-setup wrapper.
-        _fail(CocoError("coco agent needs a terminal; use `coco chat` for line mode"))
+        _fail(CocoError(NEEDS_TERMINAL))
     _launch(profile, new=new, resume=resume, ui=AgentUI)
 
 
@@ -360,6 +361,9 @@ async def _drive(
 
     selection: str | None = None
     choice: ModelChoice | None = None
+    #: Whether the run's selection came from ``--model``. That flag never owns
+    #: the remembered state; a later in-session ``/model`` takes ownership.
+    overridden = choice_override is not None
     if choice_override is not None:
         # ``--model``: this run's selection, never written to the state file.
         selection = choice_override.selection
@@ -418,6 +422,7 @@ async def _drive(
                     continue
                 selection, choice = args, chosen
                 _remember(console, args)
+                overridden = False
                 console.refresh_models()
                 console.set_model(args)
                 continue
@@ -551,7 +556,10 @@ async def _drive(
                         "open /menu or run /model provider/model"
                     )
                     selection, choice = None, None
-                    _remember(console, None)
+                    if not overridden:
+                        # Only a selection the run owns is cleared from state;
+                        # ``--model`` never wrote one.
+                        _remember(console, None)
                     console.refresh_models()
                     console.set_model(None)
                     continue

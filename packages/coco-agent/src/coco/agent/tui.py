@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from typing import Any, ClassVar, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 
 import anyio
 import typer
@@ -109,6 +109,14 @@ _LIVE_PAINT_RATE = 150_000
 #: gives up. The tool itself has its own timeout inside ``attachments``; this
 #: bounds the whole hop.
 _PASTE_TIMEOUT = 6.0
+
+#: The front contract: the automatic tty probe, the TUI-only entry, and the
+#: print entry.
+FrontMode = Literal["auto", "tui", "line"]
+
+#: The refusal ``coco agent`` prints without a terminal. The CLI's pre-check
+#: and the plugin's tty gate share it so both paths say the same thing.
+NEEDS_TERMINAL = "coco agent needs a terminal; use `coco chat` for line mode"
 
 
 def _paint_due(last: float, size: int, now: float) -> bool:
@@ -1790,7 +1798,7 @@ class ChatUI(Plugin, Gate, Console):
     provides = ((Gate, "ui"), (Console, "ui"))
 
     #: ``"auto"``, ``"tui"`` or ``"line"``; see the class docstring.
-    front: ClassVar[str] = "auto"
+    front: ClassVar[FrontMode] = "auto"
 
     def __init__(self) -> None:
         self._wake = anyio.Event()
@@ -1845,7 +1853,7 @@ class ChatUI(Plugin, Gate, Console):
             return False
         tty = sys.stdin.isatty() and sys.stdout.isatty()
         if self.front == "tui" and not tty:
-            raise CocoError("coco agent needs a terminal; use `coco chat` for line mode")
+            raise CocoError(NEEDS_TERMINAL)
         return tty
 
     @staticmethod
@@ -2178,10 +2186,10 @@ class ChatUI(Plugin, Gate, Console):
 class AgentUI(ChatUI):
     """The ``coco agent`` front: the TUI, and only the TUI."""
 
-    front = "tui"
+    front: ClassVar[FrontMode] = "tui"
 
 
 class LineUI(ChatUI):
     """The ``coco chat`` front: stdin lines and plain output, never the TUI."""
 
-    front = "line"
+    front: ClassVar[FrontMode] = "line"
