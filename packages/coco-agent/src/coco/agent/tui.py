@@ -609,7 +609,7 @@ class MenuPanel(Container):
 
 
 class SessionsPanel(Container):
-    """The session picker: an inline panel docked above the editor, opened by
+    """The session picker: a floating panel above the editor, opened by
     the drive's ``/sessions`` line or a valueless ``--resume`` startup.
 
     Rows: ``(new session)``, then one row per saved session --
@@ -659,7 +659,7 @@ class SessionsPanel(Container):
 
 
 class CommandPanel(Container):
-    """The slash completion: an inline candidate list docked above the editor.
+    """The slash completion: a floating candidate list above the editor.
 
     The editor keeps focus while the panel is up -- the panel mirrors what is
     being typed, it is never typed into. Rows read ``/name  summary``; the
@@ -917,13 +917,13 @@ class ChatApp(App[None]):
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
     #attachment-hint { height: 1; width: 1fr; padding: 0 2; }
     #prompt-row { height: auto; width: 1fr; margin-top: 1; border: round $panel; padding: 0 1; }
-    MenuPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
+    MenuPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 1fr; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; background: transparent; }
     MenuPanel #menu:focus { border: none; }
-    SessionsPanel { height: auto; max-height: 14; margin: 0 2; border: round $panel; padding: 0 1; }
+    SessionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 1fr; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
     SessionsPanel #menu { border: none; width: 1fr; background: transparent; }
     SessionsPanel #menu:focus { border: none; }
-    CommandPanel { height: auto; max-height: 8; margin: 0 2; border: round $panel; padding: 0 1; }
+    CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 1fr; height: auto; max-height: 8; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
     CommandPanel #menu { border: none; width: 1fr; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
     #log { height: 1fr; padding: 0 2; }
@@ -1112,7 +1112,7 @@ class ChatApp(App[None]):
         self.close_commands()  # the panels never share the floor
         panel = MenuPanel(self)
         self._menu = panel
-        self.mount(panel, before=self.query_one("#prompt-row"))
+        self._float_above_prompt(panel)
 
     def close_menu(self) -> None:
         """Take the menu down and put the cursor back in the editor."""
@@ -1130,7 +1130,7 @@ class ChatApp(App[None]):
         self.close_commands()  # the panels never share the floor
         panel = SessionsPanel(self, infos)
         self._sessions = panel
-        self.mount(panel, before=self.query_one("#prompt-row"))
+        self._float_above_prompt(panel)
 
     def close_sessions(self) -> None:
         """Take the picker down and put the cursor back in the editor."""
@@ -1159,9 +1159,20 @@ class ChatApp(App[None]):
         if panel is None:
             panel = CommandPanel(candidates)
             self._command_panel = panel
-            self.mount(panel, before=self.query_one("#prompt-row"))
+            self._float_above_prompt(panel)
         else:
             panel.set_commands(candidates)
+
+    def _float_above_prompt(self, panel: Container) -> None:
+        """Mount a panel as the prompt row's first child, floating above it.
+
+        The panel is ``overlay: screen``, so it is excluded from the flow and
+        from clipping, and ``offset-y: -100%`` lifts it by its own height: the
+        transcript keeps its box, and the panel tracks the row across editor
+        growth and terminal resizes without any repositioning code.
+        """
+        row = self.query_one("#prompt-row")
+        row.mount(panel, before=self.query_one("#prompt"))
 
     def close_commands(self) -> None:
         """Take the completion panel down; the editor keeps the focus."""

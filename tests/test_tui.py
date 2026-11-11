@@ -240,6 +240,58 @@ async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar()
         assert not app.query("#hints") and not app.query("Footer")
 
 
+async def test_the_completion_panel_floats_without_reflowing_the_transcript():
+    """The slash completion is an overlay: opening it leaves the transcript's
+    box untouched, and it sits above the prompt row."""
+    app = ChatApp(
+        Bridge(), commands=(("menu", "open the menu"), ("model", "switch model"))
+    )
+    async with app.run_test(size=(80, 24)) as pilot:
+        log = app.query_one("#log")
+        before = (log.region.y, log.region.height)
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.focus()
+        await pilot.press("/")
+        await pilot.pause()
+        await pilot.pause()
+        panel = command_panel(app)
+        assert panel is not None
+        assert (log.region.y, log.region.height) == before, "the transcript did not reflow"
+        assert panel.region.bottom <= app.query_one("#prompt-row").region.y
+
+
+async def test_the_menu_floats_without_reflowing_the_transcript():
+    """The unified menu is an overlay too: the conversation behind it keeps its
+    box instead of being squeezed by the panel."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(80, 24)) as pilot:
+        log = app.query_one("#log")
+        before = (log.region.y, log.region.height)
+        app.toggle_menu()
+        await pilot.pause()
+        await pilot.pause()
+        panel = menu_panel(app)
+        assert panel is not None
+        assert (log.region.y, log.region.height) == before, "the transcript did not reflow"
+        assert panel.region.bottom <= app.query_one("#prompt-row").region.y
+
+
+async def test_resizing_reanchors_the_menu_above_the_prompt():
+    """A terminal resize moves the prompt row: the open panel follows it
+    instead of drifting over the editor."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.toggle_menu()
+        await pilot.pause()
+        await pilot.pause()
+        panel = menu_panel(app)
+        assert panel is not None
+        await pilot.resize_terminal(60, 20)
+        await pilot.pause()
+        await pilot.pause()
+        assert panel.region.bottom <= app.query_one("#prompt-row").region.y
+
+
 async def test_the_prompt_is_an_accent_glyph_and_a_borderless_editor():
     """The editor line is a two-column rail: the accent glyph then a TextArea
     with no border, focused for typing, soft-wrapping long lines."""
