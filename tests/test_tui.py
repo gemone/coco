@@ -487,12 +487,40 @@ async def test_show_methods_append_to_the_transcript():
 
 
 async def test_ctrl_c_queues_a_cancel():
-    """The cancel binding reaches the drive's watcher through the bridge."""
+    """The cancel binding reaches the drive's watcher through the bridge and
+    arms the double-press exit."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
         await pilot.press("ctrl+c")
         assert ("cancel", None) in queued(bridge)
+        assert "ctrl+c again to quit" in status_text(app)
+
+
+async def test_ctrl_c_twice_within_the_window_exits():
+    """The second press inside the window is the exit: the app leaves and the
+    bridge closes."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+c")
+        assert app.is_running
+        await pilot.press("ctrl+c")
+    assert bridge.closed()
+
+
+async def test_a_ctrl_c_after_the_window_arms_again():
+    """A press long after the first starts over: it cancels and arms again
+    instead of exiting."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+c")
+        app._exit_armed = 0.0
+        await pilot.press("ctrl+c")
+        assert app.is_running
+        assert "ctrl+c again to quit" in status_text(app)
+    assert not bridge.closed()
 
 
 async def test_ctrl_d_closes_the_bridge_and_exits_cleanly():

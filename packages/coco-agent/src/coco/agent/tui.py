@@ -110,6 +110,10 @@ _LIVE_PAINT_RATE = 150_000
 #: bounds the whole hop.
 _PASTE_TIMEOUT = 6.0
 
+#: How long the second ctrl+c may follow the first for the app to exit. The
+#: first press cancels the turn and arms the exit; a later press starts over.
+_EXIT_WINDOW = 2.0
+
 #: The front contract: the automatic tty probe, the TUI-only entry, and the
 #: print entry.
 FrontMode = Literal["auto", "tui", "line"]
@@ -1015,6 +1019,9 @@ class ChatApp(App[None]):
         self._state = "ready"
         self._tool = ""
         self._turn_started: float | None = None
+        #: When the first ctrl+c armed the exit; cleared by the second press,
+        #: by the window expiring, or by a submit.
+        self._exit_armed: float | None = None
         self._frame = 0
         #: ctrl+t's target: the last completed tool result or folded thinking.
         self._last_detail: _Foldable | None = None
@@ -1216,6 +1223,8 @@ class ChatApp(App[None]):
         """
         editor = self.query_one("#prompt-editor", TextArea)
         text = editor.text
+        # A submit is a new intent: it disarms a pending double-ctrl+c exit.
+        self._exit_armed = None
         # A line ending in an odd run of backslashes escapes the enter: the
         # last one folds the break instead of sending (``\\`` still sends
         # two literal backslashes), the shell line-continuation rule.
@@ -1344,7 +1353,21 @@ class ChatApp(App[None]):
             )
 
     def action_cancel_turn(self) -> None:
+        """ctrl+c: cancel the turn; a second press within the window exits.
+
+        The first press always cancels -- a running turn stops, an idle app
+        just arms the exit -- and the status line says so. A press after the
+        window starts over, so the exit never fires on muscle memory alone.
+        """
+        now = time.monotonic()
+        if self._exit_armed is not None and now - self._exit_armed <= _EXIT_WINDOW:
+            self._exit_armed = None
+            self._bridge.close()
+            self.exit()
+            return
+        self._exit_armed = now
         self._bridge.cancel()
+        self._paint_ribbon()
 
     async def action_quit(self) -> None:
         """ctrl+d: the polite exit -- close the bridge, then leave."""
@@ -1625,9 +1648,13 @@ class ChatApp(App[None]):
 
     def _tick(self) -> None:
         """Advance the spinner, repainting a dirty live reply or thinking
-        block first; the ribbon itself stays put unless a turn is running."""
+        block first; the ribbon itself stays put unless a turn is running or
+        an armed exit window just lapsed."""
         self._paint_live()
         self._paint_reasoning()
+        if self._exit_armed is not None and time.monotonic() - self._exit_armed > _EXIT_WINDOW:
+            self._exit_armed = None
+            self._paint_ribbon()
         if self._turn_started is None:
             return
         self._frame = (self._frame + 1) % len(_SPINNER)
@@ -1649,8 +1676,11 @@ class ChatApp(App[None]):
         self.query_one("#status", Static).update(content)
 
     def _fold_hint(self) -> str | None:
-        """The ctrl+t hint, only while a completed result or folded thinking
+        """The contextual hint line: a pending ctrl+c exit outranks the fold
+        hint, which appears only while a completed result or folded thinking
         text can be expanded or collapsed; nothing else is ever hinted at."""
+        if self._exit_armed is not None and time.monotonic() - self._exit_armed <= _EXIT_WINDOW:
+            return "ctrl+c again to quit"
         block = self._last_detail
         if block is None or not block.result:
             return None

@@ -31,7 +31,8 @@ the core never imports.
   second line carries a fold hint only while one applies. Each tool call is
   one rail line that settles in place, `ctrl+t` folds the latest result or
   thinking block, and approvals appear in a y/n overlay. ctrl+c cancels the
-  in-flight turn, ctrl+d quits. Reasoning streams as dim plain text and
+  in-flight turn and arms the exit -- a second press within two seconds quits
+  -- and ctrl+d quits at once. Reasoning streams as dim plain text and
   auto-folds to a `thinking · N chars` summary once the body starts or the call
   finishes; agent replies
   stream as live Markdown and finalize from the authoritative reply. Everywhere
