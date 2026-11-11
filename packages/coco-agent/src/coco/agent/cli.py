@@ -66,15 +66,16 @@ def agent(
     """Open the interactive terminal front; it requires a tty.
 
     Every installed model adapter joins the assembly, so ``/model`` can switch
-    in place. Sessions persist: the latest resumes by default, ``--new``
-    starts fresh, ``--resume <prefix>`` picks one by id, and ``/sessions``
-    lists or switches. Off a tty this entry fails and points at ``coco chat``.
+    in place. A fresh session starts by default; ``--resume <prefix>`` picks a
+    stored one, ``--new`` is the same fresh start stated explicitly, and
+    ``/sessions`` lists or switches. Off a tty this entry fails and points at
+    ``coco chat``.
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # Checked before assembly so the refusal is the CLI's own message, not
         # a plugin-setup wrapper.
         _fail(CocoError(NEEDS_TERMINAL))
-    _launch(profile, new=new, resume=resume, ui=AgentUI)
+    _launch(profile, new=new, resume=resume, resume_latest=False, ui=AgentUI)
 
 
 def chat(
@@ -108,6 +109,7 @@ def _launch(
     ui: type[ChatUI],
     model: str | None = None,
     ephemeral: bool = False,
+    resume_latest: bool = True,
 ) -> None:
     """Run one session with ``ui`` as the injected front.
 
@@ -125,6 +127,7 @@ def _launch(
                 ui=ui,
                 model=model,
                 ephemeral=ephemeral,
+                resume_latest=resume_latest,
             ),
             backend="trio",
         )
@@ -145,6 +148,7 @@ async def _run(
     ui: type[ChatUI] = ChatUI,
     model: str | None = None,
     ephemeral: bool = False,
+    resume_latest: bool = True,
 ) -> None:
     """Run one session against ``profile`` with the injected ``ui`` front.
 
@@ -179,6 +183,7 @@ async def _run(
             resume=resume,
             choice_override=choice_override,
             ephemeral=ephemeral,
+            resume_latest=resume_latest,
         ),
     )
 
@@ -222,22 +227,25 @@ def _open_session(
     *,
     new: bool,
     resume: str | None,
+    resume_latest: bool = True,
 ) -> Session:
     """The session the drive starts on, and the store's say in it.
 
     ``--new`` starts fresh; ``--resume <prefix>`` loads by prefix; ``--resume``
     with no value hands the choice to the front -- the picker on a tty, the
-    numbered list in line mode -- and starts fresh either way; the default
-    resumes the latest saved session, or starts fresh when the store is empty.
-    Without the sessions plugin every step above is skipped: fresh session,
-    silent no-persistence fallback. Whatever was loaded is announced, so the
-    user knows which conversation they are in.
+    numbered list in line mode -- and starts fresh either way. With
+    ``resume_latest`` the default resumes the latest saved session; without it
+    (``coco agent``) the default is a fresh session, and only an explicit
+    ``--resume`` reaches the store. The default starts fresh when the store is
+    empty. Without the sessions plugin every step above is skipped: fresh
+    session, silent no-persistence fallback. Whatever was loaded is announced,
+    so the user knows which conversation they are in.
     """
     session: Session | None = None
     resumed = False
     if store is not None and not new:
         if resume is None:
-            session = store.latest()
+            session = store.latest() if resume_latest else None
             resumed = session is not None
         elif resume:
             try:
@@ -323,6 +331,7 @@ async def _drive(
     resume: str | None = None,
     choice_override: ModelChoice | None = None,
     ephemeral: bool = False,
+    resume_latest: bool = True,
 ) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
 
@@ -384,7 +393,9 @@ async def _drive(
             else:
                 console.set_model(selection)
 
-    session = _open_session(store, console, front, new=new, resume=resume)
+    session = _open_session(
+        store, console, front, new=new, resume=resume, resume_latest=resume_latest
+    )
     reminded = _context_reminder(console, choice, session, False)
     while True:
         line = await console.receive()

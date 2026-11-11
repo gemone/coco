@@ -80,8 +80,9 @@ the core never imports.
   (`turn` for the messages a turn added, `compact` for a folded list), and a
   torn line is skipped on read. The persist runs in the turn's `finally`, so
   an interrupted turn still lands what it recorded, and each landed message
-  carries its clock as `ts`. Both entries resume the latest session by default
-  (`--new` starts fresh), `--resume <id-prefix>` loads one by unique id
+  carries its clock as `ts`. The print entry resumes the latest session by
+  default; the terminal entry starts fresh unless `--resume` names one
+  (`--new` forces fresh for both), `--resume <id-prefix>` loads one by unique id
   prefix, and `/sessions` is the hot switch: with no argument the terminal
   front docks the session panel -- `(new session)` first, then
   `MM-dd HH:mm  title (n turns)`, newest first -- line mode prints the
@@ -156,8 +157,8 @@ both -- against the same session. `coco chat` reads one turn per line and prints
 lists the aggregated toolset, `/sessions` switches saved sessions, `/compact`
 folds the conversation through the `session_context` extension point, `/quit`
 leaves. `--resume <id-prefix>` resumes a saved session, `--new` starts fresh,
-and the default resumes the latest. `coco agent` refuses to start off a tty and
-points at `coco chat`. A message sent before any selection reports that no
+and the terminal entry starts fresh by default. `coco agent` refuses to start
+off a tty and points at `coco chat`. A message sent before any selection reports that no
 model is selected and runs no turn. The bundled `agent` profile lists the
 tools, loop, session store, compaction, clock, context and built-in commands
 plugins; `echo` adds the echo adapter; the provider packages bundle profiles

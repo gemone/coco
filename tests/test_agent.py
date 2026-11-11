@@ -837,6 +837,7 @@ async def run_drive(
     more_configs: Sequence[AppConfig | Exception] = (),
     new: bool = False,
     resume: str | None = None,
+    resume_latest: bool = True,
     store: bool = False,
     loop_plugin: type[Plugin] = RecordingLoop,
     extra: Mapping[str, Discovered] | None = None,
@@ -886,7 +887,7 @@ async def run_drive(
 
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
-        await agent_cli._drive(ctx, new=new, resume=resume)
+        await agent_cli._drive(ctx, new=new, resume=resume, resume_latest=resume_latest)
 
 
 async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(coco_home, monkeypatch):
@@ -1304,6 +1305,24 @@ async def test_the_new_flag_starts_a_fresh_session(coco_home, monkeypatch, tmp_p
     assert RecordingConsole.reports == []
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (1, "wire-fast")
+
+
+async def test_the_agent_entry_starts_fresh_without_resuming(coco_home, monkeypatch, tmp_path):
+    """The TUI entry defaults to a new conversation: a stored session is not
+    resumed unless ``--resume`` names it; the fresh turn runs on its own
+    message alone."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "hello there")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(
+        ["hi"], config=config, monkeypatch=monkeypatch, store=True, resume_latest=False
+    )
+
+    assert RecordingConsole.reports == [], "no resumed notice"
+    [(_session, count, wire)] = RecordingLoop.turns
+    assert (count, wire) == (1, "wire-fast"), "the fresh session starts empty"
 
 
 async def test_new_begins_a_fresh_session_mid_drive(coco_home, monkeypatch, tmp_path):
