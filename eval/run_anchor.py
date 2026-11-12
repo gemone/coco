@@ -1,0 +1,175 @@
+"""Anchor leg driver: the bare OpenAI-compatible endpoint on the same questions.
+
+The anchor never counts as coco's score; it exists to attribute gains to the
+framework instead of the model. Same subset, same scorer, same timeout, same
+prompt template as run_gaia.py, one httpx POST per question:
+    uv run --with pyyaml,httpx python eval/run_anchor.py --run-id <id>
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+
+EVAL_DIR = Path(__file__).resolve().parent
+LEGS_FILE = EVAL_DIR / "legs.yaml"
+RESULTS_ROOT = EVAL_DIR / "results"
+sys.path.insert(0, str(EVAL_DIR / "scorer"))
+sys.path.insert(0, str(EVAL_DIR))
+
+from gaia_score import score  # noqa: E402  (eval/scorer is not a package)
+from run_gaia import gaia_subset, leg_slug  # noqa: E402  (eval drivers are flat)
+
+PROMPT_TEMPLATE = (
+    "{question}\n"
+    "Output only the final answer."
+)
+
+
+def load_legs() -> dict:
+    """Parse eval/legs.yaml; yaml is lazy so --help needs no dependencies."""
+    import yaml
+
+    return yaml.safe_load(LEGS_FILE.read_text())
+
+
+def load_endpoint(legs: dict, config_home: str) -> dict:
+    """url, api key and model ids for the anchor, from coco's own files.
+
+    config.yaml names the provider section (``anchor_provider`` in legs.yaml);
+    credentials.yaml holds the key under the section's ``secret`` name. Parsed
+    directly with pyyaml -- the driver shares coco's config files, not its
+    loader.
+    """
+    import yaml
+
+    root = Path(config_home)
+    config = yaml.safe_load((root / "config.yaml").read_text())
+    credentials = yaml.safe_load((root / "credentials.yaml").read_text())
+    provider = legs["anchor_provider"]
+    section = config["provider"][provider]
+    models = {name: str(spec["id"]) for name, spec in section["model"].items()}
+    return {
+        "url": str(section["url"]).rstrip("/"),
+        "key": str(credentials[section["secret"]]),
+        "models": models,
+    }
+
+
+async def run_one(
+    sem: asyncio.Semaphore,
+    row: dict,
+    leg: str,
+    selection: str,
+    cfg: dict,
+) -> None:
+    """One (question, anchor leg): direct POST, score, write artifacts."""
+    import httpx
+
+    async with sem:
+        task_id = str(row["task_id"])
+        run_dir = RESULTS_ROOT / cfg["run_id"] / "gaia" / leg / task_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        prompt = PROMPT_TEMPLATE.format(question=row["Question"])
+        started = time.monotonic()
+        timeout_flag = False
+        prediction = ""
+        error = ""
+        try:
+            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+                out = await client.post(
+                    f"{cfg['url']}/chat/completions",
+                    headers={"Authorization": f"Bearer {cfg['key']}"},
+                    json={
+                        "model": cfg["model_id"],
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+            out.raise_for_status()
+            payload = out.json()
+            prediction = str(payload["choices"][0]["message"]["content"] or "")
+        except Exception as exc:  # noqa: BLE001 - the error is the datum
+            error = repr(exc)[:2000]
+        seconds = time.monotonic() - started
+        expected = str(row["Final answer"])
+        result = {
+            "run_id": cfg["run_id"],
+            "benchmark": "gaia",
+            "kind": "anchor",
+            "leg": leg,
+            "model": selection,
+            "task_id": task_id,
+            "level": str(row.get("Level", "")),
+            "question": row["Question"],
+            "prompt": prompt,
+            "prediction": prediction,
+            "expected": expected,
+            "score": bool(score(expected, prediction)),
+            "seconds": round(seconds, 1),
+            "timeout": timeout_flag,
+            "error": error,
+        }
+        (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+        print(
+            f"[{leg}] {task_id}: {'PASS' if result['score'] else 'FAIL'} "
+            f"({result['seconds']}s, timeout={timeout_flag})"
+        )
+
+
+async def drive(cfg: dict, legs_cfg: dict) -> None:
+    """Run every (anchor leg, question) pair under one semaphore."""
+    rows = gaia_subset(legs_cfg)
+    if cfg["limit"]:
+        rows = rows[: cfg["limit"]]
+    endpoint = load_endpoint(legs_cfg, cfg["config_home"])
+    sem = asyncio.Semaphore(cfg["concurrency"])
+    jobs = []
+    for selection in legs_cfg["legs"].get("anchor", []):
+        leg = leg_slug("anchor", selection)
+        provider_name, _, model_name = selection.partition("/")
+        model_id = endpoint["models"].get(model_name, model_name)
+        leg_cfg = dict(cfg, model_id=model_id)
+        jobs += [run_one(sem, row, leg, selection, leg_cfg) for row in rows]
+    print(f"running {len(jobs)} anchor-leg tasks (concurrency {cfg['concurrency']})")
+    await asyncio.gather(*jobs)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-id", default=time.strftime("%Y%m%dT%H%M%S"))
+    parser.add_argument("--legs", default=None, help="comma-separated leg slugs to keep")
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
+    parser.add_argument("--config-home", default="/workspace/eval/config-home")
+    parser.add_argument("--concurrency", type=int, default=None)
+    args = parser.parse_args()
+    legs_cfg = load_legs()
+    if args.legs:
+        keep = set(args.legs.split(","))
+        for sel in list(legs_cfg["legs"].get("anchor", [])):
+            if leg_slug("anchor", sel) not in keep:
+                legs_cfg["legs"]["anchor"].remove(sel)
+    asyncio.run(
+        drive(
+            {
+                "run_id": args.run_id,
+                "limit": args.limit,
+                "timeout": (
+                    args.timeout if args.timeout is not None
+                    else int(legs_cfg["timeout_seconds"])
+                ),
+                "config_home": args.config_home,
+                "concurrency": (
+                    args.concurrency if args.concurrency is not None
+                    else int(legs_cfg["concurrency"])
+                ),
+            },
+            legs_cfg,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

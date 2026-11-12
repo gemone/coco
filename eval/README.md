@@ -1,0 +1,86 @@
+# eval/ — 本地 agent 评测轨
+
+测的是 coco 框架。同一批题目、同一批模型，跑两条腿：
+
+- **coco leg**：`coco chat` print 模式驱动完整框架（agent loop、工具、会话持久化）。
+- **anchor leg**：裸 OpenAI-compatible API 直连同一模型，控制对照。anchor 永不计入 coco 成绩，只用于归因（提升来自框架还是模型）。
+
+两条 benchmark 腿：
+- **text = GAIA** validation 纯文本子集（30 题，seed 20261113 预注册）
+- **code = terminal-bench-core 0.1.1** 子集（24 题，seed 20261113 预注册，从 63 题候选池抽样）
+
+## 预注册声明
+
+唯一绝对标准是**每任务通过率**（per-task pass rate）。子集在完整跑分前冻结；冻结信息全部在 [legs.yaml](legs.yaml)：
+
+- `seed: 20261113`
+- GAIA：validation split，排除官方哑行 `0-0-0-0-0`，text-only（`file_name` 为空）且 `Final answer` 非空，task_id 升序后 `random.Random(seed).sample(pool, 30)`（CPython 3.14）。数据集 gated，本机无法下载，`ids: pending-first-download`——首次下载后用 `run_gaia.py --print-ids` 打出 id 列表回填 legs.yaml，之后 legs.yaml 是唯一权威。
+- terminal-bench：任务来源 = 上游 registry 的 terminal-bench-core 0.1.1 子集（80 id），过机械过滤（单容器、FROM 含 ubuntu/debian/python/alpine、instruction 无 live-web 信号正则命中），得 63 题池；`random.Random(20261113).sample(sorted(pool), 24)` 冻结出 24 题。池、规则、24 题清单都在 legs.yaml。
+- 每任务 agent 阶段超时 1800s，并发 2。
+
+## 计分规则
+
+- **GAIA**：extractor-only。只取最后一轮的回复正文（`coco chat` stdout），过 GAIA 官方 scorer 的归一化比对（本仓 eval/scorer/gaia_score.py 是官方实现的忠实移植，含 canonical 自测）。模型必须自己输出最终答案；任何解释性文字都会导致不通过——这是官方口径，不是本轨的附加规则。
+- **terminal-bench**：每任务容器内跑任务自带的 `bash /app/run-tests.sh`（`TEST_DIR=/tests`），退出码 0 即通过。测试超时用任务声明的 `max_test_timeout_sec`。
+- 提取器是唯一判分口径：GAIA 与 anchor、tb 全部同口径。
+
+## GAIA 无检索工具说明
+
+agent 没有任何 web/search 工具（沙箱工具只有文件与 shell），所以 GAIA 需要检索的题在所有腿上以相同方式失败：绝对数字会低，但腿间可比。这一点是本轨的设计前提，不是缺陷。
+
+## 腿矩阵
+
+| kind | selection | benchmark |
+|---|---|---|
+| coco | agw/mid-model | gaia、tb |
+| coco | agw/long-term-task | gaia、tb |
+| anchor | agw/mid-model | gaia |
+| anchor | agw/long-term-task | tb |
+
+anchor 腿只在 gaia 上跑（tb 的 anchor 对照没有意义——模型没有工具时在 tb 上得分为 0，无信息量）。coco 腿跑全部 benchmark。
+
+## Prompt 模板（预注册）
+
+GAIA（coco leg 与 anchor leg 同模板）：
+
+    {GAIA Question 原文}
+    Output only the final answer.
+
+terminal-bench（coco leg only，模板预注册）：
+
+    {task.yaml instruction 原文}
+
+    Your tools run inside the task container (workdir /app). Complete the task, then reply with a one-line summary.
+
+## Transcript 归档
+
+coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），session JSONL 在跑完的当场归档到任务目录（`session.jsonl`）。共享 `COCO_CONFIG_HOME`（setup-node.sh 建在 /workspace/eval/config-home）持有 config.yaml/credentials.yaml 副本与 eval-code profile；`--model` 按次指定、不落记忆状态。不使用 `--ephemeral`：持久化正是评测证据链的一部分。
+
+## 用法
+
+    # host: sudo rc-service incus start
+    bash eval/node/setup-node.sh          # 一次性建节点（幂等，GAIA 需 HF_TOKEN）
+    # 之后都在 eval-node 内、repo 根目录：
+    uv run --with pyyaml,datasets python eval/run_gaia.py --run-id r1
+    uv run --with pyyaml,httpx    python eval/run_anchor.py --run-id r1
+    uv run --with pyyaml          python eval/run_tb.py    --run-id r1
+    python eval/summary.py r1
+
+驱动脚本 CLI（三者一致）：`--run-id --legs a,b --limit N --timeout <sec> --config-home --concurrency`；run_gaia 另有 `--print-ids`（冻结 GAIA 子集用）与 `--coco`；run_tb 另有 `--tb-dir` 与 `--coco`。冒烟跑：`--limit 1 --timeout 120`。
+
+## results/ 布局
+
+    eval/results/<run-id>/
+      gaia/<leg>/<task-id>/{workspace/, data/, result.json, session.jsonl}
+      tb/<leg>/<task-id>/{workspace/, data/, result.json, session.jsonl}
+      summary.md
+
+result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco 腿附加 `session_jsonl`。
+
+## 依赖
+
+脚本只声明 stdlib + pyyaml + httpx；GAIA 加载加 datasets（`uv run --with` 注入，不进仓库依赖面）。sandbox-tools 的依赖面见 eval/sandbox-tools/pyproject.toml（coco-api + anyio，与 coco-tools 同构）。
+
+## 沙箱工具
+
+eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e eval/sandbox-tools`），经 `[project.entry-points."coco.plugins"]` 以名字 `sandbox` 进 assembly。六个工具（read_file / write_file / edit_file / grep / glob / run_command）的名字、参数 schema、截断上限、read_only 标志与内置工具完全一致，但每次执行都走 `docker exec` 进任务容器（`COCO_SANDBOX_CONTAINER` 指名），锚定 /app；容器内 shell 是 POSIX sh。工具失败即 raise，由 loop 转成结果文本——与内置工具同一契约。

@@ -1,0 +1,35 @@
+# The eval-only sandbox toolset: the built-in coding toolset reimplemented so
+# every filesystem/shell effect lands inside the terminal-bench task container
+# instead of the host tree. Eval-only code, not product code: it lives under
+# eval/, installs editable into the workspace venv on the eval node, and
+# depends on the same pair coco-tools declares: the plugin contract (coco-api)
+# plus anyio's subprocess support.
+# Installed via `uv pip install --python .venv/bin/python -e eval/sandbox-tools`.
+
+[project]
+name = "coco-sandbox-tools"
+version = "0.1.0"
+description = "coco tools confined to the eval task container via docker exec."
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+    "anyio>=4.15.1",
+]
+
+[project.entry-points."coco.plugins"]
+sandbox = "coco.sandbox_tools:SandboxTools"
+
+[tool.uv.sources]
+# A relative path source, not a workspace source: eval/ is outside the
+# workspace member glob, so `workspace = true` would fail every uv
+# resolution that starts outside `uv sync`. The path lands on the same
+# source tree the workspace installs.
+coco-api = { path = "../../packages/coco-api", editable = true }
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"

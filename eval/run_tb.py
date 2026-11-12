@@ -1,0 +1,342 @@
+"""terminal-bench code leg driver: coco + sandbox tools inside task containers.
+Runnable from the repo root on the eval node:
+    uv run --with pyyaml python eval/run_tb.py --run-id <id>
+Per task and coco leg: docker build once (tag tb:<task>, cached across legs),
+docker run, copy the task files, run the agent against the sandbox profile,
+then run the task's own test script in the container; the test script's exit
+code is the per-task pass/fail. Artifacts land under
+eval/results/<run-id>/tb/<leg>/<task>/{workspace,data,result.json}.
+"""
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+EVAL_DIR = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LEGS_FILE = EVAL_DIR / "legs.yaml"
+RESULTS_ROOT = EVAL_DIR / "results"
+sys.path.insert(0, str(EVAL_DIR))
+sys.path.insert(0, str(EVAL_DIR / "scorer"))
+
+from run_gaia import archive_session, leg_slug  # noqa: E402  (eval drivers are flat)
+
+PROMPT_TEMPLATE = (
+    "{instruction}\n"
+    "\n"
+    "Your tools run inside the task container (workdir /app). Complete the "
+    "task, then reply with a one-line summary."
+)
+
+
+def load_legs() -> dict:
+    """Parse eval/legs.yaml; yaml is lazy so --help needs no dependencies."""
+    import yaml
+
+    return yaml.safe_load(LEGS_FILE.read_text())
+
+
+def _default_coco() -> Path:
+    """The eval-node venv binary if provisioned, else the repo's own."""
+    node = Path("/workspace/coco-eval-venv/bin/coco")
+    return node if node.exists() else REPO_ROOT / ".venv/bin/coco"
+
+def tb_tasks(legs: dict, tb_dir: Path, limit: int | None) -> list[dict]:
+    """The frozen task list with instruction and test timeout from task.yaml."""
+    ids = legs["terminal_bench"]["ids"]
+    if isinstance(ids, str):
+        raise SystemExit(
+            "terminal-bench ids are not frozen in legs.yaml; freeze them first"
+        )
+    tasks = []
+    for task_id in ids:
+        task_dir = tb_dir / "tasks" / task_id
+        task_yaml = task_dir / "task.yaml"
+        if not task_dir.is_dir() or not task_yaml.is_file():
+            raise SystemExit(f"task dir not found under {tb_dir}: {task_id}")
+        data = yaml_read(task_yaml)
+        tasks.append(
+            {
+                "id": task_id,
+                "dir": task_dir,
+                "instruction": str(data.get("instruction", "")).rstrip("\n"),
+                "test_timeout": float(data.get("max_test_timeout_sec", 60.0)),
+            }
+        )
+    return tasks[:limit] if limit else tasks
+
+
+def yaml_read(path: Path) -> dict:
+    """One YAML file, parsed lazily."""
+    import yaml
+
+    return yaml.safe_load(path.read_text())
+
+
+async def _run(
+    cmd: list[str],
+    *,
+    input_data: bytes | None = None,
+    timeout: float | None = None,
+) -> tuple[int, bytes, bytes]:
+    """One subprocess, captured; a timeout kills and raises TimeoutError."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.PIPE if input_data is not None else None,
+    )
+    try:
+        out, err = await asyncio.wait_for(
+            proc.communicate(
+                input_data if input_data is not None else None
+            ),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise
+    return proc.returncode or 0, out, err
+
+
+async def docker_image_exists(tag: str) -> bool:
+    rc, _out, _err = await _run(["docker", "image", "inspect", tag])
+    return rc == 0
+
+
+async def build_task_image(task: dict, tb_dir: Path) -> tuple[bool, str]:
+    """``docker build -t tb:<task> <taskdir>``, skipped when the image exists."""
+    tag = f"tb:{task['id']}"
+    if await docker_image_exists(tag):
+        return True, "cached"
+    rc, _out, err = await _run(
+        ["docker", "build", "-t", tag, str(task["dir"])],
+        timeout=1800.0,
+    )
+    if rc != 0:
+        return False, err.decode(errors="replace")[-2000:]
+    return True, "built"
+
+
+async def start_container(task: dict, run_id: str, leg: str) -> str:
+    """``docker run -d -w /app sleep infinity``; the name is run/leg/task."""
+    name = f"tb-{run_id}-{leg}-{task['id']}".replace("/", "-")
+    rc, out, err = await _run(
+        ["docker", "run", "-d", "-w", "/app", "--name", name,
+         f"tb:{task['id']}", "sh", "-c", "sleep infinity"],
+        timeout=120.0,
+    )
+    if rc != 0:
+        raise RuntimeError(f"docker run failed: {err.decode(errors='replace')[-1000:]}")
+    return out.decode().strip()
+
+
+async def stop_container(name: str) -> None:
+    await _run(["docker", "rm", "-f", name], timeout=60.0)
+
+
+
+async def copy_task_files(task: dict, container: str) -> None:
+    """Task files into /app, tests into /tests; the solution never ships."""
+    rc, tar, err = await _run(
+        ["tar", "-C", str(task["dir"]), "-cf", "-",
+         "--exclude=./tests", "--exclude=./solution.sh", "--exclude=./solution.yaml",
+         "--exclude=./Dockerfile", "--exclude=./docker-compose.yaml", "."],
+        timeout=60.0,
+    )
+    if rc != 0:
+        raise RuntimeError(f"tar failed: {err.decode(errors='replace')[-500:]}")
+    rc, _out, err = await _run(
+        ["docker", "exec", "-i", container, "sh", "-c",
+         "mkdir -p /app && tar -xpf - -C /app"],
+        input_data=tar,
+        timeout=120.0,
+    )
+    if rc != 0:
+        raise RuntimeError(
+            f"copying task files failed: {err.decode(errors='replace')[-1000:]}"
+        )
+    rc, _out, err = await _run(
+        ["docker", "cp", str(task["dir"] / "tests"), f"{container}:/tests"],
+        timeout=60.0,
+    )
+    if rc != 0:
+        raise RuntimeError(f"copying tests failed: {err.decode(errors='replace')[-500:]}")
+
+
+async def run_agent(
+    task: dict, container: str, selection: str, cfg: dict, run_dir: Path,
+) -> tuple[str, bool, float, str]:
+    """One coco chat turn against the eval-code profile with sandbox env."""
+    data_home = run_dir / "data"
+    workspace = run_dir / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    data_home.mkdir(exist_ok=True)
+    env = dict(os.environ)
+    env["COCO_SANDBOX_CONTAINER"] = container
+    env["COCO_DATA_HOME"] = str(data_home)
+    env["COCO_CONFIG_HOME"] = cfg["config_home"]
+    prompt = PROMPT_TEMPLATE.format(instruction=task["instruction"])
+    proc = await asyncio.create_subprocess_exec(
+        cfg["coco"], "chat", "-p", "eval-code",
+        "--model", selection,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        stdin=asyncio.subprocess.PIPE,
+        cwd=str(workspace),
+        env=env,
+    )
+    started = time.monotonic()
+    timeout_flag = False
+    prediction = ""
+    error = ""
+    try:
+        out, err = await asyncio.wait_for(
+            proc.communicate(prompt.encode()), timeout=cfg["timeout"]
+        )
+        prediction = out.decode(errors="replace") if out else ""
+        if proc.returncode != 0:
+            error = err.decode(errors="replace")[-2000:]
+    except TimeoutError:
+        timeout_flag = True
+        proc.kill()
+        await proc.communicate()
+    return prediction, timeout_flag, time.monotonic() - started, error
+
+
+async def run_tests(task: dict, container: str) -> tuple[int, str]:
+    """The task's own test script; exit code 0 is the whole score.
+
+    ``TEST_DIR=/tests`` is what the bundled ``run-tests.sh`` consumes; the
+    timeout is the task's declared ``max_test_timeout_sec``.
+    """
+    rc, out, err = await _run(
+        ["docker", "exec", "-e", "TEST_DIR=/tests", container,
+         "bash", "/app/run-tests.sh"],
+        timeout=task["test_timeout"],
+    )
+    tail = (out + err).decode(errors="replace")[-4000:]
+    return rc, tail
+
+
+async def run_one(
+    sem: asyncio.Semaphore,
+    task: dict,
+    leg: str,
+    selection: str,
+    cfg: dict,
+) -> None:
+    """Build once, run the agent, run the tests, land result.json, clean up."""
+    async with sem:
+        tag = f"tb:{task['id']}"
+        run_dir = RESULTS_ROOT / cfg["run_id"] / "tb" / leg / task["id"]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        result = {
+            "run_id": cfg["run_id"], "benchmark": "tb", "kind": "coco",
+            "leg": leg, "model": selection, "task_id": task["id"],
+            "prediction": "", "score": False, "seconds": 0.0,
+            "timeout": False, "error": "", "test_exit_code": None,
+            "test_output_tail": "", "session_jsonl": None,
+        }
+        ok, note = await build_task_image(task, cfg["tb_dir"])
+        if not ok:
+            result["error"] = f"build failed: {note}"
+            _write_result(run_dir, result)
+            print(f"[{leg}] {task['id']}: BUILD-FAILED")
+            return
+        container = ""
+        try:
+            container = await start_container(task, cfg["run_id"], leg)
+            await copy_task_files(task, container)
+            prediction, timed_out, seconds, error = await run_agent(
+                task, container, selection, cfg, run_dir
+            )
+            result["prediction"] = prediction
+            result["timeout"] = timed_out
+            result["seconds"] = round(seconds, 1)
+            result["error"] = error
+            result["session_jsonl"] = archive_session(run_dir / "data", run_dir)
+            test_rc, test_tail = await run_tests(task, container)
+            result["test_exit_code"] = test_rc
+            result["test_output_tail"] = test_tail
+            result["score"] = test_rc == 0
+        except RuntimeError as exc:
+            result["error"] = str(exc)[:2000]
+        finally:
+            if container:
+                await stop_container(container)
+        _write_result(run_dir, result)
+        print(
+            f"[{leg}] {task['id']}: "
+            f"{'PASS' if result['score'] else 'FAIL'} "
+            f"(exit={result['test_exit_code']}, {result['seconds']}s)"
+        )
+
+
+def _write_result(run_dir: Path, result: dict) -> None:
+    (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+
+
+async def drive(cfg: dict, legs_cfg: dict) -> None:
+    """Every (coco leg, tb task) pair under one semaphore."""
+    tasks = tb_tasks(legs_cfg, cfg["tb_dir"], cfg["limit"])
+    sem = asyncio.Semaphore(cfg["concurrency"])
+    jobs = []
+    for selection in legs_cfg["legs"].get("coco", []):
+        leg = leg_slug("coco", selection)
+        jobs += [run_one(sem, task, leg, selection, cfg) for task in tasks]
+    print(f"running {len(jobs)} tb tasks (concurrency {cfg['concurrency']})")
+    await asyncio.gather(*jobs)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-id", default=time.strftime("%Y%m%dT%H%M%S"))
+    parser.add_argument("--legs", default=None, help="comma-separated leg slugs")
+    parser.add_argument("--tasks", default=None, help="comma-separated task ids to keep")
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
+    parser.add_argument("--config-home", default="/workspace/eval/config-home")
+    parser.add_argument("--concurrency", type=int, default=None)
+    parser.add_argument("--coco", default=str(_default_coco()))
+    parser.add_argument("--tb-dir", default="/workspace/tb")
+    args = parser.parse_args()
+    legs_cfg = load_legs()
+    if args.legs:
+        keep = set(args.legs.split(","))
+        for sel in list(legs_cfg["legs"].get("coco", [])):
+            if leg_slug("coco", sel) not in keep:
+                legs_cfg["legs"]["coco"].remove(sel)
+    if args.tasks:
+        keep = set(args.tasks.split(","))
+        legs_cfg["terminal_bench"]["ids"] = [
+            i for i in legs_cfg["terminal_bench"]["ids"] if i in keep
+        ]
+    asyncio.run(
+        drive(
+            {
+                "run_id": args.run_id,
+                "limit": args.limit,
+                "timeout": (
+                    args.timeout if args.timeout is not None
+                    else int(legs_cfg["timeout_seconds"])
+                ),
+                "config_home": args.config_home,
+                "concurrency": (
+                    args.concurrency if args.concurrency is not None
+                    else int(legs_cfg["concurrency"])
+                ),
+                "coco": args.coco,
+                "tb_dir": Path(args.tb_dir),
+            },
+            legs_cfg,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

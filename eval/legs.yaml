@@ -1,0 +1,112 @@
+# Eval track preregistration. This file is the frozen contract for the local
+# agent-eval track; change it only before the first full run, never after.
+# Every selection here is deterministic given the seed and the stated
+# procedure. A leg named "anchor" never counts as coco's score: it measures
+# the bare OpenAI-compatible API on the same models as the control.
+#
+# Frozen on 2026-11-13.
+
+seed: 20261113
+
+gaia:
+  dataset: gaia-benchmark/GAIA
+  split: validation
+  # The dataset is gated: the concrete question ids freeze at first download.
+  # Until then the drivers compute the subset live from the frozen procedure
+  # and warn loudly; the first full run must paste the ids back here.
+  ids: pending-first-download
+  n: 30
+  # Deterministic procedure, run under CPython 3.14:
+  #   rows = load_dataset("gaia-benchmark/GAIA", split="validation")
+  #   pool = sorted(r["task_id"] for r in rows
+  #                 if r["task_id"] != "0-0-0-0-0"      # official dummy row
+  #                 and not r["file_name"]              # text-only: no file attachment
+  #                 and r["Final answer"])              # scorable
+  #   sample = random.Random(20261113).sample(pool, 30)
+  procedure: |
+    load_dataset("gaia-benchmark/GAIA", split="validation");
+    exclude the official dummy row 0-0-0-0-0;
+    keep text-only rows (empty file_name) with a non-empty Final answer;
+    sort task_ids ascending;
+    random.Random(20261113).sample(sorted_pool, 30) under CPython 3.14.
+  # Pre-downloaded copy on the eval node (dataset.save_to_disk layout).
+  local_path: /workspace/gaia
+
+terminal_bench:
+  repo: laude-institute/terminal-bench
+  version: 0.1.1
+  # The 0.1.1 task set lives on the dataset branch, pinned by the upstream
+  # registry.json (laude-institute/terminal-bench, commit 1b025c4c81). The
+  # v0.1.1 git tag no longer exists on the relocated repository, so the commit
+  # below is the authority.
+  source:
+    branch: dataset/terminal-bench-core/v0.1.x
+    commit: 91e10457b5410f16c44364da1a34cb6de8c488a5
+  # Candidate pool = the 80 task ids of the upstream registry's
+  # terminal-bench-core 0.1.1 subset, minus anything failing a mechanical
+  # filter. No hand exceptions; the rule is the whole decision.
+  pool_rule:
+    - id must be in the upstream 0.1.1 registry subset (80 ids)
+    - single-container task (a top-level Dockerfile exists; docker-compose
+      multi-container tasks are out of scope for this runner)
+    - first FROM of the task Dockerfile references ubuntu/debian/python/alpine
+      (t-bench base images like ghcr.io/laude-institute/t-bench/python-3-13
+      count; the FROM line may carry --platform)
+    - the task instruction contains no live-web signal, mechanically matched
+      by regex (?i)(youtube|bitcoin|blockchain|solana|internet|website|
+      web[ -]?(?:scraper|scraping)|hugging ?face|hf\.co) — tasks whose solve
+      would fetch live web data (YouTube download, HF model download, Bitcoin
+      node lists) are unreproducible locally
+  # The pool after the rule, sorted (63 ids), frozen.
+  pool: [
+    blind-maze-explorer-5x5, blind-maze-explorer-algorithm,
+    blind-maze-explorer-algorithm.easy, blind-maze-explorer-algorithm.hard,
+    build-initramfs-qemu, build-linux-kernel-qemu, build-tcc-qemu,
+    cartpole-rl-training, chess-best-move, configure-git-webserver,
+    crack-7z-hash, crack-7z-hash.easy, crack-7z-hash.hard,
+    cron-broken-network, csv-to-parquet,
+    decommissioning-service-with-sensitive-data, eval-mteb, eval-mteb.hard,
+    fibonacci-server, fix-git, fix-pandas-version, fix-permissions,
+    git-multibranch, gpt2-codegolf, grid-pattern-transform, hello-world,
+    heterogeneous-dates, incompatible-python-fasttext,
+    incompatible-python-fasttext.base_with_hint, intrusion-detection,
+    jupyter-notebook-server, modernize-fortran-build, new-encrypt-command,
+    nginx-request-logging, openssl-selfsigned-cert,
+    organization-json-generator, password-recovery, path-tracing,
+    path-tracing-reverse, play-zork, polyglot-c-py, polyglot-rust-c,
+    processing-pipeline, prove-plus-comm, pytorch-model-cli,
+    pytorch-model-cli.easy, pytorch-model-cli.hard, qemu-alpine-ssh,
+    qemu-startup, raman-fitting, raman-fitting.easy, reshard-c4-data,
+    run-pdp11-code, security-vulhub-minio, sqlite-db-truncate,
+    sqlite-with-gcov, swe-bench-astropy-1, swe-bench-astropy-2,
+    swe-bench-fsspec, swe-bench-langcodes, train-fasttext, vim-terminal-task,
+    write-compressor
+  ]
+  n: 24
+  # random.Random(20261113).sample(sorted(pool), 24) under CPython 3.14.
+  ids: [
+    crack-7z-hash.easy, blind-maze-explorer-algorithm, security-vulhub-minio,
+    chess-best-move, gpt2-codegolf, polyglot-c-py, blind-maze-explorer-5x5,
+    intrusion-detection, build-initramfs-qemu, new-encrypt-command,
+    swe-bench-langcodes, build-tcc-qemu, blind-maze-explorer-algorithm.hard,
+    hello-world, raman-fitting.easy, organization-json-generator,
+    cartpole-rl-training, path-tracing, fix-git, vim-terminal-task,
+    pytorch-model-cli, modernize-fortran-build, swe-bench-astropy-1,
+    processing-pipeline
+  ]
+
+# The leg matrix. coco legs are the framework under test; anchor legs point at
+# the same models over the raw OpenAI-compatible endpoint and are reported
+# separately, never as coco's score.
+legs:
+  coco: [agw/mid-model, agw/long-term-task]
+  anchor: [agw/mid-model, agw/long-term-task]
+
+# The provider section (in config.yaml) the anchor legs read url/secret/
+# model ids from.
+anchor_provider: agw
+
+# Per-task wall clock for the agent phase (both coco legs and anchor legs),
+# seconds. On expiry the driver kills the run and records timeout: true.
+timeout_seconds: 1800
+concurrency: 2
