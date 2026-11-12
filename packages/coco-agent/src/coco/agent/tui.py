@@ -1034,11 +1034,11 @@ class ChatApp(App[None]):
         self._frame = 0
         #: ctrl+t's target: the last completed tool result or folded thinking.
         self._last_detail: _Foldable | None = None
-        #: The inline menu while it is open; None when docked away.
+        #: The floating menu while it is open; None when closed.
         self._menu: MenuPanel | None = None
-        #: The session picker while it is open; None when docked away.
+        #: The session picker while it is open; None when closed.
         self._sessions: SessionsPanel | None = None
-        #: The slash completion panel while it is up; None when docked away.
+        #: The slash completion panel while it is up; None when closed.
         self._command_panel: CommandPanel | None = None
         #: Called on the app thread once mounted; ChatUI holds its early
         #: front calls here until then.
@@ -1109,8 +1109,8 @@ class ChatApp(App[None]):
         self._accept_command()
 
     def toggle_menu(self) -> None:
-        """Open or close the inline menu above the editor -- the unified entry
-        is the ``/menu`` line. A modal (the add form, an approval) owns the
+        """Open or close the floating menu above the editor -- the unified entry
+        is a bare ``/model`` line. A modal (the add form, an approval) owns the
         floor while it is up, so the entry does nothing then."""
         if isinstance(self.screen, ModalScreen):
             return
@@ -1231,9 +1231,9 @@ class ChatApp(App[None]):
 
     def action_submit_prompt(self) -> None:
         """enter: the raw editor text crosses the bridge as one line; the
-        drive owns what it means -- except ``/menu``, which opens the front's
-        own panel, and an accept of the highlighted completion, which only
-        fills the editor.
+        drive owns what it means -- except a bare ``/model``, which opens the
+        front's own panel, and an accept of the highlighted completion, which
+        only fills the editor.
 
         A non-command line is parsed here once, before the send, so a bad
         attachment reports while the editor still holds the text and the echo
@@ -2000,7 +2000,7 @@ class ChatUI(Plugin, Gate, Console):
             # and leave the remembered selection for the drive to keep.
             selection = None
         elif selection is not None and all(choice.selection != selection for choice in found_choices):
-            notice = f"last model {selection!r} is not configured; open /menu or run /model provider/model"
+            notice = f"last model {selection!r} is not configured; run /model <provider>/<model>"
             selection = None
         return Front(
             choices=found_choices,

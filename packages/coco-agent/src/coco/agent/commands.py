@@ -1,9 +1,9 @@
 """The agent's built-in slash commands, contributed through the extension
 point.
 
-The drive dispatches them like any plugin command; only the front's own
-``/menu`` interception and the four drive built-ins (``menu``, ``model``,
-``reload``, ``quit``) live outside this plugin.
+The drive dispatches them like any plugin command; only the front's bare
+``/model`` interception and the drive built-ins (``model``, ``reload``,
+``quit``) live outside this plugin.
 """
 
 import json

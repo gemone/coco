@@ -479,7 +479,7 @@ async def _drive(
                 if choice is None:
                     if selection is None:
                         console.report(
-                            "no model selected — run /model to pick one, or /model <provider>/<model>"
+                            "no model selected — run /model <provider>/<model>"
                         )
                     else:
                         console.report(
@@ -561,7 +561,7 @@ async def _drive(
                 except SelectionError:
                     console.report(
                         f"model {selection!r} is no longer configured; "
-                        "run /model to pick one"
+                        "run /model <provider>/<model>"
                     )
                     selection, choice = None, None
                     if not overridden:
@@ -604,7 +604,7 @@ async def _drive(
         if choice is None:
             if selection is None:
                 console.report(
-                    "no model selected — run /model to pick one, or /model <provider>/<model>"
+                    "no model selected — run /model <provider>/<model>"
                 )
             else:
                 console.report(

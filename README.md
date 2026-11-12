@@ -90,7 +90,7 @@ with the four plugin distributions installed beside it.
 
 Configure a real provider by writing `provider:` sections into `config.yaml`,
 store keys with `coco secret set <name>`, then `coco agent` picks the model with
-`/model` (bare opens the picker in the terminal; `/model <provider>/<model>`
+`/model` (bare opens the menu in the terminal; `/model <provider>/<model>`
 works in either entry).
 
 ## Gates

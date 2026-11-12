@@ -151,7 +151,7 @@ def status_text(app: ChatApp) -> str:
 
 
 def menu_panel(app) -> MenuPanel | None:
-    """The inline menu while it is mounted; None when docked away."""
+    """The floating menu while it is mounted; None when closed."""
     found = list(app.query(MenuPanel))
     return found[0] if found else None
 
@@ -176,7 +176,7 @@ def option_prompts(app) -> list[str]:
 
 
 def command_panel(app) -> CommandPanel | None:
-    """The slash completion panel while it is mounted; None when docked away."""
+    """The slash completion panel while it is mounted; None when closed."""
     found = list(app.query(CommandPanel))
     return found[0] if found else None
 
@@ -243,7 +243,7 @@ async def test_the_completion_panel_floats_without_reflowing_the_transcript():
     """The slash completion is an overlay: opening it leaves the transcript's
     box untouched, and it sits above the prompt row."""
     app = ChatApp(
-        Bridge(), commands=(("menu", "open the menu"), ("model", "switch model"))
+        Bridge(), commands=(("model", "switch the model"), ("reload", "reload config"))
     )
     async with app.run_test(size=(80, 24)) as pilot:
         log = app.query_one("#log")
@@ -1926,7 +1926,7 @@ def test_a_stale_selection_is_dropped_and_opens_the_menu(coco_home):
     assert front.open_menu is True
     assert front.error is None
     assert front.notice is not None
-    assert "last model 'glm/gone' is not configured" in front.notice
+    assert "last model 'glm/gone' is not configured; run /model <provider>/<model>" in front.notice
 
 
 def test_line_mode_reports_a_stale_selection(coco_home, capsys):
@@ -1935,7 +1935,7 @@ def test_line_mode_reports_a_stale_selection(coco_home, capsys):
     write_yaml(coco_home / "state.yaml", {"chat": {"model": "glm/gone"}})
     ChatUI._line_notice(ChatUI._front(TYPES))
     err = capsys.readouterr().err
-    assert "last model 'glm/gone' is not configured" in err
+    assert "last model 'glm/gone' is not configured; run /model <provider>/<model>" in err
 
 
 def test_line_mode_names_the_selection_command(coco_home, capsys):
@@ -2209,7 +2209,7 @@ def info(session_id: str, title: str, updated: str, turns: int) -> SessionInfo:
 
 
 def sessions_panel(app) -> SessionsPanel | None:
-    """The session picker while it is mounted; None when docked away."""
+    """The session picker while it is mounted; None when closed."""
     found = list(app.query(SessionsPanel))
     return found[0] if found else None
 

@@ -441,7 +441,7 @@ def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home, 
     result = runner.invoke(chat_app, ["chat"], input="hi\n")
 
     assert result.exit_code == 0, result.output
-    assert "no model selected — run /model to pick one, or /model <provider>/<model>" in result.output
+    assert "no model selected — run /model <provider>/<model>" in result.output
     assert "echo: hi" not in result.output
 
 
@@ -892,7 +892,7 @@ async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(coc
     )
 
     assert RecordingConsole.reports == [
-        "no model selected — run /model to pick one, or /model <provider>/<model>"
+        "no model selected — run /model <provider>/<model>"
     ]
     assert RecordingLoop.turns == [], "no session message was appended, no turn ran"
 
@@ -1208,7 +1208,7 @@ async def test_reload_drops_a_selection_that_no_longer_resolves(coco_home, monke
     await run_drive(["/reload"], config=before, more_configs=[after], monkeypatch=monkeypatch)
 
     assert RecordingConsole.reports == [
-        "model 'local/fast' is no longer configured; run /model to pick one"
+        "model 'local/fast' is no longer configured; run /model <provider>/<model>"
     ]
     assert RecordingConsole.models == ["local/fast", None]
     assert RecordingConsole.refreshes >= 1
