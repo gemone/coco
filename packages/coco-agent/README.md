@@ -31,8 +31,9 @@ the core never imports.
   second line carries a fold hint only while one applies. Each tool call is
   one rail line that settles in place, `ctrl+t` folds the latest result or
   thinking block, and approvals appear in a y/n overlay. ctrl+c cancels the
-  in-flight turn and arms the exit -- a second press within two seconds quits
-  -- and ctrl+d quits at once. alt+enter joins shift+enter and ctrl+j as a
+  in-flight turn and arms the exit -- a second press within two seconds quits.
+  The `quit` action ships unbound; a one-key exit is opt-in through
+  `keymap.yaml`. alt+enter joins shift+enter and ctrl+j as a
   newline chord, and every chord can be remapped in `keymap.yaml` beside
   `state.yaml`: an action maps to one key or a list, replacing its defaults;
   unknown actions and bad values are reported at startup and ignored.

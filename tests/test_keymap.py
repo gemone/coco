@@ -25,10 +25,18 @@ def test_the_defaults_cover_the_fronts_chords():
         ("ctrl+j", "prompt_newline"),
         ("alt+enter", "prompt_newline"),
         ("ctrl+c", "cancel_turn"),
-        ("ctrl+d", "quit"),
         ("alt+v", "paste_image"),
         ("ctrl+t", "toggle_detail"),
     } <= defaults
+
+
+def test_quit_ships_unbound_and_a_keymap_entry_can_bind_it():
+    """The keyboard exit is the second ctrl+c; a one-key quit is opt-in."""
+    assert all(action != "quit" for _, action in pairs(keymap.default_bindings()))
+
+    built = keymap.bindings({"quit": "f4"})
+
+    assert ("f4", "quit") in pairs(built)
 
 
 def test_an_override_replaces_the_actions_chords():

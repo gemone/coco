@@ -638,13 +638,19 @@ async def test_a_ctrl_c_after_the_window_arms_again():
     assert not bridge.closed()
 
 
-async def test_ctrl_d_closes_the_bridge_and_exits_cleanly():
-    """ctrl+d is the polite exit: the bridge closes, the app leaves."""
+async def test_ctrl_d_edits_in_the_editor_and_never_exits():
+    """ctrl+d belongs to the editor: it deletes the character under the
+    cursor. Leaving is the second ctrl+c, so one ctrl+d cannot quit."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.insert("ab")
+        editor.move_cursor(editor.document.start)
         await pilot.press("ctrl+d")
-    assert bridge.closed()
+        assert editor.text == "b"
+        assert app.is_running
+    assert not bridge.closed()
 
 
 async def test_the_approval_modal_answers_through_the_bridge():

@@ -134,7 +134,6 @@ Status: 已实现
 | `escape` | 补全面板打开时关闭面板；否则交给当前模态（审批、菜单、表单、会话面板） |
 | `ctrl+t` | 展开/收回最近一个折叠块（工具结果或思考） |
 | `ctrl+c` | 取消进行中的回合，并在状态行提示 `ctrl+c again to quit`；2 秒内再按一次退出，超时后重新计为第一次 |
-| `ctrl+d` | 结束会话 |
 | `ctrl+p` / `ctrl+n` | 输入历史 |
 | `alt+v` | 从剪贴板取图，路径以 `@<path>` 插入光标处 |
 
@@ -148,7 +147,7 @@ prompt_newline: [alt+enter, f3]
 paste_image: alt+v
 ```
 
-可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`toggle_detail`、`paste_image`。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
+可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`toggle_detail`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
 
 ## 令牌
 

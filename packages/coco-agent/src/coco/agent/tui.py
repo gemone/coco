@@ -1390,7 +1390,8 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     async def action_quit(self) -> None:
-        """ctrl+d: the polite exit -- close the bridge, then leave."""
+        """The ``quit`` action: close the bridge, then leave. It ships unbound;
+        the keyboard exit is the second ctrl+c."""
         self._bridge.close()
         self.exit()
 
@@ -2064,8 +2065,8 @@ class ChatUI(Plugin, Gate, Console):
     def _join(self) -> None:
         """End the front: close the bridge, ask the app to leave, wait briefly.
 
-        The polite exit already ran when the user pressed ctrl+d; this is the
-        path for every other way the session can end.
+        The quit action already closed the bridge and left; this is the path
+        for every other way the session can end.
         """
         if self._bridge is not None:
             self._bridge.close()

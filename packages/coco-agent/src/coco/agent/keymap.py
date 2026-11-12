@@ -38,6 +38,10 @@ class Action:
 #: ``prompt_newline`` carries three chords because terminals differ: kitty
 #: sends shift+enter distinctly, legacy terminals send ctrl+j as the LF key,
 #: and alt+enter is the portable third.
+#:
+#: ``quit`` ships with no chord: leaving is the second ctrl+c, and a one-key
+#: exit beside it would fire on muscle memory. A ``keymap.yaml`` entry can
+#: still bind it.
 DEFAULTS: tuple[Action, ...] = (
     Action("swallow_tab", ("tab",), priority=True),
     Action("command_down", ("down",), priority=True),
@@ -46,7 +50,7 @@ DEFAULTS: tuple[Action, ...] = (
     Action("submit_prompt", ("enter",), "send", priority=True, show=True),
     Action("prompt_newline", ("shift+enter", "ctrl+j", "alt+enter")),
     Action("cancel_turn", ("ctrl+c",), "cancel", priority=True, show=True),
-    Action("quit", ("ctrl+d",), "quit", priority=True, show=True),
+    Action("quit", (), "quit", priority=True, show=True),
     Action("history_prev", ("ctrl+p",), "prev", priority=True, show=True),
     Action("history_next", ("ctrl+n",), "next", priority=True, show=True),
     Action("toggle_detail", ("ctrl+t",), "expand", priority=True, show=True),
@@ -56,8 +60,12 @@ DEFAULTS: tuple[Action, ...] = (
 _ACTIONS = {entry.action: entry for entry in DEFAULTS}
 
 
-def bindings(overrides: Mapping[str, Sequence[str]] | None = None) -> list[BindingType]:
-    """The binding list, with each overridden action's chords replaced."""
+def bindings(overrides: Mapping[str, str | Sequence[str]] | None = None) -> list[BindingType]:
+    """The binding list, with each overridden action's chords replaced.
+
+    An override is a lone key or a sequence of them; a lone string is one
+    chord, never its letters.
+    """
     chosen = overrides or {}
     return [
         Binding(
@@ -68,7 +76,7 @@ def bindings(overrides: Mapping[str, Sequence[str]] | None = None) -> list[Bindi
             priority=entry.priority,
         )
         for entry in DEFAULTS
-        for key in chosen.get(entry.action, entry.keys)
+        for key in _chords(chosen.get(entry.action, entry.keys))
     ]
 
 
@@ -123,3 +131,8 @@ def _keys(value: Any) -> tuple[str, ...] | None:
         keys = tuple(str(item).strip() for item in value)
         return keys if keys and all(keys) else None
     return None
+
+
+def _chords(value: str | Sequence[str]) -> tuple[str, ...]:
+    """One action's chords: a lone key string is one chord, not its letters."""
+    return (value,) if isinstance(value, str) else tuple(value)
