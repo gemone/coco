@@ -437,9 +437,6 @@ async def _drive(
                 console.refresh_models()
                 console.set_model(args)
                 continue
-            if name == "menu":
-                console.open_menu()
-                continue
             if name == "sessions":
                 if store is None:
                     console.report(
@@ -482,7 +479,7 @@ async def _drive(
                 if choice is None:
                     if selection is None:
                         console.report(
-                            "no model selected — open the menu with /menu or run /model <provider>/<model>"
+                            "no model selected — run /model to pick one, or /model <provider>/<model>"
                         )
                     else:
                         console.report(
@@ -564,7 +561,7 @@ async def _drive(
                 except SelectionError:
                     console.report(
                         f"model {selection!r} is no longer configured; "
-                        "open /menu or run /model provider/model"
+                        "run /model to pick one"
                     )
                     selection, choice = None, None
                     if not overridden:
@@ -599,7 +596,7 @@ async def _drive(
                 continue
             available = ", ".join(
                 sorted(
-                    {*commands, "menu", "model", "new", "quit", "reload", "sessions", "compact"}
+                    {*commands, "model", "new", "quit", "reload", "sessions", "compact"}
                 )
             )
             console.report(f"unknown command /{name}; commands: {available}")
@@ -607,7 +604,7 @@ async def _drive(
         if choice is None:
             if selection is None:
                 console.report(
-                    "no model selected — open the menu with /menu or run /model <provider>/<model>"
+                    "no model selected — run /model to pick one, or /model <provider>/<model>"
                 )
             else:
                 console.report(

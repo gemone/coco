@@ -441,7 +441,7 @@ def test_a_message_before_any_selection_is_reported_and_runs_no_turn(coco_home, 
     result = runner.invoke(chat_app, ["chat"], input="hi\n")
 
     assert result.exit_code == 0, result.output
-    assert "no model selected — open the menu with /menu or run /model <provider>/<model>" in result.output
+    assert "no model selected — run /model to pick one, or /model <provider>/<model>" in result.output
     assert "echo: hi" not in result.output
 
 
@@ -591,7 +591,7 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert (
-        "unknown command /nope; commands: compact, config, menu, model, new, quit, reload, sessions, tools"
+        "unknown command /nope; commands: compact, config, model, new, quit, reload, sessions, tools"
         in result.output
     )
 
@@ -627,7 +627,6 @@ class RecordingConsole(Plugin, Console):
     reports: ClassVar[list[str]] = []
     models: ClassVar[list[str | None]] = []
     reviews: ClassVar[list[bool]] = []
-    menus: ClassVar[int] = 0
     refreshes: ClassVar[int] = 0
     history: ClassVar[list[list[Message]]] = []
     pickers: ClassVar[list[tuple]] = []
@@ -653,9 +652,6 @@ class RecordingConsole(Plugin, Console):
 
     def refresh_models(self):
         RecordingConsole.refreshes += 1
-
-    def open_menu(self):
-        RecordingConsole.menus += 1
 
     def load_history(self, messages):
         RecordingConsole.history.append(list(messages))
@@ -684,7 +680,6 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
     RecordingConsole.lines = ["/greet there", "/nope"]
     RecordingConsole.reports = []
     RecordingConsole.models = []
-    RecordingConsole.menus = 0
     RecordingConsole.refreshes = 0
     found = {
         "greet": entry("greet", GreetCommands),
@@ -699,7 +694,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
 
     assert RecordingConsole.reports == [
         "hello there",
-        "unknown command /nope; commands: compact, greet, menu, model, new, quit, reload, sessions",
+        "unknown command /nope; commands: compact, greet, model, new, quit, reload, sessions",
     ]
 
 
@@ -868,7 +863,6 @@ async def run_drive(
     RecordingConsole.reports = []
     RecordingConsole.models = []
     RecordingConsole.reviews = []
-    RecordingConsole.menus = 0
     RecordingConsole.refreshes = 0
     RecordingConsole.history = []
     RecordingConsole.pickers = []
@@ -898,7 +892,7 @@ async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(coc
     )
 
     assert RecordingConsole.reports == [
-        "no model selected — open the menu with /menu or run /model <provider>/<model>"
+        "no model selected — run /model to pick one, or /model <provider>/<model>"
     ]
     assert RecordingLoop.turns == [], "no session message was appended, no turn ran"
 
@@ -1214,7 +1208,7 @@ async def test_reload_drops_a_selection_that_no_longer_resolves(coco_home, monke
     await run_drive(["/reload"], config=before, more_configs=[after], monkeypatch=monkeypatch)
 
     assert RecordingConsole.reports == [
-        "model 'local/fast' is no longer configured; open /menu or run /model provider/model"
+        "model 'local/fast' is no longer configured; run /model to pick one"
     ]
     assert RecordingConsole.models == ["local/fast", None]
     assert RecordingConsole.refreshes >= 1

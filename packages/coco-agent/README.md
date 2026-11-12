@@ -50,7 +50,7 @@ the core never imports.
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing
   configured the menu is the first surface of a chat session.
-- `/menu` opens the unified menu -- an inline panel docked above the editor.
+- A bare `/model` opens the unified menu -- a floating panel over the editor.
   Rows are every configured model as `provider / model (wire id)`, the active
   one marked `← current`, then one `add model · <provider>` row per provider,
   then `add provider…`. Choosing a model sends `/model provider/model`; the
@@ -75,8 +75,8 @@ the core never imports.
   `chat.model`. Startup restores it when the catalogue still resolves it; a
   selection that no longer exists is cleared and the menu opens; an
   unparseable catalogue is reported and the entry is kept. Line mode has no
-  menu: `/menu` there says the menu needs the terminal front, and selection
-  uses `/model <provider>/<model>`.
+  menu: a bare `/model` there prints the usage line, and selection uses
+  `/model <provider>/<model>`.
 - Conversations persist through the `sessions` plugin, which ships as its own
   distribution, `coco-sessions` (the application only consumes the `Sessions`
   contract from `coco.api`). Every conversation is one `{id}.jsonl` in the
@@ -132,8 +132,8 @@ the core never imports.
   character count against the selection's `meta.context_window` and reports
   once per crossing -- `context ~N% of window — consider /compact`; no
   metadata, no reminder.
-- Slash commands: the front intercepts `/menu` itself, the drive dispatches
-  `/model <provider>/<model>`, `/reload`, `/sessions`, `/compact` and
+- Slash commands: the front intercepts a bare `/model` itself, the drive
+  dispatches `/model <provider>/<model>`, `/reload`, `/sessions`, `/compact`,
   `/quit`, and every plugin command contributed through the `commands`
   extension point (`coco.api.commands`, base `CommandPlugin`). The bundled
   `agent-commands` plugin supplies `/tools`; a third-party plugin adds
@@ -141,8 +141,7 @@ the core never imports.
   above the editor: rows read `/name  summary`, the list filters by prefix,
   up/down move the highlight, tab or enter accepts the highlighted name into
   the editor (a second enter submits), escape closes. Line mode has no panel;
-  `/menu` there says the menu is a terminal feature. `/model` with no
-  argument prints the usage line. `/reload` re-reads configuration and the
+  `/model` with no argument prints the usage line. `/reload` re-reads configuration and the
   credential cache without re-solving the assembly; a selection that still
   resolves survives, one that does not is cleared with a report.
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation

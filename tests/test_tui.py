@@ -189,11 +189,10 @@ def command_names(app) -> list[str]:
     return [str(options.get_option_at_index(i).id) for i in range(options.option_count)]
 
 
-#: The catalogue ``ChatUI.setup`` hands the app: front built-ins, drive
-#: built-ins, then plugin commands.
+#: The catalogue ``ChatUI.setup`` hands the app: the front's bare ``/model``
+#: entry, the drive's built-ins, then plugin commands.
 COMMANDS = [
-    ("menu", "open the menu"),
-    ("model", "switch the selected model"),
+    ("model", "switch the model, or pick one"),
     ("reload", "reload config and credentials"),
     ("sessions", "list, switch or start saved sessions"),
     ("compact", "fold old turns into a summary"),
@@ -203,8 +202,8 @@ COMMANDS = [
 
 
 async def open_menu(pilot) -> None:
-    """The unified entry: the /menu line, typed into the prompt."""
-    await pilot.press(*"/menu")
+    """The unified entry: the bare /model line, typed into the prompt."""
+    await pilot.press(*"/model")
     await pilot.press("enter")
     await pilot.pause()
 
@@ -293,7 +292,7 @@ async def test_the_completion_panel_renders_its_rows():
     """The completion list gets the same real box: its candidates are visible,
     not a zero-height overlay."""
     app = ChatApp(
-        Bridge(), commands=(("menu", "open the menu"), ("model", "switch model"))
+        Bridge(), commands=(("model", "switch the model, or pick one"), ("reload", "reload config"))
     )
     async with app.run_test(size=(80, 24)) as pilot:
         app.query_one("#prompt-editor", TextArea).focus()
@@ -304,7 +303,7 @@ async def test_the_completion_panel_renders_its_rows():
         assert panel is not None
         options = panel.query_one(OptionList)
         assert options.size.height == 2
-        assert "/menu" in options.render_line(0).text
+        assert "/model" in options.render_line(0).text
 
 
 async def test_resizing_reanchors_the_menu_above_the_prompt():
@@ -1325,7 +1324,7 @@ def test_the_params_parser_rejects_malformed_entries(text):
 
 
 async def test_tab_opens_the_menu_and_escape_closes_it():
-    """The /menu line docks the menu above the editor -- no screen covers the
+    """The bare /model line docks the menu above the editor -- no screen covers the
     conversation -- and escape takes it down again; tab is not an entry."""
     bridge = Bridge()
     app = ChatApp(bridge)
@@ -1852,13 +1851,13 @@ def test_no_color_maps_semantics_to_weight(monkeypatch):
     assert app._token("error", "red") == "bold"
 
 
-async def test_the_menu_line_opens_the_inline_panel_and_tab_toggles_it():
-    """``/menu`` is the unified entry next to tab: the line never reaches the
-    drive, the panel docks above the editor, and tab closes what tab opened."""
+async def test_a_bare_model_line_opens_the_panel_and_tab_toggles_it():
+    """``/model`` is the unified entry next to tab: the bare line never reaches
+    the drive, the panel docks above the editor, and tab closes what tab opened."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        await pilot.press(*"/menu")
+        await pilot.press(*"/model")
         await pilot.press("enter")
         await pilot.pause()
         assert menu_panel(app) is not None
@@ -2033,8 +2032,7 @@ def test_the_completion_catalogue_keeps_builtins_ahead_of_plugin_commands():
     command of the same name never shadows it, and new plugin names join."""
     ctx = cast(Any, SimpleNamespace(hook=_PluginHook()))
     assert ChatUI._commands(ctx) == [
-        ("menu", "open the menu"),
-        ("model", "switch the selected model"),
+        ("model", "switch the model, or pick one"),
         ("reload", "reload config and credentials"),
         ("new", "start a fresh session"),
         ("sessions", "list, switch or start saved sessions"),
@@ -2053,7 +2051,6 @@ async def test_a_slash_shows_every_command_and_the_word_narrows_it():
         await pilot.pause()
         assert command_panel(app) is not None
         assert command_names(app) == [
-            "menu",
             "model",
             "reload",
             "sessions",
@@ -2125,11 +2122,11 @@ async def test_down_and_up_move_the_completion_highlight():
         await pilot.pause()
         panel = command_panel(app)
         assert panel is not None
-        assert panel.selected() == "menu"
-        await pilot.press("down")
         assert panel.selected() == "model"
+        await pilot.press("down")
+        assert panel.selected() == "reload"
         await pilot.press("up")
-        assert panel.selected() == "menu"
+        assert panel.selected() == "model"
 
 
 async def test_escape_closes_the_completion_panel():

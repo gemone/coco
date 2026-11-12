@@ -296,7 +296,7 @@ provider:
           display_name: GLM 5.3
 ```
 
-`/menu` 由前端打开内联菜单：已配置模型逐行列出，当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即向驱动发 `/model provider/model`。添加表单写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值；`secret` 只是凭据条目名。
+裸 `/model` 由终端前端打开浮层菜单：已配置模型逐行列出，当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即向驱动发 `/model provider/model`。添加表单写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值；`secret` 只是凭据条目名。
 
 `state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。`keymap.yaml` 也在此目录：按动作名覆盖终端前端的键位，未知动作与非法值在启动时报告并忽略，文件缺失即默认值。
 

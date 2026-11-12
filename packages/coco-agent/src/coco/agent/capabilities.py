@@ -90,8 +90,3 @@ class Console(Protocol):
         """The provider configuration changed: re-read the catalogue for the
         menu and repaint. Line mode has no panel and does nothing."""
         ...
-
-    def open_menu(self) -> None:
-        """Front-only action: open the front's menu. The frontend decides how;
-        the line front explains that the menu is terminal-only."""
-        ...

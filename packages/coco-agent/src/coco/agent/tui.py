@@ -563,8 +563,8 @@ def _size_panel(panel: Container, rows: int, cap: int) -> None:
 
 
 class MenuPanel(Container):
-    """The unified menu: a floating panel above the editor, toggled by the
-    ``/menu`` line -- it overlays the transcript without reflowing it.
+    """The unified menu: a floating panel above the editor, toggled by a bare
+    ``/model`` line -- it overlays the transcript without reflowing it.
 
     Rows: every configured model, the active one marked as such (a selection
     reuses the drive's ``/model <provider>/<model>`` line over the bridge),
@@ -1253,7 +1253,7 @@ class ChatApp(App[None]):
             editor.move_cursor(editor.document.end)
             editor.insert("\n")
             return
-        if text.strip() == "/menu":
+        if text.strip() == "/model":
             editor.clear()
             self._remember(text)
             self.close_commands()
@@ -1953,12 +1953,11 @@ class ChatUI(Plugin, Gate, Console):
 
     @staticmethod
     def _commands(ctx: Context) -> list[tuple[str, str]]:
-        """The completion catalogue: the front's built-in ``/menu``, the drive's
-        built-ins, then every plugin command whose name they do not already
-        own -- built-ins win, so a plugin can never shadow them."""
+        """The completion catalogue: the front's bare ``/model`` entry, the
+        drive's built-ins, then every plugin command whose name they do not
+        already own -- built-ins win, so a plugin can never shadow them."""
         commands = [
-            ("menu", "open the menu"),
-            ("model", "switch the selected model"),
+            ("model", "switch the model, or pick one"),
             ("reload", "reload config and credentials"),
             ("new", "start a fresh session"),
             ("sessions", "list, switch or start saved sessions"),
@@ -2205,17 +2204,6 @@ class ChatUI(Plugin, Gate, Console):
         thread. Line mode has no menu and does nothing."""
         if self._app is not None:
             self._to_app(self._app.refresh_catalogue)
-
-    def open_menu(self) -> None:
-        """Open the front's menu; line mode has no panel to open, so it says
-        the menu is a terminal feature instead."""
-        if self._app is not None:
-            self._to_app(self._app.toggle_menu)
-        else:
-            typer.echo(
-                "coco: the menu needs the terminal front; edit config or run `coco agent` in a terminal",
-                err=True,
-            )
 
     def load_history(self, messages: Sequence[Message]) -> None:
         """Replay a loaded session onto the front; line mode has no transcript
