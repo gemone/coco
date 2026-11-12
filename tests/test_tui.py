@@ -322,6 +322,32 @@ async def test_resizing_reanchors_the_menu_above_the_prompt():
         assert panel.region.bottom <= app.query_one("#prompt-row").region.y
 
 
+async def test_the_floating_panels_inset_two_columns_on_both_sides():
+    """The panels align with the row's content box: the documented two-column
+    gutter on each side, no wider, no narrower."""
+    app = ChatApp(
+        Bridge(), commands=(("model", "switch the model, or pick one"), ("reload", "reload config"))
+    )
+    async with app.run_test(size=(80, 24)) as pilot:
+        row = app.query_one("#prompt-row")
+        app.toggle_menu()
+        await pilot.pause()
+        await pilot.pause()
+        panel = menu_panel(app)
+        assert panel is not None
+        assert (panel.region.x, panel.region.width) == (row.content_region.x, row.content_region.width)
+
+        await pilot.press("escape")  # the panels never share the floor
+        await pilot.pause()
+        app.query_one("#prompt-editor", TextArea).focus()
+        await pilot.press("/")
+        await pilot.pause()
+        await pilot.pause()
+        completion = command_panel(app)
+        assert completion is not None
+        assert (completion.region.x, completion.region.width) == (row.content_region.x, row.content_region.width)
+
+
 async def test_the_prompt_is_an_accent_glyph_and_a_borderless_editor():
     """The editor line is a two-column rail: the accent glyph then a TextArea
     with no border, focused for typing, soft-wrapping long lines."""

@@ -938,13 +938,13 @@ class ChatApp(App[None]):
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
     #attachment-hint { height: 1; width: 1fr; padding: 0 2; }
     #prompt-row { height: auto; width: 1fr; margin-top: 1; border: round $panel; padding: 0 1; }
-    MenuPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
+    MenuPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     MenuPanel #menu:focus { border: none; }
-    SessionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; max-height: 14; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
+    SessionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     SessionsPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     SessionsPanel #menu:focus { border: none; }
-    CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; max-height: 8; margin: -1 2 0 2; border: round $panel; padding: 0 1; }
+    CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     CommandPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
     #log { height: 1fr; padding: 0 2; }
