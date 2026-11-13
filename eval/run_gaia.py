@@ -42,12 +42,14 @@ def load_legs() -> dict:
 
 def _load_gaia_rows(legs: dict) -> list[dict]:
     """GAIA validation rows from the local pre-download or the hub."""
-    from datasets import load_dataset, load_from_disk
-
     local = Path(legs["gaia"].get("local_path", ""))
     if local.is_dir():
+        from datasets import load_from_disk
+
         return list(load_from_disk(str(local)))
-    return list(load_dataset("gaia-benchmark/GAIA", split="validation"))
+    from datasets import load_dataset
+
+    return list(load_dataset("gaia-benchmark/GAIA", "2023_all", split="validation"))
 
 def gaia_subset(legs: dict) -> list[dict]:
     """The frozen subset, or the computed one with a loud freeze warning.
