@@ -25,8 +25,10 @@ RESULTS_ROOT = EVAL_DIR / "results"
 sys.path.insert(0, str(EVAL_DIR / "scorer"))
 
 from gaia_score import score  # noqa: E402  (eval/scorer is not a package)
+#: One line: `coco chat` reads one turn per stdin line, so the question
+#: travels as TASK.md in the task workspace and the prompt stays atomic.
 PROMPT_TEMPLATE = (
-    "{question}\n"
+    "Read TASK.md in the current directory and answer the question it asks. "
     "Output only the final answer."
 )
 
@@ -125,12 +127,14 @@ async def run_one(
         task_id = str(row["task_id"])
         run_dir = RESULTS_ROOT / cfg["run_id"] / "gaia" / leg / task_id
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "workspace").mkdir(exist_ok=True)
+        workspace = run_dir / "workspace"
+        workspace.mkdir(exist_ok=True)
+        (workspace / "TASK.md").write_text(str(row["Question"]), encoding="utf-8")
         data_home = run_dir / "data"
         env = dict(os.environ)
         env["COCO_DATA_HOME"] = str(data_home)
         env["COCO_CONFIG_HOME"] = cfg["config_home"]
-        prompt = PROMPT_TEMPLATE.format(question=row["Question"])
+        prompt = PROMPT_TEMPLATE
         started = time.monotonic()
         timeout_flag = False
         prediction = ""

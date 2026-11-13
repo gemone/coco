@@ -84,3 +84,11 @@ result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, ta
 ## 沙箱工具
 
 eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e eval/sandbox-tools`），经 `[project.entry-points."coco.plugins"]` 以名字 `sandbox` 进 assembly。六个工具（read_file / write_file / edit_file / grep / glob / run_command）的名字、参数 schema、截断上限、read_only 标志与内置工具完全一致，但每次执行都走 `docker exec` 进任务容器（`COCO_SANDBOX_CONTAINER` 指名），锚定 /app；容器内 shell 是 POSIX sh。工具失败即 raise，由 loop 转成结果文本——与内置工具同一契约。
+
+## Driver v2（tb-20261113b 起）
+
+首轮（tb-20261113）之后修了 driver 的三处测量缺陷，数字以 v2 为准：
+
+- 题面经 `/app/TASK.md`（GAIA：工作区 `TASK.md`）进入 agent，stdin 只发一行提示——`coco chat` 一行一 turn，多行题面在 v1 被拆成 20-33 个 turn，烧掉时间预算。
+- 测试阶段以镜像自己的 WORKDIR 为 cwd（`docker inspect`），不再强制 `-w /app`；astropy 类任务与裸任务各自正确。
+- `max_test_timeout_sec` 下限 600s；判分阶段超时不再炸掉整个 run；已有 result.json 的任务跳过（断点续跑）。

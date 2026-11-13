@@ -24,11 +24,12 @@ sys.path.insert(0, str(EVAL_DIR / "scorer"))
 
 from run_gaia import archive_session, leg_slug  # noqa: E402  (eval drivers are flat)
 
+#: One line: `coco chat` reads one turn per stdin line, so the instruction
+#: travels as /app/TASK.md and the prompt stays atomic.
 PROMPT_TEMPLATE = (
-    "{instruction}\n"
-    "\n"
-    "Your tools run inside the task container (workdir /app). Complete the "
-    "task, then reply with a one-line summary."
+    "Read /app/TASK.md with your read_file tool and complete the task it "
+    "describes. Your tools run inside the task container with workdir /app. "
+    "When done, reply with a one-line summary."
 )
 
 
@@ -63,7 +64,7 @@ def tb_tasks(legs: dict, tb_dir: Path, limit: int | None) -> list[dict]:
                 "id": task_id,
                 "dir": task_dir,
                 "instruction": str(data.get("instruction", "")).rstrip("\n"),
-                "test_timeout": float(data.get("max_test_timeout_sec", 60.0)),
+                "test_timeout": max(float(data.get("max_test_timeout_sec", 600.0)), 600.0),
             }
         )
     return tasks[:limit] if limit else tasks
@@ -126,13 +127,25 @@ async def start_container(task: dict, run_id: str, leg: str) -> str:
     """``docker run -d -w /app sleep infinity``; the name is run/leg/task."""
     name = f"tb-{run_id}-{leg}-{task['id']}".replace("/", "-")
     rc, out, err = await _run(
-        ["docker", "run", "-d", "-w", "/app", "--name", name,
+        ["docker", "run", "-d", "--name", name,
          f"tb:{task['id']}", "sh", "-c", "sleep infinity"],
         timeout=120.0,
     )
     if rc != 0:
         raise RuntimeError(f"docker run failed: {err.decode(errors='replace')[-1000:]}")
     return out.decode().strip()
+
+
+async def write_task_brief(task: dict, container: str) -> None:
+    """The instruction into the container as /app/TASK.md, via stdin pipe."""
+    rc, out, err = await _run(
+        ["docker", "exec", "-i", container, "sh", "-c",
+         "mkdir -p /app && cat > /app/TASK.md"],
+        input_data=task["instruction"].encode(),
+        timeout=60.0,
+    )
+    if rc != 0:
+        raise RuntimeError(f"writing TASK.md failed: {err.decode(errors='replace')[-500:]}")
 
 
 async def stop_container(name: str) -> None:
@@ -214,11 +227,22 @@ async def run_tests(task: dict, container: str) -> tuple[int, str]:
     ``TEST_DIR=/tests`` is what the bundled ``run-tests.sh`` consumes; the
     timeout is the task's declared ``max_test_timeout_sec``.
     """
-    rc, out, err = await _run(
-        ["docker", "exec", "-e", "TEST_DIR=/tests", container,
-         "bash", "/app/run-tests.sh"],
-        timeout=task["test_timeout"],
+    # The tests run from the image's own WORKDIR: astropy-style tasks expect
+    # the repo root, bare tasks expect /app. The agent's tools stay at /app.
+    rc2, wd, err2 = await _run(
+        ["docker", "inspect", "--format", "{{.Config.WorkingDir}}",
+         f"tb:{task['id']}"],
+        timeout=30.0,
     )
+    workdir = wd.decode().strip() or "/app"
+    try:
+        rc, out, err = await _run(
+            ["docker", "exec", "-e", "TEST_DIR=/tests", "-w", workdir,
+             container, "bash", "/app/run-tests.sh"],
+            timeout=task["test_timeout"],
+        )
+    except TimeoutError:
+        return -1, f"test phase timed out after {task['test_timeout']}s"
     tail = (out + err).decode(errors="replace")[-4000:]
     return rc, tail
 
@@ -235,6 +259,9 @@ async def run_one(
         tag = f"tb:{task['id']}"
         run_dir = RESULTS_ROOT / cfg["run_id"] / "tb" / leg / task["id"]
         run_dir.mkdir(parents=True, exist_ok=True)
+        if (run_dir / "result.json").exists():
+            print(f"[{leg}] {task['id']}: SKIP (result exists)")
+            return
         result = {
             "run_id": cfg["run_id"], "benchmark": "tb", "kind": "coco",
             "leg": leg, "model": selection, "task_id": task["id"],
@@ -252,6 +279,7 @@ async def run_one(
         try:
             container = await start_container(task, cfg["run_id"], leg)
             await copy_task_files(task, container)
+            await write_task_brief(task, container)
             prediction, timed_out, seconds, error = await run_agent(
                 task, container, selection, cfg, run_dir
             )
@@ -264,8 +292,8 @@ async def run_one(
             result["test_exit_code"] = test_rc
             result["test_output_tail"] = test_tail
             result["score"] = test_rc == 0
-        except RuntimeError as exc:
-            result["error"] = str(exc)[:2000]
+        except Exception as exc:  # one task must never take the run down
+            result["error"] = f"{type(exc).__name__}: {exc}"[:2000]
         finally:
             if container:
                 await stop_container(container)
