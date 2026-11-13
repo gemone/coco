@@ -154,7 +154,11 @@ async def stop_container(name: str) -> None:
 
 
 async def copy_task_files(task: dict, container: str) -> None:
-    """Task files into /app, tests into /tests; the solution never ships."""
+    """Task files into /app; the solution never ships.
+
+    The tests stay out of the container until scoring: the agent works in
+    this same filesystem, and a visible /tests is a readable answer key.
+    """
     rc, tar, err = await _run(
         ["tar", "-C", str(task["dir"]), "-cf", "-",
          "--exclude=./tests", "--exclude=./solution.sh", "--exclude=./solution.yaml",
@@ -173,6 +177,8 @@ async def copy_task_files(task: dict, container: str) -> None:
         raise RuntimeError(
             f"copying task files failed: {err.decode(errors='replace')[-1000:]}"
         )
+async def copy_tests(task: dict, container: str) -> None:
+    """The test suite in, only when scoring is about to run."""
     rc, _out, err = await _run(
         ["docker", "cp", str(task["dir"] / "tests"), f"{container}:/tests"],
         timeout=60.0,
@@ -288,6 +294,7 @@ async def run_one(
             result["seconds"] = round(seconds, 1)
             result["error"] = error
             result["session_jsonl"] = archive_session(run_dir / "data", run_dir)
+            await copy_tests(task, container)
             test_rc, test_tail = await run_tests(task, container)
             result["test_exit_code"] = test_rc
             result["test_output_tail"] = test_tail

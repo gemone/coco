@@ -92,3 +92,7 @@ eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e 
 - 题面经 `/app/TASK.md`（GAIA：工作区 `TASK.md`）进入 agent，stdin 只发一行提示——`coco chat` 一行一 turn，多行题面在 v1 被拆成 20-33 个 turn，烧掉时间预算。
 - 测试阶段以镜像自己的 WORKDIR 为 cwd（`docker inspect`），不再强制 `-w /app`；astropy 类任务与裸任务各自正确。
 - `max_test_timeout_sec` 下限 600s；判分阶段超时不再炸掉整个 run；已有 result.json 的任务跳过（断点续跑）。
+
+### v3 追加：/tests 延迟进容器
+
+测试目录改为判分前一刻才 `docker cp` 进容器——agent 与判分共用同一文件系统，先行的 `/tests` 就是一本可读的答案册（v2 里 mid 的 security-vulhub 由此"通过"）。`run-tests.sh` 仍在 /app 可见，与官方 harness 约定一致。
