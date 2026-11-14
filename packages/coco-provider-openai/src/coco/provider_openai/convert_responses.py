@@ -3,12 +3,22 @@
 The same pure-dict style as the Chat Completions mapping, against the other
 API's item shapes: history rides as flat input items, replies come back as
 output items.
+
+Audit contract: every mapped reply carries the call's ``finish_reason`` and
+``usage`` when the wire reported them. ``finish_reason`` normalizes the
+terminal status into the openai-style tokens -- ``completed`` becomes
+``stop`` (or ``tool_calls`` when the reply carries calls), an
+``incomplete`` reply with ``incomplete_details.reason``
+``max_output_tokens`` becomes ``length``; ``usage`` keeps its
+``input_tokens``/``output_tokens`` keys. A reply without either keeps the
+fields ``None`` -- the audit is additive, never a reply failure.
 """
 
 import json
 from collections.abc import Sequence
 from typing import Any
 
+import msgspec
 from coco.api.errors import ProviderError
 from coco.api.models import ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
@@ -82,7 +92,16 @@ def to_responses_tools(tools: Sequence[Tool]) -> list[dict[str, Any]]:
 def from_responses_response(response: dict[str, Any]) -> Message:
     """The reply message: ``output`` items of type ``message`` donate their
     ``output_text`` parts (joined with newlines) and ``function_call`` items
-    become :class:`ToolCall`s; reasoning and other item types are ignored."""
+    become :class:`ToolCall`s; reasoning and other item types are ignored.
+
+    The audit fields ride along when the wire named them: the terminal
+    status normalizes to a finish token -- ``completed`` becomes ``stop``,
+    or ``tool_calls`` when the reply carries calls, and an ``incomplete``
+    reply maps its ``incomplete_details.reason`` (``max_output_tokens`` to
+    ``length``); ``usage`` keeps its ``input_tokens``/``output_tokens``
+    keys. A malformed or absent audit payload costs the fields, never the
+    reply.
+    """
     text_parts: list[str] = []
     calls: list[ToolCall] = []
     try:
@@ -95,7 +114,46 @@ def from_responses_response(response: dict[str, Any]) -> Message:
         raise ProviderError(f"openai-responses: unexpected response shape: {response!r}") from exc
     if not text_parts and not calls:
         raise ProviderError(f"openai-responses: unexpected response shape: {response!r}")
-    return Message.agent("\n".join(text_parts), tool_calls=tuple(calls))
+    return msgspec.structs.replace(
+        Message.agent("\n".join(text_parts), tool_calls=tuple(calls)),
+        finish_reason=_finish_reason(response, calls=bool(calls)),
+        usage=_usage(raw=response.get("usage")),
+    )
+
+
+def _usage(raw: Any) -> dict[str, int] | None:
+    """The wire usage, kept under its ``input_tokens``/``output_tokens``
+    keys. Absent or malformed input answers ``None`` -- the audit rides on
+    the reply, it never fails one."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return {
+            "input_tokens": int(raw["input_tokens"]),
+            "output_tokens": int(raw["output_tokens"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _finish_reason(response: dict[str, Any], calls: bool) -> str | None:
+    """The terminal status, normalized to the openai-style finish tokens.
+
+    ``completed`` is a plain stop unless the reply carries calls;
+    ``incomplete`` maps its ``incomplete_details.reason`` -- ``length`` names
+    the token limit, an unknown reason passes through.
+    """
+    status = response.get("status")
+    if status == "completed":
+        return "tool_calls" if calls else "stop"
+    if status == "incomplete":
+        details = response.get("incomplete_details")
+        if isinstance(details, dict):
+            reason = details.get("reason")
+            if isinstance(reason, str) and reason != "max_output_tokens":
+                return reason
+        return "length"
+    return None
 
 
 class ResponsesStreamAccumulator:
@@ -106,9 +164,9 @@ class ResponsesStreamAccumulator:
     ``response.reasoning_text.delta`` with a display-only ``REASONING`` one.
     ``response.completed`` or ``response.incomplete`` records the final
     response object -- a truncated reply is still a reply, as on the buffered
-    path -- which ``message()`` maps through :func:`from_responses_response`.
-    An ``error`` or ``response.failed`` event fails the stream, and so does a
-    stream that ends without either terminal event.
+    path -- which ``message()`` maps through :func:`from_responses_response`,
+    audit fields and all. An ``error`` or ``response.failed`` event fails the
+    stream, and so does a stream that ends without either terminal event.
     """
 
     def __init__(self) -> None:

@@ -28,6 +28,22 @@ from coco.api.tools import Tool
 _CLIP = 200
 _RESULT_CLIP = 4000
 
+#: The round-budget capilogue: when the budget is spent and the reply still
+#: carries tool calls, the hanging calls get their limit marker and the model
+#: gets one last call with no tools, asked to land the turn in plain text.
+_CAPILOGUE_PROMPT = (
+    "Round budget exhausted. Do not call tools; reply now with the final "
+    "answer, or a one-line statement of what is unfinished."
+)
+
+#: The truncated-reply nudge: a reply that came back empty with
+#: ``finish_reason="length"`` produced nothing usable, so the model gets one
+#: corrective turn to call a tool or answer in one line.
+_TRUNCATED_NUDGE = (
+    "Your reply was cut off mid-generation. Continue: call a tool, or give "
+    "the final answer in one short line."
+)
+
 
 def _clip(text: str, limit: int = _CLIP) -> str:
     """``text``, head-clipped for subscriber payloads when it runs long."""
@@ -73,7 +89,7 @@ class AgentLoop(Plugin, Loop):
     adapters without being reassembled. The loop stores neither.
 
     Its ``agent-loop`` config section: ``max_rounds`` bounds the tool rounds
-    of one turn (default 25), and ``permissions`` maps a tool name to
+    of one turn (default 40), and ``permissions`` maps a tool name to
     ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
     ``"allow"`` when ``read_only``, as ``"ask"`` otherwise. When a
     ``review_tool`` implementation is assembled, every non-read-only call is
@@ -89,7 +105,7 @@ class AgentLoop(Plugin, Loop):
     provides = ((Loop, "simple"),)
 
     def __init__(self) -> None:
-        self._max_rounds = 25
+        self._max_rounds = 40
         self._permissions: dict[str, str] = {}
 
     async def setup(self, ctx: Context) -> None:
@@ -112,10 +128,12 @@ class AgentLoop(Plugin, Loop):
         The turn exits with a balanced ledger -- every assistant tool_calls
         segment has its tool replies -- so the next provider call never sees
         dangling tool_use. A round's tool messages land in call order even
-        though approved calls execute concurrently. The round limit fills
-        ``(round limit reached)``; an interrupted turn repairs the ledger with
+        though approved calls execute concurrently. The round limit answers
+        the hanging calls with ``(round limit reached)`` and then runs one
+        capilogue round -- a corrective prompt and a final tool-less call
+        whose reply is the turn's; an interrupted turn repairs the ledger with
         ``(turn interrupted)``, keeping whatever completed before the break.
-        However the turn leaves -- plain reply, round limit, failure, cancel --
+        However the turn leaves -- plain reply, capilogue, failure, cancel --
         it closes with ``TURN_FINISHED``, so the front's ribbon never keeps a
         clock running for a turn that is already over.
 
@@ -141,6 +159,10 @@ class AgentLoop(Plugin, Loop):
             spec = self._system(ctx, session, spec)
             ctx.emit(Event(kind=EventKind.TURN_STARTED))
             rounds = 0
+            # The turn's one truncated-empty retry; the capilogue reply's text
+            # once the round budget is spent.
+            resumed = False
+            capilogue = ""
             while True:
                 tools = self._toolset(ctx)
                 sink = DeltaCoalescer(ctx)
@@ -148,6 +170,25 @@ class AgentLoop(Plugin, Loop):
                     reply = await model.complete(
                         list(session.messages), spec=spec, tools=tools, on_delta=sink.feed
                     )
+                    sink.flush()
+                    # The truncated-empty guard: a reply that came back empty
+                    # with finish_reason "length" produced nothing usable --
+                    # neither a body to show nor a call to run. One corrective
+                    # prompt and one retry per turn, with the toolset as
+                    # usual; the retry's reply is processed like any other.
+                    # A tool call, or a None/"stop" finish, never retries.
+                    if (
+                        not reply.text
+                        and not reply.tool_calls
+                        and reply.finish_reason == "length"
+                        and not resumed
+                    ):
+                        resumed = True
+                        session.append(Message.human(_TRUNCATED_NUDGE))
+                        reply = await model.complete(
+                            list(session.messages), spec=spec, tools=tools, on_delta=sink.feed
+                        )
+                        sink.flush()
                 except BaseException:
                     # Best-effort: events the bus refuses must never replace
                     # the exception being unwound.
@@ -158,7 +199,6 @@ class AgentLoop(Plugin, Loop):
                             Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""})
                         )
                     raise
-                sink.flush()
                 # The reply's clock: when it joined the conversation, so the
                 # transcript can order by time later. Providers never send the
                 # field; the loop owns the stamp. The call's thinking rides on
@@ -174,11 +214,21 @@ class AgentLoop(Plugin, Loop):
                 if not reply.tool_calls:
                     break
                 if rounds >= self._max_rounds:
+                    # The budget is spent on a reply that still wants tools.
+                    # The hanging calls get their marker first -- the ledger
+                    # stays balanced and wire-shaped, tool replies directly
+                    # after their calls -- then one capilogue round with no
+                    # tools lands the turn; an empty capilogue reply falls
+                    # back to the marker as the turn's reply, so the drop is
+                    # explicit, never silent empty narration.
                     self._fill(session, "(round limit reached)")
+                    capilogue = await self._capilogue(ctx, session, model, spec)
+                    if not capilogue:
+                        capilogue = "(round limit reached)"
                     break
                 rounds += 1
                 await self._run_batch(ctx, session, reply.tool_calls, tools, batch, model, spec)
-            reply_text = next(
+            reply_text = capilogue or next(
                 (m.text for m in reversed(session.messages) if m.role == "assistant"), ""
             )
             ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
@@ -193,6 +243,45 @@ class AgentLoop(Plugin, Loop):
                 with contextlib.suppress(Exception):
                     ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": ""}))
             tracing.pop(token)
+
+    async def _capilogue(
+        self, ctx: Context, session: Session, model: Model, spec: ModelSpec
+    ) -> str:
+        """The round budget's capilogue round: one last call with no tools.
+
+        The budget was spent on a reply that still carries tool calls, and the
+        hanging calls already carry ``(round limit reached)`` -- the caller
+        filled them first, so the ledger stays balanced and wire-shaped while
+        the capilogue prompt and reply land after them. The reply is appended
+        and its text returned; empty means the model produced nothing, and the
+        caller falls back to the limit marker so the turn never ends in silent
+        empty narration. A call that raises or is cancelled flushes what it
+        streamed, emits the finish with an empty reply, and re-raises, like
+        the loop's own calls.
+        """
+        session.append(Message.human(_CAPILOGUE_PROMPT))
+        sink = DeltaCoalescer(ctx)
+        try:
+            reply = await model.complete(
+                list(session.messages), spec=spec, tools=(), on_delta=sink.feed
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                sink.flush()
+            with contextlib.suppress(Exception):
+                ctx.emit(
+                    Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""})
+                )
+            raise
+        sink.flush()
+        reply = msgspec.structs.replace(
+            reply, reasoning=sink.reasoning or None, timestamp=time.time()
+        )
+        session.append(reply)
+        ctx.emit(
+            Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.text})
+        )
+        return reply.text
 
     def _system(self, ctx: Context, session: Session, spec: ModelSpec) -> ModelSpec:
         """The turn's spec, carrying the joined system prompt.

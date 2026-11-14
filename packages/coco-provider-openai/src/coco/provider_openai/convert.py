@@ -2,11 +2,19 @@
 
 Pure dict-level functions: coco ``Message``/``Tool`` in, the API's JSON shapes
 out. Tests pin them without a client or a network.
+
+Audit contract: every mapped reply carries the call's ``finish_reason`` and
+``usage`` when the wire reported them. ``finish_reason`` is already an
+openai-style token ("stop", "length", "tool_calls", ...) and passes through
+as-is; ``usage`` renames ``prompt_tokens``/``completion_tokens`` into the
+normalized ``input_tokens``/``output_tokens``. A reply without either keeps
+the fields ``None`` -- the audit is additive, never a reply failure.
 """
 
 from collections.abc import Sequence
 from typing import Any
 
+import msgspec
 from coco.api.errors import ProviderError
 from coco.api.models import ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
@@ -73,9 +81,16 @@ def to_chat_tools(tools: Sequence[Tool]) -> list[dict[str, Any]]:
 def from_chat_completion(response: dict[str, Any]) -> Message:
     """The reply message: content (``None`` stays empty), and each entry in
     ``tool_calls`` becomes a :class:`ToolCall` carrying the JSON text the model
-    produced -- parsing it is the tool's job, not the provider's."""
+    produced -- parsing it is the tool's job, not the provider's.
+
+    The audit fields ride along when the wire named them: the choice's
+    ``finish_reason`` passes through (openai's tokens are the normalized set)
+    and ``usage`` is renamed into ``{"input_tokens", "output_tokens"}`` -- a
+    malformed or absent ``usage`` costs the field, never the reply.
+    """
     try:
-        message = response["choices"][0]["message"]
+        choice = response["choices"][0]
+        message = choice["message"]
         content = message.get("content")
         calls = tuple(
             ToolCall(id=call["id"], name=call["function"]["name"], arguments=call["function"]["arguments"])
@@ -83,7 +98,26 @@ def from_chat_completion(response: dict[str, Any]) -> Message:
         )
     except (KeyError, IndexError, TypeError) as exc:
         raise ProviderError(f"openai: unexpected response shape: {response!r}") from exc
-    return Message.agent(content or "", tool_calls=calls)
+    return msgspec.structs.replace(
+        Message.agent(content or "", tool_calls=calls),
+        finish_reason=choice.get("finish_reason"),
+        usage=_usage(raw=response.get("usage")),
+    )
+
+
+def _usage(raw: Any) -> dict[str, int] | None:
+    """The wire usage, normalized: ``prompt_tokens``/``completion_tokens``
+    rename into ``input_tokens``/``output_tokens``. Absent or malformed input
+    answers ``None`` -- the audit rides on the reply, it never fails one."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return {
+            "input_tokens": int(raw["prompt_tokens"]),
+            "output_tokens": int(raw["completion_tokens"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class ChatStreamAccumulator:
@@ -100,20 +134,35 @@ class ChatStreamAccumulator:
     ``id`` is overwritten when a chunk carries one, names and arguments are
     concatenated. ``message()`` rebuilds the non-streaming response shape and
     hands it to :func:`from_chat_completion`, so the authoritative reply is
-    mapped exactly once, by the same function.
+    mapped exactly once, by the same function -- the choice's ``finish_reason``
+    and the terminal ``usage`` ride along under the same audit contract as the
+    buffered path.
+
+    ``usage`` capture tolerates the chunk order gateways vary: the usage-only
+    chunk (empty ``choices``) reports it under ``include_usage``, any chunk may
+    carry one, and the last chunk reporting wins.
     """
 
     def __init__(self) -> None:
         self._content: list[str] = []
         self._calls: dict[int, dict[str, str]] = {}
+        self._finish_reason: str | None = None
+        self._usage: dict[str, int] | None = None
 
     def feed(self, chunk: dict[str, Any]) -> tuple[Delta, ...]:
         """Accumulate one chunk; return the fragments it carried."""
         try:
             choices = chunk.get("choices") or ()
             if not choices:
-                return ()  # a usage-only chunk carries no reply body
-            delta = choices[0].get("delta") or {}
+                # A usage-only chunk carries no reply body; its usage is the
+                # point. Capture it before the body-less return.
+                self._usage = _usage(raw=chunk.get("usage")) or self._usage
+                return ()
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason")
+            if finish_reason is not None:
+                self._finish_reason = finish_reason
+            delta = choice.get("delta") or {}
             reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
             text = delta.get("content") or ""
             calls = delta.get("tool_calls") or ()
@@ -127,6 +176,7 @@ class ChatStreamAccumulator:
             fragments.append(Delta(kind=DeltaKind.TEXT, text=text))
         for call in calls:
             self._add_call(call)
+        self._usage = _usage(raw=chunk.get("usage")) or self._usage
         return tuple(fragments)
 
     def _add_call(self, call: Any) -> None:
@@ -161,4 +211,14 @@ class ChatStreamAccumulator:
         message: dict[str, Any] = {"role": "assistant", "content": "".join(self._content)}
         if calls:
             message["tool_calls"] = calls
-        return from_chat_completion({"choices": [{"message": message}]})
+        completion: dict[str, Any] = {"choices": [{"message": message}]}
+        if self._finish_reason is not None:
+            completion["choices"][0]["finish_reason"] = self._finish_reason
+        if self._usage is not None:
+            # The captured usage rides back in its wire shape, so
+            # from_chat_completion maps it exactly once like everything else.
+            completion["usage"] = {
+                "prompt_tokens": self._usage["input_tokens"],
+                "completion_tokens": self._usage["output_tokens"],
+            }
+        return from_chat_completion(completion)

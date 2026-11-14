@@ -10,7 +10,7 @@ the core never imports.
   until a plain reply. Each round resolves every tool call in order -- permission policy,
   argument parsing, the approval gate, one call at a time -- then runs the
   approved calls together; results land in the session in call order. The
-  `agent-loop` section of `config.yaml` sets `max_rounds` (default 25) and
+  `agent-loop` section of `config.yaml` sets `max_rounds` (default 40) and
   per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
   behaves as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,

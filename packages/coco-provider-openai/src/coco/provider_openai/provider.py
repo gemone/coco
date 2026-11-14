@@ -39,7 +39,9 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_TIMEOUT = 120.0
 
 #: Request keys the adapter builds itself; a spec's ``params`` may not set them.
-_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream", "system", "instructions"})
+#: ``stream_options`` is the audit's: the adapter pins ``include_usage`` so
+#: the streamed call's token accounting reaches the ledger.
+_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream", "stream_options", "system", "instructions"})
 
 #: The SDK requires a key, but a local endpoint speaks no auth.
 _NO_CREDENTIAL = "not-needed"
@@ -213,7 +215,11 @@ class OpenAIModel(_SharedModel):
                 raise ProviderError(f"{self._label}: {exc}") from exc
             return from_chat_completion(response.model_dump())
         try:
-            stream = await client.chat.completions.create(**kwargs, stream=True)
+            # ``include_usage`` is the audit's request: the streamed call's
+            # token accounting arrives as a terminal usage-only chunk.
+            stream = await client.chat.completions.create(
+                **kwargs, stream=True, stream_options={"include_usage": True}
+            )
         except Exception as exc:
             raise ProviderError(f"{self._label}: {exc}") from exc
         return await self._consume(stream, ChatStreamAccumulator(), on_delta)

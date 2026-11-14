@@ -265,9 +265,11 @@ def _parts(parts: Any, assets_dir: Path, *, resolve_assets: bool) -> Any:
 
 def _raw(message: Message, assets_dir: Path) -> dict[str, Any]:
     """One message dict-ified for the file: provenance spelled out, the tool
-    fields only when they carry data, the drive's stamp as ``ts`` and the
-    model's thinking as ``reasoning`` only when there is one. ``assets_dir``
-    receives the content's images; the caller lands them before the line."""
+    fields only when they carry data, the drive's stamp as ``ts``, the
+    model's thinking as ``reasoning`` only when there is one, and the audit
+    fields as ``finish_reason``/``usage`` only when the provider named them.
+    ``assets_dir`` receives the content's images; the caller lands them
+    before the line."""
     raw: dict[str, Any] = {
         "role": message.role,
         "provenance": message.provenance.value,
@@ -282,6 +284,10 @@ def _raw(message: Message, assets_dir: Path) -> dict[str, Any]:
         raw["tool_call_id"] = message.tool_call_id
     if message.reasoning is not None:
         raw["reasoning"] = message.reasoning
+    if message.finish_reason is not None:
+        raw["finish_reason"] = message.finish_reason
+    if message.usage is not None:
+        raw["usage"] = message.usage
     if message.timestamp is not None:
         raw["ts"] = message.timestamp
     return raw

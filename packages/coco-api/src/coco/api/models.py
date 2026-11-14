@@ -101,6 +101,17 @@ class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defa
     #: the loop stamps it from the coalescing sink, and persistence carries it
     #: when set).
     reasoning: str | None = None
+    #: The provider's stop reason for the call, normalized to the openai-style
+    #: tokens -- "stop", "length", "tool_calls", plus provider-specific ones
+    #: passed through as reported. None when the provider did not report one.
+    #: Audit-only: nothing in the core reads it, but the transcript can answer
+    #: why a call ended (the loop reads it for its truncated-reply guard).
+    finish_reason: str | None = None
+    #: The call's token accounting, normalized to the keys ``input_tokens``
+    #: and ``output_tokens``; None when the provider reported no usage.
+    #: Audit-only: the ledger keeps the accounting the provider named for the
+    #: call.
+    usage: dict[str, int] | None = None
 
     @property
     def text(self) -> str:

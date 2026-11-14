@@ -768,7 +768,8 @@ async def test_openai_chat_streams_text_fragments_in_order(coco_home, monkeypatc
     )
 
     assert body_texts(fragments) == ["Hel", "lo"]
-    assert reply == Message.agent("Hello")
+    assert reply.text == "Hello"
+    assert reply.finish_reason == "stop"
     assert captured["calls"][-1]["stream"] is True
     assert captured["streams"][-1].closed
 
@@ -829,7 +830,8 @@ async def test_openai_chat_tolerates_a_usage_only_chunk(coco_home, monkeypatch):
     )
 
     assert body_texts(fragments) == ["a", "b"]
-    assert reply == Message.agent("ab")
+    assert reply.text == "ab"
+    assert reply.usage == {"input_tokens": 1, "output_tokens": 1}
 
 
 async def test_openai_chat_gives_a_no_argument_tool_empty_json(coco_home, monkeypatch):
@@ -957,7 +959,8 @@ async def test_responses_stream_treats_incomplete_output_as_a_reply(coco_home, m
     )
 
     assert body_texts(fragments) == ["trun"]
-    assert reply == Message.agent("truncated")
+    assert reply.text == "truncated"
+    assert reply.finish_reason == "length"
     assert captured["streams"][-1].closed
 
 

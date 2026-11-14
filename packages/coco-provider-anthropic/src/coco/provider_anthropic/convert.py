@@ -2,12 +2,23 @@
 
 Pure dict-level functions: coco ``Message``/``Tool`` in, the API's JSON shapes
 out. Tests pin them without a client or a network.
+
+Audit contract: every mapped reply carries the call's ``finish_reason`` and
+``usage`` when the wire reported them. ``finish_reason`` normalizes the
+Messages API's ``stop_reason`` into the openai-style tokens --
+``max_tokens`` to ``length``, ``end_turn`` to ``stop``, ``tool_use`` to
+``tool_calls`` -- and an unknown reason passes through as reported;
+``usage`` keeps its ``input_tokens``/``output_tokens`` keys. A reply
+without either keeps the fields ``None`` -- the audit is additive, never a
+reply failure.
 """
 
+import contextlib
 import json
 from collections.abc import Sequence
 from typing import Any
 
+import msgspec
 from coco.api.errors import ProviderError
 from coco.api.models import ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
@@ -39,8 +50,12 @@ def _content(content: str | tuple[ContentPart, ...], role: str) -> str | list[di
 
 def to_messages(messages: list[Message]) -> list[dict[str, Any]]:
     """Wire mapping. The API wants strict user/assistant alternation: an assistant
-    turn's tool requests ride as ``tool_use`` blocks and consecutive tool results
-    merge into one user message of ``tool_result`` blocks."""
+    turn's tool requests ride as ``tool_use`` blocks, consecutive tool results
+    merge into one user message of ``tool_result`` blocks, and consecutive user
+    turns merge into one user message -- the ledger's corrective prompts (the
+    loop's round-budget capilogue, the truncated-reply nudge) may follow a user
+    turn or a tool result directly, and two ``user`` messages in a row would
+    fail the call."""
     out: list[dict[str, Any]] = []
     buffered: list[dict[str, Any]] = []
     for message in messages:
@@ -71,10 +86,29 @@ def to_messages(messages: list[Message]) -> list[dict[str, Any]]:
                 content.append(block)
             out.append({"role": "assistant", "content": content})
             continue
-        out.append({"role": message.role, "content": _content(message.content, message.role)})
+        mapped = _content(message.content, message.role)
+        if message.role == "user" and out and out[-1]["role"] == "user":
+            out[-1]["content"] = _merged(out[-1]["content"], mapped)
+            continue
+        out.append({"role": message.role, "content": mapped})
     if buffered:
         out.append({"role": "user", "content": buffered})
     return out
+
+
+def _text_blocks(content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One user turn's content as a block list: a bare string becomes one
+    text block, a part list passes through."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    return list(content)
+
+
+def _merged(
+    left: str | list[dict[str, Any]], right: str | list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Two user turns' contents as one block list, in order."""
+    return _text_blocks(left) + _text_blocks(right)
 
 
 def to_tools(tools: Sequence[Tool]) -> list[dict[str, Any]]:
@@ -88,7 +122,13 @@ def to_tools(tools: Sequence[Tool]) -> list[dict[str, Any]]:
 def from_messages_response(response: dict[str, Any]) -> Message:
     """The reply message: ``text`` blocks joined with newlines, ``tool_use``
     blocks become :class:`ToolCall`s with the input re-encoded as JSON text
-    -- parsing it is the tool's job, not the provider's."""
+    -- parsing it is the tool's job, not the provider's.
+
+    The audit fields ride along when the wire named them: ``stop_reason``
+    normalizes through the module's mapping into a finish token, and
+    ``usage`` keeps its ``input_tokens``/``output_tokens`` keys. A malformed
+    or absent audit payload costs the fields, never the reply.
+    """
     try:
         blocks = response["content"]
         text = "\n".join(block["text"] for block in blocks if block.get("type") == "text")
@@ -101,7 +141,42 @@ def from_messages_response(response: dict[str, Any]) -> Message:
         raise ProviderError(f"anthropic: unexpected response shape: {response!r}") from exc
     if not text and not calls:
         raise ProviderError(f"anthropic: unexpected response shape: {response!r}")
-    return Message.agent(text, tool_calls=calls)
+    return msgspec.structs.replace(
+        Message.agent(text, tool_calls=calls),
+        finish_reason=_finish_reason(response.get("stop_reason")),
+        usage=_usage(raw=response.get("usage")),
+    )
+
+
+#: The Messages API's stop reasons into the audit's openai-style tokens; an
+#: unknown reason passes through as reported.
+_STOP_REASONS = {
+    "end_turn": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+}
+
+
+def _finish_reason(stop_reason: Any) -> str | None:
+    """``stop_reason`` through the normalization map; ``None`` stays ``None``."""
+    if stop_reason is None:
+        return None
+    return _STOP_REASONS.get(stop_reason, stop_reason)
+
+
+def _usage(raw: Any) -> dict[str, int] | None:
+    """The wire usage, kept under its ``input_tokens``/``output_tokens``
+    keys. Absent or malformed input answers ``None`` -- the audit rides on
+    the reply, it never fails one."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return {
+            "input_tokens": int(raw["input_tokens"]),
+            "output_tokens": int(raw["output_tokens"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class MessagesStreamAccumulator:
@@ -117,11 +192,16 @@ class MessagesStreamAccumulator:
 
     ``message()`` rebuilds the content blocks -- parsing the tool arguments as
     JSON, ``{}`` when a no-argument tool streamed none -- and hands them to
-    :func:`from_messages_response`.
+    :func:`from_messages_response` with the audit halves the events carried:
+    ``message_start`` reports the input tokens, ``message_delta`` the stop
+    reason and the output tokens.
     """
 
     def __init__(self) -> None:
         self._blocks: dict[int, dict[str, Any]] = {}
+        self._stop_reason: str | None = None
+        self._input_tokens: int | None = None
+        self._output_tokens: int | None = None
 
     def feed(self, event: dict[str, Any]) -> tuple[Delta, ...]:
         """Accumulate one event; return the fragments it carried."""
@@ -130,7 +210,37 @@ class MessagesStreamAccumulator:
             self._start(event)
         elif kind == "content_block_delta":
             return self._delta(event)
+        elif kind == "message_start":
+            self._tokens_in(event)
+        elif kind == "message_delta":
+            self._finish(event)
         return ()
+
+    def _tokens_in(self, event: dict[str, Any]) -> None:
+        """``message_start``'s usage: the input-token half of the audit. A
+        missing or malformed usage costs the field, never the reply."""
+        try:
+            usage = event["message"]["usage"]
+        except (KeyError, TypeError):
+            return
+        with contextlib.suppress(KeyError, TypeError, ValueError):
+            self._input_tokens = int(usage["input_tokens"])
+
+    def _finish(self, event: dict[str, Any]) -> None:
+        """``message_delta``'s halves: the stop reason and the output-token
+        count. A missing or malformed usage costs the field, never the
+        reply."""
+        try:
+            delta = event["delta"]
+        except (KeyError, TypeError) as exc:
+            raise ProviderError(f"anthropic: unexpected stream event: {event!r}") from exc
+        stop_reason = delta.get("stop_reason")
+        if stop_reason is not None:
+            self._stop_reason = stop_reason
+        usage = event.get("usage") or None
+        if isinstance(usage, dict):
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                self._output_tokens = int(usage["output_tokens"])
 
     def _start(self, event: dict[str, Any]) -> None:
         try:
@@ -197,4 +307,9 @@ class MessagesStreamAccumulator:
                     f"anthropic: tool call {slot['name']!r} carries malformed JSON: {slot['json']!r}"
                 ) from exc
             content.append({"type": "tool_use", "id": slot["id"], "name": slot["name"], "input": arguments})
-        return from_messages_response({"content": content})
+        response: dict[str, Any] = {"content": content}
+        if self._stop_reason is not None:
+            response["stop_reason"] = self._stop_reason
+        if self._input_tokens is not None and self._output_tokens is not None:
+            response["usage"] = {"input_tokens": self._input_tokens, "output_tokens": self._output_tokens}
+        return from_messages_response(response)
