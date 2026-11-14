@@ -89,6 +89,7 @@ async def run_one(
         timeout_flag = False
         prediction = ""
         error = ""
+        response_meta: dict = {}
         try:
             async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
                 out = await client.post(
@@ -101,7 +102,22 @@ async def run_one(
                 )
             out.raise_for_status()
             payload = out.json()
-            prediction = str(payload["choices"][0]["message"]["content"] or "")
+            choice = (payload.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            content = message.get("content")
+            prediction = str(content or "")
+            if not content and message.get("reasoning_content"):
+                response_meta["finish_reason_hint"] = "reasoning-only"
+            response_meta.update(
+                (k, v)
+                for k, v in (
+                    ("finish_reason", choice.get("finish_reason")),
+                    ("usage", payload.get("usage")),
+                    ("model", payload.get("model")),
+                    ("created", payload.get("created")),
+                )
+                if v is not None
+            )
         except Exception as exc:  # noqa: BLE001 - the error is the datum
             error = repr(exc)[:2000]
         seconds = time.monotonic() - started
@@ -123,6 +139,8 @@ async def run_one(
             "timeout": timeout_flag,
             "error": error,
         }
+        if response_meta:
+            result["response_meta"] = response_meta
         (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
         print(
             f"[{leg}] {task_id}: {'PASS' if result['score'] else 'FAIL'} "

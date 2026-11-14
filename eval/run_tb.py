@@ -22,7 +22,7 @@ RESULTS_ROOT = EVAL_DIR / "results"
 sys.path.insert(0, str(EVAL_DIR))
 sys.path.insert(0, str(EVAL_DIR / "scorer"))
 
-from run_gaia import archive_session, leg_slug  # noqa: E402  (eval drivers are flat)
+from run_gaia import archive_session, leg_slug, transcript_response_meta  # noqa: E402  (eval drivers are flat)
 
 #: One line: `coco chat` reads one turn per stdin line, so the instruction
 #: travels as /app/TASK.md and the prompt stays atomic.
@@ -294,6 +294,9 @@ async def run_one(
             result["seconds"] = round(seconds, 1)
             result["error"] = error
             result["session_jsonl"] = archive_session(run_dir / "data", run_dir)
+            meta = transcript_response_meta(result["session_jsonl"])
+            if meta:
+                result["response_meta"] = meta
             await copy_tests(task, container)
             test_rc, test_tail = await run_tests(task, container)
             result["test_exit_code"] = test_rc

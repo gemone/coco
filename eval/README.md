@@ -14,7 +14,7 @@
 唯一绝对标准是**每任务通过率**（per-task pass rate）。子集在完整跑分前冻结；冻结信息全部在 [legs.yaml](legs.yaml)：
 
 - `seed: 20261113`
-- GAIA：validation split，排除官方哑行 `0-0-0-0-0`，text-only（`file_name` 为空）且 `Final answer` 非空，task_id 升序后 `random.Random(seed).sample(pool, 30)`（CPython 3.14）。数据集 gated，本机无法下载，`ids: pending-first-download`——首次下载后用 `run_gaia.py --print-ids` 打出 id 列表回填 legs.yaml，之后 legs.yaml 是唯一权威。
+- GAIA：validation split，排除官方哑行 `0-0-0-0-0`，text-only（`file_name` 为空）且 `Final answer` 非空，task_id 升序后 `random.Random(seed).sample(pool, 30)`（CPython 3.14）。id 清单已于 2026-11-14 首次下载时冻结进 legs.yaml（`--print-ids` 可复算核对），legs.yaml 是唯一权威。
 - terminal-bench：任务来源 = 上游 registry 的 terminal-bench-core 0.1.1 子集（80 id），过机械过滤（单容器、FROM 含 ubuntu/debian/python/alpine、instruction 无 live-web 信号正则命中），得 63 题池；`random.Random(20261113).sample(sorted(pool), 24)` 冻结出 24 题。池、规则、24 题清单都在 legs.yaml。
 - 每任务 agent 阶段超时 1800s，并发 2。
 
@@ -96,3 +96,7 @@ eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e 
 ### v3 追加：/tests 延迟进容器
 
 测试目录改为判分前一刻才 `docker cp` 进容器——agent 与判分共用同一文件系统，先行的 `/tests` 就是一本可读的答案册（v2 里 mid 的 security-vulhub 由此"通过"）。`run-tests.sh` 仍在 /app 可见，与官方 harness 约定一致。
+
+### v3 追加：mid-model 的 reasoning 预算
+
+`agw/mid-model` 在三处 eval config home（容器 /workspace/config-home、/workspace/config-home-agent，host ~/.config/coco/config.yaml）带 `params.max_tokens: 16384`（reasoning 预算余量，防 reasoning 吃满预算产出空正文），自第三轮跑分起生效。

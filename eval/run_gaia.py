@@ -117,6 +117,44 @@ def archive_session(data_home: Path, task_dir: Path) -> str | None:
     return str(target)
 
 
+def transcript_response_meta(session_path: str | None) -> dict:
+    """finish_reason/usage from the final assistant message, when recorded.
+
+    coco's assistant messages carry these per-message fields going forward;
+    older transcripts and failures leave them out -- .get everywhere, an
+    empty dict means absent.
+    """
+    if not session_path:
+        return {}
+    try:
+        lines = Path(session_path).read_text(errors="replace").splitlines()
+    except OSError:
+        return {}
+    snapshot = None
+    for line in reversed(lines):
+        if line.strip():
+            snapshot = line
+            break
+    if snapshot is None:
+        return {}
+    try:
+        record = json.loads(snapshot)
+    except json.JSONDecodeError:
+        return {}
+    messages = record.get("messages") if isinstance(record, dict) else None
+    if not isinstance(messages, list):
+        return {}
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        return {
+            key: message[key]
+            for key in ("finish_reason", "usage")
+            if message.get(key) is not None
+        }
+    return {}
+
+
 async def run_one(
     sem: asyncio.Semaphore,
     row: dict,
@@ -176,6 +214,7 @@ async def _finish_task(
 ) -> None:
     """Score, archive the transcript, land result.json."""
     expected = str(row["Final answer"])
+    session = archive_session(data_home, run_dir)
     result = {
         "run_id": cfg["run_id"],
         "benchmark": "gaia",
@@ -192,8 +231,11 @@ async def _finish_task(
         "seconds": round(seconds, 1),
         "timeout": timeout_flag,
         "error": error,
-        "session_jsonl": archive_session(data_home, run_dir),
+        "session_jsonl": session,
     }
+    meta = transcript_response_meta(session)
+    if meta:
+        result["response_meta"] = meta
     (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
     print(
         f"[{leg}] {result['task_id']}: "

@@ -60,20 +60,22 @@ def render(bench: str, legs: dict) -> str:
                 taxonomy["pass"] += 1
             elif r.get("timeout"):
                 taxonomy["agent timeout"] += 1
+            elif r.get("error"):
+                taxonomy["error"] += 1
             elif not r.get("prediction", "").strip():
                 taxonomy["empty prediction"] += 1
-            elif r.get("error"):
-                taxonomy["driver error"] += 1
             else:
                 taxonomy["scored, wrong"] += 1
     rates = []
+    error_counts = []
     for c in cols:
         total = len(legs[c])
         passed = sum(1 for r in legs[c].values() if r.get("score"))
         rates.append(f"{passed}/{total} ({passed / total:.0%})" if total else "0/0")
+        error_counts.append(sum(1 for r in legs[c].values() if r.get("error")))
     head = ["### " + bench, "",
-            "| leg | pass |", "|---|---|"]
-    head += [f"| {c} | {r} |" for c, r in zip(cols, rates)]
+            "| leg | pass | error |", "|---|---|---|"]
+    head += [f"| {c} | {r} | {e} |" for c, r, e in zip(cols, rates, error_counts)]
     head += ["", "Failure taxonomy:", ""]
     head += [f"- {k}: {v}" for k, v in sorted(taxonomy.items())]
     return "\n".join(head + [""] + rows + [""])
