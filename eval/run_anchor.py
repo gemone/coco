@@ -47,13 +47,25 @@ def load_endpoint(legs: dict, config_home: str) -> dict:
 
     root = Path(config_home)
     config = yaml.safe_load((root / "config.yaml").read_text())
-    credentials = yaml.safe_load((root / "credentials.yaml").read_text())
     provider = legs["anchor_provider"]
     section = config["provider"][provider]
     models = {name: str(spec["id"]) for name, spec in section["model"].items()}
+    # The secret name resolves through coco's own store: the file holds
+    # encrypted values, so the plaintext comes from the same decrypt path
+    # the core uses at resolve time.
+    import os
+
+    os.environ.setdefault("COCO_CONFIG_HOME", str(root))
+    from coco.core.credentials import load as load_creds
+    from coco.core.crypto import decrypt, is_encrypted, load_or_create_keyfile
+    from coco.core.paths import keyfile
+
+    value = load_creds()[section["secret"]]
+    if is_encrypted(value):
+        value = decrypt(value, load_or_create_keyfile(keyfile()))
     return {
         "url": str(section["url"]).rstrip("/"),
-        "key": str(credentials[section["secret"]]),
+        "key": str(value),
         "models": models,
     }
 
@@ -130,7 +142,7 @@ async def drive(cfg: dict, legs_cfg: dict) -> None:
         leg = leg_slug("anchor", selection)
         provider_name, _, model_name = selection.partition("/")
         model_id = endpoint["models"].get(model_name, model_name)
-        leg_cfg = dict(cfg, model_id=model_id)
+        leg_cfg = dict(cfg, model_id=model_id, url=endpoint["url"], key=endpoint["key"])
         jobs += [run_one(sem, row, leg, selection, leg_cfg) for row in rows]
     print(f"running {len(jobs)} anchor-leg tasks (concurrency {cfg['concurrency']})")
     await asyncio.gather(*jobs)
