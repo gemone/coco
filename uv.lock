@@ -16,6 +16,7 @@ members = [
     "coco-provider-openai",
     "coco-sessions",
     "coco-tools",
+    "coco-trace",
     "coco-workspace",
 ]
 
@@ -213,6 +214,7 @@ dependencies = [
     { name = "coco-context" },
     { name = "coco-sessions" },
     { name = "coco-tools" },
+    { name = "coco-trace" },
 ]
 
 [package.metadata]
@@ -225,6 +227,7 @@ requires-dist = [
     { name = "coco-context", editable = "packages/coco-context" },
     { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
+    { name = "coco-trace", editable = "packages/coco-trace" },
 ]
 
 [[package]]
@@ -328,6 +331,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "coco-trace"
+version = "0.1.0"
+source = { editable = "packages/coco-trace" }
+dependencies = [
+    { name = "coco-api" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
+
+[[package]]
 name = "coco-workspace"
 version = "0.0.0"
 source = { virtual = "." }
@@ -344,6 +358,7 @@ dependencies = [
     { name = "coco-provider-openai" },
     { name = "coco-sessions" },
     { name = "coco-tools" },
+    { name = "coco-trace" },
 ]
 
 [package.dev-dependencies]
@@ -369,6 +384,7 @@ requires-dist = [
     { name = "coco-provider-openai", editable = "packages/coco-provider-openai" },
     { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
+    { name = "coco-trace", editable = "packages/coco-trace" },
 ]
 
 [package.metadata.requires-dev]

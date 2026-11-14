@@ -1308,6 +1308,7 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
         "auto-review",
         "agent-echo",
         "agent-commands",
+        "trace",
     ]
     assert plan.selected == {
         Model: "echo",

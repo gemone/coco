@@ -155,6 +155,33 @@ def transcript_response_meta(session_path: str | None) -> dict:
     return {}
 
 
+def task_config_home(cfg: dict, run_dir: Path) -> Path:
+    """A per-task config home: the shared tree plus this run's trace path.
+
+    The shared home holds the credentials and the eval profile, and both must
+    stay identical across tasks, so the whole tree is copied and only
+    ``config.yaml`` gains a section. The trace then lands beside the result
+    instead of in the shared directory that concurrent tasks would race on.
+    """
+    import yaml
+
+    shared = Path(cfg["config_home"])
+    home = run_dir / "config-home"
+    if shared.is_dir():
+        shutil.copytree(shared, home, dirs_exist_ok=True)
+    else:
+        home.mkdir(parents=True, exist_ok=True)
+    config_path = home / "config.yaml"
+    config = {}
+    if config_path.is_file():
+        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            config = loaded
+    config["trace"] = {"path": str(run_dir / "events.jsonl")}
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    return home
+
+
 async def run_one(
     sem: asyncio.Semaphore,
     row: dict,
@@ -173,7 +200,7 @@ async def run_one(
         data_home = run_dir / "data"
         env = dict(os.environ)
         env["COCO_DATA_HOME"] = str(data_home)
-        env["COCO_CONFIG_HOME"] = cfg["config_home"]
+        env["COCO_CONFIG_HOME"] = str(task_config_home(cfg, run_dir))
         prompt = PROMPT_TEMPLATE
         started = time.monotonic()
         timeout_flag = False
@@ -232,6 +259,11 @@ async def _finish_task(
         "timeout": timeout_flag,
         "error": error,
         "session_jsonl": session,
+        "trace_jsonl": (
+            str(run_dir / "events.jsonl")
+            if (run_dir / "events.jsonl").is_file()
+            else None
+        ),
     }
     meta = transcript_response_meta(session)
     if meta:

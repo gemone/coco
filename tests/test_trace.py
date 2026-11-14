@@ -1,0 +1,113 @@
+"""The trace recorder: every bus event, one append-only JSON line each.
+
+The plugin is driven through the real bus and the real context, so what is
+checked is the delivery contract -- subscription, ordering per trace, teardown
+-- not a hand-called handler. Timestamps are the recorder's own wall clock and
+are checked for shape, never pinned.
+"""
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from coco.api.config import AppConfig
+from coco.api.models import Event, EventKind
+from coco.core.bus import EventBus
+from coco.trace import Trace
+
+from conftest import assembly, plan_of, real_ctx
+
+pytestmark = pytest.mark.anyio
+
+
+def _config(path: Path) -> AppConfig:
+    """The plugin's section is keyed by its entry-point key, which the test
+    plan names after the class."""
+    return AppConfig(plugin_config={"Trace": {"path": str(path)}})
+
+
+def _lines(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+async def test_every_event_lands_as_one_json_line(tmp_path):
+    """A turn's events arrive in emission order, with the bus fields and the
+    producer's detail passed through unchanged."""
+    path = tmp_path / "nested" / "events.jsonl"
+    events = [
+        Event(kind=EventKind.TURN_STARTED, trace_id="t"),
+        Event(
+            kind=EventKind.TOOL_STARTED,
+            trace_id="t",
+            detail={"tool": "read_file", "args": '{"path": "a.py"}'},
+        ),
+        Event(
+            kind=EventKind.TOOL_FINISHED,
+            trace_id="t",
+            detail={"tool": "read_file", "result": "print(1)"},
+        ),
+        Event(kind=EventKind.TURN_FINISHED, trace_id="t", detail={"reply": "done"}),
+    ]
+
+    bus = EventBus()
+    async with assembly(plan_of(Trace), bus=bus, config=_config(path)) as (ctx, asm):
+        await asm.setup_all()
+        for event in events:
+            ctx.emit(event)
+        await bus.drain()
+        await asm.rollback()
+
+    records = _lines(path)
+    assert [record["seq"] for record in records] == [1, 2, 3, 4]
+    assert [record["kind"] for record in records] == [
+        "turn.started",
+        "tool.started",
+        "tool.finished",
+        "turn.finished",
+    ]
+    assert all(record["trace_id"] == "t" for record in records)
+    assert all(
+        set(record) == {"ts", "seq", "trace_id", "kind", "detail"} for record in records
+    )
+    assert records[0]["detail"] is None
+    assert records[1]["detail"] == {"tool": "read_file", "args": '{"path": "a.py"}'}
+    assert records[3]["detail"] == {"reply": "done"}
+    for record in records:
+        stamp = datetime.fromisoformat(record["ts"])
+        assert stamp.tzinfo is not None, "ts must carry its UTC offset"
+
+
+async def test_inert_without_a_usable_path():
+    """No section, or no string path, means no subscription and no file: a
+    context without a bus would refuse a subscription, so reaching the end
+    proves none was made."""
+    for section in ({}, {"path": ""}, {"path": 7}):
+        trace = Trace()
+        ctx = real_ctx(Trace, config=AppConfig(plugin_config={"Trace": section}))
+        with ctx.installing("Trace"):
+            await trace.setup(ctx)
+        assert trace._path is None
+        assert trace._out is None
+        await trace.teardown()
+
+
+async def test_teardown_closes_the_stream_and_stays_closed(tmp_path):
+    """Closing is idempotent, and an event that arrives after it is dropped
+    rather than raising from a closed file."""
+    path = tmp_path / "events.jsonl"
+    trace = Trace()
+
+    bus = EventBus()
+    async with assembly(plan_of(Trace), bus=bus, config=_config(path)) as (ctx, _asm):
+        with ctx.installing("Trace"):
+            await trace.setup(ctx)
+        ctx.emit(Event(kind=EventKind.TURN_STARTED, trace_id="t"))
+        await bus.drain()
+
+        await trace.teardown()
+        assert trace._out is None
+        await trace.teardown()  # a second close is a no-op
+        await trace._record(Event(kind=EventKind.TURN_FINISHED, trace_id="t"))
+
+    assert len(_lines(path)) == 1, "only the event before teardown was recorded"

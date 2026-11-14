@@ -22,7 +22,12 @@ RESULTS_ROOT = EVAL_DIR / "results"
 sys.path.insert(0, str(EVAL_DIR))
 sys.path.insert(0, str(EVAL_DIR / "scorer"))
 
-from run_gaia import archive_session, leg_slug, transcript_response_meta  # noqa: E402  (eval drivers are flat)
+from run_gaia import (  # noqa: E402  (eval drivers are flat)
+    archive_session,
+    leg_slug,
+    task_config_home,
+    transcript_response_meta,
+)
 
 #: One line: `coco chat` reads one turn per stdin line, so the instruction
 #: travels as /app/TASK.md and the prompt stays atomic.
@@ -198,7 +203,7 @@ async def run_agent(
     env = dict(os.environ)
     env["COCO_SANDBOX_CONTAINER"] = container
     env["COCO_DATA_HOME"] = str(data_home)
-    env["COCO_CONFIG_HOME"] = cfg["config_home"]
+    env["COCO_CONFIG_HOME"] = str(task_config_home(cfg, run_dir))
     prompt = PROMPT_TEMPLATE.format(instruction=task["instruction"])
     proc = await asyncio.create_subprocess_exec(
         cfg["coco"], "chat", "-p", "eval-code", "--final-only",
@@ -274,6 +279,7 @@ async def run_one(
             "prediction": "", "score": False, "seconds": 0.0,
             "timeout": False, "error": "", "test_exit_code": None,
             "test_output_tail": "", "session_jsonl": None,
+            "trace_jsonl": None,
         }
         ok, note = await build_task_image(task, cfg["tb_dir"])
         if not ok:
@@ -305,6 +311,8 @@ async def run_one(
         except Exception as exc:  # one task must never take the run down
             result["error"] = f"{type(exc).__name__}: {exc}"[:2000]
         finally:
+            trace = run_dir / "events.jsonl"
+            result["trace_jsonl"] = str(trace) if trace.is_file() else None
             if container:
                 await stop_container(container)
         _write_result(run_dir, result)

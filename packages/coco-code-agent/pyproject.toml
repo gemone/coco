@@ -17,6 +17,7 @@ dependencies = [
     "coco-context",
     "coco-sessions",
     "coco-tools",
+    "coco-trace",
 ]
 
 [project.entry-points."coco.plugins"]
@@ -34,6 +35,7 @@ coco-compaction = { workspace = true }
 coco-context = { workspace = true }
 coco-sessions = { workspace = true }
 coco-tools = { workspace = true }
+coco-trace = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

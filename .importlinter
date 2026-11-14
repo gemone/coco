@@ -5,7 +5,7 @@
 ; Three layers, one direction: coco.api (the contract) <- coco.core (the
 ; mechanism) <- coco.runtime (the lifecycle) <- coco.cli (the surface). The
 ; plugin distributions sit beside that stack: providers, coco-tools,
-; coco-sessions, coco-compaction, coco-context, coco-clock, coco-code-agent and coco-auto-review depend on coco-api alone, coco-agent on the
+; coco-sessions, coco-compaction, coco-context, coco-clock, coco-trace, coco-code-agent and coco-auto-review depend on coco-api alone, coco-agent on the
 ; application surface it drives, and none of them is reachable from below.
 
 [importlinter]
@@ -54,6 +54,7 @@ source_modules =
     coco.provider_anthropic
     coco.sessions
     coco.tools
+    coco.trace
 forbidden_modules =
     coco.core
     coco.runtime

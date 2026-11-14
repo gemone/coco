@@ -54,7 +54,11 @@ terminal-bench（coco leg only，模板预注册）：
 
 ## Transcript 归档
 
-coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），session JSONL 在跑完的当场归档到任务目录（`session.jsonl`）。共享 `COCO_CONFIG_HOME`（setup-node.sh 建在 /workspace/eval/config-home）持有 config.yaml/credentials.yaml 副本与 eval-code profile；`--model` 按次指定、不落记忆状态。不使用 `--ephemeral`：持久化正是评测证据链的一部分。
+coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），session JSONL 在跑完的当场归档到任务目录（`session.jsonl`）。驱动把共享 `COCO_CONFIG_HOME`（setup-node.sh 建在 /workspace/eval/config-home，持有 config.yaml/credentials.yaml 副本与 eval-code profile）复制成每任务独立的 `<task-dir>/config-home/`，再往副本的 config.yaml 写入 `trace.path`；共享目录因此只读，并发任务不会写同一个事件文件。`--model` 按次指定、不落记忆状态。不使用 `--ephemeral`：持久化正是评测证据链的一部分。
+
+## Ledger 与 trace 分离
+
+`session.jsonl` 是账本：只记提交进对话的内容，一轮一行。`events.jsonl` 是执行 trace：coco-trace 插件订阅总线全部事件，每个事件一行 JSON（`ts, seq, trace_id, kind, detail`），当场 flush。重试、回滚、纠正提示、工具审查这类执行细节不进账本，但全部留在 trace 里。trace 文件落在任务目录（驱动在每任务 config home 里配置），路径写进 `result.json` 的 `trace_jsonl` 字段；没有事件或插件未启用时为 `null`。
 
 ## 用法
 
@@ -71,11 +75,11 @@ coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），sess
 ## results/ 布局
 
     eval/results/<run-id>/
-      gaia/<leg>/<task-id>/{workspace/, data/, result.json, session.jsonl}
-      tb/<leg>/<task-id>/{workspace/, data/, result.json, session.jsonl}
+      gaia/<leg>/<task-id>/{workspace/, data/, config-home/, result.json, session.jsonl, events.jsonl}
+      tb/<leg>/<task-id>/{workspace/, data/, config-home/, result.json, session.jsonl, events.jsonl}
       summary.md
 
-result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco 腿附加 `session_jsonl`。
+result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco 腿附加 `session_jsonl, trace_jsonl`。
 
 ## 依赖
 

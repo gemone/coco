@@ -154,6 +154,7 @@ packages/
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
   coco-context/             # 发行版：系统提示词（插件 context，实现 SystemSpec.system_context：基础指令 + AGENTS.md/CLAUDE.md）
   coco-clock/               # 发行版：每回合注入当前本地时间（插件 clock，实现 SystemSpec.system_context）
+  coco-trace/               # 发行版：把事件总线的完整执行流落成 JSONL 轨迹（插件 trace，与 session 账本分离）
   coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions、clock 与 context）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
 ```
@@ -361,4 +362,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-code-agent` 与 `coco-auto-review` 只依赖 `coco-api` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-trace`、`coco-code-agent` 与 `coco-auto-review` 只依赖 `coco-api` |

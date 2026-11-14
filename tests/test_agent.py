@@ -84,6 +84,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "context",
         "auto-review",
         "agent-commands",
+        "trace",
     ]
     assert registry.plugin_names("echo") == [
         "tools",
@@ -95,6 +96,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "auto-review",
         "agent-echo",
         "agent-commands",
+        "trace",
     ]
 
 
@@ -173,6 +175,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "context",
         "auto-review",
         "agent-commands",
+        "trace",
     ]
     assert plan.selected == {Loop: "simple", Sessions: "sessions", ReviewGuard: "auto-review"}
 
@@ -197,6 +200,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "context",
         "auto-review",
         "agent-commands",
+        "trace",
         "chat:Extra",
     ]
     assert plan.order[-1].dist == "driver"
