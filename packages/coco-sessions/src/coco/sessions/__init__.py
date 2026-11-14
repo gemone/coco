@@ -514,6 +514,48 @@ class SessionStore(Plugin):
         live.lines += 1
         self._prune(exclude=session.id)
 
+    def fork(self, source: Session) -> Session:
+        """Branch a conversation: a fresh stored session carrying its history.
+
+        The store names the branch -- ``begin`` turns the placeholder into a
+        fresh id and reserves it on disk -- and the copied history lands as one
+        line, because the whole list is the delta against the empty
+        reservation. The source is untouched. This is the persisted level;
+        the loop's transaction boundaries clone in memory with
+        ``Session.fork`` instead, which needs no id and never writes.
+        """
+        forked = Session(id=_PLACEHOLDER, messages=list(source.messages))
+        self.begin(forked)
+        self.turn_done(forked)
+        return forked
+
+    def adopt(self, source: Session, target: Session) -> None:
+        """Commit one branch into another: copy the messages, land the delta.
+
+        The store-level spelling of a commit --
+        ``target.messages[:] = source.messages`` then ``turn_done`` -- kept
+        here so drivers and evals express it in one call and get the minimal
+        write the live cursor already implies: only what the target had not
+        landed before goes into the file.
+        """
+        target.messages[:] = list(source.messages)
+        self.turn_done(target)
+
+    def drop(self, session_id: str) -> None:
+        """Discard one stored session: transcript, sidecar assets, live state.
+
+        Rollback cleanup, idempotent by design: an unknown id -- a branch that
+        never landed -- touches nothing rather than failing the caller that is
+        already unwinding. A malformed id still raises before any path is
+        composed, like every other id the store accepts.
+        """
+        _segment(session_id)
+        with contextlib.suppress(OSError):
+            (self._dir / f"{session_id}.jsonl").unlink()
+        shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
+        self._live_map.pop(session_id, None)
+        self._summaries.pop(session_id, None)
+
     def list_sessions(self) -> tuple[SessionInfo, ...]:
         """Every stored session, newest first.
 

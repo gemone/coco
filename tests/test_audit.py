@@ -8,6 +8,7 @@ one-shot guard for truncated-empty replies.
 """
 
 import json
+import re
 
 import pytest
 from msgspec.structs import replace
@@ -94,6 +95,81 @@ async def test_an_old_session_without_audit_fields_still_loads(data_home):
 
     assert [m.text for m in loaded.messages] == ["hi", "done", "out"]
     assert all(m.finish_reason is None and m.usage is None for m in loaded.messages)
+
+
+# --- session transactions ---------------------------------------------------------
+
+
+async def test_the_store_forks_a_session_into_a_fresh_id_with_its_history(data_home):
+    """``fork`` branches a stored conversation: a new uuid4 id, reserved and
+    seeded with the copied history as one line, while the source file and the
+    source session stay exactly as they were."""
+    store = await store_for()
+    source = Session(id="cli")
+    store.begin(source)
+    source.append(Message.human("hello"))
+    source.append(Message.agent("hi"))
+    store.turn_done(source)
+    before = list(source.messages)
+
+    forked = store.fork(source)
+
+    assert re.fullmatch(r"[0-9a-f]{32}", forked.id)
+    assert forked.id != source.id
+    assert list(forked.messages) == before
+    assert list(source.messages) == before, "the source is untouched"
+    assert {info.id for info in store.list_sessions()} == {source.id, forked.id}
+
+    lines = _lines(data_home / "sessions" / f"{forked.id}.jsonl")
+    assert [line["kind"] for line in lines] == ["begin", "turn"], "one seeded line"
+    assert [m["content"] for m in lines[1]["messages"]] == ["hello", "hi"]
+    assert list(store.load(forked.id).messages) == before
+
+
+async def test_dropping_a_session_removes_its_file_assets_and_listing(data_home):
+    """``drop`` is rollback cleanup: transcript, sidecar assets and the live
+    cursor go; an unknown id is an idempotent no-op, so an unwinding caller
+    never fails on a branch that never landed."""
+    store = await store_for()
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("hi"))
+    store.turn_done(session)
+    path = data_home / "sessions" / f"{session.id}.jsonl"
+    assets = data_home / "sessions" / "assets" / session.id
+    assets.mkdir(parents=True)
+    (assets / "asset.png").write_bytes(b"x")
+    store.load(session.id)  # warm the live cursor
+
+    store.drop(session.id)
+
+    assert not path.exists()
+    assert not assets.exists()
+    assert store.list_sessions() == ()
+    with pytest.raises(ValueError, match="no session starts with"):
+        store.load(session.id)
+    store.drop(session.id)  # a second drop is a no-op
+
+
+async def test_adopt_commits_a_fork_and_lands_only_the_delta(data_home):
+    """``adopt`` is the store-level commit: the target takes the source's
+    messages, and ``turn_done`` writes only what the target had not landed --
+    one line for the new reply, not a rewritten transcript."""
+    store = await store_for()
+    target = Session(id="cli")
+    store.begin(target)
+    target.append(Message.human("question"))
+    store.turn_done(target)
+    fork = target.fork()
+    fork.append(Message.agent("reply"))
+
+    store.adopt(fork, target)
+
+    lines = _lines(data_home / "sessions" / f"{target.id}.jsonl")
+    assert [line["kind"] for line in lines] == ["begin", "turn", "turn"]
+    assert [m["content"] for m in lines[2]["messages"]] == ["reply"], "only the delta"
+    loaded = store.load(target.id)
+    assert [m.content for m in loaded.messages] == ["question", "reply"]
 
 
 # --- the openai chat audit ----------------------------------------------------------
@@ -313,28 +389,38 @@ def truncated() -> Message:
 
 
 async def test_a_truncated_empty_reply_recovers_with_one_corrective_message():
-    """The guard fires once: the corrective message lands on the ledger, the
-    retry's reply is processed like any other, and no second retry follows."""
+    """The guard fires once, as a transaction: the corrective prompt is
+    call-time only, the truncated reply never lands, and the retry's reply is
+    the ledger's sole addition. The trace keeps the scaffolding."""
     outcome = await scripted_turn(truncated(), Message.agent("the answer"))
 
     assert outcome.failure is None
     assert len(ScriptedModel.tools_seen) == 2, "one retry follows the truncated call"
-    users = [m for m in outcome.session.messages if m.role == "user"]
-    assert [m.text for m in users[1:]] == [_TRUNCATED_NUDGE], "exactly one corrective message"
-    assert outcome.session.messages[-1].content == "the answer"
+    assert [m.content for m in outcome.session.messages] == ["hi", "the answer"]
+    first, retry = ScriptedModel.messages_seen
+    assert [m.text for m in first] == ["hi"], "the truncated attempt saw no corrective"
+    assert [m.text for m in retry] == ["hi", _TRUNCATED_NUDGE], "the retry sees it"
+
+    corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert [e.detail for e in corrections] == [
+        {"text": _TRUNCATED_NUDGE, "reason": "truncated_empty"}
+    ]
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [{"reason": "truncated_empty", "attempt": "1"}]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": "the answer"}
 
 
 async def test_a_persistently_truncated_model_ends_after_one_retry():
-    """One retry is all the guard spends: the turn ends with the still-empty
-    reply, whose ``length`` finish keeps the failure explicit in the ledger."""
+    """One retry is all the guard spends: the still-empty reply is the turn's
+    explicit failure marker -- its ``length`` finish survives -- and the
+    corrective prompt stays out of the ledger."""
     outcome = await scripted_turn(truncated(), truncated())
 
     assert outcome.failure is None
     assert len(ScriptedModel.tools_seen) == 2, "no second retry"
     users = [m for m in outcome.session.messages if m.role == "user"]
-    assert [m.text for m in users[1:]] == [_TRUNCATED_NUDGE]
+    assert [m.text for m in users] == ["hi"], "no corrective message on the ledger"
     final = outcome.session.messages[-1]
     assert final.text == ""
     assert final.finish_reason == "length"
@@ -364,8 +450,8 @@ def call(n: int) -> Message:
 
 async def test_the_round_budget_ends_in_one_capilogue_round():
     """``max_rounds=2``: the over-budget reply's calls get their marker, one
-    corrective message and one tool-less call follow, and the capilogue reply
-    is the turn's final reply."""
+    corrective prompt and one tool-less call follow, and only the capilogue
+    reply lands -- the prompt is call-time only."""
     outcome = await scripted_turn(
         call(1), call(2), call(3), Message.agent("wrapping up"),
         loop_config={"max_rounds": 2},
@@ -382,13 +468,17 @@ async def test_the_round_budget_ends_in_one_capilogue_round():
         "tool",
         "assistant",
         "tool",
-        "user",
         "assistant",
     ]
     assert outcome.session.messages[5].tool_calls[0].id == "t3"
     assert outcome.session.messages[6].content == "(round limit reached)"
-    assert outcome.session.messages[7].content == _CAPILOGUE_PROMPT
+    assert all(m.content != _CAPILOGUE_PROMPT for m in outcome.session.messages)
+    assert [m.text for m in ScriptedModel.messages_seen[3]][-1] == _CAPILOGUE_PROMPT
     assert outcome.session.messages[-1].content == "wrapping up"
+    corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert [e.detail for e in corrections] == [
+        {"text": _CAPILOGUE_PROMPT, "reason": "round_limit"}
+    ]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": "wrapping up"}
     asked = {c.id for m in outcome.session.messages if m.role == "assistant" for c in m.tool_calls}
@@ -397,8 +487,10 @@ async def test_the_round_budget_ends_in_one_capilogue_round():
 
 
 async def test_an_empty_capilogue_reply_marks_the_drop_explicitly():
-    """A capilogue that produces nothing falls back to the limit marker: the
-    turn's reply names the drop instead of silently ending on empty text."""
+    """A capilogue that produces nothing is rolled back -- the empty reply
+    never lands -- and the turn's reply falls back to the limit marker, naming
+    the drop instead of silently ending on empty text. The trace keeps the
+    rollback."""
     outcome = await scripted_turn(
         call(1), call(2), call(3), Message.agent(""),
         loop_config={"max_rounds": 2},
@@ -407,6 +499,17 @@ async def test_an_empty_capilogue_reply_marks_the_drop_explicitly():
     assert outcome.failure is None
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": "(round limit reached)"}
+    rollbacks = [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
+    assert [e.detail for e in rollbacks] == [{"reason": "empty_capilogue"}]
+    assert [m.role for m in outcome.session.messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+    ], "the empty capilogue reply never lands"
     assert "(round limit reached)" in [
         m.content for m in outcome.session.messages if m.role == "tool"
     ]

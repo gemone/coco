@@ -162,6 +162,19 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
         """Append. Returns nothing: every call site already holds the message."""
         self.messages.append(message)
 
+    def fork(self) -> Session:
+        """An in-memory clone: a new session owning a copy of this history.
+
+        The copy owns its list, so appending to it never reaches the original.
+        This is the level the loop takes at a transaction boundary -- before
+        staging scaffold messages (a corrective prompt, a discarded reply) --
+        and it is never persisted on its own; the id rides along because the
+        clone only supplies messages to a model call. To branch a conversation
+        *on disk*, with a fresh id and its own transcript, use the store's
+        ``fork``, where the id machinery lives.
+        """
+        return Session(id=self.id, messages=list(self.messages))
+
 
 class EventKind(StrEnum):
     """Closed set of events. Members arrive with their first producer.
@@ -176,6 +189,13 @@ class EventKind(StrEnum):
     ``REVIEW`` ``{call, text}``, one report about call ``call`` from the
     tool-review extension point -- an unavailable reviewer is the report a
     review puts here today; the denial itself lands as the call's result.
+
+    Turn transactions: ``CORRECTION`` ``{text, reason}``, one corrective
+    prompt sent to the model without landing on the ledger -- ``reason`` names
+    the guard that staged it; ``RETRY`` ``{reason, attempt}``, one corrective
+    call about to replace a reply the ledger never keeps; ``ROLLBACK``
+    ``{reason}``, a forked attempt discarded instead of committed. The
+    scaffolding lives in the trace; the ledger keeps committed turns only.
     """
 
     TURN_STARTED = "turn.started"
@@ -186,6 +206,9 @@ class EventKind(StrEnum):
     TOOL_STARTED = "tool.started"
     TOOL_FINISHED = "tool.finished"
     REVIEW = "review"
+    CORRECTION = "correction"
+    RETRY = "retry"
+    ROLLBACK = "rollback"
 
 
 class Priority(IntEnum):

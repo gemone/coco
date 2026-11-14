@@ -31,11 +31,23 @@ class Sessions(Protocol):
     begun the same second never share one), ``turn_done`` appends the turn's
     authoritative messages. ``load`` folds a file back into a ``Session``;
     ``list_sessions``/``latest`` read the directory.
+
+    A turn is a transaction. ``fork`` branches a stored conversation into a
+    fresh session -- the persisted level of ``Session.fork``'s in-memory clone
+    -- and ``adopt`` commits one branch back into another with the minimal
+    delta write. ``drop`` is rollback cleanup: the branch's transcript and
+    assets go away, an unknown id touches nothing.
     """
 
     def begin(self, session: Session) -> None: ...
 
     def turn_done(self, session: Session) -> None: ...
+
+    def fork(self, source: Session) -> Session: ...
+
+    def adopt(self, source: Session, target: Session) -> None: ...
+
+    def drop(self, session_id: str) -> None: ...
 
     def list_sessions(self) -> tuple[SessionInfo, ...]: ...
 

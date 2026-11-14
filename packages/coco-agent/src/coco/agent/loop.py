@@ -137,6 +137,16 @@ class AgentLoop(Plugin, Loop):
         it closes with ``TURN_FINISHED``, so the front's ribbon never keeps a
         clock running for a turn that is already over.
 
+        The ledger is the committed conversation; the events are the full
+        audit. The loop's scaffolding runs as transactions: the truncated-empty
+        retry and the capilogue stage their corrective prompt as a
+        call-time-only message (``base = session.fork()`` supplies the
+        committed history), so the prompt never lands, and a reply the ledger
+        must not keep -- the truncated one, an empty capilogue -- is discarded.
+        The trace keeps the scaffolding as ``CORRECTION``/``RETRY``/
+        ``ROLLBACK`` events, so what a front shows and what the transcript
+        keeps are two views of one turn.
+
         Every model call streams: its thinking arrives as
         ``ASSISTANT_REASONING`` events and its body text as
         ``ASSISTANT_DELTA`` events, coalesced per kind by the sink, and the
@@ -173,10 +183,13 @@ class AgentLoop(Plugin, Loop):
                     sink.flush()
                     # The truncated-empty guard: a reply that came back empty
                     # with finish_reason "length" produced nothing usable --
-                    # neither a body to show nor a call to run. One corrective
-                    # prompt and one retry per turn, with the toolset as
-                    # usual; the retry's reply is processed like any other.
-                    # A tool call, or a None/"stop" finish, never retries.
+                    # neither a body to show nor a call to run. A transaction:
+                    # the corrective prompt is a call-time-only message and
+                    # the truncated reply never lands, so the ledger keeps
+                    # only the retry's reply (or, when that is cut off too,
+                    # its explicit failure marker). One retry per turn, with
+                    # the toolset as usual; a tool call, or a None/"stop"
+                    # finish, never retries.
                     if (
                         not reply.text
                         and not reply.tool_calls
@@ -184,9 +197,25 @@ class AgentLoop(Plugin, Loop):
                         and not resumed
                     ):
                         resumed = True
-                        session.append(Message.human(_TRUNCATED_NUDGE))
+                        base = session.fork()
+                        correction = Message.human(_TRUNCATED_NUDGE)
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.CORRECTION,
+                                detail={"text": _TRUNCATED_NUDGE, "reason": "truncated_empty"},
+                            )
+                        )
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.RETRY,
+                                detail={"reason": "truncated_empty", "attempt": "1"},
+                            )
+                        )
                         reply = await model.complete(
-                            list(session.messages), spec=spec, tools=tools, on_delta=sink.feed
+                            [*base.messages, correction],
+                            spec=spec,
+                            tools=tools,
+                            on_delta=sink.feed,
                         )
                         sink.flush()
                 except BaseException:
@@ -222,7 +251,8 @@ class AgentLoop(Plugin, Loop):
                     # back to the marker as the turn's reply, so the drop is
                     # explicit, never silent empty narration.
                     self._fill(session, "(round limit reached)")
-                    capilogue = await self._capilogue(ctx, session, model, spec)
+                    base = session.fork()
+                    capilogue = await self._capilogue(ctx, session, model, spec, base=base)
                     if not capilogue:
                         capilogue = "(round limit reached)"
                     break
@@ -245,25 +275,32 @@ class AgentLoop(Plugin, Loop):
             tracing.pop(token)
 
     async def _capilogue(
-        self, ctx: Context, session: Session, model: Model, spec: ModelSpec
+        self, ctx: Context, session: Session, model: Model, spec: ModelSpec, *, base: Session
     ) -> str:
         """The round budget's capilogue round: one last call with no tools.
 
-        The budget was spent on a reply that still carries tool calls, and the
-        hanging calls already carry ``(round limit reached)`` -- the caller
-        filled them first, so the ledger stays balanced and wire-shaped while
-        the capilogue prompt and reply land after them. The reply is appended
-        and its text returned; empty means the model produced nothing, and the
-        caller falls back to the limit marker so the turn never ends in silent
-        empty narration. A call that raises or is cancelled flushes what it
-        streamed, emits the finish with an empty reply, and re-raises, like
-        the loop's own calls.
+        A transaction, like the truncated-empty retry: ``base`` is the ledger
+        before the round, the corrective prompt is call-time-only, and only a
+        non-empty reply is committed. The budget was spent on a reply that
+        still carries tool calls, and the hanging calls already carry
+        ``(round limit reached)`` -- the caller filled them first, so the
+        ledger stays balanced and wire-shaped. A reply with no text is
+        discarded (``ROLLBACK``) and the caller falls back to the limit marker,
+        so the turn never ends in silent empty narration. A call that raises
+        or is cancelled flushes what it streamed, emits the finish with an
+        empty reply, and re-raises, like the loop's own calls.
         """
-        session.append(Message.human(_CAPILOGUE_PROMPT))
+        correction = Message.human(_CAPILOGUE_PROMPT)
+        ctx.emit(
+            Event(
+                kind=EventKind.CORRECTION,
+                detail={"text": _CAPILOGUE_PROMPT, "reason": "round_limit"},
+            )
+        )
         sink = DeltaCoalescer(ctx)
         try:
             reply = await model.complete(
-                list(session.messages), spec=spec, tools=(), on_delta=sink.feed
+                [*base.messages, correction], spec=spec, tools=(), on_delta=sink.feed
             )
         except BaseException:
             with contextlib.suppress(Exception):
@@ -277,10 +314,13 @@ class AgentLoop(Plugin, Loop):
         reply = msgspec.structs.replace(
             reply, reasoning=sink.reasoning or None, timestamp=time.time()
         )
-        session.append(reply)
         ctx.emit(
             Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.text})
         )
+        if not reply.text:
+            ctx.emit(Event(kind=EventKind.ROLLBACK, detail={"reason": "empty_capilogue"}))
+            return ""
+        session.append(reply)
         return reply.text
 
     def _system(self, ctx: Context, session: Session, spec: ModelSpec) -> ModelSpec:

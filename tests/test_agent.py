@@ -2002,6 +2002,7 @@ class ScriptedModel(FacadePlugin, Model):
     specs_seen: ClassVar[list[ModelSpec]] = []
     tools_seen: ClassVar[list[Sequence[Tool] | None]] = []
     on_delta_seen: ClassVar[list[bool]] = []
+    messages_seen: ClassVar[list[list[Message]]] = []
 
     async def complete(
         self,
@@ -2014,6 +2015,7 @@ class ScriptedModel(FacadePlugin, Model):
         ScriptedModel.specs_seen.append(spec)
         ScriptedModel.tools_seen.append(tools)
         ScriptedModel.on_delta_seen.append(on_delta is not None)
+        ScriptedModel.messages_seen.append(list(messages))
         step = ScriptedModel.script.pop(0)
         if isinstance(step, Streamed):
             if on_delta is not None:
@@ -2217,6 +2219,7 @@ async def scripted_turn(
     ScriptedModel.specs_seen = []
     ScriptedModel.tools_seen = []
     ScriptedModel.on_delta_seen = []
+    ScriptedModel.messages_seen = []
     ThingTool.ran_with = []
     WriteTool.ran_with = []
     ThingTool.raises = tool_raises
@@ -2931,7 +2934,6 @@ async def test_the_round_limit_stops_the_loop_with_a_balanced_ledger():
         "tool",
         "assistant",
         "tool",
-        "user",
         "assistant",
     ]
     assert outcome.session.messages[4].content == "(round limit reached)"
