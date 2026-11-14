@@ -201,7 +201,7 @@ async def run_agent(
     env["COCO_CONFIG_HOME"] = cfg["config_home"]
     prompt = PROMPT_TEMPLATE.format(instruction=task["instruction"])
     proc = await asyncio.create_subprocess_exec(
-        cfg["coco"], "chat", "-p", "eval-code",
+        cfg["coco"], "chat", "-p", "eval-code", "--final-only",
         "--model", selection,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

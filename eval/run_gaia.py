@@ -181,7 +181,7 @@ async def run_one(
         error = ""
         try:
             proc = await asyncio.create_subprocess_exec(
-                cfg["coco"], "chat", "-p", "agent",
+                cfg["coco"], "chat", "-p", "agent", "--final-only",
                 "--model", selection,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
