@@ -23,6 +23,7 @@ from coco.agent.cli import register
 from coco.agent.loop import AgentLoop
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
+from coco.agent.tui import LineUI
 from coco.api import ReviewGuard, Sessions
 from coco.auto_review import AutoReview
 from coco.api.commands import CommandPlugin
@@ -320,6 +321,69 @@ def test_chat_model_flag_selects_for_this_run_without_remembering(coco_home, mon
     assert result.stdout == "echo: hi\n", "stdout carries the reply alone"
     assert "model -> local/fast" in result.stderr
     assert not (coco_home / "state.yaml").exists(), "the flag is not remembered"
+
+
+async def test_line_ui_default_mode_keeps_stdout_as_it_was(capsys):
+    """``LineUI`` with the flag off is the historical print front: the reply
+    streams to stdout and closes once at the finish, the turn end prints
+    nothing, and the selection line reports on stderr."""
+    ui = LineUI()
+    ui.set_model("local/fast")
+    await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_REASONING, detail={"text": "thinking hard"}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "echo: hi"}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "echo: hi"}))
+    await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "echo: hi"}))
+    captured = capsys.readouterr()
+    assert captured.out == "echo: hi\n"
+    assert "model -> local/fast" in captured.err
+
+
+async def test_line_ui_final_only_stdout_carries_the_replies_alone(capsys):
+    """With ``final_only`` stdout holds exactly one block per turn -- the
+    authoritative reply from ``TURN_FINISHED``; reasoning, deltas and the
+    per-call finish never reach stdout, and diagnostics stay on stderr."""
+    ui = LineUI(final_only=True)
+    for reply in ("first", "second"):
+        await ui._render(Event(kind=EventKind.TURN_STARTED))
+        await ui._render(Event(kind=EventKind.ASSISTANT_REASONING, detail={"text": "thinking hard"}))
+        await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "narration "}))
+        await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "partial"}))
+        await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply}))
+        await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply}))
+    captured = capsys.readouterr()
+    assert captured.out == "first\nsecond\n"
+    assert captured.err == ""
+
+
+async def test_line_ui_final_only_empty_reply_prints_nothing(capsys):
+    """An empty ``TURN_FINISHED`` reply -- a failed or cancelled turn -- prints
+    nothing, even after deltas streamed."""
+    ui = LineUI(final_only=True)
+    await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "partial"}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
+    await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": ""}))
+    assert capsys.readouterr().out == ""
+
+
+def test_chat_final_only_flag_holds_stdout_to_the_replies(coco_home, monkeypatch):
+    """`--final-only` keeps stdout to the authoritative per-turn replies over
+    two streamed turns: nothing else reaches stdout, stderr keeps the status
+    line."""
+    import typer
+    from coco.core.paths import config_file
+
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
+    write_yaml(config_file(), model_config(("local", "fast", "echo", "wire-fast")).plugin_config)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat", "--final-only"], input="/model local/fast\nhi\nagain\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "echo: hi\necho: again\n"
+    assert "model -> local/fast" in result.stderr
 
 
 def test_chat_model_flag_fails_before_any_turn(coco_home, monkeypatch):
@@ -2846,25 +2910,32 @@ async def test_a_raising_tool_reports_the_error_and_the_loop_continues():
 
 
 async def test_the_round_limit_stops_the_loop_with_a_balanced_ledger():
-    """``max_rounds=1``: the next reply's tool calls are filled with the limit
-    text and the loop stops -- the script holds exactly two replies, so a
-    further model call would pop an empty script and fail."""
+    """``max_rounds=1``: the over-budget reply's calls are filled with the
+    limit text, then one capilogue round lands the turn -- the script holds
+    exactly three replies, so a further model call would pop an empty script
+    and fail."""
 
     def call(n):
         return Message.agent("", tool_calls=(ToolCall(id=f"t{n}", name="read_thing"),))
 
-    outcome = await scripted_turn(call(1), call(2), loop_config={"max_rounds": 1})
+    outcome = await scripted_turn(
+        call(1), call(2), Message.agent("wrapping up"), loop_config={"max_rounds": 1}
+    )
 
     assert outcome.failure is None
-    assert len(ScriptedModel.tools_seen) == 2
+    assert len(ScriptedModel.tools_seen) == 3
+    assert ScriptedModel.tools_seen[2] == (), "the capilogue call carries no tools"
     assert [m.role for m in outcome.session.messages] == [
         "user",
         "assistant",
         "tool",
         "assistant",
         "tool",
+        "user",
+        "assistant",
     ]
     assert outcome.session.messages[4].content == "(round limit reached)"
+    assert outcome.session.messages[-1].content == "wrapping up"
     asked = {c.id for m in outcome.session.messages if m.role == "assistant" for c in m.tool_calls}
     answered = {m.tool_call_id for m in outcome.session.messages if m.role == "tool"}
     assert asked == answered == {"t1", "t2"}, "the ledger stays balanced"

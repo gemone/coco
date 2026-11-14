@@ -1851,6 +1851,11 @@ class ChatUI(Plugin, Gate, Console):
     #: ``"auto"``, ``"tui"`` or ``"line"``; see the class docstring.
     front: ClassVar[FrontMode] = "auto"
 
+    #: Whether stdout carries only each turn's authoritative reply (the print
+    #: front's ``--final-only``); :class:`LineUI`'s constructor sets it, every
+    #: other front keeps it off.
+    final_only: bool = False
+
     def __init__(self) -> None:
         self._wake = anyio.Event()
         self._bridge: Bridge | None = None
@@ -2101,7 +2106,10 @@ class ChatUI(Plugin, Gate, Console):
         is pinned by ``ASSISTANT_FINISHED``; ``TURN_FINISHED`` only stops the
         ribbon. The TUI takes the ribbon's state per event (thinking, running,
         ready) and shows reasoning as a dim thinking block; line mode streams
-        only the body deltas to stdout and closes the line once per call."""
+        only the body deltas to stdout and closes the line once per call.
+        With ``final_only`` line mode holds stdout to one block per turn --
+        exactly ``TURN_FINISHED``'s reply -- and reasoning, deltas and the
+        per-call finish are suppressed; diagnostics keep to stderr."""
         detail = event.detail or {}
         tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
         if self._app is not None:
@@ -2127,14 +2135,16 @@ class ChatUI(Plugin, Gate, Console):
         if event.kind is EventKind.TURN_STARTED:
             self._streamed = False
         elif event.kind is EventKind.ASSISTANT_DELTA:
-            typer.echo(detail["text"], nl=False)
-            self._streamed = True
+            if not self.final_only:
+                typer.echo(detail["text"], nl=False)
+                self._streamed = True
         elif event.kind is EventKind.ASSISTANT_FINISHED:
-            if self._streamed:
-                typer.echo()
-            elif detail["reply"]:
-                typer.echo(detail["reply"])
-            self._streamed = False
+            if not self.final_only:
+                if self._streamed:
+                    typer.echo()
+                elif detail["reply"]:
+                    typer.echo(detail["reply"])
+                self._streamed = False
         elif tool_line:
             if event.kind is EventKind.TOOL_STARTED:
                 typer.echo(f"● {detail['tool']} {detail['args']}", err=True)
@@ -2142,8 +2152,14 @@ class ChatUI(Plugin, Gate, Console):
                 typer.echo(f"  └ {detail['result']}", err=True)
         elif event.kind is EventKind.REVIEW:
             typer.echo(detail["text"], err=True)
-        # TURN_FINISHED prints nothing -- the reply already streamed or landed
-        # -- and reasoning has no line-mode branch: thinking stays off stdout.
+        elif event.kind is EventKind.TURN_FINISHED and self.final_only and detail.get("reply"):
+            # ``--final-only``: stdout carries exactly this -- the turn's
+            # authoritative reply -- and nothing streamed before it; an empty
+            # reply (a failed or cancelled turn) prints nothing.
+            typer.echo(detail["reply"])
+        # The default keeps ``TURN_FINISHED`` silent -- the reply already
+        # streamed or landed -- and reasoning has no line-mode branch:
+        # thinking stays off stdout in either mode.
 
     async def receive(self) -> str | None:
         """The next line, or ``None`` at EOF / a closed front.
@@ -2235,6 +2251,17 @@ class AgentUI(ChatUI):
 
 
 class LineUI(ChatUI):
-    """The ``coco chat`` front: stdin lines and plain output, never the TUI."""
+    """The ``coco chat`` front: stdin lines and plain output, never the TUI.
 
+    With ``final_only`` stdout carries only the authoritative per-turn reply,
+    written exactly once at each ``TURN_FINISHED``; reasoning and deltas are
+    suppressed and status, tool and review lines keep to stderr -- the mode a
+    machine driver reads.
+    """
+
+    front: ClassVar[FrontMode] = "line"
+
+    def __init__(self, *, final_only: bool = False) -> None:
+        super().__init__()
+        self.final_only = final_only
     front: ClassVar[FrontMode] = "line"

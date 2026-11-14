@@ -141,9 +141,11 @@ the core never imports.
   above the editor: rows read `/name  summary`, the list filters by prefix,
   up/down move the highlight, tab or enter accepts the highlighted name into
   the editor (a second enter submits), escape closes. Line mode has no panel;
-  `/model` with no argument prints the usage line. `/reload` re-reads configuration and the
-  credential cache without re-solving the assembly; a selection that still
-  resolves survives, one that does not is cleared with a report.
+  `/model` with no argument prints the usage line. `/reload` re-reads
+  configuration and the credential cache without re-solving the assembly; a
+  selection that still resolves survives, one that does not is cleared with a
+  report. With `--final-only` stdout carries only the authoritative per-turn
+  reply, for machine consumption; stderr keeps status, reasoning and tools.
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation
   that needs no network. The bundled `echo` profile assembles it for tests and
   development; the add-provider `type` list never offers `echo`. Real providers

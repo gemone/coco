@@ -47,6 +47,13 @@ EPHEMERAL = typer.Option(
     False, "--ephemeral", help="Keep the conversation in memory: resume nothing, persist nothing."
 )
 
+#: ``--final-only``: stdout carries only the authoritative per-turn reply.
+FINAL_ONLY = typer.Option(
+    False,
+    "--final-only",
+    help="stdout carries only the authoritative per-turn reply; status and tools stay on stderr.",
+)
+
 #: Nominal characters one image adds to the context estimate. Real cost is the
 #: provider's image tokenization; this is a rough equivalent, not a measurement.
 _IMAGE_CONTEXT_CHARS = 6000
@@ -84,6 +91,7 @@ def chat(
     resume: str | None = RESUME,
     model: str | None = MODEL,
     ephemeral: bool = EPHEMERAL,
+    final_only: bool = FINAL_ONLY,
 ) -> None:
     """Read lines from stdin and print each turn's reply on stdout; never the TUI.
 
@@ -94,11 +102,21 @@ def chat(
     ``--resume <prefix>`` choose another. ``--ephemeral`` keeps the conversation
     in memory and touches no session file; it cannot be combined with
     ``--resume``. ``--model <provider>/<model>`` selects the model for this run
-    only and leaves the remembered selection alone.
+    only and leaves the remembered selection alone. ``--final-only`` holds
+    stdout to the authoritative per-turn reply -- machine consumption; stderr
+    keeps status, reasoning and tools.
     """
     if ephemeral and resume is not None:
         _fail(CocoError("--ephemeral cannot be combined with --resume"))
-    _launch(profile, new=new, resume=resume, model=model, ephemeral=ephemeral, ui=LineUI)
+    _launch(
+        profile,
+        new=new,
+        resume=resume,
+        model=model,
+        ephemeral=ephemeral,
+        final_only=final_only,
+        ui=LineUI,
+    )
 
 
 def _launch(
@@ -109,6 +127,7 @@ def _launch(
     ui: type[ChatUI],
     model: str | None = None,
     ephemeral: bool = False,
+    final_only: bool = False,
     resume_latest: bool = True,
 ) -> None:
     """Run one session with ``ui`` as the injected front.
@@ -127,6 +146,7 @@ def _launch(
                 ui=ui,
                 model=model,
                 ephemeral=ephemeral,
+                final_only=final_only,
                 resume_latest=resume_latest,
             ),
             backend="trio",
@@ -148,6 +168,7 @@ async def _run(
     ui: type[ChatUI] = ChatUI,
     model: str | None = None,
     ephemeral: bool = False,
+    final_only: bool = False,
     resume_latest: bool = True,
 ) -> None:
     """Run one session against ``profile`` with the injected ``ui`` front.
@@ -183,6 +204,7 @@ async def _run(
             resume=resume,
             choice_override=choice_override,
             ephemeral=ephemeral,
+            final_only=final_only,
             resume_latest=resume_latest,
         ),
     )
@@ -331,6 +353,7 @@ async def _drive(
     resume: str | None = None,
     choice_override: ModelChoice | None = None,
     ephemeral: bool = False,
+    final_only: bool = False,
     resume_latest: bool = True,
 ) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
@@ -364,6 +387,11 @@ async def _drive(
     store = None if ephemeral else ctx.try_select(Sessions)
     guard = ctx.try_select(ReviewGuard)
     console.set_review(guard is not None and guard.enabled)
+    if final_only and isinstance(console, LineUI):
+        # ``--final-only``: stdout holds the authoritative per-turn reply
+        # alone. The assembly constructs the plugin bare, so the drive carries
+        # the CLI flag the last step.
+        console.final_only = True
     front = console if store is not None and isinstance(console, SessionsFront) else None
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
