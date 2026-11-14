@@ -2264,4 +2264,3 @@ class LineUI(ChatUI):
     def __init__(self, *, final_only: bool = False) -> None:
         super().__init__()
         self.final_only = final_only
-    front: ClassVar[FrontMode] = "line"
