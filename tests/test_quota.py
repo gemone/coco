@@ -108,3 +108,21 @@ async def test_a_non_quota_provider_error_keeps_the_provider_category():
     assert [e.detail for e in turn_events(outcome)] == [
         {"reply": "", "error": "provider"}
     ]
+
+
+def test_a_quota_refusal_exits_with_the_dedicated_code():
+    """Drivers tell quota apart by exit code, not by parsing stderr: tool
+    output and answers share that stream, so '429' text is ambiguous."""
+    import pytest
+    import typer
+    from coco.api.errors import QuotaExceeded
+    from coco.cli import QUOTA_EXIT, _fail
+    from coco.api.errors import ProviderError
+
+    with pytest.raises(typer.Exit) as raised:
+        _fail(QuotaExceeded("Error code: 429 - quota"))
+    assert raised.value.exit_code == QUOTA_EXIT
+
+    with pytest.raises(typer.Exit) as raised:
+        _fail(ProviderError("boom"))
+    assert raised.value.exit_code == 2

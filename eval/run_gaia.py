@@ -97,7 +97,10 @@ def leg_slug(kind: str, selection: str) -> str:
 
 #: Signals that the provider's quota is exhausted. A run that hits one cannot
 #: produce valid data, so it stops instead of burning the rest of the queue.
-_QUOTA_SIGNALS = ("429", "usage limit", "quota", "quotaexceeded")
+#: The framework marks quota refusals with this exit code and this phrase.
+#: Do not match bare "429"/"quota": tool output and answers share stderr.
+QUOTA_EXIT = 75
+_QUOTA_SIGNALS = ("provider quota exceeded",)
 
 
 def quota_signal(text: str) -> bool:
@@ -348,7 +351,7 @@ async def run_one(
                 await proc.communicate()
         except FileNotFoundError:
             error = f"coco binary not found: {cfg['coco']}"
-        if quota_signal(stderr_text) or quota_signal(error):
+        if returncode == QUOTA_EXIT or quota_signal(stderr_text) or quota_signal(error):
             abort.trip("provider quota")
             error = error or stderr_text[-2000:] or "provider quota"
         elif (
