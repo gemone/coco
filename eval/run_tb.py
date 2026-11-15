@@ -352,7 +352,7 @@ async def run_one(
             result["error"] = agent["error"]
             quota = agent.get("returncode") == QUOTA_EXIT
             if quota:
-                abort.trip("provider quota")
+                abort.quota_task_failed()
                 result["error"] = (
                     result["error"] or agent["stderr"][-2000:] or "provider quota"
                 )

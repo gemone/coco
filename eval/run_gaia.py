@@ -101,6 +101,10 @@ def leg_slug(kind: str, selection: str) -> str:
 #: only quota signal: stderr carries tool output and answers too, so text
 #: matching is not a contract.
 QUOTA_EXIT = 75
+#: A quota refusal is retried this many times per task before the task is
+#: recorded as a failure; several consecutive task failures stop the run.
+QUOTA_RETRIES = 2
+QUOTA_TRIP_AFTER = 3
 
 
 class Abort:
@@ -114,6 +118,15 @@ class Abort:
     def __init__(self) -> None:
         self.reason: str | None = None
         self._stopped: dict[str, str] = {}
+        self.quota_failures = 0
+
+    def quota_task_failed(self) -> None:
+        """One task exhausted its quota retries. Rate-limit refusals are
+        occasionally jitter, so the run only stops after several tasks in a
+        row could not get through."""
+        self.quota_failures += 1
+        if self.quota_failures >= QUOTA_TRIP_AFTER:
+            self.trip("provider quota")
 
     def trip(self, reason: str) -> None:
         if self.reason is None:
@@ -320,33 +333,47 @@ async def run_one(
         error = ""
         stderr_text = ""
         returncode = -1
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                cfg["coco"], "chat", "-p", "agent", "--final-only",
-                "--model", selection,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                stdin=asyncio.subprocess.PIPE,
-                cwd=str(run_dir / "workspace"),
-                env=env,
-            )
+        attempts = 0
+        while True:
             try:
-                out, err = await asyncio.wait_for(
-                    proc.communicate(prompt.encode()), timeout=cfg["timeout"]
+                proc = await asyncio.create_subprocess_exec(
+                    cfg["coco"], "chat", "-p", "agent", "--final-only",
+                    "--model", selection,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    stdin=asyncio.subprocess.PIPE,
+                    cwd=str(run_dir / "workspace"),
+                    env=env,
                 )
-                prediction = out.decode(errors="replace") if out else ""
-                stderr_text = err.decode(errors="replace") if err else ""
-                returncode = proc.returncode or 0
-                if returncode != 0:
-                    error = stderr_text[-2000:]
-            except TimeoutError:
-                timeout_flag = True
-                proc.kill()
-                await proc.communicate()
-        except FileNotFoundError:
-            error = f"coco binary not found: {cfg['coco']}"
+                try:
+                    out, err = await asyncio.wait_for(
+                        proc.communicate(prompt.encode()), timeout=cfg["timeout"]
+                    )
+                    prediction = out.decode(errors="replace") if out else ""
+                    stderr_text = err.decode(errors="replace") if err else ""
+                    returncode = proc.returncode or 0
+                    if returncode != 0:
+                        error = stderr_text[-2000:]
+                except TimeoutError:
+                    timeout_flag = True
+                    proc.kill()
+                    await proc.communicate()
+            except FileNotFoundError:
+                error = f"coco binary not found: {cfg['coco']}"
+            if returncode == QUOTA_EXIT and attempts < QUOTA_RETRIES:
+                # Occasional jitter: retry the same task on a fresh data home
+                # after a short backoff instead of giving the run up.
+                attempts += 1
+                await asyncio.sleep(15 * attempts)
+                shutil.rmtree(data_home, ignore_errors=True)
+                prediction = ""
+                stderr_text = ""
+                error = ""
+                returncode = -1
+                continue
+            break
         if returncode == QUOTA_EXIT:
-            abort.trip("provider quota")
+            abort.quota_task_failed()
             error = error or stderr_text[-2000:] or "provider quota"
         elif (
             not timeout_flag

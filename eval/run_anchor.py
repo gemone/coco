@@ -163,7 +163,7 @@ async def run_one(
             response = getattr(exc, "response", None)
             quota = quota or getattr(response, "status_code", None) == 429
         if quota:
-            abort.trip("provider quota")
+            abort.quota_task_failed()
             error = error or "provider quota"
         seconds = time.monotonic() - started
         expected = str(row["Final answer"])
