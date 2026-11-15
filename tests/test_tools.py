@@ -173,3 +173,23 @@ async def test_the_agent_profile_aggregates_the_six_tools_through_the_hook(coco_
         names = sorted(t.name for ts in ctx.hook.tools() for t in ts)
 
     assert names == ["edit_file", "glob", "grep", "read_file", "run_command", "write_file"]
+
+async def test_a_timed_out_command_takes_its_children_with_it(tmp_path, monkeypatch):
+    """The timeout kills the command's process group, not just the shell:
+    a pipeline's members must not survive as orphans."""
+    import os
+
+    import anyio
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_COMMAND_TIMEOUT", 0.5)
+    pidfile = tmp_path / "child.pid"
+    out = await builtin.RunCommand().run(
+        {"command": f"sh -c 'sleep 30 & echo $! > {pidfile}; wait'"}
+    )
+
+    assert "timed out" in out
+    await anyio.sleep(0.1)
+    pid = int(pidfile.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

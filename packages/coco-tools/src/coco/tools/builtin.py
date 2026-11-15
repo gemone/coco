@@ -6,7 +6,10 @@ on failure (the loop turns the exception into the result text) and clip
 huge-but-valid output instead of refusing it.
 """
 
+import contextlib
+import os
 import re
+import signal
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from subprocess import PIPE
@@ -150,6 +153,12 @@ class EditFile:
         return f"edited {path}"
 
 
+def _kill_tree(proc: Any) -> None:
+    """Kill the command's whole process group; the group is its session."""
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 class RunCommand:
     """``run_command``: one bash command; a non-zero exit is data, not failure."""
 
@@ -164,20 +173,38 @@ class RunCommand:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
+        command = ["bash", "-c", arguments["command"]]
+        # The command runs in its own session so the timeout can kill the
+        # whole tree: killing the direct child alone leaves a pipeline's
+        # members (``... | grep ...``) orphaned and running.
+        proc = await anyio.open_process(
+            command,
+            stdout=PIPE,
+            stderr=PIPE,
+            cwd=Path.cwd(),
+            start_new_session=True,
+        )
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+
+        async def drain(stream: Any, sink: list[bytes]) -> None:
+            sink.extend([chunk async for chunk in stream])
+
         try:
             with anyio.fail_after(_COMMAND_TIMEOUT):
-                done = await anyio.run_process(
-                    ["bash", "-c", arguments["command"]],
-                    stdout=PIPE,
-                    stderr=PIPE,
-                    check=False,
-                    cwd=Path.cwd(),
-                )
+                async with anyio.create_task_group() as group:
+                    group.start_soon(drain, proc.stdout, out_chunks)
+                    group.start_soon(drain, proc.stderr, err_chunks)
+                    await proc.wait()
         except TimeoutError:
+            _kill_tree(proc)
             return f"(timed out after {int(_COMMAND_TIMEOUT)}s)"
-        out = done.stdout.decode("utf-8", errors="replace")
-        err = done.stderr.decode("utf-8", errors="replace")
-        sections = [f"exit {done.returncode}"]
+        finally:
+            with contextlib.suppress(Exception):
+                await proc.aclose()
+        out = b"".join(out_chunks).decode("utf-8", errors="replace")
+        err = b"".join(err_chunks).decode("utf-8", errors="replace")
+        sections = [f"exit {proc.returncode}"]
         if out:
             sections += ["stdout:", _head(out)]
         if err:

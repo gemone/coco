@@ -11,9 +11,11 @@ and clip huge-but-valid output to the module caps. The command shell inside
 the container is POSIX ``sh``, not bash.
 """
 
+import contextlib
 import os
 import re
 import shlex
+import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 from subprocess import PIPE
@@ -64,16 +66,33 @@ async def _exec(
     inherit the driver's terminal. A nonzero exit is data for the caller,
     not an error; a timeout raises.
     """
+    # Every exec carries a unique environment marker: killing the docker exec
+    # client on timeout leaves the in-container command running, so the
+    # timeout path sweeps the container for processes that inherited it.
+    marker = f"coco-exec-{uuid.uuid4().hex}"
+    killer = (
+        "for p in /proc/[0-9]*; do "
+        'tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
+        f'| grep -qx "COCO_EXEC={marker}" '
+        '&& kill -9 "${p#/proc/}" 2>/dev/null; done'
+    )
     try:
         with anyio.fail_after(_EXEC_TIMEOUT):
             done = await anyio.run_process(
-                ["docker", "exec", "-i", "-w", _ROOT, container, "sh", "-c", script],
+                ["docker", "exec", "-i", "-e", f"COCO_EXEC={marker}",
+                 "-w", _ROOT, container, "sh", "-c", script],
                 stdout=PIPE,
                 stderr=PIPE,
                 input=stdin_data if stdin_data is not None else b"",
                 check=False,
             )
     except TimeoutError:
+        with anyio.move_on_after(15.0):
+            with contextlib.suppress(Exception):
+                await anyio.run_process(
+                    ["docker", "exec", container, "sh", "-c", killer],
+                    stdout=PIPE, stderr=PIPE, check=False,
+                )
         raise RuntimeError(f"docker exec timed out after {int(_EXEC_TIMEOUT)}s") from None
     return done.returncode, done.stdout, done.stderr
 
