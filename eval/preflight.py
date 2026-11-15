@@ -23,7 +23,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(EVAL_DIR))
 
 from run_anchor import load_endpoint, load_legs  # noqa: E402  (eval drivers are flat)
-from run_gaia import _default_coco, quota_signal  # noqa: E402  (eval drivers are flat)
+from run_gaia import _default_coco  # noqa: E402  (eval drivers are flat)
 
 #: Profiles the drivers assemble: GAIA's ``coco chat`` default and tb's own.
 PROFILES = "agent,eval-code"
@@ -92,7 +92,7 @@ def check_models(legs: dict, config_home: str) -> list[str]:
         except Exception as exc:  # noqa: BLE001 - the failure is the datum
             failures.append(f"model {name!r} probe failed: {exc!r}")
             continue
-        if out.status_code == 429 or quota_signal(out.text):
+        if out.status_code == 429:
             failures.append(
                 f"model {name!r} has no quota: HTTP {out.status_code} {out.text[:300]}"
             )

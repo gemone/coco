@@ -20,7 +20,7 @@ sys.path.insert(0, str(EVAL_DIR / "scorer"))
 sys.path.insert(0, str(EVAL_DIR))
 
 from gaia_score import score  # noqa: E402  (eval/scorer is not a package)
-from run_gaia import Abort, gaia_subset, leg_slug, quota_signal  # noqa: E402
+from run_gaia import Abort, gaia_subset, leg_slug  # noqa: E402
 
 PROMPT_TEMPLATE = (
     "{question}\n"
@@ -160,7 +160,8 @@ async def run_one(
             )
         except Exception as exc:  # noqa: BLE001 - the error is the datum
             error = repr(exc)[:2000]
-            quota = quota or quota_signal(error)
+            response = getattr(exc, "response", None)
+            quota = quota or getattr(response, "status_code", None) == 429
         if quota:
             abort.trip("provider quota")
             error = error or "provider quota"
