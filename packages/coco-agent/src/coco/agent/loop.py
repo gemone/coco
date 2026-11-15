@@ -15,6 +15,7 @@ import anyio
 from coco.agent.capabilities import Gate, Loop
 from coco.api import tracing
 from coco.api.context import Context
+from coco.api.errors import ProviderError, QuotaExceeded
 from coco.api.hooks import ToolVerdict
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
@@ -263,6 +264,31 @@ class AgentLoop(Plugin, Loop):
             )
             ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
             finished = True
+        except ProviderError as exc:
+            # A provider failure aborts the turn: there is no retry and no
+            # corrective call. The failure keeps its own ERROR line with the
+            # provider's full message -- a console line may clip it -- and the
+            # turn closes with its category, so a failed turn is never
+            # mistaken for a normal empty reply. ``finished`` suppresses the
+            # generic close in the finally. ``QuotaExceeded`` needs nothing
+            # more: it is the abort, never a retry.
+            category = "quota" if isinstance(exc, QuotaExceeded) else "provider"
+            with contextlib.suppress(Exception):
+                ctx.emit(
+                    Event(
+                        kind=EventKind.ERROR,
+                        detail={"category": category, "text": str(exc)},
+                    )
+                )
+            with contextlib.suppress(Exception):
+                ctx.emit(
+                    Event(
+                        kind=EventKind.TURN_FINISHED,
+                        detail={"reply": "", "error": category},
+                    )
+                )
+            finished = True
+            raise
         finally:
             self._repair(session, batch)
             if not finished:
@@ -484,10 +510,28 @@ class AgentLoop(Plugin, Loop):
         if policy == "ask":
             gate = ctx.try_select(Gate)
             if gate is None:
-                return f"(denied: {call.name} needs approval and no UI is attached)"
-            if not await gate.ask(call.name, _clip(f"{call.name} {call.arguments}")):
+                denial = f"(denied: {call.name} needs approval and no UI is attached)"
+                self._report_review(ctx, call, denial)
+                return denial
+            question = _clip(f"{call.name} {call.arguments}")
+            self._report_review(ctx, call, f"approval required: {question}")
+            if not await gate.ask(call.name, question):
+                self._report_review(ctx, call, "(denied by operator)")
                 return "(denied by operator)"
         return _Plan(call=call, tool=tool, arguments=arguments)
+
+    def _report_review(self, ctx: Context, call: ToolCall, text: str) -> None:
+        """One REVIEW line about a call, clipped like every subscriber payload.
+
+        The gate path has one too: a consultation carries its reason and a
+        refusal its denial text, so the trace shows why a call paused and why
+        it was refused. Best-effort -- a poisoned bus must not turn a report
+        into the exception that replaces the decision it describes.
+        """
+        with contextlib.suppress(Exception):
+            ctx.emit(
+                Event(kind=EventKind.REVIEW, detail={"call": call.id, "text": _clip(text)})
+            )
 
     async def _review(
         self,
@@ -556,12 +600,22 @@ class AgentLoop(Plugin, Loop):
             # again -- and an escalation with no UI must not silently pass.
             gate = ctx.try_select(Gate)
             if gate is None:
-                return f"(auto-review escalated: {tool.name} needs approval and no UI is attached)"
+                denial = f"(auto-review escalated: {tool.name} needs approval and no UI is attached)"
+                self._report_review(ctx, call, denial)
+                return denial
             question = _clip(
                 f"{tool.name} {call.arguments} — auto-review: "
                 f"{verdict.reason or 'reviewer wants a human confirm'}"
             )
+            # The gate path leaves a trail too: the consultation carries the
+            # reviewer's reason, and a refusal lands its own line.
+            self._report_review(
+                ctx,
+                call,
+                f"approval required: {verdict.reason or 'reviewer wants a human confirm'}",
+            )
             if not await gate.ask(tool.name, question):
+                self._report_review(ctx, call, "(denied by operator)")
                 return "(denied by operator)"
             # The gate was consulted here; the caller must not ask again.
             return True

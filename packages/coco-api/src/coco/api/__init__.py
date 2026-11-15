@@ -23,6 +23,7 @@ from coco.api.errors import (
     DiscoveryError,
     PluginSetupError,
     ProviderError,
+    QuotaExceeded,
 )
 from coco.api.hooks import (
     PLUGGY_PROJECT,
@@ -85,6 +86,7 @@ __all__ = [
     "Priority",
     "Provenance",
     "ProviderError",
+    "QuotaExceeded",
     "ReviewGuard",
     "Role",
     "Session",

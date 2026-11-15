@@ -2473,6 +2473,11 @@ async def test_an_ask_policy_reports_a_refusal_from_the_gate():
     assert ThingTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
     assert outcome.session.messages[-1].content == "done"
+    reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert [e.detail for e in reviews] == [
+        {"call": "t1", "text": 'approval required: read_thing {"x": 1}'},
+        {"call": "t1", "text": "(denied by operator)"},
+    ], "the gate path leaves a consultation line and a denial line"
 
 
 class Reviewer(Plugin):
@@ -2779,7 +2784,10 @@ async def test_a_failing_review_falls_back_to_the_normal_gate():
     assert StubGate.asked == [("write_thing", 'write_thing {"x": 1}')]
     assert WriteTool.ran_with == [{"x": 1}]
     reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
-    assert len(reviews) == 1
+    assert [e.detail for e in reviews] == [
+        {"call": "t1", "text": "(auto-review unavailable: the reviewer fell over)"},
+        {"call": "t1", "text": 'approval required: write_thing {"x": 1}'},
+    ], "the failed reviewer reports, then the gate consultation leaves its line"
     assert outcome.failure is None
 
 
@@ -2949,9 +2957,10 @@ async def test_the_round_limit_stops_the_loop_with_a_balanced_ledger():
 
 async def test_a_provider_failure_interrupts_the_turn_but_still_closes_it():
     """The second model call fails: the exception propagates and the ledger is
-    left balanced. TURN_FINISHED still fires with an empty reply -- the front's
-    ribbon must leave its live state for a turn that is over, however it
-    ended."""
+    left balanced. The failure gets an ERROR line with its full message and
+    TURN_FINISHED closes with its category -- the front's ribbon must leave
+    its live state, and the failed turn must not look like a normal empty
+    reply."""
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
         ProviderError("boom"),
@@ -2959,8 +2968,10 @@ async def test_a_provider_failure_interrupts_the_turn_but_still_closes_it():
 
     assert isinstance(outcome.failure, ProviderError)
     assert outcome.session.messages[2].content == "the content"
+    errors = [e for e in outcome.events if e.kind is EventKind.ERROR]
+    assert [e.detail for e in errors] == [{"category": "provider", "text": "boom"}]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
-    assert [e.detail for e in finishes] == [{"reply": ""}]
+    assert [e.detail for e in finishes] == [{"reply": "", "error": "provider"}]
     asked = {c.id for m in outcome.session.messages if m.role == "assistant" for c in m.tool_calls}
     answered = {m.tool_call_id for m in outcome.session.messages if m.role == "tool"}
     assert asked == answered, "the ledger stays balanced"
@@ -3199,7 +3210,8 @@ async def test_a_failure_flushes_buffered_reasoning_before_the_empty_finish(monk
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 50}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
-        (EventKind.TURN_FINISHED, {"reply": ""}),
+        (EventKind.ERROR, {"category": "provider", "text": "boom"}),
+        (EventKind.TURN_FINISHED, {"reply": "", "error": "provider"}),
     ]
 
 
@@ -3215,7 +3227,8 @@ async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_DELTA, {"text": "partial"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
-        (EventKind.TURN_FINISHED, {"reply": ""}),
+        (EventKind.ERROR, {"category": "provider", "text": "boom"}),
+        (EventKind.TURN_FINISHED, {"reply": "", "error": "provider"}),
     ]
     assert outcome.session.messages[-1].content == "hi", "the failed reply never lands"
 
@@ -3252,7 +3265,8 @@ async def test_a_refused_flush_does_not_mask_the_model_exception(monkeypatch):
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_DELTA, {"text": "first"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
-        (EventKind.TURN_FINISHED, {"reply": ""}),
+        (EventKind.ERROR, {"category": "provider", "text": "boom"}),
+        (EventKind.TURN_FINISHED, {"reply": "", "error": "provider"}),
     ]
 
 
@@ -3326,8 +3340,12 @@ async def test_an_interrupt_mid_round_fills_the_open_call_and_still_closes():
 
     assert isinstance(outcome.failure, ProviderError)
     assert outcome.session.messages[2].content == "(turn interrupted)"
+    errors = [e for e in outcome.events if e.kind is EventKind.ERROR]
+    assert [e.detail for e in errors] == [
+        {"category": "provider", "text": "the UI died mid-approval"}
+    ]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
-    assert [e.detail for e in finishes] == [{"reply": ""}]
+    assert [e.detail for e in finishes] == [{"reply": "", "error": "provider"}]
 
 
 async def test_two_calls_in_a_round_run_concurrently():

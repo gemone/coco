@@ -18,7 +18,7 @@ from coco.agent.capabilities import Loop
 from coco.api import ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
-from coco.api.errors import ProviderError
+from coco.api.errors import ProviderError, QuotaExceeded
 from coco.api.models import ImagePart, Message, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, Model, ModelSpec
@@ -733,6 +733,62 @@ async def test_an_sdk_call_failure_raises_provider_error(plugin_cls, coco_home, 
     label = plugin_cls.provides[0][1]
     assert str(exc.value) == f"{label}: boom"
     assert isinstance(exc.value.__cause__, RuntimeError)
+
+
+class _RateLimited(Exception):
+    """An SDK refusal carrying the HTTP status the SDK errors attach."""
+
+    status_code = 429
+
+
+def _refusing_client(exc: Exception) -> SimpleNamespace:
+    """A client whose every create refuses with ``exc``."""
+
+    async def create(**kwargs: Any) -> Any:
+        raise exc
+
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        responses=SimpleNamespace(create=create),
+        messages=SimpleNamespace(create=create),
+    )
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_a_429_sdk_call_raises_quota_exceeded(plugin_cls, coco_home, monkeypatch):
+    """HTTP 429 is the quota/rate-limit signal: the adapter raises the specific
+    type so the loop can abort the turn instead of retrying it."""
+    _, model, _ = await set_up(plugin_cls, monkeypatch)
+    refusal = _RateLimited("slow down")
+    monkeypatch.setattr(plugin_cls, "_client_for", lambda self, spec: _refusing_client(refusal))
+
+    with pytest.raises(QuotaExceeded) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    label = plugin_cls.provides[0][1]
+    assert str(exc.value) == f"{label}: slow down"
+    assert isinstance(exc.value.__cause__, _RateLimited)
+    assert isinstance(exc.value, ProviderError), "the broader contract still holds"
+
+
+async def test_a_quota_message_without_a_status_raises_quota_exceeded(coco_home, monkeypatch):
+    """A gateway may spell the refusal in the message instead of attaching a
+    status; the same classification applies."""
+    _, model, _ = await set_up(OpenAIModel, monkeypatch)
+    refusal = RuntimeError("insufficient quota for this project")
+    monkeypatch.setattr(OpenAIModel, "_client_for", lambda self, spec: _refusing_client(refusal))
+
+    with pytest.raises(QuotaExceeded):
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+
+async def test_a_429_during_stream_iteration_raises_quota_exceeded(coco_home, monkeypatch):
+    """The refusal can arrive on the stream's first read; iteration failures are
+    classified by the same rule."""
+    _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=[_RateLimited("slow down")])
+
+    with pytest.raises(QuotaExceeded):
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
 
 
 # --- streaming -----------------------------------------------------------------

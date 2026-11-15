@@ -12,12 +12,12 @@ network.
 import contextlib
 import importlib.metadata
 from collections.abc import AsyncIterator, Callable, Sequence
-from typing import Any
+from typing import Any, Never
 
 import anthropic
 import anyio
 from coco.api.context import Context
-from coco.api.errors import ProviderError
+from coco.api.errors import ProviderError, QuotaExceeded
 from coco.api.models import Message
 from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
@@ -51,6 +51,26 @@ def _version() -> str:
 _USER_AGENT = f"coco/{_version()}"
 
 
+def _is_quota(exc: Exception) -> bool:
+    """Whether an SDK failure is a quota / rate-limit refusal.
+
+    The SDKs carry the HTTP status on their errors; a gateway may instead
+    spell the signal in the message, so both are checked. Either proves the
+    call cannot be retried into succeeding.
+    """
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    text = str(exc).lower()
+    return "quota" in text or "rate limit" in text or "rate_limit" in text
+
+
+def _raise(label: str, exc: Exception) -> Never:
+    """Wrap one SDK failure: ``QuotaExceeded`` for a 429-style refusal,
+    ``ProviderError`` for anything else, the SDK exception chained."""
+    error = QuotaExceeded if _is_quota(exc) else ProviderError
+    raise error(f"{label}: {exc}") from exc
+
+
 async def _close(stream: Any) -> None:
     """Close a response stream, shielded from the cancellation it may face."""
     with anyio.CancelScope(shield=True):
@@ -68,7 +88,7 @@ async def _chunks(stream: Any, label: str) -> AsyncIterator[Any]:
         async for item in stream:
             yield item
     except Exception as exc:
-        raise ProviderError(f"{label}: {exc}") from exc
+        _raise(label, exc)
 
 
 class AnthropicModel(FacadePlugin, Model):
@@ -173,12 +193,12 @@ class AnthropicModel(FacadePlugin, Model):
             try:
                 response = await client.messages.create(**kwargs)
             except Exception as exc:
-                raise ProviderError(f"{self._label}: {exc}") from exc
+                _raise(self._label, exc)
             return from_messages_response(response.model_dump())
         try:
             stream = await client.messages.create(**kwargs, stream=True)
         except Exception as exc:
-            raise ProviderError(f"{self._label}: {exc}") from exc
+            _raise(self._label, exc)
         return await self._consume(stream, MessagesStreamAccumulator(), on_delta)
 
     async def _consume(self, stream: Any, accumulator: Any, on_delta: DeltaSink) -> Message:

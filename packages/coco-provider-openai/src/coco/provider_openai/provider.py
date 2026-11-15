@@ -12,12 +12,12 @@ tests pin it without a client or a network.
 import contextlib
 import importlib.metadata
 from collections.abc import AsyncIterator, Callable, Sequence
-from typing import Any
+from typing import Any, Never
 
 import anyio
 import openai
 from coco.api.context import Context
-from coco.api.errors import ProviderError
+from coco.api.errors import ProviderError, QuotaExceeded
 from coco.api.models import Message
 from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
@@ -58,6 +58,26 @@ def _version() -> str:
 _USER_AGENT = f"coco/{_version()}"
 
 
+def _is_quota(exc: Exception) -> bool:
+    """Whether an SDK failure is a quota / rate-limit refusal.
+
+    The SDKs carry the HTTP status on their errors; a gateway may instead
+    spell the signal in the message, so both are checked. Either proves the
+    call cannot be retried into succeeding.
+    """
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    text = str(exc).lower()
+    return "quota" in text or "rate limit" in text or "rate_limit" in text
+
+
+def _raise(label: str, exc: Exception) -> Never:
+    """Wrap one SDK failure: ``QuotaExceeded`` for a 429-style refusal,
+    ``ProviderError`` for anything else, the SDK exception chained."""
+    error = QuotaExceeded if _is_quota(exc) else ProviderError
+    raise error(f"{label}: {exc}") from exc
+
+
 async def _close(stream: Any) -> None:
     """Close a response stream, shielded from the cancellation it may face."""
     with anyio.CancelScope(shield=True):
@@ -75,7 +95,7 @@ async def _chunks(stream: Any, label: str) -> AsyncIterator[Any]:
         async for item in stream:
             yield item
     except Exception as exc:
-        raise ProviderError(f"{label}: {exc}") from exc
+        _raise(label, exc)
 
 
 class _SharedModel(FacadePlugin):
@@ -212,7 +232,7 @@ class OpenAIModel(_SharedModel):
             try:
                 response = await client.chat.completions.create(**kwargs)
             except Exception as exc:
-                raise ProviderError(f"{self._label}: {exc}") from exc
+                _raise(self._label, exc)
             return from_chat_completion(response.model_dump())
         try:
             # ``include_usage`` is the audit's request: the streamed call's
@@ -221,7 +241,7 @@ class OpenAIModel(_SharedModel):
                 **kwargs, stream=True, stream_options={"include_usage": True}
             )
         except Exception as exc:
-            raise ProviderError(f"{self._label}: {exc}") from exc
+            _raise(self._label, exc)
         return await self._consume(stream, ChatStreamAccumulator(), on_delta)
 
 
@@ -250,10 +270,10 @@ class OpenAIResponsesModel(_SharedModel):
             try:
                 response = await client.responses.create(**kwargs)
             except Exception as exc:
-                raise ProviderError(f"{self._label}: {exc}") from exc
+                _raise(self._label, exc)
             return from_responses_response(response.model_dump())
         try:
             stream = await client.responses.create(**kwargs, stream=True)
         except Exception as exc:
-            raise ProviderError(f"{self._label}: {exc}") from exc
+            _raise(self._label, exc)
         return await self._consume(stream, ResponsesStreamAccumulator(), on_delta)

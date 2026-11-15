@@ -74,3 +74,14 @@ class ProviderError(CocoError):
     response that does not match the contract. Names the provider -- the
     message starts with the implementation name."""
 
+
+class QuotaExceeded(ProviderError):
+    """The provider refused the call for quota or rate limiting (HTTP 429).
+
+    A distinct type because a turn cannot recover from it: there is nothing to
+    retry and no corrective call that would pass. Adapters raise it instead of
+    the generic ``ProviderError`` so the loop can abort the turn and name the
+    failure's category. Unchanged from its parent: it stays a
+    ``ProviderError`` for every caller that only handles the broader type.
+    """
+

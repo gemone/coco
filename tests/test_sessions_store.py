@@ -632,26 +632,140 @@ async def test_a_stamped_message_round_trips_through_load(data_home):
     assert loaded.messages[0].timestamp == 1735689600.0
 
 
-async def test_a_thinking_message_round_trips_through_load(data_home):
-    """The model's thinking rides along like the stamp: a message carrying
-    ``reasoning`` lands with a ``reasoning`` key and comes back with it; a
-    message without one keeps the key out of the line, like ``ts``."""
+async def test_a_thinking_message_lands_its_text_in_the_sidecar(data_home):
+    """The turn line keeps only ``reasoning_chars``: the body appends to the
+    ``{id}.reasoning.jsonl`` sidecar as one ``{seq, ts, call, text}`` line.
+    Loading leaves ``reasoning`` as ``None`` -- there is no body on the line --
+    and ``reasoning`` reads the full text back."""
     store = await store_for()
 
     session = Session(id="cli")
     store.begin(session)
-    session.append(replace(Message.agent("reply"), reasoning="pondering"))
+    session.append(
+        replace(Message.agent("reply"), reasoning="pondering", timestamp=1735689600.0)
+    )
     session.append(Message.human("plain"))
     store.turn_done(session)
 
     lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
     landed = lines[1]["messages"]
-    assert landed[0]["reasoning"] == "pondering"
-    assert "reasoning" not in landed[1], "no thinking, no key"
+    assert landed[0]["reasoning_chars"] == len("pondering")
+    assert "reasoning" not in landed[0], "the body lives in the sidecar"
+    assert "reasoning_chars" not in landed[1], "no thinking, no marker"
+
+    sidecar = _lines(data_home / "sessions" / f"{session.id}.reasoning.jsonl")
+    assert sidecar == [
+        {"seq": 1, "ts": 1735689600.0, "call": "0", "text": "pondering"}
+    ]
 
     loaded = store.load(session.id)
-    assert list(loaded.messages) == list(session.messages)
-    assert loaded.messages[0].reasoning == "pondering"
+    assert loaded.messages[0].reasoning is None, "the ledger keeps no body"
+    assert [line["text"] for line in store.reasoning(session.id)] == ["pondering"]
+
+
+async def test_the_sidecar_call_key_is_the_first_tool_call_id(data_home):
+    """A thinking reply that asked for a tool names that call in the sidecar,
+    so the entry identifies what the thinking was about."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(
+        replace(
+            Message.agent("", tool_calls=(ToolCall(id="tc-1", name="find"),)),
+            reasoning="look it up",
+        )
+    )
+    store.turn_done(session)
+
+    [entry] = store.reasoning(session.id)
+    assert entry["call"] == "tc-1"
+    assert entry["text"] == "look it up"
+
+
+async def test_a_reasoning_sidecar_and_marker_are_stripped_when_absent(data_home):
+    """The marker never reaches ``msgspec``: a transcript carrying only
+    ``reasoning_chars`` folds back into a plain message."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(replace(Message.agent("reply"), reasoning="hmm"))
+    store.turn_done(session)
+
+    loaded = store.load(session.id)
+
+    assert loaded.messages == [Message.agent("reply")]
+    assert loaded.messages[0].reasoning is None
+
+
+async def test_an_old_inline_reasoning_session_still_loads(data_home):
+    """A transcript written before the sidecar keeps its inline ``reasoning``:
+    the fold is unchanged for it, and the sidecar reader reads empty."""
+    home = data_home / "sessions"
+    home.mkdir(parents=True)
+    line = {
+        "seq": 0,
+        "kind": "turn",
+        "updated": "2024-01-01 09:00:00",
+        "messages": [
+            {"role": "user", "provenance": "human", "content": "hi"},
+            {
+                "role": "assistant",
+                "provenance": "agent",
+                "content": "done",
+                "reasoning": "old thinking",
+            },
+        ],
+    }
+    (home / "old.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
+
+    store = await store_for()
+    loaded = store.load("old")
+
+    assert loaded.messages[-1].reasoning == "old thinking"
+    assert store.reasoning("old") == []
+
+
+async def test_a_compact_landing_splits_reasoning_too(data_home):
+    """The fold path -- a compact line carrying the whole list -- appends the
+    thinking to the sidecar under its own seq, and keeps only the marker on
+    the line."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("hi"))
+    session.append(replace(Message.agent("old"), reasoning="first"))
+    store.turn_done(session)
+
+    folded = Session(
+        id=session.id,
+        messages=[Message.human("hi"), replace(Message.agent("summary"), reasoning="folded")],
+    )
+    store.turn_done(folded)
+
+    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    assert lines[-1]["kind"] == "compact"
+    assert lines[-1]["messages"][-1]["reasoning_chars"] == len("folded")
+    assert "reasoning" not in lines[-1]["messages"][-1]
+    sidecar = _lines(data_home / "sessions" / f"{session.id}.reasoning.jsonl")
+    assert [entry["text"] for entry in sidecar] == ["first", "folded"]
+
+
+async def test_dropping_a_session_removes_its_reasoning_sidecar(data_home):
+    store = await store_for()
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(replace(Message.agent("reply"), reasoning="thinking"))
+    store.turn_done(session)
+    sidecar = data_home / "sessions" / f"{session.id}.reasoning.jsonl"
+    assert sidecar.exists()
+
+    store.drop(session.id)
+
+    assert not sidecar.exists()
+    assert store.reasoning(session.id) == []
 
 
 # --- sidecar image assets ---------------------------------------------------------

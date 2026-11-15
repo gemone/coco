@@ -7,6 +7,17 @@ lines accumulate their messages, a compact line replaces the accumulated list,
 and a torn line is skipped. ``msgspec.convert`` rebuilds each message against
 the real ``Message`` struct, so a line that does not match the contract is
 corrupt, not creative.
+
+A model's thinking is split out of the ledger. A turn line keeps only
+``reasoning_chars`` -- a plugin-owned marker, never part of the contract -- and
+the full text appends to ``{id}.reasoning.jsonl`` beside the transcript, one
+``{seq, ts, call, text}`` line per thinking-bearing assistant message. Loading
+therefore leaves ``Message.reasoning`` as ``None`` for new transcripts: there is
+no body on the line to rebuild. ``SessionStore.reasoning`` is the reader for the
+full text, so analytics and evals can still see it. An old transcript that
+carries inline ``reasoning`` keeps loading exactly as before; the sidecar is an
+append-only landing log, so a compact re-land appends its messages' thinking
+again under the compact line's own ``seq``.
 """
 
 import base64
@@ -263,13 +274,26 @@ def _parts(parts: Any, assets_dir: Path, *, resolve_assets: bool) -> Any:
     return rebuilt
 
 
-def _raw(message: Message, assets_dir: Path) -> dict[str, Any]:
+def _raw(
+    message: Message,
+    assets_dir: Path,
+    reasoning_path: Path,
+    *,
+    seq: int,
+    index: int,
+) -> dict[str, Any]:
     """One message dict-ified for the file: provenance spelled out, the tool
-    fields only when they carry data, the drive's stamp as ``ts``, the
-    model's thinking as ``reasoning`` only when there is one, and the audit
-    fields as ``finish_reason``/``usage`` only when the provider named them.
-    ``assets_dir`` receives the content's images; the caller lands them
-    before the line."""
+    fields only when they carry data, the drive's stamp as ``ts``, and the
+    audit fields as ``finish_reason``/``usage`` only when the provider named
+    them. ``assets_dir`` receives the content's images; the caller lands them
+    before the line.
+
+    The model's thinking is split out: its full text appends to
+    ``reasoning_path`` as one ``{seq, ts, call, text}`` line, and the message
+    keeps only ``reasoning_chars`` -- a sidecar marker the fold strips, never a
+    field of the API contract. ``call`` is the message's first tool-call id,
+    or its index within the landed line when it made no calls. The sidecar
+    lands before the turn line that references it, like the image assets."""
     raw: dict[str, Any] = {
         "role": message.role,
         "provenance": message.provenance.value,
@@ -283,7 +307,12 @@ def _raw(message: Message, assets_dir: Path) -> dict[str, Any]:
     if message.tool_call_id is not None:
         raw["tool_call_id"] = message.tool_call_id
     if message.reasoning is not None:
-        raw["reasoning"] = message.reasoning
+        call = message.tool_calls[0].id if message.tool_calls else str(index)
+        _append(
+            reasoning_path,
+            {"seq": seq, "ts": message.timestamp, "call": call, "text": message.reasoning},
+        )
+        raw["reasoning_chars"] = len(message.reasoning)
     if message.finish_reason is not None:
         raw["finish_reason"] = message.finish_reason
     if message.usage is not None:
@@ -298,16 +327,20 @@ def _messages(
 ) -> list[Message]:
     """The fold's messages, rebuilt against the real ``Message`` struct: the
     line's short ``ts`` rides back onto ``timestamp`` first, so the file
-    carries the short key while the struct keeps its contract name. Content
-    lists are converted first -- image refs become inline parts when
-    ``resolve_assets`` is set, and empty payloads otherwise. A payload that is
-    not a list reads as none; a mismatched message raises ``ValidationError``,
-    which the caller treats as a corrupt file."""
+    carries the short key while the struct keeps its contract name. The
+    sidecar's ``reasoning_chars`` marker is stripped -- it is the plugin's own
+    storage field, not contract data, and the body itself lives in the
+    reasoning sidecar. Content lists are converted first -- image refs become
+    inline parts when ``resolve_assets`` is set, and empty payloads otherwise.
+    A payload that is not a list reads as none; a mismatched message raises
+    ``ValidationError``, which the caller treats as a corrupt file."""
     if not isinstance(entries, list):
         return []
     rebuilt = []
     for raw in entries:
         if isinstance(raw, dict):
+            if "reasoning_chars" in raw:
+                raw = {key: value for key, value in raw.items() if key != "reasoning_chars"}
             if "ts" in raw:
                 stamped = {k: v for k, v in raw.items() if k != "ts"}
                 stamped["timestamp"] = raw["ts"]
@@ -484,25 +517,33 @@ class SessionStore(Plugin):
         once from its file to find the boundary. Write errors reach the
         caller, like ``write_selection``'s: a finished turn that cannot be
         remembered still happened.
+
+        Thinking is split out here: each landed assistant message with a
+        ``reasoning`` body appends one line to ``{id}.reasoning.jsonl`` and
+        carries only ``reasoning_chars`` on the turn line, so the transcript
+        stays small without losing the text. A compact landing re-lands the
+        whole list and appends its thinking under the compact line's seq too.
         """
         _segment(session.id)
         live = self._live(session.id)
         now = time.strftime(_UPDATED_FORMAT)
         folded = len(session.messages) <= live.messages
         assets_dir = self._dir / "assets" / session.id
+        reasoning_path = self._dir / f"{session.id}.reasoning.jsonl"
         # An id is one segment, and the per-session directory must resolve to
         # exactly the one the store names: a symlink there would redirect the
         # writes.
         expected = (self._dir / "assets").resolve() / session.id
         if assets_dir.resolve() != expected:
             raise ValueError(f"session {session.id!r} escapes the assets directory")
+        landed = session.messages if folded else session.messages[live.messages :]
         line = {
             "seq": live.lines,
             "kind": "compact" if folded else "turn",
             "updated": now,
             "messages": [
-                _raw(m, assets_dir)
-                for m in (session.messages if folded else session.messages[live.messages :])
+                _raw(message, assets_dir, reasoning_path, seq=live.lines, index=index)
+                for index, message in enumerate(landed)
             ],
         }
         # The live cursor moves only after the line is on disk: a failed
@@ -542,7 +583,8 @@ class SessionStore(Plugin):
         self.turn_done(target)
 
     def drop(self, session_id: str) -> None:
-        """Discard one stored session: transcript, sidecar assets, live state.
+        """Discard one stored session: transcript, reasoning sidecar, sidecar
+        assets, live state.
 
         Rollback cleanup, idempotent by design: an unknown id -- a branch that
         never landed -- touches nothing rather than failing the caller that is
@@ -552,6 +594,8 @@ class SessionStore(Plugin):
         _segment(session_id)
         with contextlib.suppress(OSError):
             (self._dir / f"{session_id}.jsonl").unlink()
+        with contextlib.suppress(OSError):
+            (self._dir / f"{session_id}.reasoning.jsonl").unlink()
         shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
         self._live_map.pop(session_id, None)
         self._summaries.pop(session_id, None)
@@ -577,6 +621,8 @@ class SessionStore(Plugin):
         if not self._dir.is_dir():
             return ()
         for entry in sorted(self._dir.glob("*.jsonl")):
+            if entry.name.endswith(".reasoning.jsonl"):
+                continue
             if exclude is not None and entry.stem == exclude:
                 continue
             try:
@@ -635,6 +681,19 @@ class SessionStore(Plugin):
         infos = self.list_sessions()
         return self._read(infos[0].id) if infos else None
 
+    def reasoning(self, session_id: str) -> list[dict[str, Any]]:
+        """The full thinking one session's sidecar holds, oldest first.
+
+        New landings keep no reasoning body on the transcript -- the turn line
+        carries only ``reasoning_chars`` -- so loading cannot rehydrate
+        ``Message.reasoning``. This reader is the contract for the full text:
+        one decoded ``{seq, ts, call, text}`` line per thinking-bearing
+        assistant message, in landing order. A missing or unparsable sidecar
+        reads empty, never raising.
+        """
+        _segment(session_id)
+        return list(_lines(self._dir / f"{session_id}.reasoning.jsonl"))
+
     def _live(self, session_id: str) -> _Live:
         """What is on disk for one id, so a landing appends the right delta
         under the right seq. A session the store has not seen -- resumed from
@@ -681,5 +740,7 @@ class SessionStore(Plugin):
         for session_id in surplus:
             with contextlib.suppress(OSError):
                 (self._dir / f"{session_id}.jsonl").unlink()
+            with contextlib.suppress(OSError):
+                (self._dir / f"{session_id}.reasoning.jsonl").unlink()
             shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
             self._summaries.pop(session_id, None)

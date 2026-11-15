@@ -184,11 +184,19 @@ class EventKind(StrEnum):
     ``{text}``, one streamed fragment of the reply body; ``ASSISTANT_FINISHED``
     ``{reply}``, the authoritative reply of one model call -- empty when that
     call failed or was cancelled, so a front can close its live block;
-    ``TURN_FINISHED`` ``{reply}``, the turn's final reply. Tool events:
-    ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED`` ``{tool, result}``;
-    ``REVIEW`` ``{call, text}``, one report about call ``call`` from the
-    tool-review extension point -- an unavailable reviewer is the report a
-    review puts here today; the denial itself lands as the call's result.
+    ``TURN_FINISHED`` ``{reply}``, the turn's final reply -- or
+    ``{reply, error}`` when a provider error aborted the turn, where ``error``
+    names the category (``"quota"`` for a rate-limit/quota refusal,
+    ``"provider"`` for any other provider failure), so a failed turn is never
+    mistaken for a normal empty reply; ``ERROR`` ``{category, text}``, the
+    provider failure itself with its full, untruncated message, kept beside the
+    turn's close so analytics need not recover it from a clipped console line.
+    Tool events: ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED``
+    ``{tool, result}``; ``REVIEW`` ``{call, text}``, one report about call
+    ``call`` from the tool-review extension point or the approval gate -- an
+    unavailable reviewer, a gate consultation carrying the reviewer's reason,
+    and an operator denial all land here; an implementation's denial lands as
+    the call's result.
 
     Turn transactions: ``CORRECTION`` ``{text, reason}``, one corrective
     prompt sent to the model without landing on the ledger -- ``reason`` names
@@ -206,6 +214,7 @@ class EventKind(StrEnum):
     TOOL_STARTED = "tool.started"
     TOOL_FINISHED = "tool.finished"
     REVIEW = "review"
+    ERROR = "error"
     CORRECTION = "correction"
     RETRY = "retry"
     ROLLBACK = "rollback"
