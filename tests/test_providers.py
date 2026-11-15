@@ -18,7 +18,7 @@ from coco.agent.capabilities import Loop
 from coco.api import ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
-from coco.api.errors import ProviderError, QuotaExceeded
+from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.models import ImagePart, Message, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, Model, ModelSpec
@@ -762,13 +762,14 @@ async def test_a_429_sdk_call_raises_quota_exceeded(plugin_cls, coco_home, monke
     refusal = _RateLimited("slow down")
     monkeypatch.setattr(plugin_cls, "_client_for", lambda self, spec: _refusing_client(refusal))
 
-    with pytest.raises(QuotaExceeded) as exc:
+    with pytest.raises(ProviderError) as exc:
         await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
 
     label = plugin_cls.provides[0][1]
     assert str(exc.value) == f"{label}: slow down"
+    assert exc.value.reason == RATE_LIMITED
+    assert exc.value.status == 429
     assert isinstance(exc.value.__cause__, _RateLimited)
-    assert isinstance(exc.value, ProviderError), "the broader contract still holds"
 
 
 async def test_a_quota_message_without_a_status_raises_quota_exceeded(coco_home, monkeypatch):
@@ -778,8 +779,9 @@ async def test_a_quota_message_without_a_status_raises_quota_exceeded(coco_home,
     refusal = RuntimeError("insufficient quota for this project")
     monkeypatch.setattr(OpenAIModel, "_client_for", lambda self, spec: _refusing_client(refusal))
 
-    with pytest.raises(QuotaExceeded):
+    with pytest.raises(ProviderError) as exc:
         await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+    assert exc.value.reason == RATE_LIMITED
 
 
 async def test_a_429_during_stream_iteration_raises_quota_exceeded(coco_home, monkeypatch):
@@ -787,8 +789,9 @@ async def test_a_429_during_stream_iteration_raises_quota_exceeded(coco_home, mo
     classified by the same rule."""
     _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=[_RateLimited("slow down")])
 
-    with pytest.raises(QuotaExceeded):
+    with pytest.raises(ProviderError) as exc:
         await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
+    assert exc.value.reason == RATE_LIMITED
 
 
 # --- streaming -----------------------------------------------------------------

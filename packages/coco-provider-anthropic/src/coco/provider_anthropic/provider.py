@@ -17,7 +17,7 @@ from typing import Any, Never
 import anthropic
 import anyio
 from coco.api.context import Context
-from coco.api.errors import ProviderError, QuotaExceeded
+from coco.api.errors import AUTH, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message
 from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
@@ -51,24 +51,32 @@ def _version() -> str:
 _USER_AGENT = f"coco/{_version()}"
 
 
-def _is_quota(exc: Exception) -> bool:
-    """Whether an SDK failure is a quota / rate-limit refusal.
+def _status_of(exc: Exception) -> int | None:
+    """The HTTP status the SDK carried, when it carried one."""
+    code = getattr(exc, "status_code", None)
+    return code if isinstance(code, int) else None
 
-    The SDKs carry the HTTP status on their errors; a gateway may instead
-    spell the signal in the message, so both are checked. Either proves the
-    call cannot be retried into succeeding.
-    """
-    if getattr(exc, "status_code", None) == 429:
-        return True
+
+def _reason_of(status: int | None, exc: Exception) -> str | None:
+    """The normalized failure category. Status first; a gateway that spells a
+    rate-limit signal in the message without a status still yields one."""
+    if status == 429:
+        return RATE_LIMITED
+    if status in (401, 403):
+        return AUTH
+    if status is not None and status >= 500:
+        return SERVER
     text = str(exc).lower()
-    return "quota" in text or "rate limit" in text or "rate_limit" in text
+    if "quota" in text or "rate limit" in text or "rate_limit" in text:
+        return RATE_LIMITED
+    return None
 
 
 def _raise(label: str, exc: Exception) -> Never:
-    """Wrap one SDK failure: ``QuotaExceeded`` for a 429-style refusal,
-    ``ProviderError`` for anything else, the SDK exception chained."""
-    error = QuotaExceeded if _is_quota(exc) else ProviderError
-    raise error(f"{label}: {exc}") from exc
+    """Wrap one SDK failure with its status and normalized reason, the SDK
+    exception chained."""
+    status = _status_of(exc)
+    raise ProviderError(f"{label}: {exc}", status=status, reason=_reason_of(status, exc)) from exc
 
 
 async def _close(stream: Any) -> None:

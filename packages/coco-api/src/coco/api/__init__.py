@@ -23,7 +23,9 @@ from coco.api.errors import (
     DiscoveryError,
     PluginSetupError,
     ProviderError,
-    QuotaExceeded,
+    RATE_LIMITED,
+    AUTH,
+    SERVER,
 )
 from coco.api.hooks import (
     PLUGGY_PROJECT,
@@ -53,7 +55,10 @@ from coco.api.provider import Delta, DeltaCoalescer, DeltaKind, DeltaSink, Model
 from coco.api.tools import Tool, ToolPlugin, ToolsSpec
 
 __all__ = [
+    "AUTH",
     "PLUGGY_PROJECT",
+    "RATE_LIMITED",
+    "SERVER",
     "AppConfig",
     "BusClosed",
     "BusOverflow",
@@ -86,7 +91,6 @@ __all__ = [
     "Priority",
     "Provenance",
     "ProviderError",
-    "QuotaExceeded",
     "ReviewGuard",
     "Role",
     "Session",

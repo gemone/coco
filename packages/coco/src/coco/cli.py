@@ -14,7 +14,7 @@ from typing import NoReturn
 
 import anyio
 import typer
-from coco.api.errors import ConfigError, CocoError, DiscoveryError, QuotaExceeded
+from coco.api.errors import RATE_LIMITED, ConfigError, CocoError, DiscoveryError, ProviderError
 from coco.core import discovery, registry
 from coco.core.config import load
 from coco.core.plan import plan_for
@@ -43,7 +43,7 @@ QUOTA_EXIT = 75
 def _fail(exc: CocoError) -> NoReturn:
     """Report a startup failure and exit. Always raises -- declaring that is what
     lets callers omit a dead `return` after it."""
-    if isinstance(exc, QuotaExceeded):
+    if isinstance(exc, ProviderError) and exc.reason == RATE_LIMITED:
         typer.secho(f"coco: provider quota exceeded: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=QUOTA_EXIT)
     typer.secho(f"coco: {exc}", fg=typer.colors.RED, err=True)

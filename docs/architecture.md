@@ -188,7 +188,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 **交付永不内联。** 处理器里的那次 `emit` 只追加到全局队列，不重新进入派发。新事件排在当前事件之后，于是栈深恒定，无论级联多深。
 
-事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`，一次中止回合的 provider 错误全文（如 429 原文）。
+事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`（provider 提供了 HTTP 状态码时另带 `{"status"}`），一次中止回合的 provider 错误全文（如 429 原文）；`category` 是适配器按状态码归一化的原因（`rate_limited`/`auth`/`server`/`provider`），core 按契约匹配、不解析文本。
 
 ## 优先级
 
@@ -272,7 +272,7 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 
 `Model.complete(..., on_delta=...)` 的流式由调用方开启：传入 sink 时适配器发流式请求，按模型产生的顺序对每条非空 `Delta` 调用一次；sink 是单一有序通道，`Delta.kind`（`DeltaKind.TEXT` / `DeltaKind.REASONING`）区分正文与思考。回调在调用方的任务上同步执行（事件循环线程），必须快速返回，它抛出的异常原样上抛、不包装成 `ProviderError`。reasoning 只用于展示，从不进入适配器返回的 `Message`，也可能完全缺失；返回的 `Message` 始终是权威回复（循环随后把思考经 coalescer 的累积落进 `reply.reasoning`；会话插件把全文写进 `{id}.reasoning.jsonl` 侧车，消息行只留 `reasoning_chars`）。不传 sink 时走非流式请求，回复整段返回。新增的关键字参数对现有 `Model` 实现是破坏性变更：`complete` 必须接受 `on_delta`，仓库内适配器已同步更新。适配器使用异步 SDK 客户端（`AsyncOpenAI` / `AsyncAnthropic`）。
 
-消息内容是 `str | tuple[TextPart | ImagePart, ...]`：纯文本生产者仍写裸字符串，带图回合写部件元组，文本部件在前。`Message.text` 取纯文本，`Message.images` 取图片部件；只有 user 消息可以携带图片。适配器按各自线格式展开部件：Anthropic 用 `image` 块（base64 `source`），Chat Completions 用 `image_url` 部件（data URI），Responses API 用 `input_image`（data URI，`detail: auto`）。assistant 消息出现图片部件是契约误用，适配器抛 `ProviderError`；工具结果仍以字符串回传。模型可在 `meta.capabilities` 里声明 `vision`；选中模型声明了能力列表却不含它时，驱动在发送带图回合前提示一行，不阻断请求，未声明时不提示。
+消息内容是 `str | tuple[TextPart | ImagePart, ...]`：纯文本生产者仍写裸字符串，带图回合写部件元组，文本部件在前。`Message.text` 取纯文本，`Message.images` 取图片部件；只有 user 消息可以携带图片。适配器按各自线格式展开部件：Anthropic 用 `image` 块（base64 `source`），Chat Completions 用 `image_url` 部件（data URI），Responses API 用 `input_image`（data URI，`detail: auto`）。provider 失败统一携带状态契约：SDK 给的 HTTP 状态码落在 `ProviderError.status`，归一化原因落在 `ProviderError.reason`（429→`rate_limited`、401/403→`auth`、5xx→`server`）；只有拿不到状态码时适配器才从报文里识别限流原因，core 与 driver 一律按该契约匹配。assistant 消息出现图片部件是契约误用，适配器抛 `ProviderError`；工具结果仍以字符串回传。模型可在 `meta.capabilities` 里声明 `vision`；选中模型声明了能力列表却不含它时，驱动在发送带图回合前提示一行，不阻断请求，未声明时不提示。
 
 ## chat 驱动
 

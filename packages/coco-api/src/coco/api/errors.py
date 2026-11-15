@@ -69,19 +69,29 @@ class BusClosed(CocoError):
         super().__init__(msg)
 
 
+#: Normalized reasons a provider failure carries. The adapter maps the
+#: provider's HTTP status onto these; the core and the event bus match the
+#: contract, never the message text.
+RATE_LIMITED = "rate_limited"  # HTTP 429: quota spent or rate limited
+AUTH = "auth"                  # HTTP 401/403
+SERVER = "server"              # HTTP 5xx
+
+
 class ProviderError(CocoError):
     """A provider call failed: missing credentials, an HTTP error, or a
     response that does not match the contract. Names the provider -- the
-    message starts with the implementation name."""
+    message starts with the implementation name.
 
-
-class QuotaExceeded(ProviderError):
-    """The provider refused the call for quota or rate limiting (HTTP 429).
-
-    A distinct type because a turn cannot recover from it: there is nothing to
-    retry and no corrective call that would pass. Adapters raise it instead of
-    the generic ``ProviderError`` so the loop can abort the turn and name the
-    failure's category. Unchanged from its parent: it stays a
-    ``ProviderError`` for every caller that only handles the broader type.
+    ``status`` is the provider's HTTP status code when the SDK exposed one,
+    and ``reason`` is its normalized category (``rate_limited``, ``auth``,
+    ``server``, or ``None``). A ``rate_limited`` failure cannot be retried
+    into succeeding: the loop aborts the turn on it.
     """
+
+    def __init__(
+        self, message: str, *, status: int | None = None, reason: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
 

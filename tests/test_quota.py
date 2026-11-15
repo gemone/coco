@@ -9,7 +9,7 @@ ERROR line with the provider's full message, and closes with its category.
 import pytest
 
 from coco.agent.loop import _CAPILOGUE_PROMPT
-from coco.api.errors import ProviderError, QuotaExceeded
+from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.models import EventKind, Message, ToolCall
 from test_agent import ScriptedModel, scripted_turn
 
@@ -33,16 +33,17 @@ async def test_a_quota_refusal_on_the_first_call_aborts_the_turn():
     """One model call, no retry, no correction: the exception propagates, the
     turn closes with ``error="quota"``, and the ERROR line carries the full
     provider message."""
-    outcome = await scripted_turn(QuotaExceeded("openai: 429 quota exhausted"))
+    outcome = await scripted_turn(ProviderError("openai: 429 quota exhausted", status=429, reason=RATE_LIMITED))
 
-    assert isinstance(outcome.failure, QuotaExceeded)
+    assert isinstance(outcome.failure, ProviderError)
+    assert outcome.failure.reason == RATE_LIMITED
     assert len(ScriptedModel.tools_seen) == 1, "no retry follows the refusal"
     assert [m.content for m in outcome.session.messages] == ["hi"], "nothing lands"
     assert [e.detail for e in error_events(outcome)] == [
-        {"category": "quota", "text": "openai: 429 quota exhausted"}
+        {"category": "rate_limited", "status": "429", "text": "openai: 429 quota exhausted"}
     ]
     assert [e.detail for e in turn_events(outcome)] == [
-        {"reply": "", "error": "quota"}
+        {"reply": "", "error": "rate_limited"}
     ], "the turn is visibly failed, not a normal empty reply"
     assert not [
         e
@@ -57,14 +58,15 @@ async def test_a_quota_refusal_leaves_no_review_or_capilogue_behind():
     call."""
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
-        QuotaExceeded("anthropic: rate limit reached"),
+        ProviderError("anthropic: rate limit reached", status=429, reason=RATE_LIMITED),
     )
 
-    assert isinstance(outcome.failure, QuotaExceeded)
+    assert isinstance(outcome.failure, ProviderError)
+    assert outcome.failure.reason == RATE_LIMITED
     assert len(ScriptedModel.tools_seen) == 2, "first call plus the refused one"
     assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
     assert [e.detail for e in turn_events(outcome)] == [
-        {"reply": "", "error": "quota"}
+        {"reply": "", "error": "rate_limited"}
     ]
 
 
@@ -76,11 +78,12 @@ async def test_a_quota_refusal_during_the_capilogue_aborts_the_turn():
         call(1),
         call(2),
         call(3),
-        QuotaExceeded("openai: 429"),
+        ProviderError("openai: 429", status=429, reason=RATE_LIMITED),
         loop_config={"max_rounds": 2},
     )
 
-    assert isinstance(outcome.failure, QuotaExceeded)
+    assert isinstance(outcome.failure, ProviderError)
+    assert outcome.failure.reason == RATE_LIMITED
     assert len(ScriptedModel.tools_seen) == 4, "the capilogue call is the last"
     assert ScriptedModel.tools_seen[3] == (), "the capilogue carries no tools"
     corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
@@ -88,10 +91,10 @@ async def test_a_quota_refusal_during_the_capilogue_aborts_the_turn():
         {"text": _CAPILOGUE_PROMPT, "reason": "round_limit"}
     ], "only the capilogue's own prompt, no retry"
     assert [e.detail for e in error_events(outcome)] == [
-        {"category": "quota", "text": "openai: 429"}
+        {"category": "rate_limited", "status": "429", "text": "openai: 429"}
     ]
     assert [e.detail for e in turn_events(outcome)] == [
-        {"reply": "", "error": "quota"}
+        {"reply": "", "error": "rate_limited"}
     ]
 
 
@@ -101,7 +104,8 @@ async def test_a_non_quota_provider_error_keeps_the_provider_category():
     outcome = await scripted_turn(ProviderError("openai: boom"))
 
     assert isinstance(outcome.failure, ProviderError)
-    assert not isinstance(outcome.failure, QuotaExceeded)
+    assert isinstance(outcome.failure, ProviderError)
+    assert outcome.failure.reason != RATE_LIMITED
     assert [e.detail for e in error_events(outcome)] == [
         {"category": "provider", "text": "openai: boom"}
     ]
@@ -115,12 +119,11 @@ def test_a_quota_refusal_exits_with_the_dedicated_code():
     output and answers share that stream, so '429' text is ambiguous."""
     import pytest
     import typer
-    from coco.api.errors import QuotaExceeded
+    from coco.api.errors import RATE_LIMITED, ProviderError
     from coco.cli import QUOTA_EXIT, _fail
-    from coco.api.errors import ProviderError
 
     with pytest.raises(typer.Exit) as raised:
-        _fail(QuotaExceeded("Error code: 429 - quota"))
+        _fail(ProviderError("Error code: 429 - quota", status=429, reason=RATE_LIMITED))
     assert raised.value.exit_code == QUOTA_EXIT
 
     with pytest.raises(typer.Exit) as raised:

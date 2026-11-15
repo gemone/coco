@@ -28,7 +28,6 @@ from run_gaia import (  # noqa: E402  (eval drivers are flat)
     archive_session,
     QUOTA_EXIT,
     leg_slug,
-    quota_signal,
     task_config_home,
     transcript_response_meta,
 )
@@ -351,11 +350,7 @@ async def run_one(
             result["timeout"] = agent["timeout"]
             result["seconds"] = round(agent["seconds"], 1)
             result["error"] = agent["error"]
-            quota = (
-            agent.get("returncode") == QUOTA_EXIT
-            or quota_signal(agent["stderr"])
-            or quota_signal(agent["error"])
-        )
+            quota = agent.get("returncode") == QUOTA_EXIT
             if quota:
                 abort.trip("provider quota")
                 result["error"] = (

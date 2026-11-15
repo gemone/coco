@@ -15,7 +15,7 @@ import anyio
 from coco.agent.capabilities import Gate, Loop
 from coco.api import tracing
 from coco.api.context import Context
-from coco.api.errors import ProviderError, QuotaExceeded
+from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.hooks import ToolVerdict
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
@@ -272,12 +272,16 @@ class AgentLoop(Plugin, Loop):
             # mistaken for a normal empty reply. ``finished`` suppresses the
             # generic close in the finally. ``QuotaExceeded`` needs nothing
             # more: it is the abort, never a retry.
-            category = "quota" if isinstance(exc, QuotaExceeded) else "provider"
+            category = exc.reason or "provider"
             with contextlib.suppress(Exception):
                 ctx.emit(
                     Event(
                         kind=EventKind.ERROR,
-                        detail={"category": category, "text": str(exc)},
+                        detail={
+                            "category": category,
+                            "text": str(exc),
+                            **({"status": str(exc.status)} if exc.status else {}),
+                        },
                     )
                 )
             with contextlib.suppress(Exception):

@@ -95,18 +95,12 @@ def leg_slug(kind: str, selection: str) -> str:
     return f"{kind}.{selection.replace('/', '-')}"
 
 
-#: Signals that the provider's quota is exhausted. A run that hits one cannot
-#: produce valid data, so it stops instead of burning the rest of the queue.
-#: The framework marks quota refusals with this exit code and this phrase.
-#: Do not match bare "429"/"quota": tool output and answers share stderr.
+#: The exit code the core derives from the provider's status contract when a
+#: turn is refused for rate limiting. A run that sees it cannot produce valid
+#: data, so it stops instead of burning the rest of the queue. This is the
+#: only quota signal: stderr carries tool output and answers too, so text
+#: matching is not a contract.
 QUOTA_EXIT = 75
-_QUOTA_SIGNALS = ("provider quota exceeded",)
-
-
-def quota_signal(text: str) -> bool:
-    """True when a subprocess's stderr or a recorded error names quota."""
-    lowered = text.lower()
-    return any(signal in lowered for signal in _QUOTA_SIGNALS)
 
 
 class Abort:
@@ -351,7 +345,7 @@ async def run_one(
                 await proc.communicate()
         except FileNotFoundError:
             error = f"coco binary not found: {cfg['coco']}"
-        if returncode == QUOTA_EXIT or quota_signal(stderr_text) or quota_signal(error):
+        if returncode == QUOTA_EXIT:
             abort.trip("provider quota")
             error = error or stderr_text[-2000:] or "provider quota"
         elif (
