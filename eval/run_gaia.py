@@ -179,7 +179,9 @@ def archive_session(data_home: Path, task_dir: Path) -> str | None:
     if not sessions.is_dir():
         return None
     jsonls = sorted(
-        sessions.glob("*.jsonl"), key=lambda p: p.stat().st_mtime
+        (p for p in sessions.glob("*.jsonl")
+         if not p.name.endswith(".reasoning.jsonl")),
+        key=lambda p: p.stat().st_mtime,
     )
     if not jsonls:
         return None

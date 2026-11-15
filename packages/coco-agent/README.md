@@ -20,7 +20,9 @@ the core never imports.
   each kind at 64 characters or 100 ms into `ASSISTANT_REASONING` or
   `ASSISTANT_DELTA` events (each kind's first fragment goes out at once). A
   call closes with one `ASSISTANT_FINISHED` carrying the authoritative reply --
-  empty on failure or cancel -- while `TURN_FINISHED` keeps the turn's `reply`.
+  empty on failure or cancel -- while `TURN_FINISHED` keeps the turn's `reply`
+  (plus an `error` category when a provider error aborted the turn, which also
+  emits an `ERROR` event with the full message).
   The loop always passes `on_delta`, so a third-party `Model` implementation's
   `complete` must accept the keyword.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
@@ -80,8 +82,9 @@ the core never imports.
 - Conversations persist through the `sessions` plugin, which ships as its own
   distribution, `coco-sessions` (the application only consumes the `Sessions`
   contract from `coco.api`). Every conversation is one `{id}.jsonl` in the
-  store directory -- a JSONL turn log whose line order is the history: a
-  `begin` line reserves the id at `begin()`, each landing appends one line
+  store directory plus a `{id}.reasoning.jsonl` reasoning sidecar -- a JSONL
+  turn log whose line order is the history: a `begin` line reserves the id at
+  `begin()`, each landing appends one line
   (`turn` for the messages a turn added, `compact` for a folded list), and a
   torn line is skipped on read. The persist runs in the turn's `finally`, so
   an interrupted turn still lands what it recorded, and each landed message
