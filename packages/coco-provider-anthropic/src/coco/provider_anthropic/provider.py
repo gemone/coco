@@ -17,7 +17,7 @@ from typing import Any, Never
 import anthropic
 import anyio
 from coco.api.context import Context
-from coco.api.errors import AUTH, RATE_LIMITED, SERVER, ProviderError
+from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message
 from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
@@ -62,6 +62,8 @@ def _reason_of(status: int | None, exc: Exception) -> str | None:
     rate-limit signal in the message without a status still yields one."""
     if status == 429:
         return RATE_LIMITED
+    if status == 402:
+        return BILLING
     if status in (401, 403):
         return AUTH
     if status is not None and status >= 500:

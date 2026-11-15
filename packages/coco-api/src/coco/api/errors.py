@@ -73,6 +73,7 @@ class BusClosed(CocoError):
 #: provider's HTTP status onto these; the core and the event bus match the
 #: contract, never the message text.
 RATE_LIMITED = "rate_limited"  # HTTP 429: quota spent or rate limited
+BILLING = "billing"            # HTTP 402: payment required / no balance
 AUTH = "auth"                  # HTTP 401/403
 SERVER = "server"              # HTTP 5xx
 

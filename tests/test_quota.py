@@ -129,3 +129,43 @@ def test_a_quota_refusal_exits_with_the_dedicated_code():
     with pytest.raises(typer.Exit) as raised:
         _fail(ProviderError("boom"))
     assert raised.value.exit_code == 2
+
+
+
+async def test_the_drive_stops_the_session_on_a_rate_limited_turn(coco_home, monkeypatch):
+    """A rate-limited turn cannot be followed by more turns in this run: the
+    drive reports it and lets the process exit with the quota code."""
+    import pytest
+    from coco.agent.capabilities import Loop
+    from coco.api.errors import RATE_LIMITED, ProviderError
+    from coco.api.plugin import Plugin
+    from test_agent import model_config, remember, run_drive
+
+    class QuotaLoop(Plugin, Loop):
+        provides = ((Loop, "quota"),)
+
+        async def setup(self, ctx):
+            ctx.provide(Loop, "quota", self)
+
+        async def run_turn(self, ctx, session, *, model, spec):
+            raise ProviderError("boom: 429", status=429, reason=RATE_LIMITED)
+
+    remember(coco_home, "local/fast")
+    with pytest.raises(BaseExceptionGroup) as raised:
+        await run_drive(
+            ["hi"],
+            config=model_config(("local", "fast", "echo", "wire-fast")),
+            monkeypatch=monkeypatch,
+            loop_plugin=QuotaLoop,
+        )
+    def leaves(exc):
+        for e in getattr(exc, "exceptions", [exc]):
+            if isinstance(e, BaseExceptionGroup):
+                yield from leaves(e)
+            else:
+                yield e
+
+    assert any(
+        isinstance(e, ProviderError) and e.reason == RATE_LIMITED
+        for e in leaves(raised.value)
+    ), "the drive lets the refusal out"

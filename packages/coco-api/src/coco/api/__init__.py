@@ -24,6 +24,7 @@ from coco.api.errors import (
     PluginSetupError,
     ProviderError,
     RATE_LIMITED,
+    BILLING,
     AUTH,
     SERVER,
 )
@@ -56,6 +57,7 @@ from coco.api.tools import Tool, ToolPlugin, ToolsSpec
 
 __all__ = [
     "AUTH",
+    "BILLING",
     "PLUGGY_PROJECT",
     "RATE_LIMITED",
     "SERVER",
