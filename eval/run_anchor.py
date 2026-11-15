@@ -20,7 +20,7 @@ sys.path.insert(0, str(EVAL_DIR / "scorer"))
 sys.path.insert(0, str(EVAL_DIR))
 
 from gaia_score import score  # noqa: E402  (eval/scorer is not a package)
-from run_gaia import gaia_subset, leg_slug  # noqa: E402  (eval drivers are flat)
+from run_gaia import Abort, gaia_subset, leg_slug, quota_signal  # noqa: E402
 
 PROMPT_TEMPLATE = (
     "{question}\n"
@@ -70,18 +70,56 @@ def load_endpoint(legs: dict, config_home: str) -> dict:
     }
 
 
+def _skip_task(
+    row: dict, leg: str, selection: str, cfg: dict, message: str
+) -> None:
+    """Record a question the aborted anchor run never pulled."""
+    task_id = str(row["task_id"])
+    run_dir = RESULTS_ROOT / cfg["run_id"] / "gaia" / leg / task_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    result = {
+        "run_id": cfg["run_id"],
+        "benchmark": "gaia",
+        "kind": "anchor",
+        "leg": leg,
+        "model": selection,
+        "task_id": task_id,
+        "level": str(row.get("Level", "")),
+        "question": row["Question"],
+        "prompt": PROMPT_TEMPLATE.format(question=row["Question"]),
+        "prediction": "",
+        "expected": str(row["Final answer"]),
+        "score": False,
+        "seconds": 0.0,
+        "timeout": False,
+        "error": message,
+        "not_run": True,
+    }
+    (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+    print(f"[{leg}] {task_id}: SKIPPED ({message})")
+
+
 async def run_one(
     sem: asyncio.Semaphore,
     row: dict,
     leg: str,
     selection: str,
     cfg: dict,
+    abort: Abort,
 ) -> None:
-    """One (question, anchor leg): direct POST, score, write artifacts."""
+    """One (question, anchor leg): direct POST, score, write artifacts.
+
+    A 429 (or a quota-shaped error) is the run's stop signal: the endpoint
+    cannot answer the rest of the queue either.
+    """
     import httpx
 
     async with sem:
         task_id = str(row["task_id"])
+        stopped = abort.stop_for(leg)
+        if stopped is not None:
+            _skip_task(row, leg, selection, cfg, stopped)
+            return
         run_dir = RESULTS_ROOT / cfg["run_id"] / "gaia" / leg / task_id
         run_dir.mkdir(parents=True, exist_ok=True)
         prompt = PROMPT_TEMPLATE.format(question=row["Question"])
@@ -89,6 +127,7 @@ async def run_one(
         timeout_flag = False
         prediction = ""
         error = ""
+        quota = False
         response_meta: dict = {}
         try:
             async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
@@ -100,6 +139,7 @@ async def run_one(
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )
+            quota = out.status_code == 429
             out.raise_for_status()
             payload = out.json()
             choice = (payload.get("choices") or [{}])[0]
@@ -120,6 +160,10 @@ async def run_one(
             )
         except Exception as exc:  # noqa: BLE001 - the error is the datum
             error = repr(exc)[:2000]
+            quota = quota or quota_signal(error)
+        if quota:
+            abort.trip("provider quota")
+            error = error or "provider quota"
         seconds = time.monotonic() - started
         expected = str(row["Final answer"])
         result = {
@@ -148,22 +192,28 @@ async def run_one(
         )
 
 
-async def drive(cfg: dict, legs_cfg: dict) -> None:
-    """Run every (anchor leg, question) pair under one semaphore."""
+async def drive(cfg: dict, legs_cfg: dict) -> str | None:
+    """Run every (anchor leg, question) pair under one semaphore.
+
+    Returns the abort reason when the endpoint's quota ran out, else ``None``;
+    pending jobs see the shared ``Abort`` and land as not-run.
+    """
     rows = gaia_subset(legs_cfg)
     if cfg["limit"]:
         rows = rows[: cfg["limit"]]
     endpoint = load_endpoint(legs_cfg, cfg["config_home"])
     sem = asyncio.Semaphore(cfg["concurrency"])
+    abort = Abort()
     jobs = []
     for selection in legs_cfg["legs"].get("anchor", []):
         leg = leg_slug("anchor", selection)
         provider_name, _, model_name = selection.partition("/")
         model_id = endpoint["models"].get(model_name, model_name)
         leg_cfg = dict(cfg, model_id=model_id, url=endpoint["url"], key=endpoint["key"])
-        jobs += [run_one(sem, row, leg, selection, leg_cfg) for row in rows]
+        jobs += [run_one(sem, row, leg, selection, leg_cfg, abort) for row in rows]
     print(f"running {len(jobs)} anchor-leg tasks (concurrency {cfg['concurrency']})")
     await asyncio.gather(*jobs)
+    return abort.summary()
 
 
 def main() -> None:
@@ -181,7 +231,7 @@ def main() -> None:
         for sel in list(legs_cfg["legs"].get("anchor", [])):
             if leg_slug("anchor", sel) not in keep:
                 legs_cfg["legs"]["anchor"].remove(sel)
-    asyncio.run(
+    abort = asyncio.run(
         drive(
             {
                 "run_id": args.run_id,
@@ -199,6 +249,9 @@ def main() -> None:
             legs_cfg,
         )
     )
+    if abort:
+        print(f"run aborted: {abort}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

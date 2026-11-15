@@ -93,6 +93,77 @@ _PENDING_WARNING = (
 def leg_slug(kind: str, selection: str) -> str:
     """``coco`` + ``agw/mid-model`` becomes ``coco.agw-mid-model``."""
     return f"{kind}.{selection.replace('/', '-')}"
+
+
+#: Signals that the provider's quota is exhausted. A run that hits one cannot
+#: produce valid data, so it stops instead of burning the rest of the queue.
+_QUOTA_SIGNALS = ("429", "usage limit", "quota", "quotaexceeded")
+
+
+def quota_signal(text: str) -> bool:
+    """True when a subprocess's stderr or a recorded error names quota."""
+    lowered = text.lower()
+    return any(signal in lowered for signal in _QUOTA_SIGNALS)
+
+
+class Abort:
+    """Stop signal shared by every concurrent task.
+
+    ``trip`` stops the whole run (provider quota: no leg can produce data).
+    ``stop_leg`` stops one leg only (empty-output streak), so a broken model
+    does not take the comparison leg's queue down with it.
+    """
+
+    def __init__(self) -> None:
+        self.reason: str | None = None
+        self._stopped: dict[str, str] = {}
+
+    def trip(self, reason: str) -> None:
+        if self.reason is None:
+            self.reason = reason
+
+    def stop_leg(self, leg: str, reason: str) -> None:
+        self._stopped.setdefault(leg, reason)
+
+    def stop_for(self, leg: str) -> str | None:
+        """The not-run message for this leg's pending tasks, or ``None``."""
+        if self.reason is not None:
+            return f"run aborted: {self.reason}"
+        reason = self._stopped.get(leg)
+        return f"leg aborted: {reason}" if reason else None
+
+    def summary(self) -> str | None:
+        """A non-zero-exit reason when anything stopped, else ``None``."""
+        if self.reason is not None:
+            return self.reason
+        if self._stopped:
+            return "stopped legs: " + ", ".join(
+                f"{leg} ({reason})" for leg, reason in self._stopped.items()
+            )
+        return None
+
+
+class EmptyGate:
+    """Per-leg guard: two consecutive empty outputs stop that leg.
+
+    Completion order is the order the driver sees, which under concurrency is
+    the only ordering it has; a non-empty or failed task resets the streak.
+    """
+
+    def __init__(self, abort: Abort, leg: str) -> None:
+        self._abort = abort
+        self._leg = leg
+        self._streak = 0
+
+    def record(self, empty: bool) -> None:
+        self._streak = self._streak + 1 if empty else 0
+        if self._streak >= 2:
+            self._abort.stop_leg(self._leg, "empty output")
+            print(
+                f"[{self._leg}] two consecutive empty outputs; stopping the leg",
+                file=sys.stderr,
+            )
+
 def _default_coco() -> Path:
     """The eval-node venv binary if provisioned, else the repo's own."""
     node = Path("/workspace/coco-eval-venv/bin/coco")
@@ -182,16 +253,58 @@ def task_config_home(cfg: dict, run_dir: Path) -> Path:
     return home
 
 
+def _skip_task(
+    row: dict, leg: str, selection: str, cfg: dict, message: str
+) -> None:
+    """Record a task the aborted run never pulled, so the gap is explicit."""
+    task_id = str(row["task_id"])
+    run_dir = RESULTS_ROOT / cfg["run_id"] / "gaia" / leg / task_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    result = {
+        "run_id": cfg["run_id"],
+        "benchmark": "gaia",
+        "kind": "coco",
+        "leg": leg,
+        "model": selection,
+        "task_id": task_id,
+        "level": str(row.get("Level", "")),
+        "question": row["Question"],
+        "prompt": PROMPT_TEMPLATE,
+        "prediction": "",
+        "expected": str(row["Final answer"]),
+        "score": False,
+        "seconds": 0.0,
+        "timeout": False,
+        "error": message,
+        "not_run": True,
+        "session_jsonl": None,
+        "trace_jsonl": None,
+    }
+    (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+    print(f"[{leg}] {task_id}: SKIPPED ({message})")
+
+
 async def run_one(
     sem: asyncio.Semaphore,
     row: dict,
     leg: str,
     selection: str,
     cfg: dict,
+    abort: Abort,
+    gate: EmptyGate,
 ) -> None:
-    """One (question, leg): fresh coco chat turn, score, write artifacts."""
+    """One (question, leg): fresh coco chat turn, score, write artifacts.
+
+    A quota signal in stderr, an empty reply with nothing else to explain it,
+    or a run already aborted elsewhere turns this task into a stopped record
+    instead of another provider call.
+    """
     async with sem:
         task_id = str(row["task_id"])
+        stopped = abort.stop_for(leg)
+        if stopped is not None:
+            _skip_task(row, leg, selection, cfg, stopped)
+            return
         run_dir = RESULTS_ROOT / cfg["run_id"] / "gaia" / leg / task_id
         run_dir.mkdir(parents=True, exist_ok=True)
         workspace = run_dir / "workspace"
@@ -206,6 +319,8 @@ async def run_one(
         timeout_flag = False
         prediction = ""
         error = ""
+        stderr_text = ""
+        returncode = -1
         try:
             proc = await asyncio.create_subprocess_exec(
                 cfg["coco"], "chat", "-p", "agent", "--final-only",
@@ -221,17 +336,33 @@ async def run_one(
                     proc.communicate(prompt.encode()), timeout=cfg["timeout"]
                 )
                 prediction = out.decode(errors="replace") if out else ""
-                if proc.returncode != 0:
-                    error = err.decode(errors="replace")[-2000:]
+                stderr_text = err.decode(errors="replace") if err else ""
+                returncode = proc.returncode or 0
+                if returncode != 0:
+                    error = stderr_text[-2000:]
             except TimeoutError:
                 timeout_flag = True
                 proc.kill()
                 await proc.communicate()
         except FileNotFoundError:
             error = f"coco binary not found: {cfg['coco']}"
+        if quota_signal(stderr_text) or quota_signal(error):
+            abort.trip("provider quota")
+            error = error or stderr_text[-2000:] or "provider quota"
+        elif (
+            not timeout_flag
+            and returncode == 0
+            and not error
+            and not prediction.strip()
+        ):
+            error = "empty output"
+            gate.record(True)
+        else:
+            gate.record(False)
         seconds = time.monotonic() - started
         await _finish_task(row, leg, selection, cfg, run_dir, data_home,
                            prediction, timeout_flag, error, seconds)
+
 
 
 
@@ -284,28 +415,44 @@ def print_ids(legs: dict) -> None:
         print(str(r["task_id"]))
 
 
-async def drive(cfg: dict) -> None:
-    """Run every (leg, question) pair under one semaphore."""
+async def drive(cfg: dict) -> str | None:
+    """Run every (leg, question) pair under one semaphore.
+
+    Returns the abort reason when the run stopped early, else ``None``. Pending
+    jobs see the shared ``Abort`` when their turn comes and land as not-run.
+    """
     legs_cfg = load_legs()
     rows = gaia_subset(legs_cfg)
+    if cfg["tasks"]:
+        rows = [
+            row
+            for row in rows
+            if any(str(row["task_id"]).startswith(w) for w in cfg["tasks"])
+        ]
     if cfg["limit"]:
         rows = rows[: cfg["limit"]]
     sem = asyncio.Semaphore(cfg["concurrency"])
+    abort = Abort()
     jobs = []
     for kind, selections in legs_cfg["legs"].items():
         if kind != "coco":
             continue  # anchor legs belong to run_anchor.py
         for selection in selections:
             leg = leg_slug(kind, selection)
-            jobs += [run_one(sem, row, leg, selection, cfg) for row in rows]
+            gate = EmptyGate(abort, leg)
+            jobs += [
+                run_one(sem, row, leg, selection, cfg, abort, gate) for row in rows
+            ]
     print(f"running {len(jobs)} coco-leg tasks (concurrency {cfg['concurrency']})")
     await asyncio.gather(*jobs)
+    return abort.summary()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", default=time.strftime("%Y%m%dT%H%M%S"))
     parser.add_argument("--legs", default=None, help="comma-separated leg slugs to keep")
+    parser.add_argument("--tasks", default=None, help="comma-separated task-id prefixes to keep")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
     parser.add_argument("--config-home", default="/workspace/eval/config-home")
@@ -327,10 +474,13 @@ def main() -> None:
             for sel in list(legs_cfg["legs"].get(kind, [])):
                 if leg_slug(kind, sel) not in keep:
                     legs_cfg["legs"][kind].remove(sel)
-    asyncio.run(
+    abort = asyncio.run(
         drive(
             {
                 "run_id": args.run_id,
+                "tasks": [t.strip() for t in args.tasks.split(",") if t.strip()]
+                if args.tasks
+                else None,
                 "limit": args.limit,
                 "timeout": timeout,
                 "config_home": args.config_home,
@@ -339,6 +489,9 @@ def main() -> None:
             }
         )
     )
+    if abort:
+        print(f"run aborted: {abort}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

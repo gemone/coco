@@ -95,4 +95,14 @@ PY
   then echo "GAIA pre-download skipped; rerun setup with HF_TOKEN set."
   fi
 fi
+
+# Preflight is mandatory before any run. It needs a complete config home, so a
+# fresh node only gets the reminder; after credentials are staged it must pass.
+if [ -f "$CONFIG_HOME/config.yaml" ] && [ -f "$CONFIG_HOME/credentials.yaml" ]; then
+  cd /workspace/coco
+  UV_PROJECT_ENVIRONMENT="$VENV" uv run --with pyyaml,httpx python eval/preflight.py
+else
+  echo "NOTE: stage config.yaml/credentials.yaml, then run the mandatory preflight:"
+  echo "  uv run --with pyyaml,httpx python eval/preflight.py"
+fi
 echo "eval-node setup complete"

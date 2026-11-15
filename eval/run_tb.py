@@ -23,8 +23,11 @@ sys.path.insert(0, str(EVAL_DIR))
 sys.path.insert(0, str(EVAL_DIR / "scorer"))
 
 from run_gaia import (  # noqa: E402  (eval drivers are flat)
+    Abort,
+    EmptyGate,
     archive_session,
     leg_slug,
+    quota_signal,
     task_config_home,
     transcript_response_meta,
 )
@@ -194,8 +197,13 @@ async def copy_tests(task: dict, container: str) -> None:
 
 async def run_agent(
     task: dict, container: str, selection: str, cfg: dict, run_dir: Path,
-) -> tuple[str, bool, float, str]:
-    """One coco chat turn against the eval-code profile with sandbox env."""
+) -> dict:
+    """One coco chat turn against the eval-code profile with sandbox env.
+
+    Returns the reply plus what the quota and empty-output gates need: stderr
+    and the exit code are kept even on success, because a provider error can
+    end a turn with an empty stdout and no non-zero exit to key on.
+    """
     data_home = run_dir / "data"
     workspace = run_dir / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
@@ -218,18 +226,29 @@ async def run_agent(
     timeout_flag = False
     prediction = ""
     error = ""
+    stderr_text = ""
+    returncode = -1
     try:
         out, err = await asyncio.wait_for(
             proc.communicate(prompt.encode()), timeout=cfg["timeout"]
         )
         prediction = out.decode(errors="replace") if out else ""
-        if proc.returncode != 0:
-            error = err.decode(errors="replace")[-2000:]
+        stderr_text = err.decode(errors="replace") if err else ""
+        returncode = proc.returncode or 0
+        if returncode != 0:
+            error = stderr_text[-2000:]
     except TimeoutError:
         timeout_flag = True
         proc.kill()
         await proc.communicate()
-    return prediction, timeout_flag, time.monotonic() - started, error
+    return {
+        "prediction": prediction,
+        "timeout": timeout_flag,
+        "seconds": time.monotonic() - started,
+        "error": error,
+        "returncode": returncode,
+        "stderr": stderr_text,
+    }
 
 
 async def run_tests(task: dict, container: str) -> tuple[int, str]:
@@ -258,20 +277,54 @@ async def run_tests(task: dict, container: str) -> tuple[int, str]:
     return rc, tail
 
 
+def _skip_task(
+    task: dict, leg: str, selection: str, cfg: dict, message: str
+) -> None:
+    """Record a task the aborted run never pulled, so the gap is explicit."""
+    run_dir = RESULTS_ROOT / cfg["run_id"] / "tb" / leg / task["id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    result = {
+        "run_id": cfg["run_id"], "benchmark": "tb", "kind": "coco",
+        "leg": leg, "model": selection, "task_id": task["id"],
+        "prediction": "", "score": False, "seconds": 0.0,
+        "timeout": False, "error": message, "not_run": True,
+        "test_exit_code": None, "test_output_tail": "",
+        "session_jsonl": None, "trace_jsonl": None,
+    }
+    _write_result(run_dir, result)
+    print(f"[{leg}] {task['id']}: SKIPPED ({message})")
+
+
 async def run_one(
     sem: asyncio.Semaphore,
     task: dict,
     leg: str,
     selection: str,
     cfg: dict,
+    abort: Abort,
+    gate: EmptyGate,
 ) -> None:
-    """Build once, run the agent, run the tests, land result.json, clean up."""
+    """Build once, run the agent, run the tests, land result.json, clean up.
+
+    A resumed run trusts an existing result unless it was a not-run record; a
+    quota signal stops the agent phase before the (pointless) test phase; two
+    consecutive empty agent replies stop the leg.
+    """
     async with sem:
-        tag = f"tb:{task['id']}"
         run_dir = RESULTS_ROOT / cfg["run_id"] / "tb" / leg / task["id"]
         run_dir.mkdir(parents=True, exist_ok=True)
-        if (run_dir / "result.json").exists():
-            print(f"[{leg}] {task['id']}: SKIP (result exists)")
+        existing = run_dir / "result.json"
+        if existing.exists():
+            try:
+                done = json.loads(existing.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                done = {}
+            if not (isinstance(done, dict) and done.get("not_run")):
+                print(f"[{leg}] {task['id']}: SKIP (result exists)")
+                return
+        stopped = abort.stop_for(leg)
+        if stopped is not None:
+            _skip_task(task, leg, selection, cfg, stopped)
             return
         result = {
             "run_id": cfg["run_id"], "benchmark": "tb", "kind": "coco",
@@ -292,22 +345,37 @@ async def run_one(
             container = await start_container(task, cfg["run_id"], leg)
             await copy_task_files(task, container)
             await write_task_brief(task, container)
-            prediction, timed_out, seconds, error = await run_agent(
-                task, container, selection, cfg, run_dir
-            )
-            result["prediction"] = prediction
-            result["timeout"] = timed_out
-            result["seconds"] = round(seconds, 1)
-            result["error"] = error
+            agent = await run_agent(task, container, selection, cfg, run_dir)
+            result["prediction"] = agent["prediction"]
+            result["timeout"] = agent["timeout"]
+            result["seconds"] = round(agent["seconds"], 1)
+            result["error"] = agent["error"]
+            quota = quota_signal(agent["stderr"]) or quota_signal(agent["error"])
+            if quota:
+                abort.trip("provider quota")
+                result["error"] = (
+                    result["error"] or agent["stderr"][-2000:] or "provider quota"
+                )
+            elif (
+                not result["timeout"]
+                and agent["returncode"] == 0
+                and not result["error"]
+                and not result["prediction"].strip()
+            ):
+                result["error"] = "empty output"
+                gate.record(True)
+            else:
+                gate.record(False)
             result["session_jsonl"] = archive_session(run_dir / "data", run_dir)
             meta = transcript_response_meta(result["session_jsonl"])
             if meta:
                 result["response_meta"] = meta
-            await copy_tests(task, container)
-            test_rc, test_tail = await run_tests(task, container)
-            result["test_exit_code"] = test_rc
-            result["test_output_tail"] = test_tail
-            result["score"] = test_rc == 0
+            if not quota:
+                await copy_tests(task, container)
+                test_rc, test_tail = await run_tests(task, container)
+                result["test_exit_code"] = test_rc
+                result["test_output_tail"] = test_tail
+                result["score"] = test_rc == 0
         except Exception as exc:  # one task must never take the run down
             result["error"] = f"{type(exc).__name__}: {exc}"[:2000]
         finally:
@@ -327,16 +395,25 @@ def _write_result(run_dir: Path, result: dict) -> None:
     (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
 
 
-async def drive(cfg: dict, legs_cfg: dict) -> None:
-    """Every (coco leg, tb task) pair under one semaphore."""
+async def drive(cfg: dict, legs_cfg: dict) -> str | None:
+    """Every (coco leg, tb task) pair under one semaphore.
+
+    Returns the abort reason when the run stopped early, else ``None``; pending
+    jobs see the shared ``Abort`` when their turn comes and land as not-run.
+    """
     tasks = tb_tasks(legs_cfg, cfg["tb_dir"], cfg["limit"])
     sem = asyncio.Semaphore(cfg["concurrency"])
+    abort = Abort()
     jobs = []
     for selection in legs_cfg["legs"].get("coco", []):
         leg = leg_slug("coco", selection)
-        jobs += [run_one(sem, task, leg, selection, cfg) for task in tasks]
+        gate = EmptyGate(abort, leg)
+        jobs += [
+            run_one(sem, task, leg, selection, cfg, abort, gate) for task in tasks
+        ]
     print(f"running {len(jobs)} tb tasks (concurrency {cfg['concurrency']})")
     await asyncio.gather(*jobs)
+    return abort.summary()
 
 
 def main() -> None:
@@ -362,7 +439,7 @@ def main() -> None:
         legs_cfg["terminal_bench"]["ids"] = [
             i for i in legs_cfg["terminal_bench"]["ids"] if i in keep
         ]
-    asyncio.run(
+    abort = asyncio.run(
         drive(
             {
                 "run_id": args.run_id,
@@ -382,6 +459,9 @@ def main() -> None:
             legs_cfg,
         )
     )
+    if abort:
+        print(f"run aborted: {abort}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

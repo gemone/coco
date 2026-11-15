@@ -65,12 +65,56 @@ coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），sess
     # host: sudo rc-service incus start
     bash eval/node/setup-node.sh          # 一次性建节点（幂等，GAIA 需 HF_TOKEN）
     # 之后都在 eval-node 内、repo 根目录：
+    uv run --with pyyaml,httpx    python eval/preflight.py     # 每次 uv sync 后的第一条命令
     uv run --with pyyaml,datasets python eval/run_gaia.py --run-id r1
     uv run --with pyyaml,httpx    python eval/run_anchor.py --run-id r1
     uv run --with pyyaml          python eval/run_tb.py    --run-id r1
     python eval/summary.py r1
 
-驱动脚本 CLI（三者一致）：`--run-id --legs a,b --limit N --timeout <sec> --config-home --concurrency`；run_gaia 另有 `--print-ids`（冻结 GAIA 子集用）与 `--coco`；run_tb 另有 `--tb-dir` 与 `--coco`。冒烟跑：`--limit 1 --timeout 120`。
+驱动脚本 CLI（三者一致）：`--run-id --legs a,b --limit N --timeout <sec> --config-home --concurrency`；run_gaia 另有 `--tasks`（task_id 前缀过滤）、`--print-ids`（冻结 GAIA 子集用）与 `--coco`；run_tb 另有 `--tasks`、`--tb-dir` 与 `--coco`。冒烟跑：`--limit 1 --timeout 120`。
+
+## 预检（preflight，跑分前必做）
+
+每次 `uv sync` 之后的第一条命令，也是任何跑分的前置门禁：
+
+    uv run --with pyyaml,httpx python eval/preflight.py
+
+三项检查，任一失败即非零退出并打印原因：
+
+1. 驱动用到的 profile（`agent`、`eval-code`）都能被 `coco explain -p <profile>` 解析；
+2. `coco-sandbox-tools` 已安装在 coco 所在的 venv（`uv pip show`）——workspace 的 `uv sync` 会移除 editable 安装；
+3. 对 legs.yaml 里配置的每个模型发一次 1-token completion 探针，429/quota 直接判失败。
+
+`setup-node.sh` 在 config home 完整时会自动跑一次；手工 `uv sync` 后必须自己再跑。跳过预检才是浪费：2026-11-15 这类环境回归（sandbox tools 被 `uv sync` 移除、provider 周额度耗尽）一天内烧掉了三整轮验证。
+
+## 验证矩阵（机制验证，非跑分）
+
+改 driver、trace 或 loop 之后，先用最小矩阵验证管道与事件机制，通过后再跑完整 30 题。固定 8 次运行，约 15-20 分钟（并发 2）：
+
+| # | leg | task（前缀） | 覆盖 |
+|---|---|---|---|
+| 1 | coco.agw-mid-model | 04a04a9b | 42 次调用 + correction（round_limit） |
+| 2 | coco.agw-mid-model | a1e91b78 | 多工具批次 + ask 拒绝 |
+| 3 | coco.agw-mid-model | 5d0080cb | 格式类失败（数字归一化） |
+| 4 | coco.agw-mid-model | 4b650a35 | 2 次调用的指令陷阱 |
+| 5 | coco.agw-mid-model | 48eb8242 | 检索型 + 429 断崖样本 |
+| 6 | coco.agw-long-term-task | 04a04a9b | long 镜像：correction |
+| 7 | coco.agw-long-term-task | a1e91b78 | long 镜像：ask 拒绝 |
+| 8 | coco.agw-long-term-task | 48eb8242 | long 镜像：检索型 |
+
+    uv run --with pyyaml,datasets python eval/run_gaia.py --run-id v \
+      --legs coco.agw-mid-model --tasks 04a04a9b,a1e91b78,5d0080cb,4b650a35,48eb8242 --timeout 300
+    uv run --with pyyaml,datasets python eval/run_gaia.py --run-id v \
+      --legs coco.agw-long-term-task --tasks 04a04a9b,a1e91b78,48eb8242 --timeout 300
+
+矩阵覆盖 tool.started/finished、review allow/ask、correction、空回复、格式失败与检索型任务的完整事件形态；它验证机制与管道，不产出可引用的分数。
+
+## 中止语义
+
+驱动对 provider 层面的故障采取“停而不是耗”：
+
+- **quota 信号**：任务的 coco stderr（或已记录的 error）命中 `429` / `usage limit` / `quota` / `QuotaExceeded` 时整轮中止：不再拉起新任务，排队中的任务记为 not-run（`result.json` 的 `not_run: true`，`error: "run aborted: provider quota"`），驱动非零退出。anchor 腿在 POST 返回 HTTP 429 时同样中止。429 通常意味着周额度耗尽（实测原文 "weekly, resets in 1d 6h"），继续跑只会把剩余队列烧成空答案。
+- **空输出门禁**：`coco chat` 以 0 退出、stdout 为空、stderr 无错误时，按 `error: "empty output"` 记账，不再记成“空预测”；同一 leg 连续两次空输出即停止该 leg（其他 leg 继续产出对照数据，`error: "leg aborted: empty output"`）。这条门禁让 provider 空回复在第二个任务就暴露，而不是跑完后从一批空答案里反推。
 
 ## results/ 布局
 
@@ -79,7 +123,7 @@ coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），sess
       tb/<leg>/<task-id>/{workspace/, data/, config-home/, result.json, session.jsonl, events.jsonl}
       summary.md
 
-result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco 腿附加 `session_jsonl, trace_jsonl`。
+result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco 腿附加 `session_jsonl, trace_jsonl`。因中止而没跑的任务额外带 `not_run: true`（断点续跑时这类结果会被重跑，不当作已完成）。
 
 ## 依赖
 

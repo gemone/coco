@@ -21,10 +21,10 @@ from conftest import assembly, plan_of, real_ctx
 pytestmark = pytest.mark.anyio
 
 
-def _config(path: Path) -> AppConfig:
+def _config(path: Path, **extra: object) -> AppConfig:
     """The plugin's section is keyed by its entry-point key, which the test
     plan names after the class."""
-    return AppConfig(plugin_config={"Trace": {"path": str(path)}})
+    return AppConfig(plugin_config={"Trace": {"path": str(path), **extra}})
 
 
 def _lines(path: Path) -> list[dict]:
@@ -90,6 +90,38 @@ async def test_inert_without_a_usable_path():
         assert trace._path is None
         assert trace._out is None
         await trace.teardown()
+
+
+async def test_enabled_false_writes_nothing_even_with_a_path(tmp_path):
+    """The knob defaults on, but an explicit false wins over a valid path: no
+    subscription, no file. A context without a bus would refuse a subscription,
+    so reaching the end proves none was made."""
+    path = tmp_path / "events.jsonl"
+    trace = Trace()
+    ctx = real_ctx(Trace, config=_config(path, enabled=False))
+    with ctx.installing("Trace"):
+        await trace.setup(ctx)
+    assert trace._path is None
+    assert trace._out is None
+    await trace.teardown()
+    assert not path.exists()
+
+
+async def test_reasoning_text_is_kept_verbatim(tmp_path):
+    """Full fidelity: a reasoning fragment is recorded character for character,
+    newlines and all. Consumers filter; the recorder never trims."""
+    path = tmp_path / "events.jsonl"
+    text = "line one\nline two:  quota 429 is not a reason to drop this\n" + "x" * 500
+    bus = EventBus()
+    async with assembly(plan_of(Trace), bus=bus, config=_config(path)) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=EventKind.ASSISTANT_REASONING, trace_id="t", detail={"text": text}))
+        await bus.drain()
+        await asm.rollback()
+
+    (record,) = _lines(path)
+    assert record["kind"] == "assistant.reasoning"
+    assert record["detail"] == {"text": text}
 
 
 async def test_teardown_closes_the_stream_and_stays_closed(tmp_path):

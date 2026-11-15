@@ -7,11 +7,18 @@ handled. The session store deliberately keeps only the committed conversation,
 so retries, rollbacks and corrective prompts leave no trace there. This plugin
 is that trace: one JSON object per event, appended and flushed as it arrives.
 
-The recorder is configuration-driven. Without a ``trace`` section, or without a
-string ``path`` in it, it subscribes to nothing and writes nothing. The path is
+The recorder is configuration-driven: ``trace.path`` names the file and
+``trace.enabled`` (default true when a path is present) is the on/off knob.
+Without a ``trace`` section, without a string ``path``, or with
+``enabled: false`` it subscribes to nothing and writes nothing. The path is
 fixed for the process: setup is the only place configuration and registration
 are available, and no session id exists there, so a ``{session}`` placeholder
 cannot be substituted -- callers point at a per-process file instead.
+
+Fidelity is the contract: every event is recorded in full, reasoning and review
+text included. Consumers -- plugins, evals, ad-hoc readers -- read this file or
+subscribe to the bus themselves and filter on their side. Sampling or trimming
+here would silently change what everyone downstream can observe.
 """
 
 import json
@@ -44,10 +51,14 @@ class Trace(Plugin):
     async def setup(self, ctx: Context) -> None:
         """Open the configured file and subscribe to every event.
 
-        A missing, non-string or empty ``path`` leaves the plugin inert. Any
-        other failure to create or open the file is a setup failure: a trace
-        that silently writes nowhere is worse than a loud misconfiguration.
+        A missing, non-string or empty ``path`` leaves the plugin inert, as
+        does ``enabled: false``; the knob defaults to on when a path exists.
+        Any other failure to create or open the file is a setup failure: a
+        trace that silently writes nowhere is worse than a loud
+        misconfiguration.
         """
+        if ctx.config().get("enabled") is False:
+            return
         raw = ctx.config().get("path")
         if not isinstance(raw, str) or not raw.strip():
             return
