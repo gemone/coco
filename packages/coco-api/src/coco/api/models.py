@@ -182,8 +182,12 @@ class EventKind(StrEnum):
     ``Event.detail`` conventions: ``ASSISTANT_REASONING`` carries ``{text}``,
     one streamed fragment of the model's thinking; ``ASSISTANT_DELTA``
     ``{text}``, one streamed fragment of the reply body; ``ASSISTANT_FINISHED``
-    ``{reply}``, the authoritative reply of one model call -- empty when that
-    call failed or was cancelled, so a front can close its live block;
+    ``{reply}``, the authoritative reply of a committed model call, one per
+    committed reply -- an attempt a turn transaction discards emits deltas
+    only, except the capilogue's rejected reply, which emits one empty finish
+    before its ``ROLLBACK``; a turn closed on a marker emits one such event
+    with an empty reply, so a front can close its live block; a call that
+    failed or was cancelled emits it empty too;
     ``TURN_FINISHED`` ``{reply}``, the turn's final reply -- or
     ``{reply, error}`` when a provider error aborted the turn, where ``error``
     names the category (``"quota"`` for a rate-limit/quota refusal,
@@ -200,10 +204,15 @@ class EventKind(StrEnum):
 
     Turn transactions: ``CORRECTION`` ``{text, reason}``, one corrective
     prompt sent to the model without landing on the ledger -- ``reason`` names
-    the guard that staged it; ``RETRY`` ``{reason, attempt}``, one corrective
-    call about to replace a reply the ledger never keeps; ``ROLLBACK``
-    ``{reason}``, a forked attempt discarded instead of committed. The
-    scaffolding lives in the trace; the ledger keeps committed turns only.
+    the guard that staged it (``truncated_empty``, ``empty_reply``,
+    ``unparsed_tool_call``, ``round_limit``); ``RETRY`` ``{reason, attempt}``,
+    one corrective call about to replace a reply the ledger never keeps;
+    ``ROLLBACK`` ``{reason}``, a forked attempt discarded instead of
+    committed -- the capilogue's empty reply (``empty_capilogue``) is its only
+    producer today; the incomplete-reply guard's discarded attempts leave only
+    ``CORRECTION``/``RETRY`` and, when the retry is rejected too, the turn's
+    marker. The scaffolding lives in the trace; the ledger keeps committed
+    turns only.
     """
 
     TURN_STARTED = "turn.started"

@@ -4,7 +4,8 @@ Feature A pins the normalization contract at each provider boundary --
 ``finish_reason`` and ``usage`` on the assistant ``Message`` -- and its
 survival through the session store. Feature B pins the loop semantics that
 consume it: the capilogue round that lands an over-budget turn and the
-one-shot guard for truncated-empty replies.
+one-shot guard for incomplete replies -- empty bodies and tool calls that
+leaked into the text channel.
 """
 
 import json
@@ -13,8 +14,16 @@ import re
 import pytest
 from msgspec.structs import replace
 
-from coco.agent.loop import _CAPILOGUE_PROMPT, _TRUNCATED_NUDGE
+from coco.agent.loop import (
+    _CAPILOGUE_PROMPT,
+    _EMPTY_NUDGE,
+    _EMPTY_REPLY_MARKER,
+    _TRUNCATED_NUDGE,
+    _UNPARSED_NUDGE,
+    _UNPARSED_REPLY_MARKER,
+)
 from coco.api.models import EventKind, Message, Session, ToolCall
+from coco.api.provider import Delta, DeltaKind
 from coco.provider_anthropic.convert import (
     MessagesStreamAccumulator,
     from_messages_response,
@@ -22,7 +31,7 @@ from coco.provider_anthropic.convert import (
 )
 from coco.provider_openai.convert import ChatStreamAccumulator, from_chat_completion
 from coco.provider_openai.convert_responses import ResponsesStreamAccumulator
-from test_agent import ScriptedModel, scripted_turn
+from test_agent import ScriptedModel, Streamed, scripted_turn
 from test_sessions_store import _lines, store_for
 
 pytestmark = pytest.mark.anyio
@@ -409,35 +418,213 @@ async def test_a_truncated_empty_reply_recovers_with_one_corrective_message():
     assert [e.detail for e in retries] == [{"reason": "truncated_empty", "attempt": "1"}]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": "the answer"}
+    assistant_finishes = [
+        e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED
+    ]
+    assert [e.detail for e in assistant_finishes] == [{"reply": "the answer"}], (
+        "one finish for the committed retry; the discarded attempt has none"
+    )
 
 
 async def test_a_persistently_truncated_model_ends_after_one_retry():
-    """One retry is all the guard spends: the still-empty reply is the turn's
-    explicit failure marker -- its ``length`` finish survives -- and the
-    corrective prompt stays out of the ledger."""
+    """One retry is all the guard spends: the still-empty reply is not
+    committed -- no empty assistant message lands -- and the turn closes on
+    the explicit marker. The marker path emits one empty finish so the front
+    can close the live block its discarded calls opened."""
     outcome = await scripted_turn(truncated(), truncated())
 
     assert outcome.failure is None
     assert len(ScriptedModel.tools_seen) == 2, "no second retry"
-    users = [m for m in outcome.session.messages if m.role == "user"]
-    assert [m.text for m in users] == ["hi"], "no corrective message on the ledger"
-    final = outcome.session.messages[-1]
-    assert final.text == ""
-    assert final.finish_reason == "length"
+    assert [m.role for m in outcome.session.messages] == ["user"], (
+        "neither empty reply nor the corrective prompt lands"
+    )
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
-    assert finishes and finishes[-1].detail == {"reply": ""}
+    assert finishes and finishes[-1].detail == {"reply": _EMPTY_REPLY_MARKER}
+    assistant_finishes = [
+        e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED
+    ]
+    assert [e.detail for e in assistant_finishes] == [{"reply": ""}]
 
 
-async def test_an_empty_stop_reply_never_retries():
-    """A model that genuinely says nothing with a clean stop is not cut off:
-    the guard needs the ``length`` finish to fire, so an empty ``stop`` reply
-    is the turn's plain end."""
-    outcome = await scripted_turn(replace(Message.agent(""), finish_reason="stop"))
+async def test_an_empty_stop_reply_recovers_with_one_corrective_message():
+    """An empty reply with a clean ``stop`` produced nothing usable either:
+    the guard fires once, the empty attempt never lands, and the retry's
+    answer is the ledger's sole addition. The correction carries the
+    ``empty_reply`` reason, distinct from the ``length`` path's."""
+    outcome = await scripted_turn(
+        replace(Message.agent(""), finish_reason="stop"), Message.agent("the answer")
+    )
 
     assert outcome.failure is None
-    assert len(ScriptedModel.tools_seen) == 1
-    users = [m for m in outcome.session.messages if m.role == "user"]
-    assert len(users) == 1, "no corrective message on the ledger"
+    assert len(ScriptedModel.tools_seen) == 2, "one retry follows the empty stop"
+    assert [m.content for m in outcome.session.messages] == ["hi", "the answer"]
+    first, retry = ScriptedModel.messages_seen
+    assert [m.text for m in first] == ["hi"], "the empty attempt saw no corrective"
+    assert [m.text for m in retry] == ["hi", _EMPTY_NUDGE], "the retry sees it"
+
+    corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert [e.detail for e in corrections] == [
+        {"text": _EMPTY_NUDGE, "reason": "empty_reply"}
+    ]
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [{"reason": "empty_reply", "attempt": "1"}]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "the answer"}
+
+
+async def test_a_persistently_empty_stop_reply_ends_on_an_explicit_marker():
+    """The one retry is the whole budget: a second empty, tool-less reply is
+    not committed -- no empty assistant message lands -- and the turn closes
+    on the explicit marker instead of an empty final reply."""
+    outcome = await scripted_turn(
+        replace(Message.agent(""), finish_reason="stop"),
+        replace(Message.agent(""), finish_reason="stop"),
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2, "no second retry"
+    assert [m.role for m in outcome.session.messages] == ["user"], (
+        "neither empty reply nor the corrective prompt lands"
+    )
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": _EMPTY_REPLY_MARKER}
+
+
+def template() -> Message:
+    """A tool-call template leaked into the body text, no structured calls."""
+    return Message.agent(
+        'assistant to=run_command<|channel|>analysis <rfl:parameter name="command"> curl ...'
+    )
+
+
+async def test_an_unparsed_tool_call_recovers_with_one_corrective_message():
+    """A tool call streamed as text is a lost call, not the final answer: the
+    reply is retried once as a transaction, only the retry's reply lands, and
+    the correction names the ``unparsed_tool_call`` guard."""
+    outcome = await scripted_turn(template(), Message.agent("the answer"))
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2, "one retry follows the lost call"
+    assert [m.content for m in outcome.session.messages] == ["hi", "the answer"]
+    first, retry = ScriptedModel.messages_seen
+    assert [m.text for m in first] == ["hi"], "the template attempt saw no corrective"
+    assert [m.text for m in retry] == ["hi", _UNPARSED_NUDGE]
+
+    corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert [e.detail for e in corrections] == [
+        {"text": _UNPARSED_NUDGE, "reason": "unparsed_tool_call"}
+    ]
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [
+        {"reason": "unparsed_tool_call", "attempt": "1"}
+    ]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "the answer"}
+
+
+async def test_a_persistently_unparsed_tool_call_ends_on_its_marker():
+    """The retry's template is rejected too: narration is not an answer, so
+    it never lands either and the turn closes naming the lost call. The
+    marker path emits one empty finish to close the front's live block."""
+    outcome = await scripted_turn(template(), template())
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2, "no second retry"
+    assert [m.role for m in outcome.session.messages] == ["user"], (
+        "neither template reply nor the corrective prompt lands"
+    )
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": _UNPARSED_REPLY_MARKER}
+    assistant_finishes = [
+        e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED
+    ]
+    assert [e.detail for e in assistant_finishes] == [{"reply": ""}]
+
+
+async def test_the_retry_lands_with_only_its_own_reasoning():
+    """The discarded attempt's thinking stays in the event trace: the retry
+    runs on a fresh sink, so the committed reply carries only its own."""
+    discarded = Streamed(
+        Message.agent(""),
+        (Delta(kind=DeltaKind.REASONING, text="first thought"),),
+    )
+    retry = Streamed(
+        Message.agent("the answer"),
+        (Delta(kind=DeltaKind.REASONING, text="second thought"),),
+    )
+    outcome = await scripted_turn(discarded, retry)
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "the answer"
+    assert outcome.session.messages[-1].reasoning == "second thought"
+    thoughts = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_REASONING]
+    assert [e.detail for e in thoughts] == [
+        {"text": "first thought"},
+        {"text": "second thought"},
+    ], "both attempts' thinking stays in the trace"
+
+
+async def test_a_retry_supplied_tool_call_continues_the_turn():
+    """The retry can answer with a structured call instead of text: the tool
+    runs, the next model call answers, and only one correction was spent.
+    Each committed reply emits its own finish."""
+    outcome = await scripted_turn(
+        replace(Message.agent(""), finish_reason="stop"),
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("the answer"),
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 3
+    assert [m.role for m in outcome.session.messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert outcome.session.messages[1].tool_calls[0].id == "t1"
+    assert outcome.session.messages[2].content == "the content"
+    corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert len(corrections) == 1, "one correction for the empty first reply"
+    assert corrections[0].detail == {"text": _EMPTY_NUDGE, "reason": "empty_reply"}
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "the answer"}
+    assistant_finishes = [
+        e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED
+    ]
+    assert [e.detail for e in assistant_finishes] == [
+        {"reply": ""},  # the retry's structured call, committed with no body
+        {"reply": "the answer"},
+    ], "one finish per committed reply"
+
+
+async def test_a_template_in_the_thought_for_the_same_call_is_detected():
+    """The lost call can arrive in the thinking streamed beside the reply; the
+    guard scans both, so the empty tool_calls do not end the turn."""
+    outcome = await scripted_turn(
+        replace(Message.agent("looking"), reasoning=template().text),
+        Message.agent("the answer"),
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2, "the reasoning carried the call"
+    comments = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert [e.detail for e in comments] == [
+        {"text": _UNPARSED_NUDGE, "reason": "unparsed_tool_call"}
+    ]
+    assert outcome.session.messages[-1].content == "the answer"
+
+
+async def test_plain_prose_is_never_mistaken_for_an_unparsed_tool_call():
+    """Only the distinctive template markers count: prose that merely uses
+    ``to=`` is an ordinary answer and ends the turn without a retry."""
+    prose = "The assignment syntax is to= value; there is no tool call here."
+    outcome = await scripted_turn(Message.agent(prose))
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 1, "no retry"
+    assert outcome.session.messages[-1].content == prose
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
 
 
 # --- the capilogue round ------------------------------------------------------------

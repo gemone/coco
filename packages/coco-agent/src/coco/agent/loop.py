@@ -33,8 +33,9 @@ _RESULT_CLIP = 4000
 #: carries tool calls, the hanging calls get their limit marker and the model
 #: gets one last call with no tools, asked to land the turn in plain text.
 _CAPILOGUE_PROMPT = (
-    "Round budget exhausted. Do not call tools; reply now with the final "
-    "answer, or a one-line statement of what is unfinished."
+    "Round budget exhausted. Do not call tools; reply now with your best "
+    "final answer. If genuinely unfinished, still give your best guess in "
+    "one short line."
 )
 
 #: The truncated-reply nudge: a reply that came back empty with
@@ -45,12 +46,84 @@ _TRUNCATED_NUDGE = (
     "the final answer in one short line."
 )
 
+#: The empty-reply nudge: a reply with no body and no tool call leaves the
+#: turn with nothing to show or run, whatever its finish reason -- a clean
+#: ``stop`` can arrive empty too. One corrective turn asks for a call or a
+#: one-line answer.
+_EMPTY_NUDGE = (
+    "Your reply carried no answer and no tool call. Continue: either call a "
+    "tool, or give the final answer in one short line."
+)
+
+#: The unparsed-tool-call nudge: the model emitted a tool-call template as
+#: body text instead of a structured call, so the call was lost. One
+#: corrective turn asks it to re-send the call or answer in one line.
+_UNPARSED_NUDGE = (
+    "Your tool call was emitted as text, not as a structured tool call. "
+    "Re-send it as a tool call, or give the final answer in one short line."
+)
+
+#: Distinctive fragments of a tool-call template that leaked into the reply
+#: text instead of arriving as a structured ``tool_calls`` entry. Ordinary
+#: prose never carries these; ``to=`` alone does, so it is deliberately not a
+#: marker.
+_UNPARSED_MARKERS = (
+    "<|constrain|>",
+    "<|channel|>",
+    "to=run_command",
+    "<rfl:parameter",
+    "to=read_file",
+    "to=write_file",
+)
+
+#: The turn's reply when a corrective retry also produced no answer and no
+#: tool call: the ledger keeps no empty assistant message, and the turn's
+#: close names the drop instead of ending on empty text.
+_EMPTY_REPLY_MARKER = "(empty reply)"
+
+#: The turn's reply when a corrective retry again carried a tool-call
+#: template as text: the call never became structured, so the narration is
+#: not an answer; the ledger keeps no assistant message and the close names
+#: the lost call.
+_UNPARSED_REPLY_MARKER = "(unparsed tool call)"
+
+#: The close marker for each guard reason: used when no usable reply is
+#: committed -- the turn's one retry is spent, or the retry was rejected too.
+_REPLY_MARKERS = {
+    "truncated_empty": _EMPTY_REPLY_MARKER,
+    "empty_reply": _EMPTY_REPLY_MARKER,
+    "unparsed_tool_call": _UNPARSED_REPLY_MARKER,
+}
+
 
 def _clip(text: str, limit: int = _CLIP) -> str:
     """``text``, head-clipped for subscriber payloads when it runs long."""
     if len(text) <= limit:
         return text
     return text[:limit] + "…(clipped)"
+
+
+def _incomplete(reply: Message, reasoning: str) -> str | None:
+    """Why ``reply`` cannot end the turn, or ``None`` when it can.
+
+    A reply carrying tool calls continues the turn normally. A tool-less
+    reply with no body -- whatever its finish reason -- produced nothing to
+    commit. A tool-less reply whose body, or the thinking streamed beside the
+    same call, carries a tool-call template lost its call to the text
+    channel: the structured ``tool_calls`` stayed empty, so the narration
+    would otherwise be mistaken for the final answer. Any other reply is a
+    usable answer.
+    """
+    if reply.tool_calls:
+        return None
+    if not reply.text.strip():
+        return "empty_reply"
+    if any(
+        marker in reply.text or marker in (reply.reasoning or reasoning)
+        for marker in _UNPARSED_MARKERS
+    ):
+        return "unparsed_tool_call"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,24 +212,29 @@ class AgentLoop(Plugin, Loop):
         clock running for a turn that is already over.
 
         The ledger is the committed conversation; the events are the full
-        audit. The loop's scaffolding runs as transactions: the truncated-empty
-        retry and the capilogue stage their corrective prompt as a
+        audit. The loop's scaffolding runs as transactions: the incomplete-
+        reply retry and the capilogue stage their corrective prompt as a
         call-time-only message (``base = session.fork()`` supplies the
         committed history), so the prompt never lands, and a reply the ledger
-        must not keep -- the truncated one, an empty capilogue -- is discarded.
-        The trace keeps the scaffolding as ``CORRECTION``/``RETRY``/
+        must not keep -- the incomplete one, an empty capilogue -- is
+        discarded. The trace keeps the scaffolding as ``CORRECTION``/``RETRY``/
         ``ROLLBACK`` events, so what a front shows and what the transcript
         keeps are two views of one turn.
 
         Every model call streams: its thinking arrives as
         ``ASSISTANT_REASONING`` events and its body text as
-        ``ASSISTANT_DELTA`` events, coalesced per kind by the sink, and the
-        call closes with one ``ASSISTANT_FINISHED`` carrying the authoritative
-        ``reply.text``. The reply that lands carries the call's thinking in
-        ``reply.reasoning`` -- the sink's full accumulation, ``None`` when none
-        streamed -- so the transcript keeps what the model thought. A call that
-        raises or is cancelled flushes what it streamed, emits the finish with
-        an empty reply so the front can close its live block, and re-raises.
+        ``ASSISTANT_DELTA`` events, coalesced per kind by the sink. A
+        committed reply closes with one ``ASSISTANT_FINISHED`` carrying the
+        authoritative ``reply.text``; an attempt a transaction discards emits
+        deltas only, except the capilogue's rejected reply, which emits one
+        empty finish before its ``ROLLBACK``. A turn closed on a marker emits
+        one ``ASSISTANT_FINISHED`` with an empty reply, so the front can close
+        the live block its discarded calls opened. The reply
+        that lands carries the call's thinking in ``reply.reasoning`` -- the
+        sink's full accumulation, ``None`` when none streamed -- so the
+        transcript keeps what the model thought. A call that raises or is
+        cancelled flushes what it streamed, emits the finish with an empty
+        reply so the front can close its live block, and re-raises.
         """
         turn = sum(1 for m in session.messages if m.role == "user") + 1
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
@@ -170,10 +248,12 @@ class AgentLoop(Plugin, Loop):
             spec = self._system(ctx, session, spec)
             ctx.emit(Event(kind=EventKind.TURN_STARTED))
             rounds = 0
-            # The turn's one truncated-empty retry; the capilogue reply's text
-            # once the round budget is spent.
+            # The turn's one incomplete-reply retry; the capilogue reply's
+            # text once the round budget is spent; and the turn's explicit
+            # marker when a retry produced nothing to commit.
             resumed = False
             capilogue = ""
+            final_marker = ""
             while True:
                 tools = self._toolset(ctx)
                 sink = DeltaCoalescer(ctx)
@@ -182,43 +262,71 @@ class AgentLoop(Plugin, Loop):
                         list(session.messages), spec=spec, tools=tools, on_delta=sink.feed
                     )
                     sink.flush()
-                    # The truncated-empty guard: a reply that came back empty
-                    # with finish_reason "length" produced nothing usable --
-                    # neither a body to show nor a call to run. A transaction:
-                    # the corrective prompt is a call-time-only message and
-                    # the truncated reply never lands, so the ledger keeps
-                    # only the retry's reply (or, when that is cut off too,
-                    # its explicit failure marker). One retry per turn, with
-                    # the toolset as usual; a tool call, or a None/"stop"
-                    # finish, never retries.
-                    if (
-                        not reply.text
-                        and not reply.tool_calls
-                        and reply.finish_reason == "length"
-                        and not resumed
-                    ):
-                        resumed = True
-                        base = session.fork()
-                        correction = Message.human(_TRUNCATED_NUDGE)
-                        ctx.emit(
-                            Event(
-                                kind=EventKind.CORRECTION,
-                                detail={"text": _TRUNCATED_NUDGE, "reason": "truncated_empty"},
+                    # The incomplete-reply guard: a tool-less reply that came
+                    # back with no body, or whose body/thinking carries a
+                    # tool-call template instead of a structured call, would
+                    # otherwise end the turn with nothing usable. A
+                    # transaction: the corrective prompt is a call-time-only
+                    # message and the incomplete reply never lands, so the
+                    # ledger keeps the retry's reply, never the failed
+                    # attempt. One retry per turn, with the toolset as usual.
+                    # The "length" path keeps its own nudge and reason; any
+                    # other finish reason that lands empty is the
+                    # ``empty_reply`` guard's.
+                    reason = _incomplete(reply, sink.reasoning)
+                    if reason == "empty_reply" and reply.finish_reason == "length":
+                        reason = "truncated_empty"
+                    if reason is not None:
+                        if not resumed:
+                            # The turn's one retry, a fresh sink: the discarded
+                            # attempt's thinking was already emitted, so the
+                            # reply that lands carries only the retry's.
+                            resumed = True
+                            nudge = {
+                                "truncated_empty": _TRUNCATED_NUDGE,
+                                "empty_reply": _EMPTY_NUDGE,
+                                "unparsed_tool_call": _UNPARSED_NUDGE,
+                            }[reason]
+                            base = session.fork()
+                            correction = Message.human(nudge)
+                            ctx.emit(
+                                Event(
+                                    kind=EventKind.CORRECTION,
+                                    detail={"text": nudge, "reason": reason},
+                                )
                             )
-                        )
-                        ctx.emit(
-                            Event(
-                                kind=EventKind.RETRY,
-                                detail={"reason": "truncated_empty", "attempt": "1"},
+                            ctx.emit(
+                                Event(
+                                    kind=EventKind.RETRY,
+                                    detail={"reason": reason, "attempt": "1"},
+                                )
                             )
-                        )
-                        reply = await model.complete(
-                            [*base.messages, correction],
-                            spec=spec,
-                            tools=tools,
-                            on_delta=sink.feed,
-                        )
-                        sink.flush()
+                            sink = DeltaCoalescer(ctx)
+                            reply = await model.complete(
+                                [*base.messages, correction],
+                                spec=spec,
+                                tools=tools,
+                                on_delta=sink.feed,
+                            )
+                            sink.flush()
+                            # The retry is checked like any other call, but it
+                            # gets no second chance -- a rejected retry is not
+                            # committed either, and the turn closes on the
+                            # matching marker.
+                            retry_reason = _incomplete(reply, sink.reasoning)
+                            if (
+                                retry_reason == "empty_reply"
+                                and reply.finish_reason == "length"
+                            ):
+                                retry_reason = "truncated_empty"
+                            if retry_reason is not None:
+                                final_marker = _REPLY_MARKERS[retry_reason]
+                        else:
+                            # The turn's one retry is already spent and the
+                            # guard fired again: nothing is committed, and the
+                            # close names the drop -- whatever the reason,
+                            # including a truncated-empty retry or a lost call.
+                            final_marker = _REPLY_MARKERS[reason]
                 except BaseException:
                     # Best-effort: events the bus refuses must never replace
                     # the exception being unwound.
@@ -229,6 +337,11 @@ class AgentLoop(Plugin, Loop):
                             Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""})
                         )
                     raise
+                if final_marker:
+                    # The guard left nothing usable: no assistant message
+                    # lands, and the turn's close names the drop.
+                    ctx.emit(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
+                    break
                 # The reply's clock: when it joined the conversation, so the
                 # transcript can order by time later. Providers never send the
                 # field; the loop owns the stamp. The call's thinking rides on
@@ -259,7 +372,7 @@ class AgentLoop(Plugin, Loop):
                     break
                 rounds += 1
                 await self._run_batch(ctx, session, reply.tool_calls, tools, batch, model, spec)
-            reply_text = capilogue or next(
+            reply_text = capilogue or final_marker or next(
                 (m.text for m in reversed(session.messages) if m.role == "assistant"), ""
             )
             ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
@@ -309,14 +422,14 @@ class AgentLoop(Plugin, Loop):
     ) -> str:
         """The round budget's capilogue round: one last call with no tools.
 
-        A transaction, like the truncated-empty retry: ``base`` is the ledger
+        A transaction, like the incomplete-reply retry: ``base`` is the ledger
         before the round, the corrective prompt is call-time-only, and only a
         non-empty reply is committed. The budget was spent on a reply that
         still carries tool calls, and the hanging calls already carry
         ``(round limit reached)`` -- the caller filled them first, so the
-        ledger stays balanced and wire-shaped. A reply with no text is
-        discarded (``ROLLBACK``) and the caller falls back to the limit marker,
-        so the turn never ends in silent empty narration. A call that raises
+        ledger stays balanced and wire-shaped. A reply with no text emits an
+        empty finish, is discarded (``ROLLBACK``), and the caller falls back to
+        the limit marker, so the turn never ends in silent empty narration. A call that raises
         or is cancelled flushes what it streamed, emits the finish with an
         empty reply, and re-raises, like the loop's own calls.
         """
