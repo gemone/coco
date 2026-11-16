@@ -10,6 +10,7 @@ import contextlib
 import os
 import re
 import signal
+import threading
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from subprocess import PIPE
@@ -34,6 +35,9 @@ _FILE_BYTES = 1024 * 1024
 _GLOBS = 200
 #: ``run_command`` dies after this many seconds and returns the timeout note.
 _COMMAND_TIMEOUT = 60.0
+#: How long ``run_command`` waits for its drains after the shell exits; a
+#: background child holding the pipe must not hold the result.
+_DRAIN_GRACE = 0.2
 
 
 def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
@@ -153,6 +157,64 @@ class EditFile:
         return f"edited {path}"
 
 
+#: Process-group leaders (the session leader pid) whose group may still have
+#: members: a command that returns while ``cmd &`` children keep running.
+_live_groups: set[int] = set()
+_live_groups_lock = threading.Lock()
+
+
+def _remember_group(pgid: int) -> None:
+    with _live_groups_lock:
+        _live_groups.add(pgid)
+
+
+def _forget_group(pgid: int) -> None:
+    with _live_groups_lock:
+        _live_groups.discard(pgid)
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether any member of the process group still runs."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+    return True
+
+
+def _group_members(pgid: int) -> list[int]:
+    """Live pids in the process group, read from ``/proc``."""
+    members: list[int] = []
+    with contextlib.suppress(OSError):
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                if os.getpgid(pid) == pgid:
+                    members.append(pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+    return sorted(members)
+
+
+def _background_note(pgid: int) -> str:
+    """A note naming the group's survivors, or empty when the group is gone.
+
+    A completed command whose background children still run keeps its group
+    registered so ``teardown`` can kill it; a fully finished command is
+    forgotten here.
+    """
+    if not _group_alive(pgid):
+        _forget_group(pgid)
+        return ""
+    members = _group_members(pgid) or [pgid]
+    pids = ", ".join(str(pid) for pid in members)
+    return f"background: {len(members)} process(es) still running (pids {pids})"
+
+
 def _kill_tree(proc: Any) -> None:
     """Kill the command's whole process group; the group is its session."""
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
@@ -184,31 +246,51 @@ class RunCommand:
             cwd=Path.cwd(),
             start_new_session=True,
         )
-        out_chunks: list[bytes] = []
-        err_chunks: list[bytes] = []
+        # The pid is the session leader and therefore the process-group id.
+        _remember_group(proc.pid)
+        out = bytearray()
+        err = bytearray()
+        pending = 2
+        drained = anyio.Event()
 
-        async def drain(stream: Any, sink: list[bytes]) -> None:
-            sink.extend([chunk async for chunk in stream])
+        async def drain(stream: Any, sink: bytearray) -> None:
+            nonlocal pending
+            async for chunk in stream:
+                sink.extend(chunk)
+            pending -= 1
+            if pending == 0:
+                drained.set()
 
         try:
             with anyio.fail_after(_COMMAND_TIMEOUT):
                 async with anyio.create_task_group() as group:
-                    group.start_soon(drain, proc.stdout, out_chunks)
-                    group.start_soon(drain, proc.stderr, err_chunks)
+                    group.start_soon(drain, proc.stdout, out)
+                    group.start_soon(drain, proc.stderr, err)
                     await proc.wait()
+                    # The leader is gone. A background child still holds the
+                    # pipe's write end, so waiting for EOF would wait for it;
+                    # give the drains a moment to take what the leader wrote,
+                    # then stop them.
+                    with anyio.move_on_after(_DRAIN_GRACE):
+                        await drained.wait()
+                    group.cancel_scope.cancel()
         except TimeoutError:
             _kill_tree(proc)
+            _forget_group(proc.pid)
             return f"(timed out after {int(_COMMAND_TIMEOUT)}s)"
         finally:
             with contextlib.suppress(Exception):
                 await proc.aclose()
-        out = b"".join(out_chunks).decode("utf-8", errors="replace")
-        err = b"".join(err_chunks).decode("utf-8", errors="replace")
+        out_text = bytes(out).decode("utf-8", errors="replace")
+        err_text = bytes(err).decode("utf-8", errors="replace")
         sections = [f"exit {proc.returncode}"]
-        if out:
-            sections += ["stdout:", _head(out)]
-        if err:
-            sections += ["stderr:", _head(err)]
+        if out_text:
+            sections += ["stdout:", _head(out_text)]
+        if err_text:
+            sections += ["stderr:", _head(err_text)]
+        background = _background_note(proc.pid)
+        if background:
+            sections.append(background)
         return "\n".join(sections)
 
 
@@ -311,3 +393,16 @@ class CodingTools(ToolPlugin):
     @hookimpl
     def tools(self) -> Iterable[Tool]:
         return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Glob(), Grep())
+
+    async def teardown(self) -> None:
+        """Kill every process group a command left running.
+
+        A command that returned while its background children kept going
+        stays registered; session end must not leave them behind.
+        """
+        with _live_groups_lock:
+            groups = list(_live_groups)
+            _live_groups.clear()
+        for pgid in groups:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)

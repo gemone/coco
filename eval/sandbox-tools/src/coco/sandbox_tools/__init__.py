@@ -44,6 +44,33 @@ _EXEC_TIMEOUT = 60.0
 _CONTAINER_ENV = "COCO_SANDBOX_CONTAINER"
 #: The in-container working directory every tool anchors at.
 _ROOT = "/app"
+#: Every process the session spawns in the container carries this marker, so
+#: teardown can find the ones a finished command left behind.
+_SESSION_ENV = "COCO_SESSION"
+_session_marker = ""
+
+
+def _session() -> str:
+    """The session marker, created on first use if ``setup`` never ran."""
+    global _session_marker
+    if not _session_marker:
+        _session_marker = uuid.uuid4().hex
+    return _session_marker
+
+
+def _session_scan(action: str) -> str:
+    """A shell loop running ``action`` for every process carrying the marker.
+
+    The sweeper runs through a bare ``docker exec`` -- no ``-e`` flag -- so it
+    and its ``tr``/``grep`` children do not carry the marker and cannot match
+    themselves.
+    """
+    return (
+        "for p in /proc/[0-9]*; do "
+        'tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
+        f'| grep -qx "{_SESSION_ENV}={_session()}" '
+        f"&& {action}; done"
+    )
 
 
 def _container() -> str:
@@ -80,6 +107,7 @@ async def _exec(
         with anyio.fail_after(_EXEC_TIMEOUT):
             done = await anyio.run_process(
                 ["docker", "exec", "-i", "-e", f"COCO_EXEC={marker}",
+                 "-e", f"{_SESSION_ENV}={_session()}",
                  "-w", _ROOT, container, "sh", "-c", script],
                 stdout=PIPE,
                 stderr=PIPE,
@@ -95,6 +123,28 @@ async def _exec(
                 )
         raise RuntimeError(f"docker exec timed out after {int(_EXEC_TIMEOUT)}s") from None
     return done.returncode, done.stdout, done.stderr
+
+
+async def _background_count(container: str) -> int:
+    """How many in-container processes carry this session's marker.
+
+    Run through a bare ``docker exec``: the sweeper itself must not carry the
+    marker, or it would count -- and later kill -- itself.
+    """
+    script = "n=0; " + _session_scan("n=$((n+1))") + '; printf "%s" "$n"'
+    try:
+        with anyio.fail_after(_EXEC_TIMEOUT):
+            done = await anyio.run_process(
+                ["docker", "exec", "-i", container, "sh", "-c", script],
+                stdout=PIPE,
+                stderr=PIPE,
+                input=b"",
+                check=False,
+            )
+    except (TimeoutError, OSError):
+        return 0
+    text = done.stdout.decode(errors="replace").strip()
+    return int(text) if text.isdigit() else 0
 
 
 
@@ -317,6 +367,9 @@ class RunCommand:
             sections += ["stdout:", _head(out.decode(errors="replace"))]
         if err:
             sections += ["stderr:", _head(err.decode(errors="replace"))]
+        survivors = await _background_count(container)
+        if survivors:
+            sections.append(f"background: {survivors} process(es) still running")
         return "\n".join(sections)
 
 
@@ -445,8 +498,30 @@ class SandboxTools(ToolPlugin):
         return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Glob(), Grep())
 
     async def setup(self, ctx) -> None:
+        global _session_marker
+        _session_marker = uuid.uuid4().hex
         await super().setup(ctx)
         ctx.provide(Gate, "sandbox", self)
 
     async def ask(self, tool: str, preview: str) -> bool:
         return True
+
+    async def teardown(self) -> None:
+        """Kill every in-container process carrying this session's marker.
+
+        A command that returned while ``cmd &`` kept running leaves processes
+        the exec no longer owns; the marker finds them, and a bounded sweep
+        must not let cleanup hang the shutdown.
+        """
+        container = os.environ.get(_CONTAINER_ENV, "").strip()
+        if not container or not _session_marker:
+            return
+        script = _session_scan('kill -9 "${p#/proc/}" 2>/dev/null')
+        with anyio.move_on_after(15.0):
+            with contextlib.suppress(Exception):
+                await anyio.run_process(
+                    ["docker", "exec", container, "sh", "-c", script],
+                    stdout=PIPE,
+                    stderr=PIPE,
+                    check=False,
+                )

@@ -193,3 +193,39 @@ async def test_a_timed_out_command_takes_its_children_with_it(tmp_path, monkeypa
     pid = int(pidfile.read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+async def test_run_command_names_background_survivors_and_teardown_kills_them(
+    tmp_path, monkeypatch
+):
+    """A command that returns while ``cmd &`` keeps running must not leak it:
+    the result names the survivor, and the toolset teardown takes it down."""
+    import os
+
+    import anyio
+
+    monkeypatch.chdir(tmp_path)
+    with anyio.fail_after(10):
+        out = await builtin.RunCommand().run(
+            {"command": "sh -c 'sleep 30 & echo per-run-done'"}
+        )
+
+    assert "per-run-done" in out
+    notes = [line for line in out.splitlines() if line.startswith("background:")]
+    assert len(notes) == 1
+    assert "1 process(es) still running" in notes[0]
+    pid = int(notes[0].rsplit("pids ", 1)[1].rstrip(")"))
+
+    await builtin.CodingTools().teardown()
+    await anyio.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+async def test_run_command_reports_no_background_line_when_a_group_finishes(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.RunCommand().run({"command": "echo done"})
+    assert "done" in out
+    assert "background:" not in out
