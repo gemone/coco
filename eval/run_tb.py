@@ -9,8 +9,10 @@ eval/results/<run-id>/tb/<leg>/<task>/{workspace,data,result.json}.
 """
 import argparse
 import asyncio
+import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -19,6 +21,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LEGS_FILE = EVAL_DIR / "legs.yaml"
 RESULTS_ROOT = EVAL_DIR / "results"
+PATCHES_DIR = EVAL_DIR / "tasks-patches"
 sys.path.insert(0, str(EVAL_DIR))
 sys.path.insert(0, str(EVAL_DIR / "scorer"))
 
@@ -83,6 +86,46 @@ def yaml_read(path: Path) -> dict:
     import yaml
 
     return yaml.safe_load(path.read_text())
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def materialize_task(task: dict, run_id: str) -> dict:
+    """The task directory with local patches overlaid, archived under the run.
+
+    Tasks without a manifest entry run from the pinned clone untouched. A
+    patched task is copied once per run -- both legs share the copy -- so the
+    clone stays pristine and the exact inputs sit beside the results. The
+    manifest's upstream hashes guard against the clone drifting under a patch.
+    """
+    manifest_path = PATCHES_DIR / "manifest.yaml"
+    if not manifest_path.is_file():
+        return task
+    entry = (yaml_read(manifest_path).get("tasks") or {}).get(task["id"])
+    if not entry:
+        return task
+    source = task["dir"]
+    dest = RESULTS_ROOT / run_id / "tb-tasks" / task["id"]
+    if not dest.is_dir():
+        shutil.copytree(source, dest)
+    for item in entry.get("replaced") or ():
+        upstream = source / item["path"]
+        expected = item.get("upstream_sha256")
+        if expected and _sha256(upstream) != expected:
+            raise SystemExit(
+                f"task {task['id']}: upstream {item['path']} no longer matches "
+                "the patch manifest; refresh eval/tasks-patches"
+            )
+        target = dest / item["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(PATCHES_DIR / item["replacement"], target)
+    for rel in entry.get("added") or ():
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(PATCHES_DIR / task["id"] / rel, target)
+    return {**task, "dir": dest}
 
 
 async def _run(
@@ -408,6 +451,7 @@ async def drive(cfg: dict, legs_cfg: dict) -> str | None:
     jobs see the shared ``Abort`` when their turn comes and land as not-run.
     """
     tasks = tb_tasks(legs_cfg, cfg["tb_dir"], cfg["limit"])
+    tasks = [materialize_task(task, cfg["run_id"]) for task in tasks]
     sem = asyncio.Semaphore(cfg["concurrency"])
     abort = Abort()
     jobs = []

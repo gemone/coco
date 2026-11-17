@@ -39,8 +39,19 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 ## 计分规则
 
 - **GAIA**：extractor-only。只取最后一轮的回复正文（`coco chat` stdout），过 GAIA 官方 scorer 的归一化比对（本仓 eval/scorer/gaia_score.py 是官方实现的忠实移植，含 canonical 自测）。模型必须自己输出最终答案；任何解释性文字都会导致不通过——这是官方口径，不是本轨的附加规则。
-- **terminal-bench**：每任务容器内跑任务自带的 `bash /app/run-tests.sh`（`TEST_DIR=/tests`），退出码 0 即通过。测试超时用任务声明的 `max_test_timeout_sec`。
+- **terminal-bench**：每任务容器内跑任务自带的 `bash /app/run-tests.sh`（`TEST_DIR=/tests`），退出码 0 即通过。测试超时用任务声明的 `max_test_timeout_sec`；超时仍判失败，`result.json` 的 `test_phase_timed_out` 为 true 以便分类。
 - 提取器是唯一判分口径：GAIA 与 anchor、tb 全部同口径。
+
+## terminal-bench 本地补丁
+
+`eval/tasks-patches/` 修复四个上游任务定义；`run_tb.py` 构建前把选中任务复制到本轮结果目录并叠加替换文件，构建与测试拷贝都使用该副本。`manifest.yaml` 记录上游 commit、原文件 sha256、替换文件与原因。补丁内容：
+
+- `fix-git`：`setup.sh` 克隆的上游源仓已 404，改为本地 fixture 重建基线历史，并把 “Move to Stanford” 变更留在 master 之外的悬挂提交里。
+- `intrusion-detection`：Dockerfile 用 `COPY <<EOT` heredoc 写夹具，经典 builder 报 “COPY failed: no source files”；改为从叠加目录常规 `COPY`。
+- `build-tcc-qemu`：`tests/test_outputs.py` 在模块导入时调用 `test_expect()`，pytest collection 阶段即运行 qemu 并以 IndexError 失败；删除导入期调用并给 `split("echo $?")` 加边界保护。
+- `raman-fitting.easy`：`task.yaml` 要求 `amplitude` 键，测试读 `G_peak["A"]`；指令与模板统一为 `A`。
+
+打过补丁的 cell 与上游榜单不可直接横向比较，报告单独标注。
 
 ## GAIA 无检索工具说明
 
