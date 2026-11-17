@@ -251,11 +251,12 @@ async def run_agent(
     }
 
 
-async def run_tests(task: dict, container: str) -> tuple[int, str]:
+async def run_tests(task: dict, container: str) -> tuple[int, str, bool]:
     """The task's own test script; exit code 0 is the whole score.
 
     ``TEST_DIR=/tests`` is what the bundled ``run-tests.sh`` consumes; the
-    timeout is the task's declared ``max_test_timeout_sec``.
+    timeout is the task's declared ``max_test_timeout_sec``. The third value
+    flags a test-phase timeout so it can be told apart from a normal failure.
     """
     # The tests run from the image's own WORKDIR: astropy-style tasks expect
     # the repo root, bare tasks expect /app. The agent's tools stay at /app.
@@ -272,9 +273,9 @@ async def run_tests(task: dict, container: str) -> tuple[int, str]:
             timeout=task["test_timeout"],
         )
     except TimeoutError:
-        return -1, f"test phase timed out after {task['test_timeout']}s"
+        return -1, f"test phase timed out after {task['test_timeout']}s", True
     tail = (out + err).decode(errors="replace")[-4000:]
-    return rc, tail
+    return rc, tail, False
 
 
 def _skip_task(
@@ -288,7 +289,8 @@ def _skip_task(
         "leg": leg, "model": selection, "task_id": task["id"],
         "prediction": "", "score": False, "seconds": 0.0,
         "timeout": False, "error": message, "not_run": True,
-        "test_exit_code": None, "test_output_tail": "",
+        "test_exit_code": None, "test_phase_timed_out": None,
+        "test_output_tail": "",
         "session_jsonl": None, "trace_jsonl": None,
     }
     _write_result(run_dir, result)
@@ -331,7 +333,8 @@ async def run_one(
             "leg": leg, "model": selection, "task_id": task["id"],
             "prediction": "", "score": False, "seconds": 0.0,
             "timeout": False, "error": "", "test_exit_code": None,
-            "test_output_tail": "", "session_jsonl": None,
+            "test_phase_timed_out": False, "test_output_tail": "",
+            "session_jsonl": None,
             "trace_jsonl": None,
         }
         ok, note = await build_task_image(task, cfg["tb_dir"])
@@ -372,8 +375,11 @@ async def run_one(
                 result["response_meta"] = meta
             if not quota:
                 await copy_tests(task, container)
-                test_rc, test_tail = await run_tests(task, container)
+                test_rc, test_tail, test_timed_out = await run_tests(
+                    task, container
+                )
                 result["test_exit_code"] = test_rc
+                result["test_phase_timed_out"] = test_timed_out
                 result["test_output_tail"] = test_tail
                 result["score"] = test_rc == 0
         except Exception as exc:  # one task must never take the run down

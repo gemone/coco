@@ -60,6 +60,8 @@ def render(bench: str, legs: dict) -> str:
                 taxonomy["pass"] += 1
             elif r.get("timeout"):
                 taxonomy["agent timeout"] += 1
+            elif r.get("test_phase_timed_out"):
+                taxonomy["test phase timeout"] += 1
             elif r.get("error"):
                 taxonomy["error"] += 1
             elif not r.get("prediction", "").strip():
