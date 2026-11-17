@@ -130,13 +130,17 @@ async def run_one(
         quota = False
         response_meta: dict = {}
         try:
+            messages = []
+            if cfg.get("system"):
+                messages.append({"role": "system", "content": cfg["system"]})
+            messages.append({"role": "user", "content": prompt})
             async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
                 out = await client.post(
                     f"{cfg['url']}/chat/completions",
                     headers={"Authorization": f"Bearer {cfg['key']}"},
                     json={
                         "model": cfg["model_id"],
-                        "messages": [{"role": "user", "content": prompt}],
+                        "messages": messages,
                     },
                 )
             quota = out.status_code == 429
@@ -225,6 +229,11 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
     parser.add_argument("--config-home", default="/workspace/eval/config-home")
     parser.add_argument("--concurrency", type=int, default=None)
+    parser.add_argument(
+        "--system",
+        default=None,
+        help="system message sent before the task prompt on every request",
+    )
     args = parser.parse_args()
     legs_cfg = load_legs()
     if args.legs:
@@ -242,6 +251,7 @@ def main() -> None:
                     else int(legs_cfg["timeout_seconds"])
                 ),
                 "config_home": args.config_home,
+                "system": args.system,
                 "concurrency": (
                     args.concurrency if args.concurrency is not None
                     else int(legs_cfg["concurrency"])
