@@ -18,6 +18,24 @@
 - terminal-bench：任务来源 = 上游 registry 的 terminal-bench-core 0.1.1 子集（80 id），过机械过滤（单容器、FROM 含 ubuntu/debian/python/alpine、instruction 无 live-web 信号正则命中），得 63 题池；`random.Random(20261113).sample(sorted(pool), 24)` 冻结出 24 题。池、规则、24 题清单都在 legs.yaml。
 - 每任务 agent 阶段超时 1800s，并发 2。
 
+## 校验复跑预注册（2026-11-18）
+
+incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不改变上方冻结抽样：
+
+- 子集：`legs.yaml` 的 `validation_rerun.ids`（来源轮 mid 腿有有效 transcript 的题），两 coco legs。基线 `gaia-20261116t`。
+- 唯一绝对标准仍是每任务通过率；跨轮只陈述题级翻转（n=13，二项标准误约 1.9，合计分差在噪声带内不作结论）。
+- 本轮配置保持默认；`context.instructions`（answer-only）与 `agent-loop.max_rounds=60` 是后续独立轮次，明确排除在本轮之外。
+- prediction 为 `(empty reply)` 或 `(unparsed tool call)` 的 cell 记为「守卫命中未恢复」，单列统计，不计基础设施失败。
+
+## 轮次记录
+
+| run | 日期 | 被测框架状态 | 配置差异 | 有效性 |
+|---|---|---|---|---|
+| gaia-20261115v | 2026-11-15 | 克隆事务、trace、reasoning 侧车前的基线 | 默认 | 有效（配对基线） |
+| gaia-20261115s | 2026-11-15 | 状态契约初版、量化中止 | 默认 | 无效：真实 429/402 污染 |
+| gaia-20261116t | 2026-11-16 | 状态契约终版、抖动重试、进程组终止、reasoning 侧车 | 默认 | 有效（配对基线） |
+| gaia-20261118a | 2026-11-18 | `c73033b`（incomplete-turn 守卫、后台清理） | 默认 | 待跑 |
+
 ## 计分规则
 
 - **GAIA**：extractor-only。只取最后一轮的回复正文（`coco chat` stdout），过 GAIA 官方 scorer 的归一化比对（本仓 eval/scorer/gaia_score.py 是官方实现的忠实移植，含 canonical 自测）。模型必须自己输出最终答案；任何解释性文字都会导致不通过——这是官方口径，不是本轨的附加规则。

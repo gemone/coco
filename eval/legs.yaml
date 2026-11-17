@@ -109,6 +109,38 @@ terminal_bench:
     pytorch-model-cli, modernize-fortran-build, swe-bench-astropy-1,
     processing-pipeline
   ]
+  # A test-phase timeout stays a scored failure; result.json records it as
+  # ``test_phase_timed_out`` so the failure taxonomy can name it.
+  test_timeout_policy: scored_failure_with_marker
+  # Local repairs to task definitions, documented as deviations from
+  # upstream. Replacement files and their manifest live under
+  # eval/tasks-patches/.
+  defect_patches: [fix-git, intrusion-detection, build-tcc-qemu, raman-fitting.easy]
+
+# Analysis-only subset for paired validation reruns: the tasks whose mid-leg
+# transcript in gaia-20261115v was a valid run. It is a subset of the frozen
+# 30 above -- not a sampling change -- and only per-task flips against the
+# named baseline are read from it.
+validation_rerun:
+  frozen_on: 2026-11-18
+  baseline: gaia-20261116t
+  source_rounds: [gaia-20261115v, gaia-20261115s, gaia-20261116t]
+  legs: [coco.agw-mid-model, coco.agw-long-term-task]
+  derivation: |
+    tasks whose mid-leg run in gaia-20261115v produced a valid transcript
+    (non-empty reply, no infrastructure failure); enumerated in
+    eval/results/report-events-analysis.md
+  ids: [
+    04a04a9b-226c-43fd-b319-d5e89743676f, 114d5fd0-e2ae-4b6d-a65a-870da2d19c08,
+    48eb8242-1099-4c26-95d4-ef22b002457a, 4b650a35-8529-4695-89ed-8dc7a500a498,
+    544b7f0c-173a-4377-8d56-57b36eb26ddf, 5d0080cb-90d7-4712-bc33-848150e917d3,
+    7619a514-5fa8-43ef-9143-83b66a43d7a4, 935e2cff-ae78-4218-b3f5-115589b19dae,
+    a1e91b78-d3d8-4675-bb8d-62741b4b68a6, a7feb290-76bb-4cb7-8800-7edaf7954f2f,
+    e4e91f1c-1dcd-439e-9fdd-cb976f5293fd, e8cb5b03-41e0-4086-99e5-f6806cd97211,
+    f0f46385-fc03-4599-b5d3-f56496c3e69f
+  ]
+  # Config levers this round must not carry; each is a separate later round.
+  excluded_changes: [context.instructions answer-only, agent-loop.max_rounds=60]
 
 # The leg matrix. coco legs are the framework under test; anchor legs point at
 # the same models over the raw OpenAI-compatible endpoint and are reported
