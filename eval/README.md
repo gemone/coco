@@ -39,6 +39,7 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 | tb-20261118b | 2026-11-18 | `34e4cfc`（题面补丁） | 默认 | 有效：4 题 × 2 legs，fix-git 2/2，无构建失败 |
 | gaia-20261118a-anchor | 2026-11-18 | `c73033b` | 默认，anchor 两腿 | 有效：mid 3/13、long 4/13 |
 | gaia-20261118b | 2026-11-18 | `c73033b` | answer-only system 指令 | 有效：coco mid 8/13、long 8/13；anchor mid 4/13、long 4/13（含 1 个 429） |
+| gaia-20261118c | 2026-11-18 | `c73033b` | `agent-loop.max_rounds: 60` | 有效：mid 8/13、long 8/13；无分数收益 |
 
 ## 后续实验轮（预注册）
 
