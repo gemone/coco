@@ -204,6 +204,11 @@ async def drive(cfg: dict, legs_cfg: dict) -> str | None:
     pending jobs see the shared ``Abort`` and land as not-run.
     """
     rows = gaia_subset(legs_cfg)
+    if cfg.get("tasks"):
+        rows = [
+            r for r in rows
+            if any(str(r["task_id"]).startswith(p) for p in cfg["tasks"])
+        ]
     if cfg["limit"]:
         rows = rows[: cfg["limit"]]
     endpoint = load_endpoint(legs_cfg, cfg["config_home"])
@@ -225,6 +230,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", default=time.strftime("%Y%m%dT%H%M%S"))
     parser.add_argument("--legs", default=None, help="comma-separated leg slugs to keep")
+    parser.add_argument("--tasks", default=None, help="comma-separated task-id prefixes to keep")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
     parser.add_argument("--config-home", default="/workspace/eval/config-home")
@@ -245,6 +251,7 @@ def main() -> None:
         drive(
             {
                 "run_id": args.run_id,
+                "tasks": [p.strip() for p in args.tasks.split(",")] if args.tasks else None,
                 "limit": args.limit,
                 "timeout": (
                     args.timeout if args.timeout is not None
