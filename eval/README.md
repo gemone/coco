@@ -36,6 +36,25 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 | gaia-20261116t | 2026-11-16 | 状态契约终版、抖动重试、进程组终止、reasoning 侧车 | 默认 | 有效（配对基线） |
 | gaia-20261118a | 2026-11-18 | `c73033b`（incomplete-turn 守卫、后台清理） | 默认 | 有效：17/26，mid 7/13、long 10/13 |
 
+## 后续实验轮（预注册）
+
+两项实验各自独立成轮，互不同轮，也不与 `gaia-20261118a` 混合；每轮报告只与同子集的默认配置轮做题级翻转对照。
+
+### answer-only system 指令
+
+- 目的：把「只输出最终答案」从 user prompt 提升为 system 指令，检验单位后缀、叙述性结尾这类格式错答是否减少。
+- 指令文本（精确）：`Output only the final answer.`
+- 注入方式：coco legs 用独立的 `/workspace/eval/config-home-answer-only`（config.yaml 的 `context.instructions`）；anchor legs 在同一次请求的 messages 前加同文本 system 消息（driver 的 `--system` 参数）。
+- 范围：`validation_rerun.ids`，两 coco legs 与两 anchor legs；其余配置默认。
+- 判读：题级翻转对照 `gaia-20261118a`；该轮绝对分不与默认轮混合陈述。
+
+### max_rounds=60
+
+- 目的：检验 40 轮上限是否为触顶题的瓶颈。
+- 配置：独立 `/workspace/eval/config-home-maxrounds`（config.yaml 的 `agent-loop.max_rounds: 60`），其余默认。
+- 范围：`validation_rerun.ids`，两 coco legs。
+- 判读：对照 `gaia-20261118a`；记录 `round_limit` correction 次数与触顶题的题级结果。
+
 ## 计分规则
 
 - **GAIA**：extractor-only。只取最后一轮的回复正文（`coco chat` stdout），过 GAIA 官方 scorer 的归一化比对（本仓 eval/scorer/gaia_score.py 是官方实现的忠实移植，含 canonical 自测）。模型必须自己输出最终答案；任何解释性文字都会导致不通过——这是官方口径，不是本轨的附加规则。
