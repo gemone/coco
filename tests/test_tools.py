@@ -88,9 +88,27 @@ async def test_run_command_reports_a_nonzero_exit_as_data(tmp_path, monkeypatch)
 
 async def test_run_command_times_out_and_returns_the_note(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(builtin, "_COMMAND_TIMEOUT", 0.2)
-    out = await builtin.RunCommand().run({"command": "sleep 2"})
-    assert "timed out" in out
+    out = await builtin.RunCommand().run(
+        {"command": "echo partial-out; sleep 5", "timeout": 0.2}
+    )
+    assert "partial-out" in out
+    assert (
+        "(timed out after 0.2s; partial output above; "
+        "re-run with background=true for longer work)"
+    ) in out
+
+
+@pytest.mark.parametrize("bad", [0, -1, "abc", True])
+async def test_run_command_rejects_an_invalid_timeout(tmp_path, monkeypatch, bad):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="positive number of seconds"):
+        await builtin.RunCommand().run({"command": "true", "timeout": bad})
+
+
+async def test_run_command_rejects_a_foreground_timeout_over_the_cap(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="180s foreground cap"):
+        await builtin.RunCommand().run({"command": "true", "timeout": 300})
 
 
 async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch):
@@ -162,7 +180,7 @@ async def test_grep_skips_oversized_files_and_notes_them(tmp_path, monkeypatch):
     assert out == "small.txt:1: alpha\n(skipped 1 oversized file)"
 
 
-async def test_the_agent_profile_aggregates_the_six_tools_through_the_hook(coco_home):
+async def test_the_agent_profile_aggregates_the_seven_tools_through_the_hook(coco_home):
     """Entry point -> hookimpl -> aggregation: the ``tools`` plugin rides the
     agent profile, its hookimpl registers during setup, and the aggregated
     hook call yields the wire names."""
@@ -172,7 +190,16 @@ async def test_the_agent_profile_aggregates_the_six_tools_through_the_hook(coco_
         await asm.setup_all()
         names = sorted(t.name for ts in ctx.hook.tools() for t in ts)
 
-    assert names == ["edit_file", "glob", "grep", "read_file", "run_command", "write_file"]
+    assert names == [
+        "edit_file",
+        "glob",
+        "grep",
+        "read_file",
+        "run_command",
+        "task",
+        "write_file",
+    ]
+
 
 async def test_a_timed_out_command_takes_its_children_with_it(tmp_path, monkeypatch):
     """The timeout kills the command's process group, not just the shell:
@@ -182,10 +209,12 @@ async def test_a_timed_out_command_takes_its_children_with_it(tmp_path, monkeypa
     import anyio
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(builtin, "_COMMAND_TIMEOUT", 0.5)
     pidfile = tmp_path / "child.pid"
     out = await builtin.RunCommand().run(
-        {"command": f"sh -c 'sleep 30 & echo $! > {pidfile}; wait'"}
+        {
+            "command": f"sh -c 'sleep 30 & echo $! > {pidfile}; wait'",
+            "timeout": 0.5,
+        }
     )
 
     assert "timed out" in out
@@ -229,3 +258,109 @@ async def test_run_command_reports_no_background_line_when_a_group_finishes(
     out = await builtin.RunCommand().run({"command": "echo done"})
     assert "done" in out
     assert "background:" not in out
+
+
+async def test_a_background_command_reports_running_and_stops(tmp_path, monkeypatch):
+    """``background=true`` hands the command to a task: status names it,
+    logs carry its output, and stop kills its whole group."""
+    import anyio
+
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.RunCommand().run(
+        {"command": "echo bg-up; sleep 30", "background": True}
+    )
+    assert out.startswith("task ")
+    assert out.endswith(": running")
+    task_id = out.split()[1]
+    task = builtin.Task()
+
+    status = await task.run({"action": "status", "id": task_id})
+    assert f"task {task_id}: running (pid " in status
+
+    listing = await task.run({"action": "list"})
+    assert f"task {task_id}: running (" in listing
+    assert "echo bg-up; sleep 30" in listing
+
+    await anyio.sleep(0.05)
+    logs = await task.run({"action": "logs", "id": task_id})
+    assert "bg-up" in logs
+
+    stopped = await task.run({"action": "stop", "id": task_id})
+    assert stopped == f"task {task_id}: stopped (exit -9)"
+
+    status = await task.run({"action": "status", "id": task_id})
+    assert f"task {task_id}: exited -9 after " in status
+
+
+async def test_a_finished_background_command_reports_exit_zero_and_logs(
+    tmp_path, monkeypatch
+):
+    import time
+
+    import anyio
+
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.RunCommand().run(
+        {"command": "echo finished-ok", "background": True}
+    )
+    task_id = out.split()[1]
+    task = builtin.Task()
+    deadline = time.monotonic() + 5
+    status = ""
+    while time.monotonic() < deadline:
+        status = await task.run({"action": "status", "id": task_id})
+        if "exited" in status:
+            break
+        await anyio.sleep(0.02)
+
+    assert f"task {task_id}: exited 0 after " in status
+    assert "finished-ok" in await task.run({"action": "logs", "id": task_id})
+
+
+async def test_task_reports_an_unknown_id(tmp_path):
+    assert await builtin.Task().run({"action": "status", "id": "deadbeef"}) == (
+        "(unknown task: deadbeef)"
+    )
+
+
+@pytest.mark.parametrize("action", ["status", "logs", "stop"])
+async def test_task_requires_an_id(action):
+    with pytest.raises(ValueError, match=f"id is required for {action}"):
+        await builtin.Task().run({"action": action})
+
+
+async def test_task_list_without_jobs_says_so():
+    await builtin.CodingTools().teardown()
+    assert await builtin.Task().run({"action": "list"}) == "(no tasks)"
+
+
+async def test_teardown_kills_a_running_job_and_clears_the_registry(
+    tmp_path, monkeypatch
+):
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.RunCommand().run({"command": "sleep 30", "background": True})
+    task_id = out.split()[1]
+    with builtin._jobs_lock:
+        job = builtin._jobs[task_id]
+    pid = job.proc.pid
+
+    await builtin.CodingTools().teardown()
+
+    assert job.proc.poll() is not None
+    with builtin._jobs_lock:
+        assert builtin._jobs == {}
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+async def test_background_jobs_reports_only_live_jobs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    plugin = builtin.CodingTools()
+    out = await builtin.RunCommand().run({"command": "sleep 30", "background": True})
+    task_id = out.split()[1]
+    assert plugin.background_jobs() == 1
+
+    await builtin.Task().run({"action": "stop", "id": task_id})
+    assert plugin.background_jobs() == 0

@@ -9,9 +9,15 @@ huge-but-valid output instead of refusing it.
 import contextlib
 import os
 import re
+import shutil
 import signal
+import subprocess
+import tempfile
 import threading
+import time
+import uuid
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from subprocess import PIPE
 from typing import Any
@@ -33,8 +39,11 @@ _FILES = 2_000
 _FILE_BYTES = 1024 * 1024
 #: ``glob`` lists at most this many paths per call.
 _GLOBS = 200
-#: ``run_command`` dies after this many seconds and returns the timeout note.
-_COMMAND_TIMEOUT = 60.0
+#: ``run_command``'s default foreground timeout, in seconds.
+_DEFAULT_TIMEOUT = 60.0
+#: The longest foreground run ``run_command`` accepts; longer work belongs to
+#: a background task, where no turn waits on it.
+_FOREGROUND_CAP = 180.0
 #: How long ``run_command`` waits for its drains after the shell exits; a
 #: background child holding the pipe must not hold the result.
 _DRAIN_GRACE = 0.2
@@ -221,20 +230,169 @@ def _kill_tree(proc: Any) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
 
 
+#: How many background jobs the registry holds; one runaway turn must not fill
+#: the process table.
+_JOBS_LIMIT = 64
+
+#: The per-process directory holding background job logs, created on first use
+#: and removed by ``CodingTools.teardown``.
+_JOBS_DIR: Path | None = None
+
+
+@dataclass
+class _Job:
+    """One background command: the process, its log, and its outcome."""
+
+    id: str
+    proc: Any
+    log: Path
+    command: str
+    started: float
+    returncode: int | None = None
+    finished: float | None = None
+    thread: threading.Thread | None = None
+
+
+_jobs: dict[str, _Job] = {}
+_jobs_lock = threading.Lock()
+
+
+def _wait_job(job: _Job) -> None:
+    """Reap ``job`` and record its outcome: no zombie outlives the wait."""
+    job.returncode = job.proc.wait()
+    job.finished = time.monotonic()
+
+
+def _job_running(job: _Job) -> bool:
+    """Whether the job's process still runs; ``poll`` blocks on nothing."""
+    return job.proc.poll() is None
+
+
+def _live_jobs() -> list[_Job]:
+    with _jobs_lock:
+        return [job for job in _jobs.values() if _job_running(job)]
+
+
+def _start_job(command: str) -> _Job:
+    """Start ``command`` in its own session, its output going to a job log."""
+    global _JOBS_DIR
+    with _jobs_lock:
+        if len(_jobs) >= _JOBS_LIMIT:
+            raise ValueError(
+                f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
+            )
+        if _JOBS_DIR is None:
+            _JOBS_DIR = Path(tempfile.mkdtemp(prefix="coco-jobs-"))
+        job_id = uuid.uuid4().hex[:12]
+        log_path = _JOBS_DIR / f"{job_id}.log"
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen(
+                ["bash", "-c", command],
+                start_new_session=True,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        job = _Job(
+            id=job_id,
+            proc=proc,
+            log=log_path,
+            command=command,
+            started=time.monotonic(),
+        )
+        thread = threading.Thread(target=_wait_job, args=(job,), daemon=True)
+        job.thread = thread
+        _jobs[job_id] = job
+        thread.start()
+    return job
+
+
+def _elapsed(job: _Job) -> float:
+    """Seconds since the job started: until now while it runs."""
+    if _job_running(job):
+        return time.monotonic() - job.started
+    end = job.finished if job.finished is not None else time.monotonic()
+    return end - job.started
+
+
+def _task_status(job: _Job) -> str:
+    code = job.proc.poll()
+    if code is None:
+        return f"task {job.id}: running (pid {job.proc.pid}, {_elapsed(job):.0f}s)"
+    return f"task {job.id}: exited {code} after {_elapsed(job):.0f}s"
+
+
+def _task_list() -> str:
+    """One line per known job, newest last; the registry is insertion-ordered."""
+    with _jobs_lock:
+        jobs = list(_jobs.values())
+    if not jobs:
+        return "(no tasks)"
+    lines = []
+    for job in jobs:
+        code = job.proc.poll()
+        state = "running" if code is None else f"exited {code}"
+        head = " ".join(job.command.split())[:80]
+        lines.append(f"task {job.id}: {state} ({_elapsed(job):.0f}s) {head}")
+    return "\n".join(lines)
+
+
+def _tail(job: _Job, lines: int) -> str:
+    """The last ``lines`` lines of the job's log, head-clipped for the wire."""
+    try:
+        text = job.log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if not text:
+        return "(no output yet)"
+    return _head("\n".join(text.splitlines()[-lines:]))
+
+
 class RunCommand:
-    """``run_command``: one bash command; a non-zero exit is data, not failure."""
+    """``run_command``: one bash command; a non-zero exit is data, not failure.
+
+    A foreground command runs against a timeout (``_DEFAULT_TIMEOUT``, or the
+    call's ``timeout``, capped at ``_FOREGROUND_CAP``); a timeout kills the
+    command's process group and still returns what it managed to say.
+    ``background=true`` starts the command as a task instead, so longer work
+    outlives the turn and is inspected through the ``task`` tool.
+    """
 
     def __init__(self) -> None:
         self.name = "run_command"
         self.description = "Run a shell command with bash and return its exit code and output."
         self.parameters: Mapping[str, Any] = {
             "type": "object",
-            "properties": {"command": {"type": "string"}},
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "number"},
+                "background": {"type": "boolean"},
+            },
             "required": ["command"],
         }
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
+        raw_timeout = arguments.get("timeout")
+        background = bool(arguments.get("background", False))
+        if raw_timeout is None:
+            timeout = _DEFAULT_TIMEOUT
+        else:
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or raw_timeout <= 0
+            ):
+                raise ValueError("timeout must be a positive number of seconds")
+            timeout = float(raw_timeout)
+        if not background and timeout > _FOREGROUND_CAP:
+            raise ValueError(
+                f"timeout {timeout:g}s exceeds the {_FOREGROUND_CAP:g}s "
+                "foreground cap; re-run with background=true"
+            )
+        if background:
+            job = _start_job(arguments["command"])
+            return f"task {job.id} (pid {job.proc.pid}): running"
+
         command = ["bash", "-c", arguments["command"]]
         # The command runs in its own session so the timeout can kill the
         # whole tree: killing the direct child alone leaves a pipeline's
@@ -261,8 +419,9 @@ class RunCommand:
             if pending == 0:
                 drained.set()
 
+        timed_out = False
         try:
-            with anyio.fail_after(_COMMAND_TIMEOUT):
+            with anyio.fail_after(timeout):
                 async with anyio.create_task_group() as group:
                     group.start_soon(drain, proc.stdout, out)
                     group.start_soon(drain, proc.stderr, err)
@@ -275,23 +434,92 @@ class RunCommand:
                         await drained.wait()
                     group.cancel_scope.cancel()
         except TimeoutError:
+            # Kill the tree, reap it, and keep what the drains already hold:
+            # the partial output is the most useful thing the result carries.
+            timed_out = True
             _kill_tree(proc)
             _forget_group(proc.pid)
-            return f"(timed out after {int(_COMMAND_TIMEOUT)}s)"
+            with anyio.move_on_after(1.0):
+                await proc.wait()
         finally:
             with contextlib.suppress(Exception):
                 await proc.aclose()
         out_text = bytes(out).decode("utf-8", errors="replace")
         err_text = bytes(err).decode("utf-8", errors="replace")
-        sections = [f"exit {proc.returncode}"]
+        sections = []
+        if proc.returncode is not None:
+            sections.append(f"exit {proc.returncode}")
         if out_text:
             sections += ["stdout:", _head(out_text)]
         if err_text:
             sections += ["stderr:", _head(err_text)]
-        background = _background_note(proc.pid)
-        if background:
-            sections.append(background)
+        if timed_out:
+            sections.append(
+                f"(timed out after {timeout:g}s; partial output above; "
+                "re-run with background=true for longer work)"
+            )
+        else:
+            background_note = _background_note(proc.pid)
+            if background_note:
+                sections.append(background_note)
         return "\n".join(sections)
+
+
+class Task:
+    """``task``: inspect, read or stop a background command started above."""
+
+    def __init__(self) -> None:
+        self.name = "task"
+        self.description = "Inspect, read or stop a background task started by run_command."
+        self.parameters: Mapping[str, Any] = {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "logs", "stop", "list"],
+                },
+                "id": {"type": "string"},
+                "lines": {"type": "integer"},
+            },
+            "required": ["action"],
+        }
+        self.read_only = False
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        action = arguments["action"]
+        if action == "list":
+            return _task_list()
+        if action not in {"status", "logs", "stop"}:
+            raise ValueError(f"task: unknown action {action!r}")
+        task_id = arguments.get("id")
+        if not task_id:
+            raise ValueError(f"task: id is required for {action}")
+        with _jobs_lock:
+            job = _jobs.get(task_id)
+        if job is None:
+            return f"(unknown task: {task_id})"
+        if action == "status":
+            return _task_status(job)
+        if action == "logs":
+            raw = arguments.get("lines", 200)
+            lines = raw if isinstance(raw, int) and not isinstance(raw, bool) else 200
+            lines = max(1, min(1000, lines))
+            return await anyio.to_thread.run_sync(_tail, job, lines)
+        # action == "stop"
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(job.proc.pid, signal.SIGKILL)
+        if job.thread is not None:
+            await anyio.to_thread.run_sync(job.thread.join, 5.0)
+        code = job.proc.poll()
+        if code is None:
+            # The group kill did not reach the leader; kill it directly and
+            # give the waiter a last brief chance to reap.
+            with contextlib.suppress(ProcessLookupError, OSError):
+                job.proc.kill()
+            with anyio.move_on_after(1.0):
+                await anyio.to_thread.run_sync(job.proc.wait)
+            code = job.proc.poll()
+        return f"task {job.id}: stopped (exit {code})"
 
 
 class Glob:
@@ -392,17 +620,40 @@ class CodingTools(ToolPlugin):
 
     @hookimpl
     def tools(self) -> Iterable[Tool]:
-        return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Glob(), Grep())
+        return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Task(), Glob(), Grep())
+
+    @hookimpl
+    def background_jobs(self) -> int:
+        """How many background commands still run; the loop reads this to tell
+        a turn waiting on a job from a turn making no progress."""
+        return len(_live_jobs())
 
     async def teardown(self) -> None:
         """Kill every process group a command left running.
 
         A command that returned while its background children kept going
-        stays registered; session end must not leave them behind.
+        stays registered; session end must not leave them behind. Background
+        tasks are killed by group, their waiters joined, and their log
+        directory removed.
         """
+        global _JOBS_DIR
         with _live_groups_lock:
             groups = list(_live_groups)
             _live_groups.clear()
         for pgid in groups:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(pgid, signal.SIGKILL)
+        with _jobs_lock:
+            jobs = list(_jobs.values())
+            _jobs.clear()
+            jobs_dir = _JOBS_DIR
+            _JOBS_DIR = None
+        for job in jobs:
+            if _job_running(job):
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(job.proc.pid, signal.SIGKILL)
+        for job in jobs:
+            if job.thread is not None:
+                await anyio.to_thread.run_sync(job.thread.join, 5.0)
+        if jobs_dir is not None:
+            shutil.rmtree(jobs_dir, ignore_errors=True)
