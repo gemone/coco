@@ -184,7 +184,9 @@ result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, ta
 
 ## 沙箱工具
 
-eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e eval/sandbox-tools`），经 `[project.entry-points."coco.plugins"]` 以名字 `sandbox` 进 assembly。六个工具（read_file / write_file / edit_file / grep / glob / run_command）的名字、参数 schema、截断上限、read_only 标志与内置工具完全一致，但每次执行都走 `docker exec` 进任务容器（`COCO_SANDBOX_CONTAINER` 指名），锚定 /app；容器内 shell 是 POSIX sh。工具失败即 raise，由 loop 转成结果文本——与内置工具同一契约。
+eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e eval/sandbox-tools`），经 `[project.entry-points."coco.plugins"]` 以名字 `sandbox` 进 assembly。工具（read_file / write_file / edit_file / grep / glob / run_command / task）的名字、参数 schema、截断上限、read_only 标志与内置工具完全一致，但每次执行都走 `docker exec` 进任务容器（`COCO_SANDBOX_CONTAINER` 指名），锚定 /app；容器内 shell 是 POSIX sh。工具失败即 raise，由 loop 转成结果文本——与内置工具同一契约。
+
+`run_command` 的 timeout 与 background 语义也与内置一致：前台默认 60s、上限 180s，超时保留已产生的 stdout/stderr 并提示改用 background=true；后台任务的日志、退出码与包装进程 pid 落在容器 `/tmp/coco-jobs`，用 `task` 工具查状态/日志/停止/列表，teardown 随会话标记一并清理该目录。
 
 ## Driver v2（tb-20261113b 起）
 

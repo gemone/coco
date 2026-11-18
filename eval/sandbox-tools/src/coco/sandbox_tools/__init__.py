@@ -15,8 +15,12 @@ import contextlib
 import os
 import re
 import shlex
+import subprocess
+import threading
+import time
 import uuid
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from subprocess import PIPE
 from typing import Any
@@ -40,6 +44,14 @@ _FILE_BYTES = 1024 * 1024
 _GLOBS = 200
 #: Every ``docker exec`` dies after this many seconds.
 _EXEC_TIMEOUT = 60.0
+#: ``run_command``'s default foreground timeout, in seconds.
+_DEFAULT_TIMEOUT = _EXEC_TIMEOUT
+#: The longest foreground run ``run_command`` accepts; longer work belongs to
+#: a background task, where no turn waits on it.
+_FOREGROUND_CAP = 180.0
+#: How long the streamed exec waits for its drains after the client exits; a
+#: background child holding the pipe must not hold the result.
+_DRAIN_GRACE = 0.2
 
 _CONTAINER_ENV = "COCO_SANDBOX_CONTAINER"
 #: The in-container working directory every tool anchors at.
@@ -84,27 +96,58 @@ def _container() -> str:
     return name
 
 
-async def _exec(
-    container: str, script: str, *, stdin_data: bytes | None = None
-) -> tuple[int, bytes, bytes]:
-    """One ``docker exec -i -w /app <c> sh -c <script>``, bounded by the cap.
+def _exec_marker() -> str:
+    """A unique environment marker for one exec."""
+    return f"coco-exec-{uuid.uuid4().hex}"
 
-    Stdin is always piped and closed: an exec without a piped stdin would
-    inherit the driver's terminal. A nonzero exit is data for the caller,
-    not an error; a timeout raises.
+
+def _marker_killer(marker: str) -> str:
+    """A shell loop killing every in-container process carrying ``marker``.
+
+    Killing the docker exec client on timeout leaves the in-container command
+    running; the marker finds it. The loop itself runs through a bare
+    ``docker exec`` (no ``-e`` flag), so it cannot match itself.
     """
-    # Every exec carries a unique environment marker: killing the docker exec
-    # client on timeout leaves the in-container command running, so the
-    # timeout path sweeps the container for processes that inherited it.
-    marker = f"coco-exec-{uuid.uuid4().hex}"
-    killer = (
+    return (
         "for p in /proc/[0-9]*; do "
         'tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
         f'| grep -qx "COCO_EXEC={marker}" '
         '&& kill -9 "${p#/proc/}" 2>/dev/null; done'
     )
+
+
+async def _sweep_marker(container: str, marker: str) -> None:
+    """Kill the processes one exec spawned, bounded so cleanup cannot hang."""
+    with anyio.move_on_after(15.0):
+        with contextlib.suppress(Exception):
+            await anyio.run_process(
+                ["docker", "exec", container, "sh", "-c", _marker_killer(marker)],
+                stdout=PIPE,
+                stderr=PIPE,
+                input=b"",
+                check=False,
+            )
+
+
+async def _exec(
+    container: str,
+    script: str,
+    *,
+    stdin_data: bytes | None = None,
+    timeout: float = _EXEC_TIMEOUT,
+) -> tuple[int, bytes, bytes]:
+    """One ``docker exec -i -w /app <c> sh -c <script>``, bounded by ``timeout``.
+
+    Stdin is always piped and closed: an exec without a piped stdin would
+    inherit the driver's terminal. A nonzero exit is data for the caller,
+    not an error; a timeout raises, naming the effective timeout.
+    """
+    # Every exec carries a unique environment marker: killing the docker exec
+    # client on timeout leaves the in-container command running, so the
+    # timeout path sweeps the container for processes that inherited it.
+    marker = _exec_marker()
     try:
-        with anyio.fail_after(_EXEC_TIMEOUT):
+        with anyio.fail_after(timeout):
             done = await anyio.run_process(
                 ["docker", "exec", "-i", "-e", f"COCO_EXEC={marker}",
                  "-e", f"{_SESSION_ENV}={_session()}",
@@ -115,14 +158,71 @@ async def _exec(
                 check=False,
             )
     except TimeoutError:
-        with anyio.move_on_after(15.0):
-            with contextlib.suppress(Exception):
-                await anyio.run_process(
-                    ["docker", "exec", container, "sh", "-c", killer],
-                    stdout=PIPE, stderr=PIPE, check=False,
-                )
-        raise RuntimeError(f"docker exec timed out after {int(_EXEC_TIMEOUT)}s") from None
+        await _sweep_marker(container, marker)
+        raise RuntimeError(f"docker exec timed out after {timeout:g}s") from None
     return done.returncode, done.stdout, done.stderr
+
+
+async def _exec_streamed(
+    container: str, script: str, timeout: float
+) -> tuple[int | None, bytes, bytes, bool]:
+    """One exec whose output is drained while it runs, so a timeout keeps it.
+
+    A foreground command can outlive the timeout's kill of the docker exec
+    client; the unique marker is swept inside the container after the client
+    goes down. The partial stdout/stderr already drained are returned with
+    the timeout flag rather than thrown away.
+    """
+    marker = _exec_marker()
+    proc = await anyio.open_process(
+        ["docker", "exec", "-i", "-e", f"COCO_EXEC={marker}",
+         "-e", f"{_SESSION_ENV}={_session()}",
+         "-w", _ROOT, container, "sh", "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=PIPE,
+        stderr=PIPE,
+    )
+    out = bytearray()
+    err = bytearray()
+    pending = 2
+    drained = anyio.Event()
+
+    async def drain(stream: Any, sink: bytearray) -> None:
+        nonlocal pending
+        async for chunk in stream:
+            sink.extend(chunk)
+        pending -= 1
+        if pending == 0:
+            drained.set()
+
+    timed_out = False
+    try:
+        try:
+            with anyio.fail_after(timeout):
+                async with anyio.create_task_group() as group:
+                    group.start_soon(drain, proc.stdout, out)
+                    group.start_soon(drain, proc.stderr, err)
+                    await proc.wait()
+                    # The client is gone; a background child may still hold
+                    # the pipe's write end, so take what was written, then
+                    # stop the drains instead of waiting for EOF.
+                    with anyio.move_on_after(_DRAIN_GRACE):
+                        await drained.wait()
+                    group.cancel_scope.cancel()
+        except TimeoutError:
+            # Kill the client, then the in-container tree; keep the partial
+            # output the drains already hold.
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with anyio.move_on_after(1.0):
+                await proc.wait()
+            await _sweep_marker(container, marker)
+    finally:
+        with contextlib.suppress(Exception):
+            await proc.aclose()
+    return proc.returncode, bytes(out), bytes(err), timed_out
+
 
 
 async def _background_count(container: str) -> int:
@@ -145,6 +245,189 @@ async def _background_count(container: str) -> int:
         return 0
     text = done.stdout.decode(errors="replace").strip()
     return int(text) if text.isdigit() else 0
+
+
+#: How many background jobs the registry holds; one runaway turn must not
+#: fill the container with processes.
+_JOBS_LIMIT = 64
+#: The in-container directory holding job logs, exit codes, and wrapper pids.
+_JOBS_DIR = "/tmp/coco-jobs"
+#: The environment variable marking every process a background job spawns.
+_JOB_ENV = "COCO_JOB"
+
+
+@dataclass
+class _Job:
+    """One background command: what it runs and when it started."""
+
+    id: str
+    command: str
+    started: float
+    finished: float | None = None
+
+
+_jobs: dict[str, _Job] = {}
+_jobs_lock = threading.Lock()
+
+
+def _job_marker_script(job_id: str, action: str) -> str:
+    """A shell loop running ``action`` for every process carrying ``COCO_JOB``.
+
+    The sweeper runs through an exec that does not set ``COCO_JOB``, so it
+    and its ``tr``/``grep`` children cannot match themselves.
+    """
+    return (
+        "for p in /proc/[0-9]*; do "
+        'tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
+        f'| grep -qx "{_JOB_ENV}={job_id}" '
+        f"&& {action}; done"
+    )
+
+
+def _elapsed(job: _Job) -> float:
+    """Seconds since the job started: until it finished, else until now."""
+    end = job.finished if job.finished is not None else time.monotonic()
+    return end - job.started
+
+
+def _mark_finished(job: _Job) -> None:
+    """Pin the elapsed time the first time an exit code is observed."""
+    if job.finished is None:
+        job.finished = time.monotonic()
+
+
+async def _job_exit(container: str, job_id: str) -> int | None:
+    """The job's exit code, or ``None`` while its exit file is absent."""
+    rc, out, _ = await _exec(container, f"cat {_JOBS_DIR}/{job_id}.exit 2>/dev/null")
+    if rc != 0:
+        return None
+    text = out.decode(errors="replace").strip()
+    if not text.lstrip("-").isdigit():
+        return None
+    return int(text)
+
+
+async def _job_alive(container: str, job_id: str) -> bool:
+    """Whether a process carrying this job's marker still runs."""
+    rc, out, _ = await _exec(
+        container, _job_marker_script(job_id, 'echo "${p#/proc/}"')
+    )
+    return rc == 0 and bool(out.strip())
+
+
+async def _read_pid(container: str, path: str, *, timeout: float = 1.0) -> str:
+    """The wrapper pid the detached exec recorded, or ``?`` when it cannot.
+
+    ``docker exec -d`` discards the command's stdout, so the pid is written
+    to a file inside the container and read back; the write races the read
+    by a few milliseconds, hence the short retry loop.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        rc, out, _ = await _exec(container, f"cat {path} 2>/dev/null")
+        text = out.decode(errors="replace").strip()
+        if rc == 0 and text.isdigit():
+            return text
+        if time.monotonic() >= deadline:
+            return "?"
+        await anyio.sleep(0.05)
+
+
+async def _start_job(container: str, command: str) -> _Job:
+    """Start ``command`` detached, its output and exit code going to files."""
+    with _jobs_lock:
+        if len(_jobs) >= _JOBS_LIMIT:
+            raise ValueError(
+                f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
+            )
+    job_id = uuid.uuid4().hex[:12]
+    rc, _, err = await _exec(container, f"mkdir -p {_JOBS_DIR}")
+    if rc != 0:
+        raise ValueError(
+            f"task: could not prepare {_JOBS_DIR}: "
+            f"{err.decode(errors='replace').strip() or f'exit {rc}'}"
+        )
+    log = f"{_JOBS_DIR}/{job_id}.log"
+    exit_path = f"{_JOBS_DIR}/{job_id}.exit"
+    pid_path = f"{_JOBS_DIR}/{job_id}.pid"
+    # The subshell backgrounds the command; the detached exec's own stdout is
+    # discarded, so the pid is also recorded in a file for the start result.
+    wrapper = (
+        f"( {command} > {log} 2>&1; echo $? > {exit_path} ) & "
+        f'p=$!; echo $p; echo "$p" > {pid_path}'
+    )
+    done = await anyio.run_process(
+        ["docker", "exec", "-d",
+         "-e", f"{_JOB_ENV}={job_id}",
+         "-e", f"{_SESSION_ENV}={_session()}",
+         container, "sh", "-c", wrapper],
+        stdout=PIPE,
+        stderr=PIPE,
+        input=b"",
+        check=False,
+    )
+    if done.returncode != 0:
+        raise ValueError(
+            "task: could not start the background command: "
+            f"{done.stderr.decode(errors='replace').strip() or f'exit {done.returncode}'}"
+        )
+    job = _Job(id=job_id, command=command, started=time.monotonic())
+    with _jobs_lock:
+        _jobs[job_id] = job
+    return job
+
+
+async def _task_status(container: str, job: _Job) -> str:
+    code = await _job_exit(container, job.id)
+    if code is not None:
+        _mark_finished(job)
+        return f"task {job.id}: exited {code} after {_elapsed(job):.0f}s"
+    if await _job_alive(container, job.id):
+        # The pid is not observable from outside the container.
+        return f"task {job.id}: running (pid ?, {_elapsed(job):.0f}s)"
+    # Started in this session, but its processes are gone and it wrote no
+    # exit code: the stop sweep killed it before the wrapper could.
+    return f"task {job.id}: stopped after {_elapsed(job):.0f}s"
+
+
+async def _task_list(container: str) -> str:
+    """One line per known job, newest last; the registry is insertion-ordered."""
+    with _jobs_lock:
+        jobs = list(_jobs.values())
+    if not jobs:
+        return "(no tasks)"
+    lines = []
+    for job in jobs:
+        code = await _job_exit(container, job.id)
+        if code is not None:
+            _mark_finished(job)
+        state = "running" if code is None else f"exited {code}"
+        head = " ".join(job.command.split())[:80]
+        lines.append(f"task {job.id}: {state} ({_elapsed(job):.0f}s) {head}")
+    return "\n".join(lines)
+
+
+async def _task_logs(container: str, job: _Job, lines: int) -> str:
+    """The last ``lines`` lines of the job's log, head-clipped for the wire."""
+    rc, out, _ = await _exec(
+        container, f"tail -n {lines} {_JOBS_DIR}/{job.id}.log 2>/dev/null"
+    )
+    text = out.decode("utf-8", errors="replace")
+    if not text:
+        return "(no output yet)"
+    return _head("\n".join(text.splitlines()[-lines:]))
+
+
+async def _task_stop(container: str, job: _Job) -> str:
+    """Kill every process carrying this job's marker; report its exit code."""
+    await _exec(
+        container, _job_marker_script(job.id, 'kill -9 "${p#/proc/}" 2>/dev/null')
+    )
+    code = await _job_exit(container, job.id)
+    if code is not None:
+        _mark_finished(job)
+        return f"task {job.id}: stopped (exit {code})"
+    return f"task {job.id}: stopped"
 
 
 
@@ -340,37 +623,124 @@ class EditFile:
 
 
 class RunCommand:
-    """``run_command``: one shell command; a non-zero exit is data, not failure."""
+    """``run_command``: one shell command; a non-zero exit is data, not failure.
+
+    A foreground command runs against a timeout (``_DEFAULT_TIMEOUT``, or the
+    call's ``timeout``, capped at ``_FOREGROUND_CAP``); a timeout kills the
+    in-container tree and still returns what it managed to say.
+    ``background=true`` starts the command as a task instead, so longer work
+    outlives the turn and is inspected through the ``task`` tool.
+    """
 
     def __init__(self) -> None:
         self.name = "run_command"
         self.description = "Run a shell command in the task container and return its exit code and output."
         self.parameters: Mapping[str, Any] = {
             "type": "object",
-            "properties": {"command": {"type": "string"}},
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "number"},
+                "background": {"type": "boolean"},
+            },
             "required": ["command"],
         }
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
+        raw_timeout = arguments.get("timeout")
+        background = bool(arguments.get("background", False))
+        if raw_timeout is None:
+            timeout = _DEFAULT_TIMEOUT
+        else:
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, (int, float))
+                or raw_timeout <= 0
+            ):
+                raise ValueError("timeout must be a positive number of seconds")
+            timeout = float(raw_timeout)
+        if not background and timeout > _FOREGROUND_CAP:
+            raise ValueError(
+                f"timeout {timeout:g}s exceeds the {_FOREGROUND_CAP:g}s "
+                "foreground cap; re-run with background=true"
+            )
         container = _container()
-        try:
-            rc, out, err = await _exec(container, arguments["command"])
-        except RuntimeError as exc:
-            # Only the exec timeout lands here: a genuine failure (docker
-            # missing, container gone) must surface, not masquerade as data.
-            if "timed out" in str(exc):
-                return f"(timed out after {int(_EXEC_TIMEOUT)}s)"
-            raise
-        sections = [f"exit {rc}"]
-        if out:
-            sections += ["stdout:", _head(out.decode(errors="replace"))]
-        if err:
-            sections += ["stderr:", _head(err.decode(errors="replace"))]
-        survivors = await _background_count(container)
-        if survivors:
-            sections.append(f"background: {survivors} process(es) still running")
+        if background:
+            job = await _start_job(container, arguments["command"])
+            pid = await _read_pid(container, f"{_JOBS_DIR}/{job.id}.pid")
+            return f"task {job.id} (pid {pid}): running"
+
+        rc, out, err, timed_out = await _exec_streamed(
+            container, arguments["command"], timeout
+        )
+        out_text = out.decode("utf-8", errors="replace")
+        err_text = err.decode("utf-8", errors="replace")
+        sections = []
+        if rc is not None:
+            sections.append(f"exit {rc}")
+        if out_text:
+            sections += ["stdout:", _head(out_text)]
+        if err_text:
+            sections += ["stderr:", _head(err_text)]
+        if timed_out:
+            sections.append(
+                f"(timed out after {timeout:g}s; partial output above; "
+                "re-run with background=true for longer work)"
+            )
+        else:
+            survivors = await _background_count(container)
+            if survivors:
+                sections.append(f"background: {survivors} process(es) still running")
         return "\n".join(sections)
+
+
+class Task:
+    """``task``: inspect, read or stop a background command started above."""
+
+    def __init__(self) -> None:
+        self.name = "task"
+        self.description = "Inspect, read or stop a background task started by run_command."
+        self.parameters: Mapping[str, Any] = {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "logs", "stop", "list"],
+                },
+                "id": {"type": "string"},
+                "lines": {"type": "integer"},
+            },
+            "required": ["action"],
+        }
+        self.read_only = False
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        action = arguments["action"]
+        if action == "list":
+            with _jobs_lock:
+                has_jobs = bool(_jobs)
+            if not has_jobs:
+                return "(no tasks)"
+            return await _task_list(_container())
+        if action not in {"status", "logs", "stop"}:
+            raise ValueError(f"task: unknown action {action!r}")
+        task_id = arguments.get("id")
+        if not task_id:
+            raise ValueError(f"task: id is required for {action}")
+        with _jobs_lock:
+            job = _jobs.get(task_id)
+        if job is None:
+            return f"(unknown task: {task_id})"
+        container = _container()
+        if action == "status":
+            return await _task_status(container, job)
+        if action == "logs":
+            raw = arguments.get("lines", 200)
+            lines = raw if isinstance(raw, int) and not isinstance(raw, bool) else 200
+            lines = max(1, min(1000, lines))
+            return await _task_logs(container, job, lines)
+        return await _task_stop(container, job)
+
 
 
 def _glob_re(pattern: str) -> re.Pattern[str]:
@@ -495,7 +865,39 @@ class SandboxTools(ToolPlugin):
 
     @hookimpl
     def tools(self) -> Iterable[Tool]:
-        return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Glob(), Grep())
+        return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Task(), Glob(), Grep())
+
+    @hookimpl
+    def background_jobs(self) -> int:
+        """How many background tasks still run; the loop reads this to tell a
+        turn waiting on a job from a turn making no progress.
+
+        The hook is synchronous while the check needs the container, so it
+        runs one bounded ``docker exec`` and reports zero if the container
+        cannot answer.
+        """
+        container = os.environ.get(_CONTAINER_ENV, "").strip()
+        if not container:
+            return 0
+        with _jobs_lock:
+            job_ids = list(_jobs)
+        if not job_ids:
+            return 0
+        script = "; ".join(
+            f"[ -f {_JOBS_DIR}/{job_id}.exit ] || echo {job_id}"
+            for job_id in job_ids
+        )
+        try:
+            done = subprocess.run(
+                ["docker", "exec", container, "sh", "-c", script],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return 0
+        return len(done.stdout.decode(errors="replace").splitlines())
 
     async def setup(self, ctx) -> None:
         global _session_marker
@@ -510,17 +912,30 @@ class SandboxTools(ToolPlugin):
         """Kill every in-container process carrying this session's marker.
 
         A command that returned while ``cmd &`` kept running leaves processes
-        the exec no longer owns; the marker finds them, and a bounded sweep
-        must not let cleanup hang the shutdown.
+        the exec no longer owns; the marker finds them. Background jobs inherit
+        the same marker, so one sweep covers both kinds of survivor, and the
+        job directory goes with them. A bounded sweep must not let cleanup
+        hang the shutdown.
         """
         container = os.environ.get(_CONTAINER_ENV, "").strip()
-        if not container or not _session_marker:
+        if not container:
             return
-        script = _session_scan('kill -9 "${p#/proc/}" 2>/dev/null')
+        with _jobs_lock:
+            _jobs.clear()
+        if _session_marker:
+            script = _session_scan('kill -9 "${p#/proc/}" 2>/dev/null')
+            with anyio.move_on_after(15.0):
+                with contextlib.suppress(Exception):
+                    await anyio.run_process(
+                        ["docker", "exec", container, "sh", "-c", script],
+                        stdout=PIPE,
+                        stderr=PIPE,
+                        check=False,
+                    )
         with anyio.move_on_after(15.0):
             with contextlib.suppress(Exception):
                 await anyio.run_process(
-                    ["docker", "exec", container, "sh", "-c", script],
+                    ["docker", "exec", container, "sh", "-c", f"rm -rf {_JOBS_DIR}"],
                     stdout=PIPE,
                     stderr=PIPE,
                     check=False,
