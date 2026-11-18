@@ -1,0 +1,28 @@
+# The work-guard plugin: the shipped turn guard. It reads the loop's turn
+# snapshot and answers with a nudge or a stop when a turn repeats itself or
+# overruns its budget. Depends on the contract alone, like every plugin
+# distribution; the rules it applies are its strategy, not the contract.
+
+[project]
+name = "coco-work-guard"
+version = "0.1.0"
+description = "The coco work-guard plugin: nudges or stops a turn that repeats itself or overruns its budget."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+]
+
+[project.entry-points."coco.plugins"]
+work-guard = "coco.work_guard:WorkGuard"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

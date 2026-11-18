@@ -36,6 +36,9 @@ from coco.api.hooks import (
     SystemSpec,
     ToolReviewSpec,
     ToolVerdict,
+    TurnSnapshot,
+    TurnSpec,
+    TurnVerdict,
     hookimpl,
 )
 from coco.api.models import Event, EventKind, ImagePart, Message, Session, ToolCall
@@ -85,6 +88,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "auto-review",
         "agent-commands",
         "trace",
+        "work-guard",
     ]
     assert registry.plugin_names("echo") == [
         "tools",
@@ -176,6 +180,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "auto-review",
         "agent-commands",
         "trace",
+        "work-guard",
     ]
     assert plan.selected == {Loop: "simple", Sessions: "sessions", ReviewGuard: "auto-review"}
 
@@ -201,6 +206,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "auto-review",
         "agent-commands",
         "trace",
+        "work-guard",
         "chat:Extra",
     ]
     assert plan.order[-1].dist == "driver"
@@ -2033,6 +2039,29 @@ class ScriptedModel(FacadePlugin, Model):
         return step
 
 
+class RecordingGuard(Plugin):
+    """A turn-guard double: records every snapshot, then answers with the next
+    scripted verdict -- ``None`` once the script is spent.
+
+    Subclasses declare their own ``verdicts`` list (class-level mutable state
+    is shared otherwise); ``scripted_turn`` resets ``snapshots`` per call.
+    """
+
+    provides = ()
+
+    snapshots: ClassVar[list[TurnSnapshot]] = []
+    verdicts: ClassVar[list[TurnVerdict | None]] = []
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(TurnSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        type(self).snapshots.append(snapshot)
+        return type(self).verdicts.pop(0) if type(self).verdicts else None
+
+
 class ThingTool:
     """A stub ``Tool``: records its arguments on the class, answers ``result``
     -- or raises, when a test asks for that."""
@@ -2210,12 +2239,15 @@ async def scripted_turn(
     tool_plugin: type[ToolPlugin] = ThingTools,
     review: type[Plugin] | None = None,
     second_review: type[Plugin] | None = None,
+    guard: type[RecordingGuard] | None = None,
     system_plugins: Sequence[type[Plugin]] = (),
     bus: EventBus | None = None,
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
     ``tool_plugin`` swaps the stub toolset for a custom one, ``review`` joins
-    a reviewer double plugin, and ``bus`` swaps the event bus. The model is
+    a reviewer double plugin, ``guard`` joins a turn-guard double (its
+    snapshots reset, its verdicts left as the test scripted them), and ``bus``
+    swaps the event bus. The model is
     not assembled: the driver hands the loop an adapter per turn, so a bare
     instance proves the loop holds none. The knobs reset per call, so the
     tests stay independent of each other and of file order."""
@@ -2252,6 +2284,9 @@ async def scripted_turn(
         found["tool-review"] = entry("tool-review", review)
     if second_review is not None:
         found["tool-review-2"] = entry("tool-review-2", second_review)
+    if guard is not None:
+        found["turn-guard"] = entry("turn-guard", guard)
+        guard.snapshots = []
     for index, plugin in enumerate(system_plugins):
         found[f"system-{index}"] = entry(f"system-{index}", plugin)
     app = AppConfig(plugin_config={"agent-loop": dict(loop_config or {})})

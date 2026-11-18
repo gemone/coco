@@ -61,7 +61,7 @@ fi
 CONFIG_HOME=/workspace/eval/config-home
 mkdir -p "$CONFIG_HOME/profiles"
 if [ ! -f "$CONFIG_HOME/profiles/eval-code.yaml" ]; then
-  printf 'plugins: [sandbox, agent-loop, sessions, clock, context, agent-commands, trace]\n' \
+  printf 'plugins: [sandbox, agent-loop, sessions, clock, context, agent-commands, trace, work-guard]\n' \
     > "$CONFIG_HOME/profiles/eval-code.yaml"
 fi
 for f in config.yaml credentials.yaml; do

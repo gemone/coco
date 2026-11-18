@@ -138,7 +138,7 @@ packages/
       cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, clock, context, auto-review, agent-commands]
+      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, clock, context, auto-review, work-guard, agent-commands]
       profiles/echo.yaml    # 同上，另加 agent-echo（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
@@ -157,6 +157,7 @@ packages/
   coco-trace/               # 发行版：把事件总线的完整执行流落成 JSONL 轨迹（插件 trace，与 session 账本分离）
   coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions、clock 与 context）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
+  coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/墙钟/轮数预算）
 ```
 
 真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
@@ -362,4 +363,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-trace`、`coco-code-agent` 与 `coco-auto-review` 只依赖 `coco-api` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-trace`、`coco-code-agent`、`coco-auto-review` 与 `coco-work-guard` 只依赖 `coco-api` |

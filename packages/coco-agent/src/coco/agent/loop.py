@@ -1,14 +1,15 @@
 """The agent loop: one turn from the user's message to the assistant's reply."""
 
 import contextlib
+import hashlib
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import msgspec
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import anyio
 
@@ -16,7 +17,13 @@ from coco.agent.capabilities import Gate, Loop
 from coco.api import tracing
 from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ProviderError
-from coco.api.hooks import ToolVerdict
+from coco.api.hooks import (
+    ToolObservation,
+    ToolVerdict,
+    TurnSnapshot,
+    TurnSpec,
+    TurnVerdict,
+)
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import DeltaCoalescer, Model, ModelSpec
@@ -37,6 +44,21 @@ _CAPILOGUE_PROMPT = (
     "final answer. If genuinely unfinished, still give your best guess in "
     "one short line."
 )
+
+#: The default corrective prompt for a guard's nudge when its verdict carries
+#: no text of its own.
+_GUARD_NUDGE = (
+    "You are repeating work without making progress. Change approach: use a "
+    "different tool or different arguments, or give your best final answer."
+)
+
+#: The turn's close when a work guard stopped it and the capilogue produced
+#: nothing to commit.
+_WORK_GUARD_STOP = "(work guard stopped)"
+
+#: The turn's close when the round budget is spent and the capilogue produced
+#: nothing to commit.
+_ROUND_LIMIT = "(round limit reached)"
 
 #: The truncated-reply nudge: a reply that came back empty with
 #: ``finish_reason="length"`` produced nothing usable, so the model gets one
@@ -101,6 +123,71 @@ def _clip(text: str, limit: int = _CLIP) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "…(clipped)"
+
+
+def _digest(text: str) -> str:
+    """A stable digest for a tool call's arguments or its result."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+#: Result prefixes that carry no information for a turn guard: a refusal, a
+#: malformed call, a tool failure, or an empty output.
+_NO_INFO_PREFIXES = (
+    "(timed out",
+    "(invalid arguments",
+    "(unknown tool",
+    "(error:",
+    "(denied",
+    "(refused",
+)
+
+#: Whole results that carry no information: no matches or no output at all.
+_NO_INFO_RESULTS = ("(no matches)", "(no output)")
+
+
+def _no_info(result: str) -> bool:
+    """Whether ``result`` tells a turn guard nothing new.
+
+    Empty text, the loop's own refusal and failure markers, and a command that
+    ran to completion with no output (``run_command``'s bare ``exit 0``) are
+    all no-ops: another round repeating them has learned nothing.
+    """
+    text = result.strip()
+    if not text or text in _NO_INFO_RESULTS or text.startswith(_NO_INFO_PREFIXES):
+        return True
+    return text == "exit 0"
+
+
+def _failed_exit(result: str) -> bool:
+    """Whether ``result`` is a command run that exited non-zero."""
+    head = result.strip().split("\n", 1)[0].split()
+    if len(head) < 2 or head[0] != "exit":
+        return False
+    try:
+        return int(head[1]) != 0
+    except ValueError:
+        return False
+
+
+def _guard_detail(action: str, reason: str, snapshot: TurnSnapshot) -> Mapping[str, str]:
+    """The GUARD event's detail: the applied verdict and the snapshot's counts.
+
+    The event payload is a string map by contract; the counts keep their
+    numeric values so a subscriber can order and compare them without parsing.
+    """
+    return cast(
+        Mapping[str, str],
+        {
+            "action": action,
+            "reason": reason,
+            "rounds": snapshot.rounds,
+            "model_calls": snapshot.model_calls,
+            "tool_calls": snapshot.tool_calls,
+            "elapsed_seconds": snapshot.elapsed_seconds,
+            "no_progress_streak": snapshot.no_progress_streak,
+            "max_repeat": snapshot.max_repeat,
+        },
+    )
 
 
 def _incomplete(reply: Message, reasoning: str) -> str | None:
@@ -184,6 +271,10 @@ class AgentLoop(Plugin, Loop):
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
+        # The turn-guard extension point is the loop's own: registration is
+        # re-entrant, so a guard plugin declaring it too is harmless, and a
+        # turn with no guard calls a hook with zero implementations.
+        ctx.register_hookspecs(TurnSpec)
         section = ctx.config()
         self._max_rounds = section.get("max_rounds", self._max_rounds)
         self._permissions = dict(section.get("permissions", {}))
@@ -254,13 +345,40 @@ class AgentLoop(Plugin, Loop):
             resumed = False
             capilogue = ""
             final_marker = ""
+            # The turn guard's counters and the observations it judges. Every
+            # model call -- main, retry, capilogue -- is counted; the guard
+            # sees the count as of the snapshot.
+            started = time.monotonic()
+            model_calls = 0
+            tool_calls = 0
+            nudged = False
+            pending_nudge = ""
+            seen: dict[tuple[str, str], tuple[str, int]] = {}
+            result_digests: set[str] = set()
+            observations: list[ToolObservation] = []
+            streak = 0
+            max_repeat = 0
+
+            def count_model_call() -> None:
+                nonlocal model_calls
+                model_calls += 1
+
             while True:
                 tools = self._toolset(ctx)
                 sink = DeltaCoalescer(ctx)
                 try:
-                    reply = await model.complete(
-                        list(session.messages), spec=spec, tools=tools, on_delta=sink.feed
+                    # A nudge staged by the guard rides the next main call only:
+                    # it is call-time state, never appended to the ledger.
+                    outgoing = (
+                        [*session.messages, Message.human(pending_nudge)]
+                        if pending_nudge
+                        else list(session.messages)
                     )
+                    count_model_call()
+                    reply = await model.complete(
+                        outgoing, spec=spec, tools=tools, on_delta=sink.feed
+                    )
+                    pending_nudge = ""
                     sink.flush()
                     # The incomplete-reply guard: a tool-less reply that came
                     # back with no body, or whose body/thinking carries a
@@ -302,6 +420,7 @@ class AgentLoop(Plugin, Loop):
                                 )
                             )
                             sink = DeltaCoalescer(ctx)
+                            count_model_call()
                             reply = await model.complete(
                                 [*base.messages, correction],
                                 spec=spec,
@@ -364,14 +483,84 @@ class AgentLoop(Plugin, Loop):
                     # tools lands the turn; an empty capilogue reply falls
                     # back to the marker as the turn's reply, so the drop is
                     # explicit, never silent empty narration.
-                    self._fill(session, "(round limit reached)")
+                    self._fill(session, _ROUND_LIMIT)
                     base = session.fork()
-                    capilogue = await self._capilogue(ctx, session, model, spec, base=base)
-                    if not capilogue:
-                        capilogue = "(round limit reached)"
+                    capilogue = await self._capilogue(
+                        ctx,
+                        session,
+                        model,
+                        spec,
+                        base=base,
+                        on_call=count_model_call,
+                    )
                     break
+                batch_calls = await self._run_batch(
+                    ctx, session, reply.tool_calls, tools, batch, model, spec
+                )
                 rounds += 1
-                await self._run_batch(ctx, session, reply.tool_calls, tools, batch, model, spec)
+                tool_calls += len(batch_calls)
+                batch_observations, batch_repeat = self._observe(
+                    batch_calls, seen, result_digests
+                )
+                observations.extend(batch_observations)
+                max_repeat = max(max_repeat, batch_repeat)
+                # A turn waiting on a background job is working, not stuck:
+                # its streak neither grows nor resets.
+                background_caller = getattr(ctx.hook, "background_jobs", None)
+                background_running = sum(background_caller()) if background_caller else 0
+                if background_running == 0:
+                    if batch_observations and all(not o.ok for o in batch_observations):
+                        streak += 1
+                    else:
+                        streak = 0
+                snapshot = TurnSnapshot(
+                    rounds=rounds,
+                    model_calls=model_calls,
+                    tool_calls=tool_calls,
+                    max_rounds=self._max_rounds,
+                    elapsed_seconds=time.monotonic() - started,
+                    nudged=nudged,
+                    no_progress_streak=streak,
+                    max_repeat=max_repeat,
+                    background_running=background_running,
+                    observations=tuple(observations),
+                )
+                verdict = self._consult_guard(ctx, snapshot)
+                if verdict is not None and verdict.action == "stop":
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.GUARD,
+                            detail=_guard_detail("stop", verdict.reason, snapshot),
+                        )
+                    )
+                    # A stop gets the same closing call as the round limit,
+                    # under its own reason: the ledger is already balanced
+                    # here, so the capilogue is the whole of the close.
+                    capilogue = await self._capilogue(
+                        ctx,
+                        session,
+                        model,
+                        spec,
+                        base=session.fork(),
+                        reason="work_guard_stop",
+                        on_call=count_model_call,
+                    )
+                    break
+                if verdict is not None and verdict.action == "nudge" and not nudged:
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.GUARD,
+                            detail=_guard_detail("nudge", verdict.reason, snapshot),
+                        )
+                    )
+                    nudged = True
+                    pending_nudge = verdict.text or _GUARD_NUDGE
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.CORRECTION,
+                            detail={"text": pending_nudge, "reason": "work_guard_nudge"},
+                        )
+                    )
             reply_text = capilogue or final_marker or next(
                 (m.text for m in reversed(session.messages) if m.role == "assistant"), ""
             )
@@ -418,30 +607,47 @@ class AgentLoop(Plugin, Loop):
             tracing.pop(token)
 
     async def _capilogue(
-        self, ctx: Context, session: Session, model: Model, spec: ModelSpec, *, base: Session
+        self,
+        ctx: Context,
+        session: Session,
+        model: Model,
+        spec: ModelSpec,
+        *,
+        base: Session,
+        reason: str = "round_limit",
+        on_call: Callable[[], None] | None = None,
     ) -> str:
-        """The round budget's capilogue round: one last call with no tools.
+        """The turn's closing round: one last call with no tools.
+
+        ``reason`` names what ended the turn -- the round budget
+        (``round_limit``) or a work guard's stop (``work_guard_stop``) -- and
+        rides the ``CORRECTION`` event. ``on_call`` runs immediately before
+        the model call, so the caller's ``model_calls`` counter sees this call
+        even though the capilogue owns the await.
 
         A transaction, like the incomplete-reply retry: ``base`` is the ledger
         before the round, the corrective prompt is call-time-only, and only a
-        non-empty reply is committed. The budget was spent on a reply that
-        still carries tool calls, and the hanging calls already carry
-        ``(round limit reached)`` -- the caller filled them first, so the
-        ledger stays balanced and wire-shaped. A reply with no text emits an
-        empty finish, is discarded (``ROLLBACK``), and the caller falls back to
-        the limit marker, so the turn never ends in silent empty narration. A call that raises
-        or is cancelled flushes what it streamed, emits the finish with an
-        empty reply, and re-raises, like the loop's own calls.
+        non-empty reply is committed. On the budget path the hanging calls
+        already carry ``(round limit reached)`` -- the caller filled them
+        first, so the ledger stays balanced and wire-shaped. A reply with no
+        text emits an empty finish, is discarded (``ROLLBACK``), and the turn
+        falls back to the reason's marker, so it never ends in silent empty
+        narration. A call that raises or is cancelled flushes what it
+        streamed, emits the finish with an empty reply, and re-raises, like
+        the loop's own calls.
         """
+        marker = _WORK_GUARD_STOP if reason == "work_guard_stop" else _ROUND_LIMIT
         correction = Message.human(_CAPILOGUE_PROMPT)
         ctx.emit(
             Event(
                 kind=EventKind.CORRECTION,
-                detail={"text": _CAPILOGUE_PROMPT, "reason": "round_limit"},
+                detail={"text": _CAPILOGUE_PROMPT, "reason": reason},
             )
         )
         sink = DeltaCoalescer(ctx)
         try:
+            if on_call is not None:
+                on_call()
             reply = await model.complete(
                 [*base.messages, correction], spec=spec, tools=(), on_delta=sink.feed
             )
@@ -462,7 +668,7 @@ class AgentLoop(Plugin, Loop):
         )
         if not reply.text:
             ctx.emit(Event(kind=EventKind.ROLLBACK, detail={"reason": "empty_capilogue"}))
-            return ""
+            return marker
         session.append(reply)
         return reply.text
 
@@ -497,6 +703,74 @@ class AgentLoop(Plugin, Loop):
             return ()
         return tuple(t for ts in caller() for t in ts)
 
+    def _consult_guard(self, ctx: Context, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        """Fold every turn guard's verdict into the turn's one decision.
+
+        Composition is the loop's job: ``"stop"`` beats every ``"nudge"``,
+        ``"nudge"`` beats ``None``, and ``None`` declines. The scan returns on
+        the first stop wherever it sits in the delivery order; otherwise the
+        first nudge is the answer. A hook with no implementations declines.
+        """
+        caller = getattr(ctx.hook, "turn_guard", None)
+        if caller is None:
+            return None
+        chosen: TurnVerdict | None = None
+        for verdict in caller(snapshot=snapshot):
+            if verdict is None:
+                continue
+            if verdict.action == "stop":
+                return verdict
+            if chosen is None and verdict.action == "nudge":
+                chosen = verdict
+        return chosen
+
+    def _observe(
+        self,
+        calls: Sequence[tuple[ToolCall, str]],
+        seen: dict[tuple[str, str], tuple[str, int]],
+        result_digests: set[str],
+    ) -> tuple[list[ToolObservation], int]:
+        """One batch's turn-guard observations, advancing the repeat record.
+
+        Each call is compared with what the turn already saw -- the same
+        ``(tool, arguments)`` pair, the same result text -- before the
+        observation joins the record, so a first occurrence is never flagged
+        as a repeat. Returns the observations in call order and this batch's
+        largest repeat count.
+        """
+        observations: list[ToolObservation] = []
+        batch_repeat = 0
+        for call, result in calls:
+            args_digest = _digest(f"{call.name}\0{call.arguments}")
+            result_digest = _digest(result)
+            _prior_digest, count = seen.get((call.name, args_digest), ("", 0))
+            repeat = count > 0
+            duplicate_result = result_digest in result_digests
+            no_info = _no_info(result)
+            ok = not (
+                repeat
+                or duplicate_result
+                or no_info
+                or result.startswith("(error:")
+                or _failed_exit(result)
+            )
+            seen[(call.name, args_digest)] = (result_digest, count + 1)
+            result_digests.add(result_digest)
+            batch_repeat = max(batch_repeat, count + 1)
+            observations.append(
+                ToolObservation(
+                    tool=call.name,
+                    args_digest=args_digest,
+                    result_digest=result_digest,
+                    result_head=result[:200],
+                    repeat=repeat,
+                    duplicate_result=duplicate_result,
+                    no_info=no_info,
+                    ok=ok,
+                )
+            )
+        return observations, batch_repeat
+
     async def _run_batch(
         self,
         ctx: Context,
@@ -506,7 +780,7 @@ class AgentLoop(Plugin, Loop):
         batch: _Batch,
         model: Model,
         spec: ModelSpec,
-    ) -> None:
+    ) -> list[tuple[ToolCall, str]]:
         """One tool round, in two phases: resolve every call in order -- policy,
         arguments, gate, review -- then run the approved ones together.
 
@@ -518,7 +792,8 @@ class AgentLoop(Plugin, Loop):
         it does, the batch lands in call order -- refusals and results
         interleaved by the call's position, whoever finished first -- and the
         batch state empties, so the turn's repair pass later finds nothing in
-        flight.
+        flight. Returns every call with its final result -- refusals included
+        -- so the turn guard sees the round whole.
         """
         batch.calls = tuple(calls)
         batch.results = {}
@@ -556,8 +831,10 @@ class AgentLoop(Plugin, Loop):
                 Message.tool(call.id, batch.results[call.id]), timestamp=time.time()
             )
             session.append(result)
+        landed = [(call, batch.results[call.id]) for call in batch.calls]
         batch.calls = ()
         batch.results = {}
+        return landed
 
     async def _run_one(self, ctx: Context, plan: _Plan, results: dict[str, str]) -> None:
         """One approved call as a task-group child: its events, its run, its

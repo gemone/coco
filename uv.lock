@@ -17,6 +17,7 @@ members = [
     "coco-sessions",
     "coco-tools",
     "coco-trace",
+    "coco-work-guard",
     "coco-workspace",
 ]
 
@@ -342,6 +343,17 @@ dependencies = [
 requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
 
 [[package]]
+name = "coco-work-guard"
+version = "0.1.0"
+source = { editable = "packages/coco-work-guard" }
+dependencies = [
+    { name = "coco-api" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
+
+[[package]]
 name = "coco-workspace"
 version = "0.0.0"
 source = { virtual = "." }
@@ -359,6 +371,7 @@ dependencies = [
     { name = "coco-sessions" },
     { name = "coco-tools" },
     { name = "coco-trace" },
+    { name = "coco-work-guard" },
 ]
 
 [package.dev-dependencies]
@@ -385,6 +398,7 @@ requires-dist = [
     { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "coco-trace", editable = "packages/coco-trace" },
+    { name = "coco-work-guard", editable = "packages/coco-work-guard" },
 ]
 
 [package.metadata.requires-dev]

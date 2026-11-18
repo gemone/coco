@@ -10,6 +10,8 @@ leaked into the text channel.
 
 import json
 import re
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import pytest
 from msgspec.structs import replace
@@ -18,12 +20,15 @@ from coco.agent.loop import (
     _CAPILOGUE_PROMPT,
     _EMPTY_NUDGE,
     _EMPTY_REPLY_MARKER,
+    _GUARD_NUDGE,
     _TRUNCATED_NUDGE,
     _UNPARSED_NUDGE,
     _UNPARSED_REPLY_MARKER,
 )
+from coco.api.hooks import TurnSnapshot, TurnVerdict, hookimpl
 from coco.api.models import EventKind, Message, Session, ToolCall
 from coco.api.provider import Delta, DeltaKind
+from coco.api.tools import Tool, ToolPlugin
 from coco.provider_anthropic.convert import (
     MessagesStreamAccumulator,
     from_messages_response,
@@ -31,7 +36,7 @@ from coco.provider_anthropic.convert import (
 )
 from coco.provider_openai.convert import ChatStreamAccumulator, from_chat_completion
 from coco.provider_openai.convert_responses import ResponsesStreamAccumulator
-from test_agent import ScriptedModel, Streamed, scripted_turn
+from test_agent import RecordingGuard, ScriptedModel, Streamed, ThingTool, scripted_turn
 from test_sessions_store import _lines, store_for
 
 pytestmark = pytest.mark.anyio
@@ -703,3 +708,221 @@ async def test_an_empty_capilogue_reply_marks_the_drop_explicitly():
     asked = {c.id for m in outcome.session.messages if m.role == "assistant" for c in m.tool_calls}
     answered = {m.tool_call_id for m in outcome.session.messages if m.role == "tool"}
     assert asked == answered == {"t1", "t2", "t3"}, "the ledger stays balanced"
+
+
+# --- the turn guard -----------------------------------------------------------------
+
+
+class NudgeThenStop(RecordingGuard):
+    """A scripted guard: a nudge, then a stop, in snapshot order."""
+
+    verdicts: ClassVar[list[TurnVerdict | None]] = []
+
+
+class SilentGuard(RecordingGuard):
+    """A record-only guard: no opinion, every snapshot."""
+
+    verdicts: ClassVar[list[TurnVerdict | None]] = []
+
+
+class StreakGuard(RecordingGuard):
+    """Nudges once the no-progress streak reaches two, then declines."""
+
+    verdicts: ClassVar[list[TurnVerdict | None]] = []
+
+    @hookimpl
+    def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        type(self).snapshots.append(snapshot)
+        if snapshot.no_progress_streak >= 2 and not snapshot.nudged:
+            return TurnVerdict(action="nudge", reason="no_progress")
+        return None
+
+
+class VaryingTool(ThingTool):
+    """A read whose result depends on the call's ``k`` argument."""
+
+    name = "vary_thing"
+    description = "answers from a per-argument table"
+    results: ClassVar[dict[str, str]] = {}
+    ran_with: ClassVar[list[dict[str, Any]]] = []
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        type(self).ran_with.append(dict(arguments))
+        return type(self).results[str(arguments["k"])]
+
+
+class VaryingTools(ToolPlugin):
+    vary = VaryingTool()
+
+    @hookimpl
+    def tools(self) -> list[Tool]:
+        return [VaryingTools.vary]
+
+
+class BackgroundTools(VaryingTools):
+    running: ClassVar[int] = 1
+
+    @hookimpl
+    def background_jobs(self) -> int:
+        return BackgroundTools.running
+
+
+def vary(n: int, key: str) -> Message:
+    """One tool-call round of the varying-tool script."""
+    return Message.agent(
+        "", tool_calls=(ToolCall(id=f"t{n}", name="vary_thing", arguments=json.dumps({"k": key})),)
+    )
+
+
+async def test_a_guard_nudge_is_call_time_only_and_a_second_verdict_stops():
+    """The first snapshot nudges: its text rides the very next model call and
+    the ledger never keeps it. The second snapshot stops: one capilogue call
+    (tool-less) lands the turn, and its reply is the turn's."""
+    NudgeThenStop.verdicts = [
+        TurnVerdict(action="nudge", reason="repeating", text="change course"),
+        TurnVerdict(action="stop", reason="repeating"),
+    ]
+    outcome = await scripted_turn(
+        call(1), call(2), Message.agent("wrapped by guard"), guard=NudgeThenStop
+    )
+
+    assert outcome.failure is None
+    assert [m.role for m in outcome.session.messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+        "assistant",
+    ], "no corrective prompt lands"
+    assert "change course" not in [m.content for m in outcome.session.messages]
+    assert ScriptedModel.messages_seen[1][-1].text == "change course", (
+        "the nudge rides the next main call"
+    )
+    assert all(m.text != "change course" for m in ScriptedModel.messages_seen[2]), (
+        "only the next call: the capilogue does not inherit it"
+    )
+    assert ScriptedModel.tools_seen[2] == (), "the capilogue call carries no tools"
+    assert len(ScriptedModel.messages_seen) == 3, "initial call, nudged call, capilogue"
+    assert outcome.session.messages[-1].content == "wrapped by guard"
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "wrapped by guard"}
+
+    first, second = NudgeThenStop.snapshots
+    assert (first.rounds, first.model_calls, first.tool_calls) == (1, 1, 1)
+    assert first.nudged is False and first.background_running == 0
+    assert (second.rounds, second.model_calls, second.tool_calls) == (2, 2, 2)
+    assert second.nudged is True
+    assert second.no_progress_streak == 1, "the identical second call made no progress"
+    assert second.max_repeat == 2
+    assert [o.repeat for o in second.observations] == [False, True]
+    assert second.observations[-1].duplicate_result is True
+
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": "change course", "reason": "work_guard_nudge"},
+        {"text": _CAPILOGUE_PROMPT, "reason": "work_guard_stop"},
+    ]
+    guards = [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert [(e.detail or {})["action"] for e in guards] == ["nudge", "stop"]
+    assert [(e.detail or {})["reason"] for e in guards] == ["repeating", "repeating"]
+    assert set(guards[0].detail or {}) == {
+        "action",
+        "reason",
+        "rounds",
+        "model_calls",
+        "tool_calls",
+        "elapsed_seconds",
+        "no_progress_streak",
+        "max_repeat",
+    }
+    assert guards[0].detail is not None and guards[0].detail["rounds"] == 1
+    assert guards[1].detail is not None and guards[1].detail["no_progress_streak"] == 1
+
+
+async def test_the_guard_snapshot_counts_rounds_calls_and_tools():
+    """After every executed batch the snapshot carries the executed round
+    count, every model call so far (initial plus retry), and the calls the
+    batch emitted -- the same count as TOOL_STARTED."""
+    outcome = await scripted_turn(
+        replace(Message.agent(""), finish_reason="stop"),
+        call(1),
+        call(2),
+        call(3),
+        Message.agent("wrapping up"),
+        guard=SilentGuard,
+        loop_config={"max_rounds": 2},
+    )
+
+    assert outcome.failure is None
+    assert len(SilentGuard.snapshots) == 2
+    first, last = SilentGuard.snapshots
+    assert (first.rounds, first.model_calls, first.tool_calls) == (1, 2, 1), (
+        "two model calls: the initial empty reply and its retry"
+    )
+    assert (last.rounds, last.model_calls, last.tool_calls, last.max_rounds) == (2, 3, 2, 2)
+    assert last.elapsed_seconds > 0
+    started = [e for e in outcome.events if e.kind is EventKind.TOOL_STARTED]
+    assert len(started) == last.tool_calls == 2
+    assert len(ScriptedModel.messages_seen) == 5, (
+        "initial, retry, two executed rounds, and the capilogue"
+    )
+    assert ScriptedModel.tools_seen[4] == (), "the capilogue call carries no tools"
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "wrapping up"}
+
+
+async def test_identical_no_info_rounds_build_a_streak_and_a_productive_round_resets_it():
+    """Two rounds of the same ``(tool, args)`` returning no information make
+    the streak 1 then 2, and the guard nudges at 2; a round with fresh output
+    resets it to zero."""
+    VaryingTool.results = {"a": "(no output)", "b": "fresh content"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        vary(3, "b"),
+        Message.agent("done"),
+        guard=StreakGuard,
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.no_progress_streak for s in StreakGuard.snapshots] == [1, 2, 0]
+    assert [s.nudged for s in StreakGuard.snapshots] == [False, False, True]
+    assert StreakGuard.snapshots[0].observations[-1].no_info is True
+    assert StreakGuard.snapshots[1].observations[-1].repeat is True
+    assert StreakGuard.snapshots[1].observations[-1].duplicate_result is True
+    assert StreakGuard.snapshots[1].max_repeat == 2
+    assert StreakGuard.snapshots[2].observations[-1].ok is True
+    assert ScriptedModel.messages_seen[2][-1].text == _GUARD_NUDGE, (
+        "a nudge with no text falls back to the default"
+    )
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [{"text": _GUARD_NUDGE, "reason": "work_guard_nudge"}]
+    guards = [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert [(e.detail or {})["action"] for e in guards] == ["nudge"]
+
+
+async def test_a_live_background_job_freezes_the_streak():
+    """While a background job runs, a round that would look unproductive is
+    neither counted nor reset: the turn is waiting, not stuck."""
+    VaryingTool.results = {"a": "(no output)"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        Message.agent("done"),
+        guard=SilentGuard,
+        tool_plugin=BackgroundTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.background_running for s in SilentGuard.snapshots] == [1, 1]
+    assert [s.no_progress_streak for s in SilentGuard.snapshots] == [0, 0]
+    assert all(
+        not observation.ok
+        for snapshot in SilentGuard.snapshots
+        for observation in snapshot.observations
+    ), "the rounds were unproductive; only the background job kept the streak frozen"
+    assert not [e for e in outcome.events if e.kind is EventKind.GUARD]

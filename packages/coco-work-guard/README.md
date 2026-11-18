@@ -1,0 +1,40 @@
+# coco-work-guard
+
+The work-guard plugin: the shipped `TurnSpec.turn_guard` strategy. It reads the
+loop's snapshot of the turn and returns a nudge or a stop when the turn repeats
+itself or overruns its budget.
+
+The guard is stateless per turn: every rule reads the snapshot it is handed, so
+two turns never share history. One nudge is allowed per turn; the stop rules
+apply only after that nudge, ending a turn that did not change course. A
+wall-clock stop additionally requires a no-progress streak -- time alone is not
+evidence of being stuck.
+
+| Signal | Nudge | Stop (after the nudge) |
+| --- | --- | --- |
+| Consecutive no-progress rounds | `no_progress` at `no_progress_nudge` | `no_progress_stop` at `no_progress_stop` |
+| Largest repeat count of one `(tool, args)` pair | `repeat` at `repeat_nudge` | `repeat_stop` at `repeat_stop` |
+| Elapsed time | `wall_clock` at `wall_nudge_seconds` | `wall_clock_stop` at `wall_stop_seconds`, with a streak of at least 1 |
+| Round budget | `round_budget` at `ceil(max_rounds * soft_round_ratio)` | -- |
+
+The nudge text asks the model to change the tool, the arguments, or answer from
+the evidence it already has.
+
+## Configuration
+
+```yaml
+work-guard:
+  enabled: true
+  no_progress_nudge: 2
+  no_progress_stop: 3
+  repeat_nudge: 3
+  repeat_stop: 5
+  soft_round_ratio: 0.8
+  wall_nudge_seconds: 600.0
+  wall_stop_seconds: 900.0
+```
+
+Junk values fall back to these defaults, so a misconfigured section never blocks
+the assembly. `enabled: false` makes the guard decline every snapshot.
+
+Install it by listing `work-guard` in a profile.
