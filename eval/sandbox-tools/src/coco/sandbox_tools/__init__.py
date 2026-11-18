@@ -264,6 +264,7 @@ class _Job:
     command: str
     started: float
     finished: float | None = None
+    stopped: bool = False
 
 
 _jobs: dict[str, _Job] = {}
@@ -308,11 +309,15 @@ async def _job_exit(container: str, job_id: str) -> int | None:
 
 
 async def _job_alive(container: str, job_id: str) -> bool:
-    """Whether a process carrying this job's marker still runs."""
-    rc, out, _ = await _exec(
+    """Whether a process carrying this job's marker still runs.
+
+    The sweep's exit status reflects only its last loop iteration, so the
+    answer is the printed pid lines, not ``rc``.
+    """
+    _rc, out, _ = await _exec(
         container, _job_marker_script(job_id, 'echo "${p#/proc/}"')
     )
-    return rc == 0 and bool(out.strip())
+    return bool(out.strip())
 
 
 async def _read_pid(container: str, path: str, *, timeout: float = 1.0) -> str:
@@ -350,11 +355,12 @@ async def _start_job(container: str, command: str) -> _Job:
     log = f"{_JOBS_DIR}/{job_id}.log"
     exit_path = f"{_JOBS_DIR}/{job_id}.exit"
     pid_path = f"{_JOBS_DIR}/{job_id}.pid"
-    # The subshell backgrounds the command; the detached exec's own stdout is
-    # discarded, so the pid is also recorded in a file for the start result.
+    # The detached exec runs the wrapper itself; backgrounding inside it would
+    # die with the exec's session. The whole command group carries the log
+    # redirect, and the wrapper writes its own pid and the group's exit code.
     wrapper = (
-        f"( {command} > {log} 2>&1; echo $? > {exit_path} ) & "
-        f'p=$!; echo $p; echo "$p" > {pid_path}'
+        f"echo $$ > {pid_path}; "
+        f"( {command} ) > {log} 2>&1; echo $? > {exit_path}"
     )
     done = await anyio.run_process(
         ["docker", "exec", "-d",
@@ -401,7 +407,14 @@ async def _task_list(container: str) -> str:
         code = await _job_exit(container, job.id)
         if code is not None:
             _mark_finished(job)
-        state = "running" if code is None else f"exited {code}"
+            state = f"exited {code}"
+        elif job.stopped:
+            state = "stopped"
+        elif await _job_alive(container, job.id):
+            state = "running"
+        else:
+            _mark_finished(job)
+            state = "stopped"
         head = " ".join(job.command.split())[:80]
         lines.append(f"task {job.id}: {state} ({_elapsed(job):.0f}s) {head}")
     return "\n".join(lines)
@@ -426,7 +439,10 @@ async def _task_stop(container: str, job: _Job) -> str:
     code = await _job_exit(container, job.id)
     if code is not None:
         _mark_finished(job)
+        job.stopped = True
         return f"task {job.id}: stopped (exit {code})"
+    job.stopped = True
+    _mark_finished(job)
     return f"task {job.id}: stopped"
 
 
@@ -880,7 +896,7 @@ class SandboxTools(ToolPlugin):
         if not container:
             return 0
         with _jobs_lock:
-            job_ids = list(_jobs)
+            job_ids = [job.id for job in _jobs.values() if not job.stopped]
         if not job_ids:
             return 0
         script = "; ".join(
