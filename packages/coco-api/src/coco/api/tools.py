@@ -34,11 +34,23 @@ class Tool(Protocol):
 
 
 class ToolsSpec:
-    """Extension point: aggregate every contributed tool."""
+    """Extension point: aggregate every contributed tool.
+
+    ``background_jobs`` lets a tool plugin that manages background jobs report
+    how many are still running. The loop sums every implementation's answer --
+    an implementation that does not override the hook means zero -- and uses
+    the total so a turn waiting on a background job is not treated as making
+    no progress.
+    """
 
     @hookspec
     def tools(self) -> Iterable[Tool]:
         # Return this plugin's tools. Synchronous; called once per turn.
+        ...
+
+    @hookspec
+    def background_jobs(self) -> int:
+        # Return this plugin's count of live background jobs. Synchronous.
         ...
 
 

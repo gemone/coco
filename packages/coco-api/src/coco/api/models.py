@@ -213,6 +213,12 @@ class EventKind(StrEnum):
     ``CORRECTION``/``RETRY`` and, when the retry is rejected too, the turn's
     marker. The scaffolding lives in the trace; the ledger keeps committed
     turns only.
+
+    ``GUARD`` ``{action, reason, rounds, model_calls, tool_calls,
+    elapsed_seconds, no_progress_streak, max_repeat}``, emitted when a turn
+    guard nudges or stops a turn: ``action`` is the applied verdict
+    (``"nudge"`` or ``"stop"``), ``reason`` the rule that produced it, and the
+    remaining fields are the snapshot's counts at that instant.
     """
 
     TURN_STARTED = "turn.started"
@@ -227,6 +233,7 @@ class EventKind(StrEnum):
     CORRECTION = "correction"
     RETRY = "retry"
     ROLLBACK = "rollback"
+    GUARD = "guard"
 
 
 class Priority(IntEnum):

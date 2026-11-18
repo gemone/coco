@@ -149,3 +149,90 @@ class ToolReviewSpec:
         spec: ModelSpec,
     ) -> ToolVerdict | None:
         ...
+
+
+@dataclass(frozen=True)
+class ToolObservation:
+    """One executed tool call, described for a turn guard.
+
+    ``tool`` is the tool's name. ``args_digest`` and ``result_digest`` are
+    stable digests of the call's arguments and result, so a guard compares
+    calls without carrying their payloads. ``result_head`` is the leading text
+    of the result, for a human-readable report. ``repeat`` says this
+    ``(tool, args)`` pair already appeared earlier in the turn;
+    ``duplicate_result`` says this ``result_digest`` already appeared earlier
+    in the turn; ``no_info`` says the result carries no new information -- it
+    repeats earlier output or is empty. ``ok`` is false when the call was
+    refused or raised.
+    """
+
+    tool: str
+    args_digest: str
+    result_digest: str
+    result_head: str
+    repeat: bool
+    duplicate_result: bool
+    no_info: bool
+    ok: bool
+
+
+@dataclass(frozen=True)
+class TurnSnapshot:
+    """The loop's state at the instant a turn guard is consulted.
+
+    Field counts: ``rounds`` -- executed tool batches, one round per assistant
+    reply whose tool calls ran together; ``model_calls`` -- every
+    ``model.complete()`` the turn issued, including incomplete-reply retries
+    and the capilogue; ``tool_calls`` -- every tool call the turn emitted,
+    including calls a gate refused (they never ran but were emitted);
+    ``max_rounds`` -- the turn's configured round cap; ``elapsed_seconds`` --
+    monotonic seconds since the turn started; ``nudged`` -- whether an earlier
+    guard already nudged this turn; ``no_progress_streak`` -- the number of
+    consecutive rounds the loop judged as making no progress; ``max_repeat`` --
+    the largest repeat count of one ``(tool, args)`` pair within the turn;
+    ``background_running`` -- live background tasks across every tool plugin;
+    ``observations`` -- one entry per executed tool call, in execution order.
+    """
+
+    rounds: int
+    model_calls: int
+    tool_calls: int
+    max_rounds: int
+    elapsed_seconds: float
+    nudged: bool
+    no_progress_streak: int
+    max_repeat: int
+    background_running: int
+    observations: tuple[ToolObservation, ...]
+
+
+@dataclass(frozen=True)
+class TurnVerdict:
+    """One guard's answer for a snapshot.
+
+    ``action`` is the literal ``"nudge"`` or ``"stop"``: ``"nudge"`` stages
+    ``text`` as a corrective prompt and lets the turn continue; ``"stop"``
+    ends the turn. ``reason`` names the rule that produced the verdict.
+    """
+
+    action: str
+    reason: str
+    text: str = ""
+
+
+class TurnSpec:
+    """Extension point: decide whether a turn has gone astray.
+
+    The contract is composition. The loop consults every implementation with
+    one :class:`TurnSnapshot` and applies the most restrictive verdict: any
+    ``"stop"`` beats every ``"nudge"``, ``"nudge"`` beats ``None``, and
+    ``None`` declines -- the guard has no opinion, not an error. The hook is
+    synchronous because a guard reads a snapshot only; a guard that needs
+    slower data (a model, disk) gathers and caches it in ``setup`` and serves
+    the hook from that cache. A failure raises: a broken guard is loud, never
+    a silent pass.
+    """
+
+    @hookspec
+    def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        ...
