@@ -389,10 +389,12 @@ async def _task_status(container: str, job: _Job) -> str:
         _mark_finished(job)
         return f"task {job.id}: exited {code} after {_elapsed(job):.0f}s"
     if await _job_alive(container, job.id):
-        # The pid is not observable from outside the container.
-        return f"task {job.id}: running (pid ?, {_elapsed(job):.0f}s)"
+        # The wrapper's pid is recorded in the job directory by the detached
+        # exec, so a live task can name it rather than shrug.
+        pid = await _read_pid(container, f"{_JOBS_DIR}/{job.id}.pid")
+        return f"task {job.id}: running (pid {pid}, {_elapsed(job):.0f}s)"
     # Started in this session, but its processes are gone and it wrote no
-    # exit code: the stop sweep killed it before the wrapper could.
+    # exit code: the wrapper itself died before it could record one.
     return f"task {job.id}: stopped after {_elapsed(job):.0f}s"
 
 
@@ -421,7 +423,12 @@ async def _task_list(container: str) -> str:
 
 
 async def _task_logs(container: str, job: _Job, lines: int) -> str:
-    """The last ``lines`` lines of the job's log, head-clipped for the wire."""
+    """The last ``lines`` lines of the job's log, head-clipped for the wire.
+
+    The tool's parameter is line-based and the built-in tool's is too, so
+    ``tail -n`` is the intentional parity here; ``tail -c`` would count a
+    different unit than the caller asked for.
+    """
     rc, out, _ = await _exec(
         container, f"tail -n {lines} {_JOBS_DIR}/{job.id}.log 2>/dev/null"
     )
@@ -431,18 +438,40 @@ async def _task_logs(container: str, job: _Job, lines: int) -> str:
     return _head("\n".join(text.splitlines()[-lines:]))
 
 
+def _stop_killer(job_id: str, pid: str) -> str:
+    """The sweep that kills a job's processes but spares its wrapper.
+
+    The wrapper writes the killed group's exit code to the job's exit file;
+    killing it too would lose the code the stop reports. Its pid comes from
+    the job directory, and ``?`` means it could not be read, so the sweep
+    falls back to killing everything carrying the marker.
+    """
+    action = 'kill -9 "${p#/proc/}" 2>/dev/null'
+    if pid != "?":
+        action = (
+            f'[ "${{p#/proc/}}" != "{pid}" ] '
+            '&& kill -9 "${p#/proc/}" 2>/dev/null'
+        )
+    return _job_marker_script(job_id, action)
+
+
 async def _task_stop(container: str, job: _Job) -> str:
-    """Kill every process carrying this job's marker; report its exit code."""
-    await _exec(
-        container, _job_marker_script(job.id, 'kill -9 "${p#/proc/}" 2>/dev/null')
-    )
+    """Kill every process carrying this job's marker; report its exit code.
+
+    The wrapper itself is spared so it can write the group's ``$?``, which
+    the exit file is polled for briefly before giving up on a code.
+    """
+    pid = await _read_pid(container, f"{_JOBS_DIR}/{job.id}.pid")
+    await _exec(container, _stop_killer(job.id, pid))
     code = await _job_exit(container, job.id)
-    if code is not None:
-        _mark_finished(job)
-        job.stopped = True
-        return f"task {job.id}: stopped (exit {code})"
+    deadline = time.monotonic() + 2.0
+    while code is None and time.monotonic() < deadline:
+        await anyio.sleep(0.05)
+        code = await _job_exit(container, job.id)
     job.stopped = True
     _mark_finished(job)
+    if code is not None:
+        return f"task {job.id}: stopped (exit {code})"
     return f"task {job.id}: stopped"
 
 
@@ -642,13 +671,16 @@ class RunCommand:
     """``run_command``: one shell command; a non-zero exit is data, not failure.
 
     A foreground command runs against a timeout (``_DEFAULT_TIMEOUT``, or the
-    call's ``timeout``, capped at ``_FOREGROUND_CAP``); a timeout kills the
+    call's ``timeout``, capped at ``timeout_cap``); a timeout kills the
     in-container tree and still returns what it managed to say.
     ``background=true`` starts the command as a task instead, so longer work
-    outlives the turn and is inspected through the ``task`` tool.
+    outlives the turn and is inspected through the ``task`` tool. The cap
+    defaults to ``_FOREGROUND_CAP`` so an unconfigured sandbox matches the
+    built-in tool exactly.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, timeout_cap: float = _FOREGROUND_CAP) -> None:
+        self._timeout_cap = float(timeout_cap)
         self.name = "run_command"
         self.description = "Run a shell command in the task container and return its exit code and output."
         self.parameters: Mapping[str, Any] = {
@@ -675,9 +707,9 @@ class RunCommand:
             ):
                 raise ValueError("timeout must be a positive number of seconds")
             timeout = float(raw_timeout)
-        if not background and timeout > _FOREGROUND_CAP:
+        if not background and timeout > self._timeout_cap:
             raise ValueError(
-                f"timeout {timeout:g}s exceeds the {_FOREGROUND_CAP:g}s "
+                f"timeout {timeout:g}s exceeds the {self._timeout_cap:g}s "
                 "foreground cap; re-run with background=true"
             )
         container = _container()
@@ -879,9 +911,21 @@ class SandboxTools(ToolPlugin):
     #: disposable, so the eval track owns the approval seam itself.
     provides = ((Gate, "sandbox"),)
 
+    #: The foreground timeout cap handed to every ``RunCommand``; ``setup``
+    #: replaces it with the ``[sandbox] timeout_cap`` option when configured.
+    _timeout_cap: float = _FOREGROUND_CAP
+
     @hookimpl
     def tools(self) -> Iterable[Tool]:
-        return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Task(), Glob(), Grep())
+        return (
+            ReadFile(),
+            WriteFile(),
+            EditFile(),
+            RunCommand(self._timeout_cap),
+            Task(),
+            Glob(),
+            Grep(),
+        )
 
     @hookimpl
     def background_jobs(self) -> int:
@@ -919,6 +963,13 @@ class SandboxTools(ToolPlugin):
         global _session_marker
         _session_marker = uuid.uuid4().hex
         await super().setup(ctx)
+        raw_cap = ctx.config().get("timeout_cap")
+        if (
+            isinstance(raw_cap, (int, float))
+            and not isinstance(raw_cap, bool)
+            and raw_cap > 0
+        ):
+            self._timeout_cap = float(raw_cap)
         ctx.provide(Gate, "sandbox", self)
 
     async def ask(self, tool: str, preview: str) -> bool:
