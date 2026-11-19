@@ -7,11 +7,12 @@ extension point, and the aggregation yields the wire names.
 """
 
 import pytest
+from coco.api.config import AppConfig
 from coco.core.config import load
 from coco.core.plan import plan_for
 from coco.tools import builtin
 
-from conftest import assembly
+from conftest import assembly, plan_of
 
 pytestmark = pytest.mark.anyio
 
@@ -109,6 +110,39 @@ async def test_run_command_rejects_a_foreground_timeout_over_the_cap(tmp_path, m
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="180s foreground cap"):
         await builtin.RunCommand().run({"command": "true", "timeout": 300})
+
+
+async def test_run_command_honours_a_configured_timeout_cap(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="1s foreground cap"):
+        await builtin.RunCommand(timeout_cap=1).run({"command": "true", "timeout": 2})
+
+
+async def test_a_background_command_ignores_the_foreground_cap(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.RunCommand().run(
+        {"command": "sleep 30", "timeout": 300, "background": True}
+    )
+    assert out.startswith("task ")
+    assert out.endswith(": running")
+    task_id = out.split()[1]
+
+    stopped = await builtin.Task().run({"action": "stop", "id": task_id})
+    assert stopped == f"task {task_id}: stopped (exit -9)"
+
+
+async def test_coding_tools_reads_the_timeout_cap_from_its_config_section():
+    """``CodingTools.setup`` reads ``timeout_cap`` from the plugin's own
+    config section; the ``run_command`` it contributes then enforces it."""
+    config = AppConfig(plugin_config={"CodingTools": {"timeout_cap": 5}})
+    plan = plan_of(builtin.CodingTools)
+
+    async with assembly(plan, config=config) as (ctx, asm):
+        await asm.setup_all()
+        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        command = next(tool for tool in tools if tool.name == "run_command")
+        with pytest.raises(ValueError, match="5s foreground cap"):
+            await command.run({"command": "true", "timeout": 6})
 
 
 async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch):

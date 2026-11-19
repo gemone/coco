@@ -24,6 +24,7 @@ from typing import Any
 
 import anyio
 
+from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.api.tools import Tool, ToolPlugin
 
@@ -352,12 +353,15 @@ class RunCommand:
 
     A foreground command runs against a timeout (``_DEFAULT_TIMEOUT``, or the
     call's ``timeout``, capped at ``_FOREGROUND_CAP``); a timeout kills the
-    command's process group and still returns what it managed to say.
-    ``background=true`` starts the command as a task instead, so longer work
-    outlives the turn and is inspected through the ``task`` tool.
+    command's process group and still returns what it managed to say. The cap
+    is configurable through the ``tools`` config section's ``timeout_cap``
+    (default 180). ``background=true`` starts the command as a task instead,
+    so longer work outlives the turn and is inspected through the ``task``
+    tool; a background task ignores ``timeout``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, timeout_cap: float = _FOREGROUND_CAP) -> None:
+        self._timeout_cap = timeout_cap
         self.name = "run_command"
         self.description = "Run a shell command with bash and return its exit code and output."
         self.parameters: Mapping[str, Any] = {
@@ -384,14 +388,14 @@ class RunCommand:
             ):
                 raise ValueError("timeout must be a positive number of seconds")
             timeout = float(raw_timeout)
-        if not background and timeout > _FOREGROUND_CAP:
-            raise ValueError(
-                f"timeout {timeout:g}s exceeds the {_FOREGROUND_CAP:g}s "
-                "foreground cap; re-run with background=true"
-            )
         if background:
             job = _start_job(arguments["command"])
             return f"task {job.id} (pid {job.proc.pid}): running"
+        if timeout > self._timeout_cap:
+            raise ValueError(
+                f"timeout {timeout:g}s exceeds the {self._timeout_cap:g}s "
+                "foreground cap; re-run with background=true"
+            )
 
         command = ["bash", "-c", arguments["command"]]
         # The command runs in its own session so the timeout can kill the
@@ -618,9 +622,31 @@ class Grep:
 class CodingTools(ToolPlugin):
     """Provides the built-in toolset through the tools extension point."""
 
+    def __init__(self) -> None:
+        self._timeout_cap = _FOREGROUND_CAP
+
+    async def setup(self, ctx: Context) -> None:
+        """Register the extension point, then read the ``tools`` section: the
+        foreground timeout cap is ``timeout_cap`` (default 180 seconds). A
+        value that is not a positive number falls back to the default."""
+        await super().setup(ctx)
+        section = ctx.config()
+        cap = section.get("timeout_cap", _FOREGROUND_CAP)
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap <= 0:
+            cap = _FOREGROUND_CAP
+        self._timeout_cap = float(cap)
+
     @hookimpl
     def tools(self) -> Iterable[Tool]:
-        return (ReadFile(), WriteFile(), EditFile(), RunCommand(), Task(), Glob(), Grep())
+        return (
+            ReadFile(),
+            WriteFile(),
+            EditFile(),
+            RunCommand(self._timeout_cap),
+            Task(),
+            Glob(),
+            Grep(),
+        )
 
     @hookimpl
     def background_jobs(self) -> int:
