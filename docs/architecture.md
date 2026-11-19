@@ -94,11 +94,11 @@ packages/
       context.py            # Context 协议
       config.py             # 配置模型（msgspec，frozen）
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
-      hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约，SystemSpec 声明系统提示词契约
+      hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约，SystemSpec 声明系统提示词契约，TurnSpec 声明回合守卫契约（TurnSnapshot → TurnVerdict | None）
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
       provider.py           # Model 协议、ModelSpec、FacadePlugin 基类
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
-      tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin）
+      tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin；ToolsSpec.background_jobs 报告仍在运行的后台任务数）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
@@ -139,7 +139,7 @@ packages/
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, clock, context, auto-review, work-guard, agent-commands]
-      profiles/echo.yaml    # 同上，另加 agent-echo（测试与开发）
+      profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent / code / eval-code 三个 profile 里（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
@@ -149,7 +149,7 @@ packages/
     # id 是线格式模型 id，params 作为请求参数透传，meta 是自由元数据、永不
     # 发给 API。选择 id 是 provider/model，由 chat 驱动选定；每次调用传一份
     # ModelSpec，适配器不读配置。
-  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / glob / grep）
+  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list
   coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
   coco-context/             # 发行版：系统提示词（插件 context，实现 SystemSpec.system_context：基础指令 + AGENTS.md/CLAUDE.md）
@@ -157,7 +157,7 @@ packages/
   coco-trace/               # 发行版：把事件总线的完整执行流落成 JSONL 轨迹（插件 trace，与 session 账本分离）
   coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions、clock 与 context）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
-  coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/墙钟/轮数预算）
+  coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/实际耗时/轮数预算）
 ```
 
 真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
@@ -189,7 +189,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 **交付永不内联。** 处理器里的那次 `emit` 只追加到全局队列，不重新进入派发。新事件排在当前事件之后，于是栈深恒定，无论级联多深。
 
-事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`（provider 提供了 HTTP 状态码时另带 `{"status"}`），一次中止回合的 provider 错误全文（如 429 原文）；`category` 是适配器按状态码归一化的原因（`rate_limited`/`auth`/`server`/`provider`），core 按契约匹配、不解析文本。
+事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR` / `CORRECTION` / `RETRY` / `ROLLBACK` / `GUARD`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`（provider 提供了 HTTP 状态码时另带 `{"status"}`），一次中止回合的 provider 错误全文（如 429 原文）；`CORRECTION` 带 `{"text", "reason"}`，一条不落账本、只随下一次调用发出的纠正提示；`RETRY` 带 `{"reason", "attempt"}`，一次即将替换掉不落账本回复的纠正调用；`ROLLBACK` 带 `{"reason"}`，一条被丢弃的分叉尝试；`GUARD` 带 `{"action", "reason", "rounds", "model_calls", "tool_calls", "elapsed_seconds", "no_progress_streak", "max_repeat"}`（值均为字符串），一次回合守卫裁决——`action` 是 `nudge` 或 `stop`，`reason` 是触发规则，其余是裁决瞬间的快照计数；`category` 是适配器按状态码归一化的原因（`rate_limited`/`auth`/`server`/`provider`），core 按契约匹配、不解析文本。
 
 ## 优先级
 

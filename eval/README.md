@@ -188,6 +188,12 @@ eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e 
 
 `run_command` 的 timeout 与 background 语义也与内置一致：前台默认 60s、上限 180s，超时保留已产生的 stdout/stderr 并提示改用 background=true；后台任务的日志、退出码与包装进程 pid 落在容器 `/tmp/coco-jobs`，用 `task` 工具查状态/日志/停止/列表，teardown 随会话标记一并清理该目录。
 
+## 工作守卫与超时上限
+
+`work-guard` 是 `agent`、`code`、`eval-code` 三个 profile 的默认插件；`eval-code.yaml` 由 setup-node.sh 写入共享 config home。守卫默认阈值：连续无进展 2 轮提醒、3 轮停止，单一 `(tool, args)` 重复 3 次提醒、5 次停止，轮数预算在 `max_rounds` 的 0.8 处提醒，实际耗时 600s 提醒、900s 停止（后者要求已有无进展连续轮）；提醒只给一次，之后由 capilogue 收尾。后台任务运行期间不触发实际耗时提醒。
+
+工具的前台上限默认 180s，可经 config 调整：内置工具用 `tools.timeout_cap`，沙箱工具用 `sandbox.timeout_cap`。调高上限只放宽前台调用，后台任务不受该上限约束。
+
 ## Driver v2（tb-20261113b 起）
 
 首轮（tb-20261113）之后修了 driver 的三处测量缺陷，数字以 v2 为准：

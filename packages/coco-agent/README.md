@@ -14,7 +14,9 @@ the core never imports.
   per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
   behaves as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
-  `TOOL_STARTED`, `TOOL_FINISHED` and `TURN_FINISHED` on one causal chain.
+  `TOOL_STARTED`, `TOOL_FINISHED`, `GUARD` and `TURN_FINISHED` on one causal
+  chain. `GUARD` reports a turn guard's applied `action` (`nudge` or `stop`),
+  its `reason`, and the snapshot counts at that instant.
   Every model call streams: the loop buffers reasoning and body fragments
   separately, flushes the pending buffer when the kind switches, and coalesces
   each kind at 64 characters or 100 ms into `ASSISTANT_REASONING` or

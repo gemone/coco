@@ -8,7 +8,8 @@ The guard is stateless per turn: every rule reads the snapshot it is handed, so
 two turns never share history. One nudge is allowed per turn; the stop rules
 apply only after that nudge, ending a turn that did not change course. A
 wall-clock stop additionally requires a no-progress streak -- time alone is not
-evidence of being stuck.
+evidence of being stuck. The wall-clock nudge is suppressed while background
+jobs are running: a turn waiting on a background task is working, not stuck.
 
 | Signal | Nudge | Stop (after the nudge) |
 | --- | --- | --- |
