@@ -138,7 +138,7 @@ packages/
       cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, clock, context, auto-review, work-guard, agent-commands]
+      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, clock, context, auto-review, agent-commands, trace, work-guard]
       profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent / code / eval-code 三个 profile 里（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）

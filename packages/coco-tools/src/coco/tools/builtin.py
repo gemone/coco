@@ -249,7 +249,6 @@ class _Job:
     log: Path
     command: str
     started: float
-    returncode: int | None = None
     finished: float | None = None
     thread: threading.Thread | None = None
 
@@ -260,7 +259,7 @@ _jobs_lock = threading.Lock()
 
 def _wait_job(job: _Job) -> None:
     """Reap ``job`` and record its outcome: no zombie outlives the wait."""
-    job.returncode = job.proc.wait()
+    job.proc.wait()
     job.finished = time.monotonic()
 
 
@@ -275,9 +274,16 @@ def _live_jobs() -> list[_Job]:
 
 
 def _start_job(command: str) -> _Job:
-    """Start ``command`` in its own session, its output going to a job log."""
+    """Start ``command`` in its own session, its output going to a job log.
+
+    The registry drops finished jobs before it refuses a new one: the cap
+    bounds live tasks, not a session's cumulative history.
+    """
     global _JOBS_DIR
     with _jobs_lock:
+        finished = [jid for jid, job in _jobs.items() if not _job_running(job)]
+        for jid in finished:
+            _jobs.pop(jid, None)
         if len(_jobs) >= _JOBS_LIMIT:
             raise ValueError(
                 f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
@@ -315,11 +321,17 @@ def _elapsed(job: _Job) -> float:
     return end - job.started
 
 
-def _task_status(job: _Job) -> str:
+def _job_state(job: _Job) -> str:
+    """The job's state word: ``running`` or ``exited <code>``."""
     code = job.proc.poll()
-    if code is None:
+    return "running" if code is None else f"exited {code}"
+
+
+def _task_status(job: _Job) -> str:
+    state = _job_state(job)
+    if state == "running":
         return f"task {job.id}: running (pid {job.proc.pid}, {_elapsed(job):.0f}s)"
-    return f"task {job.id}: exited {code} after {_elapsed(job):.0f}s"
+    return f"task {job.id}: {state} after {_elapsed(job):.0f}s"
 
 
 def _task_list() -> str:
@@ -330,22 +342,44 @@ def _task_list() -> str:
         return "(no tasks)"
     lines = []
     for job in jobs:
-        code = job.proc.poll()
-        state = "running" if code is None else f"exited {code}"
+        state = _job_state(job)
         head = " ".join(job.command.split())[:80]
         lines.append(f"task {job.id}: {state} ({_elapsed(job):.0f}s) {head}")
     return "\n".join(lines)
 
 
+#: How much of a job log ``task logs`` reads before taking its last lines.
+_TAIL_BYTES = 64 * 1024
+
+
 def _tail(job: _Job, lines: int) -> str:
     """The last ``lines`` lines of the job's log, head-clipped for the wire."""
     try:
-        text = job.log.read_text(encoding="utf-8", errors="replace")
+        with job.log.open("rb") as log:
+            log.seek(0, 2)
+            size = log.tell()
+            log.seek(max(0, size - _TAIL_BYTES))
+            text = log.read().decode("utf-8", errors="replace")
     except OSError:
         text = ""
     if not text:
         return "(no output yet)"
     return _head("\n".join(text.splitlines()[-lines:]))
+
+
+def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
+    """``run_command``'s validated timeout and background flag."""
+    raw_timeout = arguments.get("timeout")
+    background = bool(arguments.get("background", False))
+    if raw_timeout is None:
+        return _DEFAULT_TIMEOUT, background
+    if (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, (int, float))
+        or raw_timeout <= 0
+    ):
+        raise ValueError("timeout must be a positive number of seconds")
+    return float(raw_timeout), background
 
 
 class RunCommand:
@@ -376,18 +410,7 @@ class RunCommand:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        raw_timeout = arguments.get("timeout")
-        background = bool(arguments.get("background", False))
-        if raw_timeout is None:
-            timeout = _DEFAULT_TIMEOUT
-        else:
-            if (
-                isinstance(raw_timeout, bool)
-                or not isinstance(raw_timeout, (int, float))
-                or raw_timeout <= 0
-            ):
-                raise ValueError("timeout must be a positive number of seconds")
-            timeout = float(raw_timeout)
+        timeout, background = _parse_run_args(arguments)
         if background:
             job = _start_job(arguments["command"])
             return f"task {job.id} (pid {job.proc.pid}): running"
@@ -624,6 +647,7 @@ class CodingTools(ToolPlugin):
 
     def __init__(self) -> None:
         self._timeout_cap = _FOREGROUND_CAP
+        self._tools: tuple[Tool, ...] | None = None
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point, then read the ``tools`` section: the
@@ -635,18 +659,21 @@ class CodingTools(ToolPlugin):
         if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap <= 0:
             cap = _FOREGROUND_CAP
         self._timeout_cap = float(cap)
+        self._tools = None
 
     @hookimpl
     def tools(self) -> Iterable[Tool]:
-        return (
-            ReadFile(),
-            WriteFile(),
-            EditFile(),
-            RunCommand(self._timeout_cap),
-            Task(),
-            Glob(),
-            Grep(),
-        )
+        if self._tools is None:
+            self._tools = (
+                ReadFile(),
+                WriteFile(),
+                EditFile(),
+                RunCommand(self._timeout_cap),
+                Task(),
+                Glob(),
+                Grep(),
+            )
+        return self._tools
 
     @hookimpl
     def background_jobs(self) -> int:

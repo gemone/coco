@@ -145,22 +145,22 @@ _NO_INFO_PREFIXES = (
 _NO_INFO_RESULTS = ("(no matches)", "(no output)")
 
 
-def _no_info(result: str) -> bool:
-    """Whether ``result`` tells a turn guard nothing new.
+def _no_info(text: str) -> bool:
+    """Whether the already-stripped ``result`` tells a turn guard nothing new.
 
     Empty text, the loop's own refusal and failure markers, and a command that
     ran to completion with no output (``run_command``'s bare ``exit 0``) are
     all no-ops: another round repeating them has learned nothing.
     """
-    text = result.strip()
     if not text or text in _NO_INFO_RESULTS or text.startswith(_NO_INFO_PREFIXES):
         return True
     return text == "exit 0"
 
 
-def _failed_exit(result: str) -> bool:
-    """Whether ``result`` is a command run that exited non-zero."""
-    head = result.strip().split("\n", 1)[0].split()
+def _failed_exit(text: str) -> bool:
+    """Whether the already-stripped ``result`` is a command run that exited
+    non-zero."""
+    head = text.split("\n", 1)[0].split()
     if len(head) < 2 or head[0] != "exit":
         return False
     try:
@@ -169,11 +169,11 @@ def _failed_exit(result: str) -> bool:
         return False
 
 
-def _guard_detail(action: str, reason: str, snapshot: TurnSnapshot) -> Mapping[str, str]:
+def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, str]:
     """The GUARD event's detail: the applied verdict and the snapshot's counts."""
     return {
-        "action": action,
-        "reason": reason,
+        "action": verdict.action,
+        "reason": verdict.reason,
         "rounds": str(snapshot.rounds),
         "model_calls": str(snapshot.model_calls),
         "tool_calls": str(snapshot.tool_calls),
@@ -346,10 +346,14 @@ class AgentLoop(Plugin, Loop):
             tool_calls = 0
             nudged = False
             pending_nudge = ""
-            seen: dict[tuple[str, str], tuple[str, int]] = {}
+            seen: dict[tuple[str, str], int] = {}
             result_digests: set[str] = set()
             streak = 0
-            max_repeat = 0
+            guard_caller = getattr(ctx.hook, "turn_guard", None)
+            guard_active = bool(
+                getattr(guard_caller, "get_hookimpls", lambda: ())()
+            )
+            snapshot: TurnSnapshot | None = None
 
             def count_model_call() -> None:
                 nonlocal model_calls
@@ -491,37 +495,44 @@ class AgentLoop(Plugin, Loop):
                 )
                 rounds += 1
                 tool_calls += len(batch_calls)
-                batch_observations, batch_repeat = self._observe(
-                    batch_calls, seen, result_digests
-                )
-                max_repeat = max(max_repeat, batch_repeat)
-                # A turn waiting on a background job is working, not stuck:
-                # its streak neither grows nor resets.
-                background_caller = getattr(ctx.hook, "background_jobs", None)
-                background_running = sum(background_caller()) if background_caller else 0
-                if background_running == 0:
-                    if batch_observations and all(not o.ok for o in batch_observations):
-                        streak += 1
-                    else:
-                        streak = 0
-                snapshot = TurnSnapshot(
-                    rounds=rounds,
-                    model_calls=model_calls,
-                    tool_calls=tool_calls,
-                    max_rounds=self._max_rounds,
-                    elapsed_seconds=time.monotonic() - started,
-                    nudged=nudged,
-                    no_progress_streak=streak,
-                    max_repeat=max_repeat,
-                    background_running=background_running,
-                    observations=tuple(batch_observations),
-                )
-                verdict = self._consult_guard(ctx, snapshot)
+                if guard_active:
+                    batch_observations = self._observe(
+                        batch_calls, seen, result_digests
+                    )
+                    # A turn waiting on a background job is working, not stuck:
+                    # its streak neither grows nor resets.
+                    background_caller = getattr(ctx.hook, "background_jobs", None)
+                    background_running = (
+                        sum(background_caller()) if background_caller else 0
+                    )
+                    if background_running == 0:
+                        if batch_observations and all(
+                            not o.ok for o in batch_observations
+                        ):
+                            streak += 1
+                        else:
+                            streak = 0
+                    snapshot = TurnSnapshot(
+                        rounds=rounds,
+                        model_calls=model_calls,
+                        tool_calls=tool_calls,
+                        max_rounds=self._max_rounds,
+                        elapsed_seconds=time.monotonic() - started,
+                        nudged=nudged,
+                        no_progress_streak=streak,
+                        max_repeat=max(seen.values(), default=0),
+                        background_running=background_running,
+                        observations=tuple(batch_observations),
+                    )
+                    verdict = self._consult_guard(ctx, snapshot)
+                else:
+                    verdict = None
                 if verdict is not None and verdict.action == "stop":
+                    assert snapshot is not None
                     ctx.emit(
                         Event(
                             kind=EventKind.GUARD,
-                            detail=_guard_detail("stop", verdict.reason, snapshot),
+                            detail=_guard_detail(verdict, snapshot),
                         )
                     )
                     # A stop gets the same closing call as the round limit,
@@ -538,10 +549,11 @@ class AgentLoop(Plugin, Loop):
                     )
                     break
                 if verdict is not None and verdict.action == "nudge" and not nudged:
+                    assert snapshot is not None
                     ctx.emit(
                         Event(
                             kind=EventKind.GUARD,
-                            detail=_guard_detail("nudge", verdict.reason, snapshot),
+                            detail=_guard_detail(verdict, snapshot),
                         )
                     )
                     nudged = True
@@ -718,49 +730,43 @@ class AgentLoop(Plugin, Loop):
     def _observe(
         self,
         calls: Sequence[tuple[ToolCall, str]],
-        seen: dict[tuple[str, str], tuple[str, int]],
+        seen: dict[tuple[str, str], int],
         result_digests: set[str],
-    ) -> tuple[list[ToolObservation], int]:
+    ) -> list[ToolObservation]:
         """One batch's turn-guard observations, advancing the repeat record.
 
         Each call is compared with what the turn already saw -- the same
         ``(tool, arguments)`` pair, the same result text -- before the
         observation joins the record, so a first occurrence is never flagged
-        as a repeat. Returns the observations in call order and this batch's
-        largest repeat count.
+        as a repeat. Returns the observations in call order.
         """
         observations: list[ToolObservation] = []
-        batch_repeat = 0
         for call, result in calls:
+            stripped = result.strip()
             args_digest = _digest(f"{call.name}\0{call.arguments}")
             result_digest = _digest(result)
-            _prior_digest, count = seen.get((call.name, args_digest), ("", 0))
+            count = seen.get((call.name, args_digest), 0)
             repeat = count > 0
             duplicate_result = result_digest in result_digests
-            no_info = _no_info(result)
+            no_info = _no_info(stripped)
             ok = not (
-                repeat
-                or duplicate_result
-                or no_info
-                or result.startswith("(error:")
-                or _failed_exit(result)
+                repeat or duplicate_result or no_info or _failed_exit(stripped)
             )
-            seen[(call.name, args_digest)] = (result_digest, count + 1)
+            seen[(call.name, args_digest)] = count + 1
             result_digests.add(result_digest)
-            batch_repeat = max(batch_repeat, count + 1)
             observations.append(
                 ToolObservation(
                     tool=call.name,
                     args_digest=args_digest,
                     result_digest=result_digest,
-                    result_head=result[:200],
+                    result_head=_clip(result),
                     repeat=repeat,
                     duplicate_result=duplicate_result,
                     no_info=no_info,
                     ok=ok,
                 )
             )
-        return observations, batch_repeat
+        return observations
 
     async def _run_batch(
         self,

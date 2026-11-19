@@ -70,8 +70,8 @@ def _session() -> str:
     return _session_marker
 
 
-def _session_scan(action: str) -> str:
-    """A shell loop running ``action`` for every process carrying the marker.
+def _marker_script(env: str, value: str, action: str) -> str:
+    """A shell loop running ``action`` for every process carrying ``env=value``.
 
     The sweeper runs through a bare ``docker exec`` -- no ``-e`` flag -- so it
     and its ``tr``/``grep`` children do not carry the marker and cannot match
@@ -80,9 +80,14 @@ def _session_scan(action: str) -> str:
     return (
         "for p in /proc/[0-9]*; do "
         'tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
-        f'| grep -qx "{_SESSION_ENV}={_session()}" '
+        f'| grep -qx "{env}={value}" '
         f"&& {action}; done"
     )
+
+
+def _session_scan(action: str) -> str:
+    """A shell loop running ``action`` for every session-marked process."""
+    return _marker_script(_SESSION_ENV, _session(), action)
 
 
 def _container() -> str:
@@ -105,15 +110,9 @@ def _marker_killer(marker: str) -> str:
     """A shell loop killing every in-container process carrying ``marker``.
 
     Killing the docker exec client on timeout leaves the in-container command
-    running; the marker finds it. The loop itself runs through a bare
-    ``docker exec`` (no ``-e`` flag), so it cannot match itself.
+    running; the marker finds it.
     """
-    return (
-        "for p in /proc/[0-9]*; do "
-        'tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
-        f'| grep -qx "COCO_EXEC={marker}" '
-        '&& kill -9 "${p#/proc/}" 2>/dev/null; done'
-    )
+    return _marker_script("COCO_EXEC", marker, 'kill -9 "${p#/proc/}" 2>/dev/null')
 
 
 async def _sweep_marker(container: str, marker: str) -> None:
@@ -127,6 +126,15 @@ async def _sweep_marker(container: str, marker: str) -> None:
                 input=b"",
                 check=False,
             )
+
+
+def _exec_argv(container: str, script: str, marker: str) -> list[str]:
+    """The argv for one marked, session-carrying exec inside ``container``."""
+    return [
+        "docker", "exec", "-i", "-e", f"COCO_EXEC={marker}",
+        "-e", f"{_SESSION_ENV}={_session()}",
+        "-w", _ROOT, container, "sh", "-c", script,
+    ]
 
 
 async def _exec(
@@ -149,9 +157,7 @@ async def _exec(
     try:
         with anyio.fail_after(timeout):
             done = await anyio.run_process(
-                ["docker", "exec", "-i", "-e", f"COCO_EXEC={marker}",
-                 "-e", f"{_SESSION_ENV}={_session()}",
-                 "-w", _ROOT, container, "sh", "-c", script],
+                _exec_argv(container, script, marker),
                 stdout=PIPE,
                 stderr=PIPE,
                 input=stdin_data if stdin_data is not None else b"",
@@ -175,9 +181,7 @@ async def _exec_streamed(
     """
     marker = _exec_marker()
     proc = await anyio.open_process(
-        ["docker", "exec", "-i", "-e", f"COCO_EXEC={marker}",
-         "-e", f"{_SESSION_ENV}={_session()}",
-         "-w", _ROOT, container, "sh", "-c", script],
+        _exec_argv(container, script, marker),
         stdin=subprocess.DEVNULL,
         stdout=PIPE,
         stderr=PIPE,
@@ -272,17 +276,8 @@ _jobs_lock = threading.Lock()
 
 
 def _job_marker_script(job_id: str, action: str) -> str:
-    """A shell loop running ``action`` for every process carrying ``COCO_JOB``.
-
-    The sweeper runs through an exec that does not set ``COCO_JOB``, so it
-    and its ``tr``/``grep`` children cannot match themselves.
-    """
-    return (
-        "for p in /proc/[0-9]*; do "
-        'tr "\\0" "\\n" < "$p/environ" 2>/dev/null '
-        f'| grep -qx "{_JOB_ENV}={job_id}" '
-        f"&& {action}; done"
-    )
+    """A shell loop running ``action`` for every process carrying ``COCO_JOB``."""
+    return _marker_script(_JOB_ENV, job_id, action)
 
 
 def _elapsed(job: _Job) -> float:
@@ -320,14 +315,14 @@ async def _job_alive(container: str, job_id: str) -> bool:
     return bool(out.strip())
 
 
-async def _read_pid(container: str, path: str, *, timeout: float = 1.0) -> str:
+async def _read_pid(container: str, path: str) -> str:
     """The wrapper pid the detached exec recorded, or ``?`` when it cannot.
 
     ``docker exec -d`` discards the command's stdout, so the pid is written
     to a file inside the container and read back; the write races the read
     by a few milliseconds, hence the short retry loop.
     """
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + 1.0
     while True:
         rc, out, _ = await _exec(container, f"cat {path} 2>/dev/null")
         text = out.decode(errors="replace").strip()
@@ -383,19 +378,33 @@ async def _start_job(container: str, command: str) -> _Job:
     return job
 
 
-async def _task_status(container: str, job: _Job) -> str:
+async def _job_state(container: str, job: _Job) -> tuple[str, int | None]:
+    """The job's state -- ``running``, ``stopped`` or ``exited <code>`` -- and
+    its exit code when one was recorded."""
     code = await _job_exit(container, job.id)
     if code is not None:
         _mark_finished(job)
-        return f"task {job.id}: exited {code} after {_elapsed(job):.0f}s"
+        return f"exited {code}", code
+    if job.stopped:
+        return "stopped", None
     if await _job_alive(container, job.id):
+        return "running", None
+    _mark_finished(job)
+    return "stopped", None
+
+
+async def _task_status(container: str, job: _Job) -> str:
+    state, _ = await _job_state(container, job)
+    if state == "running":
         # The wrapper's pid is recorded in the job directory by the detached
         # exec, so a live task can name it rather than shrug.
         pid = await _read_pid(container, f"{_JOBS_DIR}/{job.id}.pid")
         return f"task {job.id}: running (pid {pid}, {_elapsed(job):.0f}s)"
-    # Started in this session, but its processes are gone and it wrote no
-    # exit code: the wrapper itself died before it could record one.
-    return f"task {job.id}: stopped after {_elapsed(job):.0f}s"
+    if state == "stopped":
+        # Started in this session, but its processes are gone and it wrote no
+        # exit code: the wrapper itself died before it could record one.
+        return f"task {job.id}: stopped after {_elapsed(job):.0f}s"
+    return f"task {job.id}: {state} after {_elapsed(job):.0f}s"
 
 
 async def _task_list(container: str) -> str:
@@ -406,17 +415,7 @@ async def _task_list(container: str) -> str:
         return "(no tasks)"
     lines = []
     for job in jobs:
-        code = await _job_exit(container, job.id)
-        if code is not None:
-            _mark_finished(job)
-            state = f"exited {code}"
-        elif job.stopped:
-            state = "stopped"
-        elif await _job_alive(container, job.id):
-            state = "running"
-        else:
-            _mark_finished(job)
-            state = "stopped"
+        state, _ = await _job_state(container, job)
         head = " ".join(job.command.split())[:80]
         lines.append(f"task {job.id}: {state} ({_elapsed(job):.0f}s) {head}")
     return "\n".join(lines)
@@ -429,13 +428,13 @@ async def _task_logs(container: str, job: _Job, lines: int) -> str:
     ``tail -n`` is the intentional parity here; ``tail -c`` would count a
     different unit than the caller asked for.
     """
-    rc, out, _ = await _exec(
+    _rc, out, _ = await _exec(
         container, f"tail -n {lines} {_JOBS_DIR}/{job.id}.log 2>/dev/null"
     )
     text = out.decode("utf-8", errors="replace")
     if not text:
         return "(no output yet)"
-    return _head("\n".join(text.splitlines()[-lines:]))
+    return _head("\n".join(text.splitlines()))
 
 
 def _stop_killer(job_id: str, pid: str) -> str:
@@ -667,6 +666,21 @@ class EditFile:
         return f"edited {PurePosixPath(path)} ({_lines(old)} -> {_lines(new)} lines)"
 
 
+def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
+    """``run_command``'s validated timeout and background flag."""
+    raw_timeout = arguments.get("timeout")
+    background = bool(arguments.get("background", False))
+    if raw_timeout is None:
+        return _DEFAULT_TIMEOUT, background
+    if (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, (int, float))
+        or raw_timeout <= 0
+    ):
+        raise ValueError("timeout must be a positive number of seconds")
+    return float(raw_timeout), background
+
+
 class RunCommand:
     """``run_command``: one shell command; a non-zero exit is data, not failure.
 
@@ -695,18 +709,7 @@ class RunCommand:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        raw_timeout = arguments.get("timeout")
-        background = bool(arguments.get("background", False))
-        if raw_timeout is None:
-            timeout = _DEFAULT_TIMEOUT
-        else:
-            if (
-                isinstance(raw_timeout, bool)
-                or not isinstance(raw_timeout, (int, float))
-                or raw_timeout <= 0
-            ):
-                raise ValueError("timeout must be a positive number of seconds")
-            timeout = float(raw_timeout)
+        timeout, background = _parse_run_args(arguments)
         if not background and timeout > self._timeout_cap:
             raise ValueError(
                 f"timeout {timeout:g}s exceeds the {self._timeout_cap:g}s "
@@ -765,10 +768,11 @@ class Task:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         action = arguments["action"]
         if action == "list":
+            # An empty registry needs no container: list stays answerable
+            # outside a task container, like the builtin tool.
             with _jobs_lock:
-                has_jobs = bool(_jobs)
-            if not has_jobs:
-                return "(no tasks)"
+                if not _jobs:
+                    return "(no tasks)"
             return await _task_list(_container())
         if action not in {"status", "logs", "stop"}:
             raise ValueError(f"task: unknown action {action!r}")
@@ -914,18 +918,21 @@ class SandboxTools(ToolPlugin):
     #: The foreground timeout cap handed to every ``RunCommand``; ``setup``
     #: replaces it with the ``[sandbox] timeout_cap`` option when configured.
     _timeout_cap: float = _FOREGROUND_CAP
+    _tools: tuple[Tool, ...] | None = None
 
     @hookimpl
     def tools(self) -> Iterable[Tool]:
-        return (
-            ReadFile(),
-            WriteFile(),
-            EditFile(),
-            RunCommand(self._timeout_cap),
-            Task(),
-            Glob(),
-            Grep(),
-        )
+        if self._tools is None:
+            self._tools = (
+                ReadFile(),
+                WriteFile(),
+                EditFile(),
+                RunCommand(self._timeout_cap),
+                Task(),
+                Glob(),
+                Grep(),
+            )
+        return self._tools
 
     @hookimpl
     def background_jobs(self) -> int:
@@ -936,8 +943,9 @@ class SandboxTools(ToolPlugin):
         runs one bounded ``docker exec`` and reports zero if the container
         cannot answer.
         """
-        container = os.environ.get(_CONTAINER_ENV, "").strip()
-        if not container:
+        try:
+            container = _container()
+        except RuntimeError:
             return 0
         with _jobs_lock:
             job_ids = [job.id for job in _jobs.values() if not job.stopped]
@@ -970,6 +978,7 @@ class SandboxTools(ToolPlugin):
             and raw_cap > 0
         ):
             self._timeout_cap = float(raw_cap)
+        self._tools = None
         ctx.provide(Gate, "sandbox", self)
 
     async def ask(self, tool: str, preview: str) -> bool:
