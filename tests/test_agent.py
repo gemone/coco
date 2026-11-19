@@ -2239,15 +2239,15 @@ async def scripted_turn(
     tool_plugin: type[ToolPlugin] = ThingTools,
     review: type[Plugin] | None = None,
     second_review: type[Plugin] | None = None,
-    guard: type[RecordingGuard] | None = None,
+    guard: type[RecordingGuard] | Sequence[type[RecordingGuard]] | None = None,
     system_plugins: Sequence[type[Plugin]] = (),
     bus: EventBus | None = None,
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
     ``tool_plugin`` swaps the stub toolset for a custom one, ``review`` joins
-    a reviewer double plugin, ``guard`` joins a turn-guard double (its
-    snapshots reset, its verdicts left as the test scripted them), and ``bus``
-    swaps the event bus. The model is
+    a reviewer double plugin, ``guard`` joins one turn-guard double or several
+    (their snapshots reset, their verdicts left as the test scripted them), and
+    ``bus`` swaps the event bus. The model is
     not assembled: the driver hands the loop an adapter per turn, so a bare
     instance proves the loop holds none. The knobs reset per call, so the
     tests stay independent of each other and of file order."""
@@ -2285,8 +2285,11 @@ async def scripted_turn(
     if second_review is not None:
         found["tool-review-2"] = entry("tool-review-2", second_review)
     if guard is not None:
-        found["turn-guard"] = entry("turn-guard", guard)
-        guard.snapshots = []
+        guards = (guard,) if isinstance(guard, type) else tuple(guard)
+        for index, guard_plugin in enumerate(guards):
+            name = "turn-guard" if index == 0 else f"turn-guard-{index}"
+            found[name] = entry(name, guard_plugin)
+            guard_plugin.snapshots = []
     for index, plugin in enumerate(system_plugins):
         found[f"system-{index}"] = entry(f"system-{index}", plugin)
     app = AppConfig(plugin_config={"agent-loop": dict(loop_config or {})})

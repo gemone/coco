@@ -161,9 +161,12 @@ class ToolObservation:
     of the result, for a human-readable report. ``repeat`` says this
     ``(tool, args)`` pair already appeared earlier in the turn;
     ``duplicate_result`` says this ``result_digest`` already appeared earlier
-    in the turn; ``no_info`` says the result carries no new information -- it
-    repeats earlier output or is empty. ``ok`` is false when the call was
-    refused or raised.
+    in the turn. ``no_info`` says the result carries no new information: it is
+    an empty result, ``(no matches)``, no output, a timeout, invalid
+    arguments, an unknown tool, an error, or a refusal -- it deliberately does
+    not consider repeats, which ``duplicate_result`` judges. ``ok`` is false
+    for a repeat, a duplicate result, a no-info result, an ``(error:`` result,
+    and a command that exited non-zero.
     """
 
     tool: str
@@ -191,7 +194,8 @@ class TurnSnapshot:
     consecutive rounds the loop judged as making no progress; ``max_repeat`` --
     the largest repeat count of one ``(tool, args)`` pair within the turn;
     ``background_running`` -- live background tasks across every tool plugin;
-    ``observations`` -- one entry per executed tool call, in execution order.
+    ``observations`` -- the latest round's executed and refused calls, in
+    execution order.
     """
 
     rounds: int

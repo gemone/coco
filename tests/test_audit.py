@@ -24,6 +24,7 @@ from coco.agent.loop import (
     _TRUNCATED_NUDGE,
     _UNPARSED_NUDGE,
     _UNPARSED_REPLY_MARKER,
+    _WORK_GUARD_STOP,
 )
 from coco.api.hooks import TurnSnapshot, TurnVerdict, hookimpl
 from coco.api.models import EventKind, Message, Session, ToolCall
@@ -738,6 +739,28 @@ class StreakGuard(RecordingGuard):
         return None
 
 
+class AlwaysNudge(RecordingGuard):
+    """A guard that always nudges."""
+
+    verdicts: ClassVar[list[TurnVerdict | None]] = []
+
+    @hookimpl
+    def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        type(self).snapshots.append(snapshot)
+        return TurnVerdict(action="nudge", reason="always-nudge")
+
+
+class AlwaysStop(RecordingGuard):
+    """A guard that always stops."""
+
+    verdicts: ClassVar[list[TurnVerdict | None]] = []
+
+    @hookimpl
+    def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        type(self).snapshots.append(snapshot)
+        return TurnVerdict(action="stop", reason="always-stop")
+
+
 class VaryingTool(ThingTool):
     """A read whose result depends on the call's ``k`` argument."""
 
@@ -815,8 +838,12 @@ async def test_a_guard_nudge_is_call_time_only_and_a_second_verdict_stops():
     assert second.nudged is True
     assert second.no_progress_streak == 1, "the identical second call made no progress"
     assert second.max_repeat == 2
-    assert [o.repeat for o in second.observations] == [False, True]
-    assert second.observations[-1].duplicate_result is True
+    assert len(first.observations) == 1
+    assert len(second.observations) == 1, (
+        "only the latest round's calls, not the cumulative turn"
+    )
+    assert second.observations[0].repeat is True
+    assert second.observations[0].duplicate_result is True
 
     corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
     assert corrections == [
@@ -836,8 +863,11 @@ async def test_a_guard_nudge_is_call_time_only_and_a_second_verdict_stops():
         "no_progress_streak",
         "max_repeat",
     }
-    assert guards[0].detail is not None and guards[0].detail["rounds"] == 1
-    assert guards[1].detail is not None and guards[1].detail["no_progress_streak"] == 1
+    assert guards[0].detail is not None and guards[0].detail["rounds"] == "1"
+    assert guards[1].detail is not None and guards[1].detail["no_progress_streak"] == "1"
+    assert all(isinstance(value, str) for value in (guards[0].detail or {}).values()), (
+        "the GUARD detail is a string map"
+    )
 
 
 async def test_the_guard_snapshot_counts_rounds_calls_and_tools():
@@ -926,3 +956,37 @@ async def test_a_live_background_job_freezes_the_streak():
         for observation in snapshot.observations
     ), "the rounds were unproductive; only the background job kept the streak frozen"
     assert not [e for e in outcome.events if e.kind is EventKind.GUARD]
+
+
+async def test_a_stop_beats_a_nudge_and_no_correction_follows():
+    """Two guards disagree -- one always nudges, one always stops. The loop
+    applies the stop, emits exactly one GUARD event, and never stages the
+    nudge's corrective prompt."""
+    outcome = await scripted_turn(
+        call(1), Message.agent("wrapped up"), guard=[AlwaysNudge, AlwaysStop]
+    )
+
+    assert outcome.failure is None
+    guards = [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert len(guards) == 1
+    assert guards[0].detail is not None
+    assert guards[0].detail["action"] == "stop"
+    assert guards[0].detail["reason"] == "always-stop"
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [{"text": _CAPILOGUE_PROMPT, "reason": "work_guard_stop"}]
+    assert not [c for c in corrections if (c or {}).get("reason") == "work_guard_nudge"]
+    assert ScriptedModel.messages_seen[1][-1].text == _CAPILOGUE_PROMPT
+    assert outcome.session.messages[-1].content == "wrapped up"
+
+
+async def test_a_guard_stop_with_an_empty_capilogue_marks_the_drop():
+    """The guard stops the turn and the tool-less capilogue reply comes back
+    empty: the reply is rolled back and TURN_FINISHED names the stop."""
+    outcome = await scripted_turn(call(1), Message.agent(""), guard=AlwaysStop)
+
+    assert outcome.failure is None
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": _WORK_GUARD_STOP}
+    rollbacks = [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
+    assert [e.detail for e in rollbacks] == [{"reason": "empty_capilogue"}]
+    assert ScriptedModel.tools_seen[1] == (), "the capilogue call carries no tools"

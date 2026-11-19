@@ -9,7 +9,7 @@ from pathlib import Path
 
 import msgspec
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import anyio
 
@@ -170,24 +170,17 @@ def _failed_exit(result: str) -> bool:
 
 
 def _guard_detail(action: str, reason: str, snapshot: TurnSnapshot) -> Mapping[str, str]:
-    """The GUARD event's detail: the applied verdict and the snapshot's counts.
-
-    The event payload is a string map by contract; the counts keep their
-    numeric values so a subscriber can order and compare them without parsing.
-    """
-    return cast(
-        Mapping[str, str],
-        {
-            "action": action,
-            "reason": reason,
-            "rounds": snapshot.rounds,
-            "model_calls": snapshot.model_calls,
-            "tool_calls": snapshot.tool_calls,
-            "elapsed_seconds": snapshot.elapsed_seconds,
-            "no_progress_streak": snapshot.no_progress_streak,
-            "max_repeat": snapshot.max_repeat,
-        },
-    )
+    """The GUARD event's detail: the applied verdict and the snapshot's counts."""
+    return {
+        "action": action,
+        "reason": reason,
+        "rounds": str(snapshot.rounds),
+        "model_calls": str(snapshot.model_calls),
+        "tool_calls": str(snapshot.tool_calls),
+        "elapsed_seconds": f"{snapshot.elapsed_seconds:.3f}",
+        "no_progress_streak": str(snapshot.no_progress_streak),
+        "max_repeat": str(snapshot.max_repeat),
+    }
 
 
 def _incomplete(reply: Message, reasoning: str) -> str | None:
@@ -345,9 +338,9 @@ class AgentLoop(Plugin, Loop):
             resumed = False
             capilogue = ""
             final_marker = ""
-            # The turn guard's counters and the observations it judges. Every
-            # model call -- main, retry, capilogue -- is counted; the guard
-            # sees the count as of the snapshot.
+            # The turn guard's cumulative counters and the latest round's
+            # observations. Every model call -- main, retry, capilogue -- is
+            # counted; the guard sees the count as of the snapshot.
             started = time.monotonic()
             model_calls = 0
             tool_calls = 0
@@ -355,7 +348,6 @@ class AgentLoop(Plugin, Loop):
             pending_nudge = ""
             seen: dict[tuple[str, str], tuple[str, int]] = {}
             result_digests: set[str] = set()
-            observations: list[ToolObservation] = []
             streak = 0
             max_repeat = 0
 
@@ -502,7 +494,6 @@ class AgentLoop(Plugin, Loop):
                 batch_observations, batch_repeat = self._observe(
                     batch_calls, seen, result_digests
                 )
-                observations.extend(batch_observations)
                 max_repeat = max(max_repeat, batch_repeat)
                 # A turn waiting on a background job is working, not stuck:
                 # its streak neither grows nor resets.
@@ -523,7 +514,7 @@ class AgentLoop(Plugin, Loop):
                     no_progress_streak=streak,
                     max_repeat=max_repeat,
                     background_running=background_running,
-                    observations=tuple(observations),
+                    observations=tuple(batch_observations),
                 )
                 verdict = self._consult_guard(ctx, snapshot)
                 if verdict is not None and verdict.action == "stop":
