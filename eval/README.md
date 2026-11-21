@@ -40,8 +40,8 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 | gaia-20261118a-anchor | 2026-11-18 | `c73033b` | 默认，anchor 两腿 | 有效：mid 3/13、long 4/13 |
 | gaia-20261118b | 2026-11-18 | `c73033b` | answer-only system 指令 | 有效：coco mid 8/13、long 8/13；anchor mid 4/13、long 4/13（含 1 个 429） |
 | gaia-20261118c | 2026-11-18 | `c73033b` | `agent-loop.max_rounds: 60` | 有效：mid 8/13、long 8/13；无分数收益 |
-| gaia-20261120a | 2026-11-20 | `58805bc`（work-guard、后台任务） | 默认，全量 30 | 有效（long 首跑 provider 中止后补跑）：mid 18/30、long 12/30 |
-| tb-20261121a | 2026-11-21 | `58805bc`（work-guard、后台任务） | 默认，全量 24 | 有效：mid 15/24、long 8/24；3 个 provider 错误 |
+| gaia-20261120a | 2026-11-20 | `58805bc`（work-guard、后台任务） | 默认，全量 30 | 有效：mid 18/30、long 12/30（provider 错误重试后无污染） |
+| tb-20261121a | 2026-11-21 | `58805bc`（work-guard、后台任务） | 默认，全量 24 | 有效：mid 16/24、long 8/24（provider 错误重试后无污染） |
 
 ## 后续实验轮（预注册）
 
