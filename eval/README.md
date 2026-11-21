@@ -1,11 +1,11 @@
 # eval/ — 本地 agent 评测轨
 
-测的是 coco 框架。同一批题目、同一批模型，跑两条腿：
+测的是 coco 框架。同一批题目、同一批模型，跑两个 leg：
 
 - **coco leg**：`coco chat` print 模式驱动完整框架（agent loop、工具、会话持久化）。
 - **anchor leg**：裸 OpenAI-compatible API 直连同一模型，控制对照。anchor 永不计入 coco 成绩，只用于归因（提升来自框架还是模型）。
 
-两条 benchmark 腿：
+两个 benchmark leg：
 - **text = GAIA** validation 纯文本子集（30 题，seed 20261113 预注册）
 - **code = terminal-bench-core 0.1.1** 子集（24 题，seed 20261113 预注册，从 63 题候选池抽样）
 
@@ -22,7 +22,7 @@
 
 incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不改变上方冻结抽样：
 
-- 子集：`legs.yaml` 的 `validation_rerun.ids`（来源轮 mid 腿有有效 transcript 的题），两 coco legs。基线 `gaia-20261116t`。
+- 子集：`legs.yaml` 的 `validation_rerun.ids`（来源轮 mid leg 有有效 transcript 的题），两 coco legs。基线 `gaia-20261116t`。
 - 唯一绝对标准仍是每任务通过率；跨轮只陈述题级翻转（n=13，二项标准误约 1.9，合计分差在噪声带内不作结论）。
 - 本轮配置保持默认；`context.instructions`（answer-only）与 `agent-loop.max_rounds=60` 是后续独立轮次，明确排除在本轮之外。
 - prediction 为 `(empty reply)` 或 `(unparsed tool call)` 的 cell 记为「守卫命中未恢复」，单列统计，不计基础设施失败。
@@ -37,7 +37,7 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 | gaia-20261118a | 2026-11-18 | `c73033b`（incomplete-turn 守卫、后台清理） | 默认 | 有效：17/26，mid 7/13、long 10/13 |
 | tb-20261118a | 2026-11-18 | `34e4cfc`（题面补丁） | 默认 | 无效：共享 config home 缺 `select: Gate: sandbox`，工具全被拒 |
 | tb-20261118b | 2026-11-18 | `34e4cfc`（题面补丁） | 默认 | 有效：4 题 × 2 legs，fix-git 2/2，无构建失败 |
-| gaia-20261118a-anchor | 2026-11-18 | `c73033b` | 默认，anchor 两腿 | 有效：mid 3/13、long 4/13 |
+| gaia-20261118a-anchor | 2026-11-18 | `c73033b` | 默认，anchor 两个 leg | 有效：mid 3/13、long 4/13 |
 | gaia-20261118b | 2026-11-18 | `c73033b` | answer-only system 指令 | 有效：coco mid 8/13、long 8/13；anchor mid 4/13、long 4/13（含 1 个 429） |
 | gaia-20261118c | 2026-11-18 | `c73033b` | `agent-loop.max_rounds: 60` | 有效：mid 8/13、long 8/13；无分数收益 |
 | gaia-20261120a | 2026-11-20 | `58805bc`（work-guard、后台任务） | 默认，全量 30 | 有效：mid 18/30、long 12/30（provider 错误重试后无污染） |
@@ -81,9 +81,9 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 
 ## GAIA 无检索工具说明
 
-agent 没有任何 web/search 工具（沙箱工具只有文件与 shell），所以 GAIA 需要检索的题在所有腿上以相同方式失败：绝对数字会低，但腿间可比。这一点是本轨的设计前提，不是缺陷。
+agent 没有任何 web/search 工具（沙箱工具只有文件与 shell），所以 GAIA 需要检索的题在所有 leg 上以相同方式失败：绝对数字会低，但leg 间可比。这一点是本轨的设计前提，不是缺陷。
 
-## 腿矩阵
+## leg 矩阵
 
 | kind | selection | benchmark |
 |---|---|---|
@@ -92,7 +92,7 @@ agent 没有任何 web/search 工具（沙箱工具只有文件与 shell），�
 | anchor | agw/mid-model | gaia |
 | anchor | agw/long-term-task | tb |
 
-anchor 腿只在 gaia 上跑（tb 的 anchor 对照没有意义——模型没有工具时在 tb 上得分为 0，无信息量）。coco 腿跑全部 benchmark。
+anchor leg 只在 gaia 上跑（tb 的 anchor 对照没有意义——模型没有工具时在 tb 上得分为 0，无信息量）。coco leg 跑全部 benchmark。
 
 ## Prompt 模板（预注册）
 
@@ -168,7 +168,7 @@ coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），sess
 
 驱动对 provider 层面的故障采取“停而不是耗”：
 
-- **quota 信号**：任务的 coco stderr（或已记录的 error）命中 `429` / `usage limit` / `quota` / `QuotaExceeded` 时整轮中止：不再拉起新任务，排队中的任务记为 not-run（`result.json` 的 `not_run: true`，`error: "run aborted: provider quota"`），驱动非零退出。anchor 腿在 POST 返回 HTTP 429 时同样中止。429 通常意味着周额度耗尽（实测原文 "weekly, resets in 1d 6h"），继续跑只会把剩余队列烧成空答案。
+- **quota 信号**：任务的 coco stderr（或已记录的 error）命中 `429` / `usage limit` / `quota` / `QuotaExceeded` 时整轮中止：不再拉起新任务，排队中的任务记为 not-run（`result.json` 的 `not_run: true`，`error: "run aborted: provider quota"`），驱动非零退出。anchor leg 在 POST 返回 HTTP 429 时同样中止。429 通常意味着周额度耗尽（实测原文 "weekly, resets in 1d 6h"），继续跑只会把剩余队列烧成空答案。
 - **空输出门禁**：`coco chat` 以 0 退出、stdout 为空、stderr 无错误时，按 `error: "empty output"` 记账，不再记成“空预测”；同一 leg 连续两次空输出即停止该 leg（其他 leg 继续产出对照数据，`error: "leg aborted: empty output"`）。这条门禁让 provider 空回复在第二个任务就暴露，而不是跑完后从一批空答案里反推。
 
 ### Provider errors
@@ -178,7 +178,7 @@ provider 故障不是测试结果。cell 的 `events.jsonl` 以 `ERROR` 事件�
 - 每次重跑前清掉该 cell 的 `workspace`、`data`、`config-home`、`result.json`、`session.jsonl`、`events.jsonl`，保留运行目录；退避 15s × 次数、上限 120s。
 - `--provider-retries` 控制重跑次数，默认 5；quota 不在此列，429 / 退出码 75 仍按上面的中止语义处理。
 - 重跑用尽后写 `provider_error: true`、`not_run: true`、`score: false`，`error` 记最后一次 provider 原文与尝试次数；summary 单列 `provider error (not scored)`，不计为计分失败，也不触发空输出门禁。
-- anchor 腿同理：httpx 传输错误与 HTTP 5xx 用相同退避重试，HTTP 429 仍中止。
+- anchor leg 同理：httpx 传输错误与 HTTP 5xx 用相同退避重试，HTTP 429 仍中止。
 - 每轮跑完打印一行 `provider retries: N, exhausted cells: M`。
 
 ## results/ 布局
@@ -188,7 +188,7 @@ provider 故障不是测试结果。cell 的 `events.jsonl` 以 `ERROR` 事件�
       tb/<leg>/<task-id>/{workspace/, data/, config-home/, result.json, session.jsonl, events.jsonl}
       summary.md
 
-result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco 腿附加 `session_jsonl, trace_jsonl`。因中止而没跑的任务额外带 `not_run: true`（断点续跑时这类结果会被重跑，不当作已完成）。
+result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco leg 附加 `session_jsonl, trace_jsonl`。因中止而没跑的任务额外带 `not_run: true`（断点续跑时这类结果会被重跑，不当作已完成）。
 
 ## 依赖
 
