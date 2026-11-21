@@ -80,6 +80,24 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 
 打过补丁的 cell 与上游榜单不可直接横向比较，报告单独标注。
 
+## Claude Code leg（tb）
+
+`eval/run_tb_claude.py` 用 Claude Code 原生 CLI 在同一批 tb 任务与同一批本地补丁上跑分，衡量该 CLI 自身工具面在同一 mid 模型上的成绩。结果与 coco leg 并列展示，不并入 coco 成绩。
+
+- 二进制：评测节点的 `/root/claude` 以只读 bind mount 挂到任务容器 `/usr/local/bin/claude`（`-v /root/claude:/usr/local/bin/claude:ro`），每任务挂载一次，不复制、不进镜像。
+- 网关：agw provider 的 url 去掉 `/v1` 作为 `ANTHROPIC_BASE_URL`，`ANTHROPIC_MODEL` 取 `--model`（默认 `mid-model[1m]`），另设 `API_TIMEOUT_MS=300000` 与 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`。凭据经 stdin 送入，只在容器 shell 内 `export ANTHROPIC_AUTH_TOKEN`；不进 argv、不落盘。`HOME` 与 `CLAUDE_CONFIG_DIR` 都指向容器内 `/tmp/cc-home`。
+- 工具面：`--allowedTools Bash Read Write Edit Glob Grep WebFetch WebSearch`；不使用 `--dangerously-skip-permissions`。
+- 提示词与 tb 模板一致：`/app/TASK.md` 原文、空行、`Your tools run inside the task container (workdir /app). Complete the task, then reply with a one-line summary.`。
+- 计分：与 coco leg 相同，`copy_tests` 后跑任务自带 `bash /app/run-tests.sh`（`TEST_DIR=/tests`），退出码 0 即通过。
+- 结果：布局同 `results/<run>/tb/<leg>/<task>/`；`kind` 为 `claude-code`，leg 默认 `claude-code.agw-mid-model`，`--model` 取非默认值时 leg 追加该别名的 slug。`session.jsonl` 是 CLI 写在 `/tmp/cc-home/projects/-app/` 的 transcript，另有 `agent_output.txt` 与 `agent_stderr.txt`。
+- Provider 重试：非零退出命中 provider 标记，或既无最终回复也无工具调用时，清 cell 后按 `--provider-retries`（默认 3）退避重跑；用尽记 `provider_error: true, not_run: true`。
+- 可比性：任务、补丁与模型别名一致；工具实现（Claude Code 内置工具与 eval sandbox-tools）、容器内配置与 work-guard 不同，因此只做题级对照，绝对分不与 coco leg 混合陈述。打过补丁的 cell 仍与上游榜单不可直接横向比较。
+
+用法（评测节点的 eval venv；bind mount 内的仓库 `.venv` 不可写）：
+
+    /workspace/coco-eval-venv/bin/python eval/run_tb_claude.py --run-id r1
+    /workspace/coco-eval-venv/bin/python eval/run_tb_claude.py --run-id cc-smoke --tasks hello-world --limit 1 --timeout 300
+
 ## GAIA 无检索工具说明
 
 agent 没有任何 web/search 工具（沙箱工具只有文件与 shell），所以 GAIA 需要检索的题在所有 leg 上以相同方式失败：绝对数字会低，但leg 间可比。这一点是本轨的设计前提，不是缺陷。
@@ -189,7 +207,7 @@ provider 故障不是测试结果。cell 的 `events.jsonl` 以 `ERROR` 事件�
       tb/<leg>/<task-id>/{workspace/, data/, config-home/, result.json, session.jsonl, events.jsonl}
       summary.md
 
-result.json 公共字段：`run_id, benchmark, kind(coco|anchor), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco leg 附加 `session_jsonl, trace_jsonl`。因中止而没跑的任务额外带 `not_run: true`（断点续跑时这类结果会被重跑，不当作已完成）。
+result.json 公共字段：`run_id, benchmark, kind(coco|anchor|claude-code), leg, model, task_id, prediction, score, seconds, timeout, error`；GAIA 附加 `level, question, prompt, expected`；tb 附加 `test_exit_code, test_output_tail`；coco leg 附加 `session_jsonl, trace_jsonl`。因中止而没跑的任务额外带 `not_run: true`（断点续跑时这类结果会被重跑，不当作已完成）。
 
 ## 依赖
 
