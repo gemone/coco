@@ -44,12 +44,18 @@ from run_tb import (  # noqa: E402
     write_task_brief,
 )
 
+
+def _slug(model: str) -> str:
+    """A result-path-safe slug for one gateway alias."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-")
+
+
 #: The gateway alias the Claude Code leg asks for. The ``[1m]`` suffix is the
 #: gateway's long-context variant of the same mid model the coco legs use.
 DEFAULT_MODEL = "mid-model[1m]"
-#: The default leg slug; a non-default ``--model`` gets its own slug so two
-#: aliases never share result cells.
-DEFAULT_LEG = "claude-code.agw-mid-model"
+#: The default leg slug carries the full alias slug, so ``mid-model`` and
+#: ``mid-model[1m]`` never share result cells.
+DEFAULT_LEG = f"claude-code.agw-{_slug(DEFAULT_MODEL)}"
 #: The explicit allowed tool set. Never ``--dangerously-skip-permissions``.
 ALLOWED_TOOLS = "Bash Read Write Edit Glob Grep WebFetch WebSearch"
 #: The instruction suffix pre-registered in eval/README.md's tb template.
@@ -69,8 +75,7 @@ def leg_name(model: str) -> str:
     """The result-cell leg for one gateway alias."""
     if model == DEFAULT_MODEL:
         return DEFAULT_LEG
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-")
-    return f"claude-code.agw-{slug}"
+    return f"claude-code.agw-{_slug(model)}"
 
 
 def _container_name(run_id: str, leg: str, task_id: str) -> str:
@@ -358,7 +363,7 @@ async def run_one(
                 stats.retries += 1
                 await stop_container(container)
                 container = ""
-                clean_cell(run_dir)
+                clean_cell(run_dir, ("agent_output.txt", "agent_stderr.txt"))
                 await asyncio.sleep(provider_retry_delay(retries))
                 continue
             break

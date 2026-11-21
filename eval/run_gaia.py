@@ -223,13 +223,14 @@ def detect_provider_error(
     return None
 
 
-def clean_cell(run_dir: Path) -> None:
+def clean_cell(run_dir: Path, extra: tuple[str, ...] = ()) -> None:
     """Delete what a provider retry must not inherit; keep the cell directory.
 
+    ``extra`` names driver-specific artifacts to delete with the shared set.
     The run directory and the shared image cache survive: a retry is the same
     leg and task, not a new run.
     """
-    for name in CELL_ARTIFACTS:
+    for name in (*CELL_ARTIFACTS, *extra):
         target = run_dir / name
         if target.is_dir():
             shutil.rmtree(target, ignore_errors=True)

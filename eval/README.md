@@ -90,7 +90,7 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 - 工具面：`--allowedTools Bash Read Write Edit Glob Grep WebFetch WebSearch`；不使用 `--dangerously-skip-permissions`。
 - 提示词与 tb 模板一致：`/app/TASK.md` 原文、空行、`Your tools run inside the task container (workdir /app). Complete the task, then reply with a one-line summary.`。
 - 计分：与 coco leg 相同，`copy_tests` 后跑任务自带 `bash /app/run-tests.sh`（`TEST_DIR=/tests`），退出码 0 即通过。
-- 结果：布局同 `results/<run>/tb/<leg>/<task>/`；`kind` 为 `claude-code`，leg 默认 `claude-code.agw-mid-model`，`--model` 取非默认值时 leg 追加该别名的 slug。`session.jsonl` 是 CLI 写在 `/tmp/cc-home/projects/-app/` 的 transcript，另有 `agent_output.txt` 与 `agent_stderr.txt`。
+- 结果：布局同 `results/<run>/tb/<leg>/<task>/`；`kind` 为 `claude-code`，leg 由别名的完整 slug 组成（默认 `mid-model[1m]` → `claude-code.agw-mid-model-1m`），`--model` 取其他别名时得到对应的 `claude-code.agw-<slug>`。`session.jsonl` 是 CLI 写在 `/tmp/cc-home/projects/-app/` 的 transcript，另有 `agent_output.txt` 与 `agent_stderr.txt`。
 - Provider 重试：非零退出命中 provider 标记，或既无最终回复也无工具调用时，清 cell 后按 `--provider-retries`（默认 3）退避重跑；用尽记 `provider_error: true, not_run: true`。
 - 可比性：任务与补丁一致；别名不同（Claude leg 用 `mid-model[1m]`，coco legs 用 `mid-model`），工具实现（Claude Code 内置工具与 eval sandbox-tools）、容器内配置与 work-guard 也不同，因此只做题级对照，绝对分不与 coco leg 混合陈述。打过补丁的 cell 仍与上游榜单不可直接横向比较。
 
