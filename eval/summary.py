@@ -58,6 +58,8 @@ def render(bench: str, legs: dict) -> str:
         for r in leg.values():
             if r.get("score"):
                 taxonomy["pass"] += 1
+            elif r.get("provider_error"):
+                taxonomy["provider error (not scored)"] += 1
             elif r.get("timeout"):
                 taxonomy["agent timeout"] += 1
             elif r.get("test_phase_timed_out"):

@@ -171,6 +171,16 @@ coco leg 每任务用独立 `COCO_DATA_HOME`（结果树里的 `data/`），sess
 - **quota 信号**：任务的 coco stderr（或已记录的 error）命中 `429` / `usage limit` / `quota` / `QuotaExceeded` 时整轮中止：不再拉起新任务，排队中的任务记为 not-run（`result.json` 的 `not_run: true`，`error: "run aborted: provider quota"`），驱动非零退出。anchor 腿在 POST 返回 HTTP 429 时同样中止。429 通常意味着周额度耗尽（实测原文 "weekly, resets in 1d 6h"），继续跑只会把剩余队列烧成空答案。
 - **空输出门禁**：`coco chat` 以 0 退出、stdout 为空、stderr 无错误时，按 `error: "empty output"` 记账，不再记成“空预测”；同一 leg 连续两次空输出即停止该 leg（其他 leg 继续产出对照数据，`error: "leg aborted: empty output"`）。这条门禁让 provider 空回复在第二个任务就暴露，而不是跑完后从一批空答案里反推。
 
+### Provider errors
+
+provider 故障不是测试结果。cell 的 `events.jsonl` 以 `ERROR` 事件收尾、且 `detail.category` 属于 provider 故障（`provider`：超时与连接错误；`server`：上游 5xx）时，整个 cell 重跑同一 leg/task，不计分：
+
+- 每次重跑前清掉该 cell 的 `workspace`、`data`、`config-home`、`result.json`、`session.jsonl`、`events.jsonl`，保留运行目录；退避 15s × 次数、上限 120s。
+- `--provider-retries` 控制重跑次数，默认 5；quota 不在此列，429 / 退出码 75 仍按上面的中止语义处理。
+- 重跑用尽后写 `provider_error: true`、`not_run: true`、`score: false`，`error` 记最后一次 provider 原文与尝试次数；summary 单列 `provider error (not scored)`，不计为计分失败，也不触发空输出门禁。
+- anchor 腿同理：httpx 传输错误与 HTTP 5xx 用相同退避重试，HTTP 429 仍中止。
+- 每轮跑完打印一行 `provider retries: N, exhausted cells: M`。
+
 ## results/ 布局
 
     eval/results/<run-id>/

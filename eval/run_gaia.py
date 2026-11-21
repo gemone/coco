@@ -106,6 +106,137 @@ QUOTA_EXIT = 75
 QUOTA_RETRIES = 2
 QUOTA_TRIP_AFTER = 3
 
+#: ``ERROR`` event categories that name a provider-side failure worth rerunning:
+#: ``provider`` is the catch-all (timeouts, connection errors), ``server`` is an
+#: upstream 5xx. Quota, billing and auth are decided once and never retried.
+PROVIDER_RETRY_CATEGORIES = frozenset({"provider", "server"})
+#: Last-resort markers when a cell has no trace: a nonzero exit plus one of
+#: these in stdout/stderr is a provider failure. stdout/stderr also carry tool
+#: output and answers, so this never applies when the trace exists.
+PROVIDER_ERROR_MARKERS = (
+    "connection error",
+    "connection reset",
+    "connection refused",
+    "request timed out",
+    "upstream connect error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "internal server error",
+    "overloaded",
+)
+#: Backoff before the n-th provider retry, capped so a long outage settles.
+PROVIDER_RETRY_BASE = 15.0
+PROVIDER_RETRY_CAP = 120.0
+#: Cell artifacts a provider retry must not inherit; the cell dir itself stays.
+CELL_ARTIFACTS = (
+    "workspace",
+    "data",
+    "config-home",
+    "result.json",
+    "session.jsonl",
+    "events.jsonl",
+)
+
+
+def provider_retry_delay(attempt: int) -> float:
+    """Seconds to wait before provider retry ``attempt`` (1-based)."""
+    return min(PROVIDER_RETRY_BASE * attempt, PROVIDER_RETRY_CAP)
+
+
+class ProviderRetryStats:
+    """Run-wide provider-retry counters, for the run-level summary line."""
+
+    def __init__(self) -> None:
+        self.retries = 0
+        self.exhausted = 0
+
+    def summary(self) -> str:
+        return f"provider retries: {self.retries}, exhausted cells: {self.exhausted}"
+
+
+def _last_trace_error(trace_path: Path) -> dict | None:
+    """The last ``ERROR`` event's detail in one trace, or ``None``."""
+    try:
+        lines = trace_path.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    detail = None
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("kind") != "error":
+            continue
+        raw = event.get("detail")
+        detail = dict(raw) if isinstance(raw, dict) else {}
+    return detail
+
+
+def _is_provider_failure(detail: dict | None) -> bool:
+    """Whether an ``ERROR`` detail is a retryable provider failure."""
+    if not detail:
+        return False
+    category = str(detail.get("category", "")).lower()
+    return category in PROVIDER_RETRY_CATEGORIES
+
+
+def _output_excerpt(stdout: str, stderr: str) -> str:
+    """The last non-empty captured line, for the synthetic error text."""
+    for text in (stderr, stdout):
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if lines:
+            return lines[-1][:500]
+    return ""
+
+
+def detect_provider_error(
+    trace_path: str | Path | None,
+    *,
+    stderr: str = "",
+    stdout: str = "",
+    returncode: int = 0,
+) -> dict | None:
+    """The provider failure a finished cell carries, else ``None``.
+
+    The trace is authoritative: a final ``ERROR`` event whose category is a
+    provider failure (timeouts, connection errors, upstream 5xx) is the signal.
+    Only when the trace is missing does a nonzero exit plus a provider marker
+    in the captured output count.
+    """
+    path = Path(trace_path) if trace_path else None
+    if path is not None and path.is_file():
+        detail = _last_trace_error(path)
+        return detail if _is_provider_failure(detail) else None
+    if returncode != 0:
+        haystack = f"{stdout}\n{stderr}".lower()
+        marker = next((m for m in PROVIDER_ERROR_MARKERS if m in haystack), None)
+        if marker is not None:
+            return {
+                "category": "provider",
+                "text": f"provider error marker {marker!r}: "
+                + _output_excerpt(stdout, stderr),
+            }
+    return None
+
+
+def clean_cell(run_dir: Path) -> None:
+    """Delete what a provider retry must not inherit; keep the cell directory.
+
+    The run directory and the shared image cache survive: a retry is the same
+    leg and task, not a new run.
+    """
+    for name in CELL_ARTIFACTS:
+        target = run_dir / name
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+        elif target.exists():
+            target.unlink(missing_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
 
 class Abort:
     """Stop signal shared by every concurrent task.
@@ -304,12 +435,15 @@ async def run_one(
     cfg: dict,
     abort: Abort,
     gate: EmptyGate,
+    stats: ProviderRetryStats,
 ) -> None:
     """One (question, leg): fresh coco chat turn, score, write artifacts.
 
     A quota signal in stderr, an empty reply with nothing else to explain it,
     or a run already aborted elsewhere turns this task into a stopped record
-    instead of another provider call.
+    instead of another provider call. A turn that ends in a provider ``ERROR``
+    event is retried on a cleaned cell instead of being scored; once the
+    retries are spent it lands as a not-run provider error.
     """
     async with sem:
         task_id = str(row["task_id"])
@@ -319,59 +453,87 @@ async def run_one(
             return
         run_dir = RESULTS_ROOT / cfg["run_id"] / "gaia" / leg / task_id
         run_dir.mkdir(parents=True, exist_ok=True)
-        workspace = run_dir / "workspace"
-        workspace.mkdir(exist_ok=True)
-        (workspace / "TASK.md").write_text(str(row["Question"]), encoding="utf-8")
-        data_home = run_dir / "data"
-        env = dict(os.environ)
-        env["COCO_DATA_HOME"] = str(data_home)
-        env["COCO_CONFIG_HOME"] = str(task_config_home(cfg, run_dir))
-        prompt = PROMPT_TEMPLATE
         started = time.monotonic()
-        timeout_flag = False
-        prediction = ""
-        error = ""
-        stderr_text = ""
-        returncode = -1
-        attempts = 0
+        retries = 0
+        detail = None
         while True:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    cfg["coco"], "chat", "-p", "agent", "--final-only",
-                    "--model", selection,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    stdin=asyncio.subprocess.PIPE,
-                    cwd=str(run_dir / "workspace"),
-                    env=env,
-                )
+            workspace = run_dir / "workspace"
+            workspace.mkdir(exist_ok=True)
+            (workspace / "TASK.md").write_text(str(row["Question"]), encoding="utf-8")
+            data_home = run_dir / "data"
+            env = dict(os.environ)
+            env["COCO_DATA_HOME"] = str(data_home)
+            env["COCO_CONFIG_HOME"] = str(task_config_home(cfg, run_dir))
+            prompt = PROMPT_TEMPLATE
+            timeout_flag = False
+            prediction = ""
+            error = ""
+            stderr_text = ""
+            returncode = -1
+            attempts = 0
+            while True:
                 try:
-                    out, err = await asyncio.wait_for(
-                        proc.communicate(prompt.encode()), timeout=cfg["timeout"]
+                    proc = await asyncio.create_subprocess_exec(
+                        cfg["coco"], "chat", "-p", "agent", "--final-only",
+                        "--model", selection,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        stdin=asyncio.subprocess.PIPE,
+                        cwd=str(run_dir / "workspace"),
+                        env=env,
                     )
-                    prediction = out.decode(errors="replace") if out else ""
-                    stderr_text = err.decode(errors="replace") if err else ""
-                    returncode = proc.returncode or 0
-                    if returncode != 0:
-                        error = stderr_text[-2000:]
-                except TimeoutError:
-                    timeout_flag = True
-                    proc.kill()
-                    await proc.communicate()
-            except FileNotFoundError:
-                error = f"coco binary not found: {cfg['coco']}"
-            if returncode == QUOTA_EXIT and attempts < QUOTA_RETRIES:
-                # Occasional jitter: retry the same task on a fresh data home
-                # after a short backoff instead of giving the run up.
-                attempts += 1
-                await asyncio.sleep(15 * attempts)
-                shutil.rmtree(data_home, ignore_errors=True)
-                prediction = ""
-                stderr_text = ""
-                error = ""
-                returncode = -1
+                    try:
+                        out, err = await asyncio.wait_for(
+                            proc.communicate(prompt.encode()), timeout=cfg["timeout"]
+                        )
+                        prediction = out.decode(errors="replace") if out else ""
+                        stderr_text = err.decode(errors="replace") if err else ""
+                        returncode = proc.returncode or 0
+                        if returncode != 0:
+                            error = stderr_text[-2000:]
+                    except TimeoutError:
+                        timeout_flag = True
+                        proc.kill()
+                        await proc.communicate()
+                except FileNotFoundError:
+                    error = f"coco binary not found: {cfg['coco']}"
+                if returncode == QUOTA_EXIT and attempts < QUOTA_RETRIES:
+                    # Occasional jitter: retry the same task on a fresh data home
+                    # after a short backoff instead of giving the run up.
+                    attempts += 1
+                    await asyncio.sleep(15 * attempts)
+                    shutil.rmtree(data_home, ignore_errors=True)
+                    prediction = ""
+                    stderr_text = ""
+                    error = ""
+                    returncode = -1
+                    continue
+                break
+            detail = detect_provider_error(
+                run_dir / "events.jsonl",
+                stderr=stderr_text,
+                stdout=prediction,
+                returncode=returncode,
+            )
+            if returncode == QUOTA_EXIT:
+                detail = None  # quota keeps its abort semantics
+            if detail is not None and retries < cfg["provider_retries"]:
+                # A provider failure is not a test result: clean the cell so
+                # the retry cannot inherit a half-written workspace or trace.
+                retries += 1
+                stats.retries += 1
+                clean_cell(run_dir)
+                await asyncio.sleep(provider_retry_delay(retries))
                 continue
             break
+        seconds = time.monotonic() - started
+        if detail is not None:
+            stats.exhausted += 1
+            _finish_provider_error(
+                row, leg, selection, cfg, run_dir, data_home,
+                detail, retries + 1, seconds,
+            )
+            return
         if returncode == QUOTA_EXIT:
             abort.quota_task_failed()
             error = error or stderr_text[-2000:] or "provider quota"
@@ -385,9 +547,51 @@ async def run_one(
             gate.record(True)
         else:
             gate.record(False)
-        seconds = time.monotonic() - started
         await _finish_task(row, leg, selection, cfg, run_dir, data_home,
                            prediction, timeout_flag, error, seconds)
+
+
+def _finish_provider_error(
+    row, leg, selection, cfg, run_dir, data_home,
+    detail, attempts, seconds,
+) -> None:
+    """Land the not-run record for a cell that never got past the provider.
+
+    ``provider_error`` keeps it out of the scored-failure taxonomy; ``not_run``
+    keeps a resumed run from treating it as completed.
+    """
+    session = archive_session(data_home, run_dir)
+    text = str(detail.get("text", "")).strip() or "provider failure"
+    result = {
+        "run_id": cfg["run_id"],
+        "benchmark": "gaia",
+        "kind": "coco",
+        "leg": leg,
+        "model": selection,
+        "task_id": str(row["task_id"]),
+        "level": str(row.get("Level", "")),
+        "question": row["Question"],
+        "prompt": PROMPT_TEMPLATE,
+        "prediction": "",
+        "expected": str(row["Final answer"]),
+        "score": False,
+        "seconds": round(seconds, 1),
+        "timeout": False,
+        "error": f"provider error after {attempts} attempts: {text}",
+        "provider_error": True,
+        "not_run": True,
+        "session_jsonl": session,
+        "trace_jsonl": (
+            str(run_dir / "events.jsonl")
+            if (run_dir / "events.jsonl").is_file()
+            else None
+        ),
+    }
+    (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+    print(
+        f"[{leg}] {result['task_id']}: PROVIDER-ERROR "
+        f"(not scored, {attempts} attempts)"
+    )
 
 
 
@@ -459,6 +663,7 @@ async def drive(cfg: dict) -> str | None:
         rows = rows[: cfg["limit"]]
     sem = asyncio.Semaphore(cfg["concurrency"])
     abort = Abort()
+    stats = ProviderRetryStats()
     jobs = []
     for kind, selections in legs_cfg["legs"].items():
         if kind != "coco":
@@ -467,10 +672,12 @@ async def drive(cfg: dict) -> str | None:
             leg = leg_slug(kind, selection)
             gate = EmptyGate(abort, leg)
             jobs += [
-                run_one(sem, row, leg, selection, cfg, abort, gate) for row in rows
+                run_one(sem, row, leg, selection, cfg, abort, gate, stats)
+                for row in rows
             ]
     print(f"running {len(jobs)} coco-leg tasks (concurrency {cfg['concurrency']})")
     await asyncio.gather(*jobs)
+    print(stats.summary())
     return abort.summary()
 
 
@@ -483,6 +690,12 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
     parser.add_argument("--config-home", default="/workspace/eval/config-home")
     parser.add_argument("--concurrency", type=int, default=None)
+    parser.add_argument(
+        "--provider-retries",
+        type=int,
+        default=5,
+        help="retries for a cell that ends in a provider error (default 5)",
+    )
     parser.add_argument("--coco", default=str(_default_coco()))
     parser.add_argument("--print-ids", action="store_true")
     args = parser.parse_args()
@@ -511,6 +724,7 @@ def main() -> None:
                 "timeout": timeout,
                 "config_home": args.config_home,
                 "concurrency": concurrency,
+                "provider_retries": args.provider_retries,
                 "coco": args.coco,
             }
         )

@@ -20,7 +20,13 @@ sys.path.insert(0, str(EVAL_DIR / "scorer"))
 sys.path.insert(0, str(EVAL_DIR))
 
 from gaia_score import score  # noqa: E402  (eval/scorer is not a package)
-from run_gaia import Abort, gaia_subset, leg_slug  # noqa: E402
+from run_gaia import (  # noqa: E402
+    Abort,
+    ProviderRetryStats,
+    gaia_subset,
+    leg_slug,
+    provider_retry_delay,
+)
 
 PROMPT_TEMPLATE = (
     "{question}\n"
@@ -106,11 +112,14 @@ async def run_one(
     selection: str,
     cfg: dict,
     abort: Abort,
+    stats: ProviderRetryStats,
 ) -> None:
     """One (question, anchor leg): direct POST, score, write artifacts.
 
     A 429 (or a quota-shaped error) is the run's stop signal: the endpoint
-    cannot answer the rest of the queue either.
+    cannot answer the rest of the queue either. Transport errors and HTTP 5xx
+    are provider failures: retried with the same backoff as the coco legs and
+    landed as a not-run provider error once the retries are spent.
     """
     import httpx
 
@@ -124,53 +133,102 @@ async def run_one(
         run_dir.mkdir(parents=True, exist_ok=True)
         prompt = PROMPT_TEMPLATE.format(question=row["Question"])
         started = time.monotonic()
-        timeout_flag = False
-        prediction = ""
-        error = ""
-        quota = False
-        response_meta: dict = {}
-        try:
-            messages = []
-            if cfg.get("system"):
-                messages.append({"role": "system", "content": cfg["system"]})
-            messages.append({"role": "user", "content": prompt})
-            async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
-                out = await client.post(
-                    f"{cfg['url']}/chat/completions",
-                    headers={"Authorization": f"Bearer {cfg['key']}"},
-                    json={
-                        "model": cfg["model_id"],
-                        "messages": messages,
-                    },
-                )
-            quota = out.status_code == 429
-            out.raise_for_status()
-            payload = out.json()
-            choice = (payload.get("choices") or [{}])[0]
-            message = choice.get("message") or {}
-            content = message.get("content")
-            prediction = str(content or "")
-            if not content and message.get("reasoning_content"):
-                response_meta["finish_reason_hint"] = "reasoning-only"
-            response_meta.update(
-                (k, v)
-                for k, v in (
-                    ("finish_reason", choice.get("finish_reason")),
-                    ("usage", payload.get("usage")),
-                    ("model", payload.get("model")),
-                    ("created", payload.get("created")),
-                )
-                if v is not None
+        retries = 0
+        detail = None
+        while True:
+            timeout_flag = False
+            prediction = ""
+            error = ""
+            quota = False
+            response_meta: dict = {}
+            try:
+                messages = []
+                if cfg.get("system"):
+                    messages.append({"role": "system", "content": cfg["system"]})
+                messages.append({"role": "user", "content": prompt})
+                async with httpx.AsyncClient(timeout=cfg["timeout"]) as client:
+                    out = await client.post(
+                        f"{cfg['url']}/chat/completions",
+                        headers={"Authorization": f"Bearer {cfg['key']}"},
+                        json={
+                            "model": cfg["model_id"],
+                            "messages": messages,
+                        },
+                    )
+                if out.status_code >= 500:
+                    detail = {
+                        "category": "provider",
+                        "status": str(out.status_code),
+                        "text": f"HTTP {out.status_code}: {out.text[:1000]}",
+                    }
+                else:
+                    quota = out.status_code == 429
+                    out.raise_for_status()
+                    payload = out.json()
+                    choice = (payload.get("choices") or [{}])[0]
+                    message = choice.get("message") or {}
+                    content = message.get("content")
+                    prediction = str(content or "")
+                    if not content and message.get("reasoning_content"):
+                        response_meta["finish_reason_hint"] = "reasoning-only"
+                    response_meta.update(
+                        (k, v)
+                        for k, v in (
+                            ("finish_reason", choice.get("finish_reason")),
+                            ("usage", payload.get("usage")),
+                            ("model", payload.get("model")),
+                            ("created", payload.get("created")),
+                        )
+                        if v is not None
+                    )
+            except httpx.TransportError as exc:
+                detail = {"category": "provider", "text": repr(exc)[:2000]}
+            except Exception as exc:  # noqa: BLE001 - the error is the datum
+                error = repr(exc)[:2000]
+                response = getattr(exc, "response", None)
+                quota = quota or getattr(response, "status_code", None) == 429
+            if detail is not None and retries < cfg["provider_retries"]:
+                retries += 1
+                stats.retries += 1
+                await asyncio.sleep(provider_retry_delay(retries))
+                detail = None
+                continue
+            break
+        seconds = time.monotonic() - started
+        expected = str(row["Final answer"])
+        if detail is not None:
+            stats.exhausted += 1
+            text = str(detail.get("text", "")).strip() or "provider failure"
+            result = {
+                "run_id": cfg["run_id"],
+                "benchmark": "gaia",
+                "kind": "anchor",
+                "leg": leg,
+                "model": selection,
+                "task_id": task_id,
+                "level": str(row.get("Level", "")),
+                "question": row["Question"],
+                "prompt": prompt,
+                "prediction": "",
+                "expected": expected,
+                "score": False,
+                "seconds": round(seconds, 1),
+                "timeout": False,
+                "error": f"provider error after {retries + 1} attempts: {text}",
+                "provider_error": True,
+                "not_run": True,
+            }
+            (run_dir / "result.json").write_text(
+                json.dumps(result, ensure_ascii=False, indent=1)
             )
-        except Exception as exc:  # noqa: BLE001 - the error is the datum
-            error = repr(exc)[:2000]
-            response = getattr(exc, "response", None)
-            quota = quota or getattr(response, "status_code", None) == 429
+            print(
+                f"[{leg}] {task_id}: PROVIDER-ERROR "
+                f"(not scored, {retries + 1} attempts)"
+            )
+            return
         if quota:
             abort.quota_task_failed()
             error = error or "provider quota"
-        seconds = time.monotonic() - started
-        expected = str(row["Final answer"])
         result = {
             "run_id": cfg["run_id"],
             "benchmark": "gaia",
@@ -214,15 +272,19 @@ async def drive(cfg: dict, legs_cfg: dict) -> str | None:
     endpoint = load_endpoint(legs_cfg, cfg["config_home"])
     sem = asyncio.Semaphore(cfg["concurrency"])
     abort = Abort()
+    stats = ProviderRetryStats()
     jobs = []
     for selection in legs_cfg["legs"].get("anchor", []):
         leg = leg_slug("anchor", selection)
         provider_name, _, model_name = selection.partition("/")
         model_id = endpoint["models"].get(model_name, model_name)
         leg_cfg = dict(cfg, model_id=model_id, url=endpoint["url"], key=endpoint["key"])
-        jobs += [run_one(sem, row, leg, selection, leg_cfg, abort) for row in rows]
+        jobs += [
+            run_one(sem, row, leg, selection, leg_cfg, abort, stats) for row in rows
+        ]
     print(f"running {len(jobs)} anchor-leg tasks (concurrency {cfg['concurrency']})")
     await asyncio.gather(*jobs)
+    print(stats.summary())
     return abort.summary()
 
 
@@ -235,6 +297,12 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
     parser.add_argument("--config-home", default="/workspace/eval/config-home")
     parser.add_argument("--concurrency", type=int, default=None)
+    parser.add_argument(
+        "--provider-retries",
+        type=int,
+        default=5,
+        help="retries for a request that ends in a provider error (default 5)",
+    )
     parser.add_argument(
         "--system",
         default=None,
@@ -263,6 +331,7 @@ def main() -> None:
                     args.concurrency if args.concurrency is not None
                     else int(legs_cfg["concurrency"])
                 ),
+                "provider_retries": args.provider_retries,
             },
             legs_cfg,
         )

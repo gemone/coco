@@ -28,7 +28,11 @@ sys.path.insert(0, str(EVAL_DIR / "scorer"))
 from run_gaia import (  # noqa: E402  (eval drivers are flat)
     Abort,
     EmptyGate,
+    ProviderRetryStats,
     archive_session,
+    clean_cell,
+    detect_provider_error,
+    provider_retry_delay,
     QUOTA_EXIT,
     leg_slug,
     task_config_home,
@@ -348,12 +352,16 @@ async def run_one(
     cfg: dict,
     abort: Abort,
     gate: EmptyGate,
+    stats: ProviderRetryStats,
 ) -> None:
     """Build once, run the agent, run the tests, land result.json, clean up.
 
     A resumed run trusts an existing result unless it was a not-run record; a
     quota signal stops the agent phase before the (pointless) test phase; two
-    consecutive empty agent replies stop the leg.
+    consecutive empty agent replies stop the leg. A provider ``ERROR`` retries
+    the same task in a fresh container on a cleaned cell -- the image is
+    reused, never rebuilt -- and lands as a not-run provider error once the
+    retries are spent.
     """
     async with sem:
         run_dir = RESULTS_ROOT / cfg["run_id"] / "tb" / leg / task["id"]
@@ -387,44 +395,83 @@ async def run_one(
             print(f"[{leg}] {task['id']}: BUILD-FAILED")
             return
         container = ""
+        retries = 0
+        detail = None
+        agent = None
+        while True:
+            try:
+                container = await start_container(task, cfg["run_id"], leg)
+                await copy_task_files(task, container)
+                await write_task_brief(task, container)
+                agent = await run_agent(task, container, selection, cfg, run_dir)
+            except Exception as exc:  # one task must never take the run down
+                result["error"] = f"{type(exc).__name__}: {exc}"[:2000]
+                agent = None
+                detail = None
+                break
+            detail = detect_provider_error(
+                run_dir / "events.jsonl",
+                stderr=agent["stderr"],
+                stdout=agent["prediction"],
+                returncode=agent["returncode"],
+            )
+            if agent.get("returncode") == QUOTA_EXIT:
+                detail = None
+            if detail is not None and retries < cfg["provider_retries"]:
+                retries += 1
+                stats.retries += 1
+                await stop_container(container)
+                container = ""
+                clean_cell(run_dir)
+                await asyncio.sleep(provider_retry_delay(retries))
+                continue
+            break
         try:
-            container = await start_container(task, cfg["run_id"], leg)
-            await copy_task_files(task, container)
-            await write_task_brief(task, container)
-            agent = await run_agent(task, container, selection, cfg, run_dir)
-            result["prediction"] = agent["prediction"]
-            result["timeout"] = agent["timeout"]
-            result["seconds"] = round(agent["seconds"], 1)
-            result["error"] = agent["error"]
-            quota = agent.get("returncode") == QUOTA_EXIT
-            if quota:
-                abort.quota_task_failed()
+            if detail is not None:
+                stats.exhausted += 1
+                text = str(detail.get("text", "")).strip() or "provider failure"
+                if agent is not None:
+                    result["seconds"] = round(agent["seconds"], 1)
+                result["score"] = False
                 result["error"] = (
-                    result["error"] or agent["stderr"][-2000:] or "provider quota"
+                    f"provider error after {retries + 1} attempts: {text}"
                 )
-            elif (
-                not result["timeout"]
-                and agent["returncode"] == 0
-                and not result["error"]
-                and not result["prediction"].strip()
-            ):
-                result["error"] = "empty output"
-                gate.record(True)
-            else:
-                gate.record(False)
-            result["session_jsonl"] = archive_session(run_dir / "data", run_dir)
-            meta = transcript_response_meta(result["session_jsonl"])
-            if meta:
-                result["response_meta"] = meta
-            if not quota:
-                await copy_tests(task, container)
-                test_rc, test_tail, test_timed_out = await run_tests(
-                    task, container
-                )
-                result["test_exit_code"] = test_rc
-                result["test_phase_timed_out"] = test_timed_out
-                result["test_output_tail"] = test_tail
-                result["score"] = test_rc == 0
+                result["provider_error"] = True
+                result["not_run"] = True
+            elif agent is not None:
+                result["prediction"] = agent["prediction"]
+                result["timeout"] = agent["timeout"]
+                result["seconds"] = round(agent["seconds"], 1)
+                result["error"] = agent["error"]
+                quota = agent.get("returncode") == QUOTA_EXIT
+                if quota:
+                    abort.quota_task_failed()
+                    result["error"] = (
+                        result["error"] or agent["stderr"][-2000:] or "provider quota"
+                    )
+                elif (
+                    not result["timeout"]
+                    and agent["returncode"] == 0
+                    and not result["error"]
+                    and not result["prediction"].strip()
+                ):
+                    result["error"] = "empty output"
+                    gate.record(True)
+                else:
+                    gate.record(False)
+                result["session_jsonl"] = archive_session(run_dir / "data", run_dir)
+                meta = transcript_response_meta(result["session_jsonl"])
+                if meta:
+                    result["response_meta"] = meta
+                if not quota:
+                    await copy_tests(task, container)
+                    test_rc, test_tail, test_timed_out = await run_tests(
+                        task, container
+                    )
+                    result["test_exit_code"] = test_rc
+                    result["test_phase_timed_out"] = test_timed_out
+                    result["test_output_tail"] = test_tail
+                    result["score"] = test_rc == 0
         except Exception as exc:  # one task must never take the run down
             result["error"] = f"{type(exc).__name__}: {exc}"[:2000]
         finally:
@@ -454,15 +501,18 @@ async def drive(cfg: dict, legs_cfg: dict) -> str | None:
     tasks = [materialize_task(task, cfg["run_id"]) for task in tasks]
     sem = asyncio.Semaphore(cfg["concurrency"])
     abort = Abort()
+    stats = ProviderRetryStats()
     jobs = []
     for selection in legs_cfg["legs"].get("coco", []):
         leg = leg_slug("coco", selection)
         gate = EmptyGate(abort, leg)
         jobs += [
-            run_one(sem, task, leg, selection, cfg, abort, gate) for task in tasks
+            run_one(sem, task, leg, selection, cfg, abort, gate, stats)
+            for task in tasks
         ]
     print(f"running {len(jobs)} tb tasks (concurrency {cfg['concurrency']})")
     await asyncio.gather(*jobs)
+    print(stats.summary())
     return abort.summary()
 
 
@@ -475,6 +525,12 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=None, help="per-task seconds")
     parser.add_argument("--config-home", default="/workspace/eval/config-home")
     parser.add_argument("--concurrency", type=int, default=None)
+    parser.add_argument(
+        "--provider-retries",
+        type=int,
+        default=5,
+        help="retries for a task that ends in a provider error (default 5)",
+    )
     parser.add_argument("--coco", default=str(_default_coco()))
     parser.add_argument("--tb-dir", default="/workspace/tb")
     args = parser.parse_args()
@@ -503,6 +559,7 @@ def main() -> None:
                     args.concurrency if args.concurrency is not None
                     else int(legs_cfg["concurrency"])
                 ),
+                "provider_retries": args.provider_retries,
                 "coco": args.coco,
                 "tb_dir": Path(args.tb_dir),
             },
