@@ -43,6 +43,7 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 | gaia-20261120a | 2026-11-20 | `58805bc`（work-guard、后台任务） | 默认，全量 30 | 有效：mid 18/30、long 12/30（provider 错误重试后无污染） |
 | tb-20261121a | 2026-11-21 | `58805bc`（work-guard、后台任务） | 默认，全量 24 | 有效：mid 16/24、long 8/24（provider 错误重试后无污染） |
 | cc-20261121a | 2026-11-21 | Claude Code 原生 CLI（driver `ced29d2`） | 别名 `mid-model[1m]`，24 题全量 | 有效：15/24；2 题触及 1800 s 上限，无 provider 错误 |
+| cc-20261122a | 2026-11-23 | Claude Code 原生 CLI（driver `8347648`） | 复跑 `cc-20261121a` 的 9 个失败题，配置不变 | 有效：4/9 翻回通过；5 题两轮同向失败 |
 | gaia-20261121b | 2026-11-21 | `58805bc` | `work-guard.enabled: false`，13 题子集 | 有效：mid 7/13、long 5/13（守卫因果对照） |
 
 ## 后续实验轮（预注册）
@@ -94,7 +95,7 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 - Provider 重试：非零退出命中 provider 标记，或既无最终回复也无工具调用时，清 cell 后按 `--provider-retries`（默认 3）退避重跑；用尽记 `provider_error: true, not_run: true`。
 - 可比性：任务与补丁一致；别名不同（Claude leg 用 `mid-model[1m]`，coco legs 用 `mid-model`），工具实现（Claude Code 内置工具与 eval sandbox-tools）、容器内配置与 work-guard 也不同，因此只做题级对照，绝对分不与 coco leg 混合陈述。打过补丁的 cell 仍与上游榜单不可直接横向比较。
 
-全量轮 `cc-20261121a`：15/24；同题 coco mid 16/24、coco long 8/24。`build-tcc-qemu` 与 `security-vulhub-minio` 触及 1800 s 上限（前者测试仍通过），超时 cell 的成绩是下限。
+全量轮 `cc-20261121a`：15/24；同题 coco mid 16/24、coco long 8/24。`build-tcc-qemu` 与 `security-vulhub-minio` 触及 1800 s 上限（前者测试仍通过），超时 cell 的成绩是下限。失败题同配置复跑（`cc-20261122a`）翻回 4/9，cell 级方差大，一题差距在轮内噪声内。
 
 用法（评测节点的 eval venv；bind mount 内的仓库 `.venv` 不可写）：
 
