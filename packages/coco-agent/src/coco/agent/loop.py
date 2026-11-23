@@ -144,6 +144,11 @@ _NO_INFO_PREFIXES = (
 #: Whole results that carry no information: no matches or no output at all.
 _NO_INFO_RESULTS = ("(no matches)", "(no output)")
 
+#: Tool-side rejections and failures: no new information, but no evidence of a
+#: loop either. A model that misnames a tool or sends bad arguments is stuck
+#: on the tool surface, not repeating itself, so these leave the streak alone.
+_NEUTRAL_PREFIXES = ("(invalid arguments", "(unknown tool", "(error:")
+
 
 def _no_info(text: str) -> bool:
     """Whether the already-stripped ``result`` tells a turn guard nothing new.
@@ -157,16 +162,28 @@ def _no_info(text: str) -> bool:
     return text == "exit 0"
 
 
+def _neutral(text: str) -> bool:
+    """Whether the already-stripped ``result`` is a tool-side rejection or
+    failure: invalid arguments, an unknown tool, or a tool error."""
+    return text.startswith(_NEUTRAL_PREFIXES)
+
+
 def _failed_exit(text: str) -> bool:
     """Whether the already-stripped ``result`` is a command run that exited
-    non-zero."""
-    head = text.split("\n", 1)[0].split()
-    if len(head) < 2 or head[0] != "exit":
+    non-zero with no output beyond its exit line.
+
+    A failed command that printed something taught the turn something: its
+    new output is progress even though the exit was non-zero.
+    """
+    head, sep, rest = text.partition("\n")
+    fields = head.split()
+    if len(fields) < 2 or fields[0] != "exit":
         return False
     try:
-        return int(head[1]) != 0
+        code = int(fields[1])
     except ValueError:
         return False
+    return code != 0 and not (sep and rest.strip())
 
 
 def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, str]:
@@ -506,12 +523,15 @@ class AgentLoop(Plugin, Loop):
                         sum(background_caller()) if background_caller else 0
                     )
                     if background_running == 0:
-                        if batch_observations and all(
-                            not o.ok for o in batch_observations
+                        if not batch_observations or any(
+                            o.ok for o in batch_observations
                         ):
-                            streak += 1
-                        else:
                             streak = 0
+                        elif not all(o.neutral for o in batch_observations):
+                            # A round of only tool rejections is stuck on the
+                            # tool surface, not repeating itself: the streak
+                            # holds instead of growing.
+                            streak += 1
                     snapshot = TurnSnapshot(
                         rounds=rounds,
                         model_calls=model_calls,
@@ -749,8 +769,13 @@ class AgentLoop(Plugin, Loop):
             repeat = count > 0
             duplicate_result = result_digest in result_digests
             no_info = _no_info(stripped)
+            neutral = _neutral(stripped)
             ok = not (
-                repeat or duplicate_result or no_info or _failed_exit(stripped)
+                repeat
+                or duplicate_result
+                or no_info
+                or _failed_exit(stripped)
+                or neutral
             )
             seen[(call.name, args_digest)] = count + 1
             result_digests.add(result_digest)
@@ -764,6 +789,7 @@ class AgentLoop(Plugin, Loop):
                     duplicate_result=duplicate_result,
                     no_info=no_info,
                     ok=ok,
+                    neutral=neutral,
                 )
             )
         return observations

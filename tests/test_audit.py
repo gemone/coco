@@ -934,6 +934,68 @@ async def test_identical_no_info_rounds_build_a_streak_and_a_productive_round_re
     assert [(e.detail or {})["action"] for e in guards] == ["nudge"]
 
 
+async def test_a_failed_exit_with_new_output_counts_as_progress():
+    """A non-zero exit that printed something is information: the streak stays
+    at zero. The same failed command again is a repeat and counts as none."""
+    VaryingTool.results = {"a": "exit 1\nfirst line of output"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        Message.agent("done"),
+        guard=StreakGuard,
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.no_progress_streak for s in StreakGuard.snapshots] == [0, 1]
+    assert StreakGuard.snapshots[0].observations[-1].ok is True
+    assert StreakGuard.snapshots[1].observations[-1].repeat is True
+
+
+async def test_a_failed_exit_without_output_is_no_progress():
+    """A non-zero exit with nothing but its exit line is a no-op: the streak
+    grows exactly as it does for ``(no output)``."""
+    VaryingTool.results = {"a": "exit 1"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        Message.agent("done"),
+        guard=StreakGuard,
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.no_progress_streak for s in StreakGuard.snapshots] == [1, 2]
+    assert StreakGuard.snapshots[0].observations[-1].ok is False
+
+
+async def test_tool_rejections_are_neutral_and_leave_the_streak():
+    """A round of invalid arguments is neither progress nor a loop: the streak
+    holds, even when the same bad call repeats. A following no-output round
+    then counts as one."""
+    VaryingTool.results = {
+        "a": "(invalid arguments: bad json)",
+        "b": "(no output)",
+    }
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        vary(3, "b"),
+        Message.agent("done"),
+        guard=StreakGuard,
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.no_progress_streak for s in StreakGuard.snapshots] == [0, 0, 1]
+    assert StreakGuard.snapshots[0].observations[-1].neutral is True
+    assert StreakGuard.snapshots[1].observations[-1].repeat is True
+    assert StreakGuard.snapshots[1].observations[-1].neutral is True
+
+
 async def test_a_live_background_job_freezes_the_streak():
     """While a background job runs, a round that would look unproductive is
     neither counted nor reset: the turn is waiting, not stuck."""

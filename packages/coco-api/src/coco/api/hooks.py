@@ -164,9 +164,14 @@ class ToolObservation:
     in the turn. ``no_info`` says the result carries no new information: it is
     an empty result, ``(no matches)``, no output, a timeout, invalid
     arguments, an unknown tool, an error, or a refusal -- it deliberately does
-    not consider repeats, which ``duplicate_result`` judges. ``ok`` is false
-    for a repeat, a duplicate result, a no-info result, an ``(error:`` result,
-    and a command that exited non-zero.
+    not consider repeats, which ``duplicate_result`` judges. ``neutral`` says
+    the result is a tool-side rejection or failure -- invalid arguments, an
+    unknown tool, a tool error -- that carries no new information but is no
+    evidence of a loop either: a round of only neutral results neither grows
+    nor resets the no-progress streak, while its repeats and duplicate results
+    still count. ``ok`` is false for a repeat, a duplicate result, a no-info
+    result, a neutral result, and a command that exited non-zero with no
+    output beyond its exit line.
     """
 
     tool: str
@@ -177,6 +182,7 @@ class ToolObservation:
     duplicate_result: bool
     no_info: bool
     ok: bool
+    neutral: bool = False
 
 
 @dataclass(frozen=True)
