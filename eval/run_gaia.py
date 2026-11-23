@@ -672,6 +672,8 @@ async def drive(cfg: dict) -> str | None:
     for kind, selections in legs_cfg["legs"].items():
         if kind != "coco":
             continue  # anchor legs belong to run_anchor.py
+        if cfg.get("coco_legs") is not None:
+            selections = cfg["coco_legs"]
         for selection in selections:
             leg = leg_slug(kind, selection)
             gate = EmptyGate(abort, leg)
@@ -730,6 +732,9 @@ def main() -> None:
                 "concurrency": concurrency,
                 "provider_retries": args.provider_retries,
                 "coco": args.coco,
+                # The filtered selection list: drive() reloads legs.yaml, so
+                # the --legs cut has to travel with the config.
+                "coco_legs": list(legs_cfg["legs"].get("coco", [])),
             }
         )
     )
