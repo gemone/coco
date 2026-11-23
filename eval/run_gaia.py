@@ -474,8 +474,11 @@ async def run_one(
             attempts = 0
             while True:
                 try:
+                    # --new: coco chat resumes the latest stored session by
+                    # default, and a cell dir may already hold one from an
+                    # earlier pass; a scored turn must start from nothing.
                     proc = await asyncio.create_subprocess_exec(
-                        cfg["coco"], "chat", "-p", "agent", "--final-only",
+                        cfg["coco"], "chat", "-p", "agent", "--new", "--final-only",
                         "--model", selection,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,

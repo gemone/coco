@@ -260,8 +260,10 @@ async def run_agent(
     env["COCO_DATA_HOME"] = str(data_home)
     env["COCO_CONFIG_HOME"] = str(task_config_home(cfg, run_dir))
     prompt = PROMPT_TEMPLATE.format(instruction=task["instruction"])
+    # --new: coco chat resumes the latest stored session by default; a cell
+    # dir can hold one from an earlier pass, and a scored turn must not.
     proc = await asyncio.create_subprocess_exec(
-        cfg["coco"], "chat", "-p", "eval-code", "--final-only",
+        cfg["coco"], "chat", "-p", "eval-code", "--new", "--final-only",
         "--model", selection,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
