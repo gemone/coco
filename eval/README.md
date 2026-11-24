@@ -45,6 +45,10 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 | cc-20261121a | 2026-11-21 | Claude Code 原生 CLI（driver `ced29d2`） | 别名 `mid-model[1m]`，24 题全量 | 有效：15/24；2 题触及 1800 s 上限，无 provider 错误 |
 | cc-20261122a | 2026-11-23 | Claude Code 原生 CLI（driver `8347648`） | 复跑 `cc-20261121a` 的 9 个失败题，配置不变 | 有效：4/9 翻回通过；5 题两轮同向失败 |
 | gaia-20261121b | 2026-11-21 | `58805bc` | `work-guard.enabled: false`，13 题子集 | 有效：mid 7/13、long 5/13（守卫因果对照） |
+| gaia-20261124a | 2026-11-24 | `58805bc` | driver `--new` 修复后的干净重跑，全量 30 × 2 legs | 有效：60/60 单 turn；mid 3/30、long 11/30。mid 与 18/30 不可比：同窗口内模型输出由简洁变为冗长（旧首跑 1/30 多行，本轮 19/30） |
+| gaia-20261124b-off | 2026-11-24 | `58805bc` + 守卫修复 `ff00096`（节点工作树同步） | 13 题子集，strict 关 | 有效：7/13 |
+| gaia-20261124c-strict | 2026-11-24 | 同上 + strict `88c57f4` | 13 题子集，`agent-loop.strict_final_answer: true` | 有效：9/13（+2：`04a04a9b` 归因 strict，`e4e91f1c` 为同窗口噪声）；无回归 |
+| gaia-20261124d | 2026-11-24 | 同上 + capilogue strict `0ca79ca` | 复跑 `935e2cff` 验证 capilogue 缺口 | 有效：PASS（`Research`，未触发 capilogue；机制由单测钉死） |
 
 ## 后续实验轮（预注册）
 
@@ -64,6 +68,15 @@ incomplete-turn 守卫（`c73033b`）的验证轮使用 13 题配对子集，不
 - 配置：独立 `/workspace/eval/config-home-maxrounds`（config.yaml 的 `agent-loop.max_rounds: 60`），其余默认。
 - 范围：`validation_rerun.ids`，两 coco legs。
 - 判读：对照 `gaia-20261118a`；记录 `round_limit` correction 次数与触顶题的题级结果。
+
+### strict final answer（2026-11-24）
+
+- 目的：当前模型窗口的 GAIA 失败以终局答案形态为主（干净重跑 27 个 mid 失败里 19 个是答案在但多行/markdown）。prompt 里已有 “Output only the final answer.” 但模型不听，所以改在 loop 的终局回复上做形状校验。
+- 机制：`agent-loop.strict_final_answer: true` 时，多行、>200 字符、markdown 强调/代码、列表或标题开头的终局回复触发一次纠正调用，要求单行裸答案；纠正回复不可用时保留原回复。capilogue（轮数耗尽/守卫停止后的收尾）同样用严格提示，并对仍然冗长的回复再纠正一次。
+- 配置：`/workspace/eval/config-home-gaia-strict`（共享配置 + `agent-loop: {strict_final_answer: true}`）；默认 profile 不开启。
+- 范围：13 题子集、mid leg；两臂同窗口顺序执行，唯一差异是开关。
+- 结果：off 7/13 → strict 9/13；3 次触发，1 次可归因救回（`04a04a9b` 多行 → `41`），1 次纠正后值仍错（`48eb8242` → `80`，非格式问题），1 次暴露 capilogue 缺口（`935e2cff`，已修）。无回归。
+- 限制：单行带单位的答案（`5d0080cb` 的 `0.1777 m³`）不触发形状校验，仍判错；n=13 的 +2 在噪声带内，需全量轮确认。
 
 ## 计分规则
 
@@ -229,6 +242,10 @@ eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e 
 
 工具的前台上限默认 180s，可经 config 调整：内置工具用 `tools.timeout_cap`，沙箱工具用 `sandbox.timeout_cap`。调高上限只放宽前台调用，后台任务不受该上限约束。
 
+## 模型行为漂移（2026-11-24）
+
+同一 prompt、config 与框架代码下，`mid-model` 的输出风格在 11-20 与 11-24 之间变了：`gaia-20261120a` 首跑 30 个答案只有 1 个多行/markdown，`gaia-20261124a` 有 19/30。例：`023e9d44` 旧答 `8`（对），新答 `**$8.00**\n\n- I-40 …`（错）。因此 18/30 与 3/30 是两个模型行为的测量，跨轮比较（包括 CC 与 coco 的 tb 对照）必须同窗口重跑；`--legs` 与 `--new` 之外的框架差异不能单独解释分数变化。
+
 ## Driver v2（tb-20261113b 起）
 
 首轮（tb-20261113）之后修了 driver 的三处测量缺陷，数字以 v2 为准：
@@ -244,3 +261,8 @@ eval/sandbox-tools 是 eval-only 的 uv 可安装发行版（`uv pip install -e 
 ### v3 追加：mid-model 的 reasoning 预算
 
 `agw/mid-model` 在三处 eval config home（容器 /workspace/config-home、/workspace/config-home-agent，host ~/.config/coco/config.yaml）带 `params.max_tokens: 16384`（reasoning 预算余量，防 reasoning 吃满预算产出空正文），自第三轮跑分起生效。
+
+### v4 追加：会话隔离与 legs 过滤（2026-11-24）
+
+- `--new`：每个计分 cell 用全新 data home。`gaia-20261120a` 的 28/30 个 mid cell 在二次 `coco chat` 时续用了上一轮 transcript，导致 mid 的 18/30 是两次尝试的混合；修复后的 `gaia-20261124a` 60/60 cell 单 turn。
+- `--legs`：`drive()` 重新 `load_legs()` 丢弃了 main 的过滤结果，flag 实际从不生效（`gaia-20261124a` 因此跑了 60 cell 而不是 30）。`26106b7` 把过滤后的 coco selection 随 config 传入。

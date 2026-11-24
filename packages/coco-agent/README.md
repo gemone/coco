@@ -12,7 +12,12 @@ the core never imports.
   approved calls together; results land in the session in call order. The
   `agent-loop` section of `config.yaml` sets `max_rounds` (default 40) and
   per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
-  behaves as `allow`, the rest as `ask`). The turn emits `TURN_STARTED`,
+  behaves as `allow`, the rest as `ask`). `strict_final_answer` (default
+  false) makes the loop judge the final reply by its shape: several lines, a
+  long explanation, markdown emphasis or code, or a list opening each earn one
+  corrective call asking for the bare value. The wrapped reply never lands; a
+  correction that comes back unusable keeps it, since the wrapped answer still
+  beats a marker. The turn emits `TURN_STARTED`,
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
   `TOOL_STARTED`, `TOOL_FINISHED`, `GUARD` and `TURN_FINISHED` on one causal
   chain. `GUARD` reports a turn guard's applied `action` (`nudge` or `stop`),
@@ -147,10 +152,9 @@ the core never imports.
   up/down move the highlight, tab or enter accepts the highlighted name into
   the editor (a second enter submits), escape closes. Line mode has no panel;
   `/model` with no argument prints the usage line. `/reload` re-reads
-  configuration and the credential cache without re-solving the assembly; a
-  selection that still resolves survives, one that does not is cleared with a
-  report. With `--final-only` stdout carries only the authoritative per-turn
-  reply, for machine consumption; stderr keeps status, reasoning and tools.
+  configuration and the
+  credential cache without re-solving the assembly; a selection that still
+  resolves survives, one that does not is cleared with a report.
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation
   that needs no network. The bundled `echo` profile assembles it for tests and
   development; the add-provider `type` list never offers `echo`. Real providers
@@ -183,4 +187,6 @@ errors go to stderr. The conversation continues by default (latest session,
 `--new`, `--resume <prefix>`); `--ephemeral` keeps it in memory and touches no
 session file, and cannot be combined with `--resume`. `--model
 <provider>/<model>` selects the model for that run only and leaves the
-remembered selection alone.
+remembered selection alone. With `--final-only` stdout carries only the
+authoritative per-turn reply, for machine consumption; stderr keeps status,
+reasoning and tools.
