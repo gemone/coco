@@ -22,6 +22,7 @@ from coco.agent.loop import (
     _EMPTY_REPLY_MARKER,
     _FINAL_ANSWER_NUDGE,
     _GUARD_NUDGE,
+    _STRICT_CAPILOGUE_PROMPT,
     _TRUNCATED_NUDGE,
     _UNPARSED_NUDGE,
     _UNPARSED_REPLY_MARKER,
@@ -772,8 +773,50 @@ async def test_an_empty_capilogue_reply_marks_the_drop_explicitly():
     assert asked == answered == {"t1", "t2", "t3"}, "the ledger stays balanced"
 
 
-# --- the turn guard -----------------------------------------------------------------
+async def test_the_strict_capilogue_asks_once_for_a_bare_answer():
+    """Under ``strict_final_answer`` the closing round asks for the bare value
+    up front, and a reply that still arrives wrapped earns one more call."""
+    outcome = await scripted_turn(
+        call(1),
+        call(2),
+        call(3),
+        Message.agent("**80**\n\n- 72 caiman"),
+        Message.agent("80"),
+        loop_config={"max_rounds": 2, "strict_final_answer": True},
+    )
 
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 5, "the strict retry is one more call"
+    assert ScriptedModel.tools_seen[4] == ()
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections[0] == {"text": _STRICT_CAPILOGUE_PROMPT, "reason": "round_limit"}
+    assert {
+        "text": _FINAL_ANSWER_NUDGE,
+        "reason": "final_answer_multiline",
+    } in corrections
+    assert [m.text for m in ScriptedModel.messages_seen[4][-1:]] == [
+        _FINAL_ANSWER_NUDGE
+    ], "the retry is call-time state, never appended"
+    assert outcome.session.messages[-1].content == "80"
+
+
+async def test_a_bare_strict_capilogue_needs_no_correction():
+    outcome = await scripted_turn(
+        call(1),
+        call(2),
+        call(3),
+        Message.agent("80"),
+        loop_config={"max_rounds": 2, "strict_final_answer": True},
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 4
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [{"text": _STRICT_CAPILOGUE_PROMPT, "reason": "round_limit"}]
+    assert outcome.session.messages[-1].content == "80"
+
+
+# --- the turn guard -----------------------------------------------------------------
 
 class NudgeThenStop(RecordingGuard):
     """A scripted guard: a nudge, then a stop, in snapshot order."""

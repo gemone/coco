@@ -45,6 +45,14 @@ _CAPILOGUE_PROMPT = (
     "one short line."
 )
 
+#: The same closing round under ``strict_final_answer``: the bare value is
+#: asked for up front, and a reply that still arrives wrapped earns one more
+#: corrective call.
+_STRICT_CAPILOGUE_PROMPT = (
+    "Round budget exhausted. Do not call tools; reply now with only the "
+    "final answer: one line, no markdown, no units, no explanation."
+)
+
 #: The default corrective prompt for a guard's nudge when its verdict carries
 #: no text of its own.
 _GUARD_NUDGE = (
@@ -744,11 +752,12 @@ class AgentLoop(Plugin, Loop):
         the loop's own calls.
         """
         marker = _WORK_GUARD_STOP if reason == "work_guard_stop" else _ROUND_LIMIT
-        correction = Message.human(_CAPILOGUE_PROMPT)
+        prompt = _STRICT_CAPILOGUE_PROMPT if self._strict_final_answer else _CAPILOGUE_PROMPT
+        correction = Message.human(prompt)
         ctx.emit(
             Event(
                 kind=EventKind.CORRECTION,
-                detail={"text": _CAPILOGUE_PROMPT, "reason": reason},
+                detail={"text": prompt, "reason": reason},
             )
         )
         sink = DeltaCoalescer(ctx)
@@ -770,6 +779,53 @@ class AgentLoop(Plugin, Loop):
         reply = msgspec.structs.replace(
             reply, reasoning=sink.reasoning or None, timestamp=time.time()
         )
+        problem = (
+            _final_answer_problem(reply.text) if self._strict_final_answer else None
+        )
+        if problem is not None:
+            # The closing round still arrived wrapped: one more corrective
+            # call asks for the bare value. A retry that is unusable keeps the
+            # wrapped reply -- it still carries the answer.
+            retry_reason = f"final_answer_{problem}"
+            ctx.emit(
+                Event(
+                    kind=EventKind.CORRECTION,
+                    detail={"text": _FINAL_ANSWER_NUDGE, "reason": retry_reason},
+                )
+            )
+            ctx.emit(
+                Event(
+                    kind=EventKind.RETRY,
+                    detail={"reason": retry_reason, "attempt": "1"},
+                )
+            )
+            retry_sink = DeltaCoalescer(ctx)
+            try:
+                if on_call is not None:
+                    on_call()
+                retry = await model.complete(
+                    [*base.messages, Message.human(_FINAL_ANSWER_NUDGE)],
+                    spec=spec,
+                    tools=(),
+                    on_delta=retry_sink.feed,
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    retry_sink.flush()
+                with contextlib.suppress(Exception):
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}
+                        )
+                    )
+                raise
+            retry_sink.flush()
+            if _incomplete(retry, retry_sink.reasoning) is None:
+                reply = msgspec.structs.replace(
+                    retry,
+                    reasoning=retry_sink.reasoning or None,
+                    timestamp=time.time(),
+                )
         ctx.emit(
             Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.text})
         )
