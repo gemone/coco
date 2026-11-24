@@ -85,6 +85,14 @@ _UNPARSED_NUDGE = (
     "Re-send it as a tool call, or give the final answer in one short line."
 )
 
+#: The final-answer nudge, for turns configured ``strict_final_answer``: the
+#: reply carries the answer but wraps it in prose, markdown or several lines.
+#: One corrective turn asks for the bare value.
+_FINAL_ANSWER_NUDGE = (
+    "Reply with only the final answer: one line, no markdown, no units, "
+    "no explanation."
+)
+
 #: Distinctive fragments of a tool-call template that leaked into the reply
 #: text instead of arriving as a structured ``tool_calls`` entry. Ordinary
 #: prose never carries these; ``to=`` alone does, so it is deliberately not a
@@ -186,6 +194,37 @@ def _failed_exit(text: str) -> bool:
     return code != 0 and not (sep and rest.strip())
 
 
+#: A final reply is judged by its shape, not its wording: one short line with
+#: no markdown. Anything longer is asked for again once.
+_FINAL_ANSWER_MAX_CHARS = 200
+_FINAL_ANSWER_MARKS = ("**", "__", "```", "`")
+
+
+def _final_answer_problem(text: str) -> str | None:
+    """Why ``text`` is not a bare final answer, or ``None`` when it is.
+
+    An empty reply is the incomplete guard's business, not this one. Otherwise
+    the reply is a problem when it spans lines, runs long, carries markdown
+    emphasis or code, or opens like a list or heading.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return None
+    lines = [line for line in stripped.splitlines() if line.strip()]
+    if len(lines) > 1:
+        return "multiline"
+    line = lines[0]
+    if len(line) > _FINAL_ANSWER_MAX_CHARS:
+        return "too_long"
+    if any(mark in line for mark in _FINAL_ANSWER_MARKS):
+        return "markdown"
+    if line.startswith(("#", "-", "*", ">")) or (
+        line[:1].isdigit() and ". " in line[:4]
+    ):
+        return "list"
+    return None
+
+
 def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, str]:
     """The GUARD event's detail: the applied verdict and the snapshot's counts."""
     return {
@@ -260,9 +299,12 @@ class AgentLoop(Plugin, Loop):
     adapters without being reassembled. The loop stores neither.
 
     Its ``agent-loop`` config section: ``max_rounds`` bounds the tool rounds
-    of one turn (default 40), and ``permissions`` maps a tool name to
+    of one turn (default 40), ``permissions`` maps a tool name to
     ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
-    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise. When a
+    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise -- and
+    ``strict_final_answer`` (default false) makes the loop ask once for a
+    bare one-line answer when the final reply arrives wrapped in prose or
+    markdown. When a
     ``review_tool`` implementation is assembled, every non-read-only call is
     reviewed before the gate: an ``allow`` verdict is the approval, so the
     operator prompt is skipped; a ``deny`` verdict becomes the call's result
@@ -278,6 +320,7 @@ class AgentLoop(Plugin, Loop):
     def __init__(self) -> None:
         self._max_rounds = 40
         self._permissions: dict[str, str] = {}
+        self._strict_final_answer = False
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
@@ -288,6 +331,7 @@ class AgentLoop(Plugin, Loop):
         section = ctx.config()
         self._max_rounds = section.get("max_rounds", self._max_rounds)
         self._permissions = dict(section.get("permissions", {}))
+        self._strict_final_answer = section.get("strict_final_answer") is True
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
@@ -353,6 +397,7 @@ class AgentLoop(Plugin, Loop):
             # text once the round budget is spent; and the turn's explicit
             # marker when a retry produced nothing to commit.
             resumed = False
+            final_retry = False
             capilogue = ""
             final_marker = ""
             # The turn guard's cumulative counters and the latest round's
@@ -474,6 +519,45 @@ class AgentLoop(Plugin, Loop):
                     # lands, and the turn's close names the drop.
                     ctx.emit(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
                     break
+                if (
+                    not reply.tool_calls
+                    and self._strict_final_answer
+                    and not final_retry
+                ):
+                    problem = _final_answer_problem(reply.text)
+                    if problem is not None:
+                        # The answer arrived wrapped in prose or markdown:
+                        # one corrective call asks for the bare value, and the
+                        # verbose reply never lands. A retry that is unusable
+                        # keeps the verbose reply -- it still carries the
+                        # answer, where the marker carries none.
+                        final_retry = True
+                        reason = f"final_answer_{problem}"
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.CORRECTION,
+                                detail={"text": _FINAL_ANSWER_NUDGE, "reason": reason},
+                            )
+                        )
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.RETRY,
+                                detail={"reason": reason, "attempt": "1"},
+                            )
+                        )
+                        base = session.fork()
+                        retry_sink = DeltaCoalescer(ctx)
+                        count_model_call()
+                        retry_reply = await model.complete(
+                            [*base.messages, Message.human(_FINAL_ANSWER_NUDGE)],
+                            spec=spec,
+                            tools=tools,
+                            on_delta=retry_sink.feed,
+                        )
+                        retry_sink.flush()
+                        if _incomplete(retry_reply, retry_sink.reasoning) is None:
+                            reply = retry_reply
+                            sink = retry_sink
                 # The reply's clock: when it joined the conversation, so the
                 # transcript can order by time later. Providers never send the
                 # field; the loop owns the stamp. The call's thinking rides on

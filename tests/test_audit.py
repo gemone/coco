@@ -20,6 +20,7 @@ from coco.agent.loop import (
     _CAPILOGUE_PROMPT,
     _EMPTY_NUDGE,
     _EMPTY_REPLY_MARKER,
+    _FINAL_ANSWER_NUDGE,
     _GUARD_NUDGE,
     _TRUNCATED_NUDGE,
     _UNPARSED_NUDGE,
@@ -631,6 +632,66 @@ async def test_plain_prose_is_never_mistaken_for_an_unparsed_tool_call():
     assert len(ScriptedModel.tools_seen) == 1, "no retry"
     assert outcome.session.messages[-1].content == prose
     assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+
+
+# --- the strict final answer -------------------------------------------------------
+
+
+async def test_a_wrapped_final_answer_is_asked_for_once_and_the_bare_one_lands():
+    """Under ``strict_final_answer``, a reply that wraps the answer in prose or
+    markdown gets one corrective call; the verbose reply never lands."""
+    outcome = await scripted_turn(
+        Message.agent("**$8.00**\n\n- I-40: 2,176 mi"),
+        Message.agent("$8.00"),
+        loop_config={"strict_final_answer": True},
+    )
+
+    assert outcome.failure is None
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes[-1].detail == {"reply": "$8.00"}
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": _FINAL_ANSWER_NUDGE, "reason": "final_answer_multiline"}
+    ]
+    retries = [e.detail for e in outcome.events if e.kind is EventKind.RETRY]
+    assert retries == [{"reason": "final_answer_multiline", "attempt": "1"}]
+    assert [m.text for m in ScriptedModel.messages_seen[1][-1:]] == [
+        _FINAL_ANSWER_NUDGE
+    ], "the retry is call-time state, never appended"
+
+
+async def test_a_bare_final_answer_needs_no_correction():
+    outcome = await scripted_turn(
+        Message.agent("8"), loop_config={"strict_final_answer": True}
+    )
+
+    assert outcome.failure is None
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes[-1].detail == {"reply": "8"}
+
+
+async def test_a_verbose_reply_lands_when_strict_final_answer_is_off():
+    outcome = await scripted_turn(Message.agent("**8**"))
+
+    assert outcome.failure is None
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes[-1].detail == {"reply": "**8**"}
+
+
+async def test_an_unusable_correction_keeps_the_wrapped_answer():
+    """A correction that comes back empty is worse than the verbose reply: the
+    reply still carries the answer, where the empty retry carries nothing."""
+    outcome = await scripted_turn(
+        Message.agent("**8**"),
+        Message.agent(""),
+        loop_config={"strict_final_answer": True},
+    )
+
+    assert outcome.failure is None
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes[-1].detail == {"reply": "**8**"}
 
 
 # --- the capilogue round ------------------------------------------------------------
