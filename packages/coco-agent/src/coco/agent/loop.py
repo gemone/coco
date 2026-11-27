@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -115,10 +116,21 @@ _UNPARSED_MARKERS = (
     "to=write_file",
 )
 
+#: The degenerate-reply nudge: a tool-less reply whose body collapsed into
+#: repeated lines is junk generation, not an answer. One corrective turn asks
+#: for the one-line answer.
+_DEGENERATE_NUDGE = (
+    "Your reply degraded into repeated lines. Give the final answer in one "
+    "short line."
+)
+
 #: The turn's reply when a corrective retry also produced no answer and no
 #: tool call: the ledger keeps no empty assistant message, and the turn's
 #: close names the drop instead of ending on empty text.
 _EMPTY_REPLY_MARKER = "(empty reply)"
+
+#: The turn's reply when a degenerate retry still repeats: named, not silent.
+_DEGENERATE_REPLY_MARKER = "(degenerate reply)"
 
 #: The turn's reply when a corrective retry again carried a tool-call
 #: template as text: the call never became structured, so the narration is
@@ -132,6 +144,7 @@ _REPLY_MARKERS = {
     "truncated_empty": _EMPTY_REPLY_MARKER,
     "empty_reply": _EMPTY_REPLY_MARKER,
     "unparsed_tool_call": _UNPARSED_REPLY_MARKER,
+    "degenerate_reply": _DEGENERATE_REPLY_MARKER,
 }
 
 
@@ -281,7 +294,22 @@ def _incomplete(reply: Message, reasoning: str) -> str | None:
         for marker in _UNPARSED_MARKERS
     ):
         return "unparsed_tool_call"
+    if _degenerate(reply.text):
+        return "degenerate_reply"
     return None
+
+
+def _degenerate(text: str) -> bool:
+    """Whether a reply body collapsed into repeating lines.
+
+    Junk generation prints one line four times or more -- the observed
+    failure burned a full output budget repeating one ``echo`` line. Four
+    or more identical non-empty lines cannot be an answer.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 4:
+        return False
+    return max(Counter(lines).values()) >= 4
 
 
 def _restored_call(text: str, reasoning: str) -> ToolCall | None:
@@ -526,6 +554,7 @@ class AgentLoop(Plugin, Loop):
                                 "truncated_empty": _TRUNCATED_NUDGE,
                                 "empty_reply": _EMPTY_NUDGE,
                                 "unparsed_tool_call": _UNPARSED_NUDGE,
+                                "degenerate_reply": _DEGENERATE_NUDGE,
                             }[reason]
                             base = session.fork()
                             correction = Message.human(nudge)

@@ -18,6 +18,8 @@ from msgspec.structs import replace
 
 from coco.agent.loop import (
     _CAPILOGUE_PROMPT,
+    _DEGENERATE_NUDGE,
+    _DEGENERATE_REPLY_MARKER,
     _EMPTY_NUDGE,
     _EMPTY_REPLY_MARKER,
     _FINAL_ANSWER_NUDGE,
@@ -661,6 +663,37 @@ async def test_plain_prose_is_never_mistaken_for_an_unparsed_tool_call():
     assert outcome.failure is None
     assert len(ScriptedModel.tools_seen) == 1, "no retry"
     assert outcome.session.messages[-1].content == prose
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+
+
+async def test_a_degenerate_reply_takes_one_corrective_retry():
+    """A tool-less reply that collapsed into repeated lines is junk
+    generation: one corrective turn asks for the one-line answer, the junk
+    never lands, and a retry that still repeats marks the drop."""
+    junk = "\n".join(["echo ok >> /tmp/DONE_FLAG"] * 5)
+
+    outcome = await scripted_turn(Message.agent(junk), Message.agent("done"))
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "done"
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [{"text": _DEGENERATE_NUDGE, "reason": "degenerate_reply"}]
+
+    outcome = await scripted_turn(Message.agent(junk), Message.agent(junk))
+
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes[-1].detail == {"reply": _DEGENERATE_REPLY_MARKER}
+
+
+async def test_three_repeating_lines_still_read_as_an_answer():
+    """Below four identical lines the reply is an answer, not junk: no retry,
+    nothing dropped."""
+    text = "\n".join(["same line"] * 3)
+
+    outcome = await scripted_turn(Message.agent(text))
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == text
     assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
 
 
