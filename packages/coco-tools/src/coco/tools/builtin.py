@@ -386,12 +386,13 @@ class RunCommand:
     """``run_command``: one bash command; a non-zero exit is data, not failure.
 
     A foreground command runs against a timeout (``_DEFAULT_TIMEOUT``, or the
-    call's ``timeout``, capped at ``_FOREGROUND_CAP``); a timeout kills the
-    command's process group and still returns what it managed to say. The cap
-    is configurable through the ``tools`` config section's ``timeout_cap``
-    (default 180). ``background=true`` starts the command as a task instead,
-    so longer work outlives the turn and is inspected through the ``task``
-    tool; a background task ignores ``timeout``.
+    call's ``timeout``, clamped to the cap with a notice; a milliseconds-shaped
+    value is read as milliseconds). A timeout kills the command's process group
+    and still returns what it managed to say. The cap is configurable through
+    the ``tools`` config section's ``timeout_cap`` (default 180).
+    ``background=true`` starts the command as a task instead, so longer work
+    outlives the turn and is inspected through the ``task`` tool; a background
+    task ignores ``timeout``.
     """
 
     def __init__(self, timeout_cap: float = _FOREGROUND_CAP) -> None:
@@ -402,7 +403,7 @@ class RunCommand:
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout": {"type": "number"},
+                "timeout": {"type": "number", "description": "seconds"},
                 "background": {"type": "boolean"},
             },
             "required": ["command"],
@@ -414,11 +415,20 @@ class RunCommand:
         if background:
             job = _start_job(arguments["command"])
             return f"task {job.id} (pid {job.proc.pid}): running"
+        notice = ""
         if timeout > self._timeout_cap:
-            raise ValueError(
-                f"timeout {timeout:g}s exceeds the {self._timeout_cap:g}s "
-                "foreground cap; re-run with background=true"
-            )
+            if timeout >= 1000.0:
+                # A value like 300000 is milliseconds, not seconds: nobody
+                # asks for 80 hours of foreground time under a 180 s cap.
+                timeout /= 1000.0
+            if timeout > self._timeout_cap:
+                notice = (
+                    f"(timeout capped at {self._timeout_cap:g}s of the requested "
+                    f"{timeout:g}s; use background=true for longer runs)"
+                )
+                timeout = self._timeout_cap
+
+        command = ["bash", "-c", arguments["command"]]
 
         command = ["bash", "-c", arguments["command"]]
         # The command runs in its own session so the timeout can kill the
@@ -474,6 +484,8 @@ class RunCommand:
         out_text = bytes(out).decode("utf-8", errors="replace")
         err_text = bytes(err).decode("utf-8", errors="replace")
         sections = []
+        if notice:
+            sections.append(notice)
         if proc.returncode is not None:
             sections.append(f"exit {proc.returncode}")
         if out_text:

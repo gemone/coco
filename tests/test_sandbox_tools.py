@@ -55,19 +55,26 @@ async def test_run_command_rejects_an_invalid_timeout(bad):
         await sandbox.RunCommand().run({"command": "true", "timeout": bad})
 
 
-async def test_run_command_rejects_a_foreground_timeout_over_the_cap():
-    with pytest.raises(ValueError, match="180s foreground cap"):
-        await sandbox.RunCommand().run({"command": "true", "timeout": 300})
+async def test_run_command_clamps_a_foreground_timeout_over_the_cap(monkeypatch):
+    async def fake_exec(container, command, timeout):
+        return (0, b"", b"", False)
+
+    monkeypatch.setattr(sandbox, "_exec_streamed", fake_exec)
+    out = await sandbox.RunCommand().run({"command": "true", "timeout": 300})
+    assert out.startswith("(timeout capped at 180s of the requested 300s")
+    assert "exit 0" in out
 
 
-async def test_run_command_uses_the_configured_cap():
-    with pytest.raises(ValueError) as err:
-        await sandbox.RunCommand(timeout_cap=200).run(
-            {"command": "true", "timeout": 300}
-        )
-    assert str(err.value) == (
-        "timeout 300s exceeds the 200s foreground cap; re-run with background=true"
+async def test_run_command_uses_the_configured_cap(monkeypatch):
+    async def fake_exec(container, command, timeout):
+        return (0, b"", b"", False)
+
+    monkeypatch.setattr(sandbox, "_exec_streamed", fake_exec)
+    out = await sandbox.RunCommand(timeout_cap=200).run(
+        {"command": "true", "timeout": 300000}
     )
+    assert out.startswith("(timeout capped at 200s of the requested 300s")
+    assert "exit 0" in out, "300000 ms reads as 300 s, which still clamps to the cap"
 
 
 async def test_background_ignores_the_timeout_cap(monkeypatch):

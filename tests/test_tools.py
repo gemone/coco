@@ -106,16 +106,27 @@ async def test_run_command_rejects_an_invalid_timeout(tmp_path, monkeypatch, bad
         await builtin.RunCommand().run({"command": "true", "timeout": bad})
 
 
-async def test_run_command_rejects_a_foreground_timeout_over_the_cap(tmp_path, monkeypatch):
+async def test_run_command_clamps_a_foreground_timeout_over_the_cap(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match="180s foreground cap"):
-        await builtin.RunCommand().run({"command": "true", "timeout": 300})
+    out = await builtin.RunCommand().run({"command": "true", "timeout": 300})
+    assert out.startswith("(timeout capped at 180s of the requested 300s")
+    assert "exit 0" in out
+
+
+async def test_run_command_reads_milliseconds_as_seconds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.RunCommand(timeout_cap=2).run(
+        {"command": "sleep 1", "timeout": 300000}
+    )
+    assert out.startswith("(timeout capped at 2s of the requested 300s")
+    assert "exit 0" in out, "300000 ms reads as 300 s, which still fits after the cap"
 
 
 async def test_run_command_honours_a_configured_timeout_cap(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match="1s foreground cap"):
-        await builtin.RunCommand(timeout_cap=1).run({"command": "true", "timeout": 2})
+    out = await builtin.RunCommand(timeout_cap=1).run({"command": "true", "timeout": 2})
+    assert out.startswith("(timeout capped at 1s of the requested 2s")
+    assert "exit 0" in out
 
 
 async def test_a_background_command_ignores_the_foreground_cap(tmp_path, monkeypatch):
@@ -141,8 +152,8 @@ async def test_coding_tools_reads_the_timeout_cap_from_its_config_section():
         await asm.setup_all()
         tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
         command = next(tool for tool in tools if tool.name == "run_command")
-        with pytest.raises(ValueError, match="5s foreground cap"):
-            await command.run({"command": "true", "timeout": 6})
+        out = await command.run({"command": "true", "timeout": 6})
+        assert out.startswith("(timeout capped at 5s of the requested 6s")
 
 
 async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch):
