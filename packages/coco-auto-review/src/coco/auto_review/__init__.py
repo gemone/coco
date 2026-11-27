@@ -20,8 +20,11 @@ one ``REVIEW`` report and proceeds -- review is fail-open by contract.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TYPE_CHECKING, Any
+
+import msgspec
 
 from coco.api.context import Context
 from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
@@ -49,15 +52,31 @@ _INSTRUCTION = (
 #: How much of a reply the parse-failure message keeps.
 _HEAD = 80
 
+#: The review call's generation budget: a verdict is one word plus a short
+#: reason; the main model's reasoning-heavy budget only adds latency.
+_REVIEW_MAX_TOKENS = 256
+
+#: The verdict cache's bound: identical (tool, arguments) calls keep their
+#: verdict without a second model round-trip; FIFO eviction past the bound.
+_CACHE_MAX = 256
+
+
+def _cache_key(name: str, arguments: dict) -> str:
+    """The cache key for one call: the tool's name and its canonical arguments."""
+    canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
+
 
 class AutoReview(Plugin):
     """Provides the shipped reviewer on the ``review_tool`` contract.
 
     Provides ``ReviewGuard`` so the drive can tell the front whether review is
-    in effect, contributes one ``@hookimpl``, and reads its two options:
-    ``instructions`` -- extra review instructions joining the prompt -- and
+    in effect, contributes one ``@hookimpl``, and reads its options:
+    ``instructions`` -- extra review instructions joining the prompt;
     ``enabled`` -- default true, where false declines every call without a
-    model round-trip. Junk (a non-string instruction, a non-boolean switch)
+    model round-trip; and ``cache`` -- default true, where identical
+    (tool, arguments) calls keep their verdict without a second model
+    round-trip. Junk (a non-string instruction, a non-boolean switch)
     falls back to the defaults, like ``keep_turns`` in compaction: a
     misconfigured review must not block the assembly.
     """
@@ -67,6 +86,8 @@ class AutoReview(Plugin):
     def __init__(self) -> None:
         self._instructions = ""
         self._enabled = True
+        self._cache_enabled = True
+        self._cache: dict[str, ToolVerdict] = {}
 
     @property
     def enabled(self) -> bool:
@@ -84,6 +105,8 @@ class AutoReview(Plugin):
         self._instructions = instructions if isinstance(instructions, str) else ""
         enabled = section.get("enabled", True)
         self._enabled = enabled if isinstance(enabled, bool) else True
+        cache = section.get("cache", True)
+        self._cache_enabled = cache if isinstance(cache, bool) else True
 
     @hookimpl
     async def review_tool(
@@ -112,6 +135,9 @@ class AutoReview(Plugin):
         """
         if not self._enabled or tool.read_only:
             return None
+        key = _cache_key(call.name, arguments)
+        if self._cache_enabled and key in self._cache:
+            return self._cache[key]
         prompt = "\n\n".join(
             part
             for part in (_INSTRUCTION, self._instructions, f"{tool.name} {json.dumps(arguments)}")
@@ -119,9 +145,26 @@ class AutoReview(Plugin):
         )
         reply = await model.complete(
             [Message(role="user", content=prompt, provenance=Provenance.AGENT)],
-            spec=spec,
+            spec=_review_spec(spec),
         )
-        return _parse(reply.text)
+        verdict = _parse(reply.text)
+        if self._cache_enabled:
+            self._cache[key] = verdict
+            if len(self._cache) > _CACHE_MAX:
+                self._cache.pop(next(iter(self._cache)))
+        return verdict
+
+
+def _review_spec(spec: ModelSpec) -> ModelSpec:
+    """The verdict call's budget: one word plus a short reason needs a frac-
+    tion of the main call's budget, and the reasoning-heavy default only adds
+    latency. The prompt stays the caller's.
+    """
+    params = dict(spec.params)
+    limit = params.get("max_tokens")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit > _REVIEW_MAX_TOKENS:
+        params["max_tokens"] = _REVIEW_MAX_TOKENS
+    return msgspec.structs.replace(spec, params=params)
 
 
 def _parse(reply: str) -> ToolVerdict:

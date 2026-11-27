@@ -57,6 +57,7 @@ implementation of the same hook.
 auto-review:
   enabled: true
   instructions: never allow anything under /etc
+  cache: true
 ```
 
 `instructions` is extra review text joining the prompt; the default is "".
@@ -68,5 +69,12 @@ the turn proceeds as if no reviewer were present. Junk (a non-boolean) falls
 back to the default. The option is read once in the plugin's setup, so a
 change takes effect when the process starts; `/reload` re-reads configuration
 but does not rebuild plugins.
+
+`cache` keeps a repeat (tool, arguments) pair's verdict: the second identical
+call is answered from the first verdict, no model round-trip. The default is
+true; junk (a non-boolean) falls back to it. The verdict call itself runs on a
+fraction of the main call's generation budget (256 tokens), because a verdict
+is one word plus a short reason -- the reasoning-heavy default only added
+latency.
 
 Add `auto-review` to a profile's plugin list to assemble it.

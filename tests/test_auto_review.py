@@ -28,6 +28,7 @@ class RecordingModel:
 
     def __init__(self, reply: str = "", error: Exception | None = None) -> None:
         self.calls: list[list[Message]] = []
+        self.specs: list[ModelSpec] = []
         self.reply = reply
         self.error = error
 
@@ -40,6 +41,7 @@ class RecordingModel:
         on_delta: Any = None,
     ) -> Message:
         self.calls.append(list(messages))
+        self.specs.append(spec)
         if self.error is not None:
             raise self.error
         return Message.agent(self.reply)
@@ -71,6 +73,7 @@ async def review(
     tool: WriteTool | ReadTool,
     arguments: Mapping[str, Any] | None = None,
     plugin: AutoReview | None = None,
+    spec: ModelSpec | None = None,
 ) -> Any:
     """One direct call of the hook: the parser tests' entry point."""
     return await (plugin or AutoReview()).review_tool(
@@ -78,7 +81,7 @@ async def review(
         tool=tool,
         arguments=dict(arguments or {}),
         model=model,
-        spec=ModelSpec(id="wire"),
+        spec=spec or ModelSpec(id="wire"),
     )
 
 
@@ -286,3 +289,74 @@ async def test_junk_instructions_fall_back_to_the_default():
     assert verdict == ToolVerdict("deny", "no")
     [prompt] = model.calls[0]
     assert "42" not in prompt.text
+
+
+async def test_identical_calls_keep_the_verdict_without_a_second_round_trip():
+    """The cache answers a repeat (tool, arguments) pair from the first
+    verdict: one model call, two identical verdicts."""
+    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    plugin = AutoReview()
+
+    first = await review(model, tool=WriteTool(), plugin=plugin)
+    second = await review(model, tool=WriteTool(), plugin=plugin)
+
+    assert first == second == ToolVerdict("allow", "fine")
+    assert len(model.calls) == 1
+
+
+async def test_different_arguments_review_again():
+    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    plugin = AutoReview()
+
+    await review(model, tool=WriteTool(), arguments={"path": "x"}, plugin=plugin)
+    await review(model, tool=WriteTool(), arguments={"path": "y"}, plugin=plugin)
+
+    assert len(model.calls) == 2
+
+
+async def test_the_verdict_call_uses_a_fraction_of_the_generation_budget():
+    """The review round-trip wants a word, not the main call's reasoning
+    budget: the spec it forwards caps max_tokens, and a caller-set budget
+    below the cap stays."""
+    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+
+    await review(model, tool=WriteTool(), spec=ModelSpec(id="wire", params={"max_tokens": 16384}))
+
+    assert model.specs[0].params["max_tokens"] == 256
+
+    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+
+    await review(model, tool=WriteTool(), spec=ModelSpec(id="wire", params={"max_tokens": 128}))
+
+    assert model.specs[0].params["max_tokens"] == 128
+
+
+async def test_disabling_the_cache_reviews_every_call():
+    """``cache: false`` takes the verdict cache out: every call is a fresh
+    model round-trip."""
+    found = {"auto-review": entry("auto-review", AutoReview)}
+    app = AppConfig(plugin_config={"auto-review": {"cache": False}})
+    plan = solve(list(found), found, app, "p")
+    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+
+    async with assembly(plan, config=app) as (ctx, asm):
+        await asm.setup_all()
+        answers = ctx.hook.review_tool(
+            call=ToolCall(id="t1", name="write_thing", arguments='{"path": "x"}'),
+            tool=WriteTool(),
+            arguments={"path": "x"},
+            model=model,
+            spec=ModelSpec(id="wire"),
+        )
+        [first] = [await answer for answer in answers]
+        answers = ctx.hook.review_tool(
+            call=ToolCall(id="t2", name="write_thing", arguments='{"path": "x"}'),
+            tool=WriteTool(),
+            arguments={"path": "x"},
+            model=model,
+            spec=ModelSpec(id="wire"),
+        )
+        [second] = [await answer for answer in answers]
+
+    assert first == second
+    assert len(model.calls) == 2
