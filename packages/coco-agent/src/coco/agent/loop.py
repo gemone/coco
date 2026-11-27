@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -283,6 +284,33 @@ def _incomplete(reply: Message, reasoning: str) -> str | None:
     return None
 
 
+def _restored_call(text: str, reasoning: str) -> ToolCall | None:
+    """The structured call inside a leaked tool-call template, if any.
+
+    The template leaks when the provider emits its channel markup as text
+    instead of a structured ``tool_calls`` entry. A ``to=<tool>`` marker
+    followed by complete ``<rfl:parameter name="...">value</rfl:parameter>``
+    blocks carries the call; each block is one argument, verbatim. An
+    unterminated block -- the common truncated case -- restores nothing: a
+    half-received command is worse than the corrective retry.
+    """
+    blob = f"{text}\n{reasoning}"
+    markers = list(re.finditer(r"to=([A-Za-z_][A-Za-z0-9_]*)", blob))
+    for index, marker in enumerate(markers):
+        window = blob[marker.end() : markers[index + 1].start() if index + 1 < len(markers) else len(blob)]
+        params = re.findall(
+            r'<rfl:parameter name="([^"]+)">(.*?)</rfl:parameter>', window, re.DOTALL
+        )
+        if params:
+            arguments = json.dumps(dict(params))
+            return ToolCall(
+                id=f"restored-{_digest(arguments)[:8]}",
+                name=marker.group(1),
+                arguments=arguments,
+            )
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _Plan:
     """One approved call, staged by the resolution phase for the execution
@@ -478,6 +506,16 @@ class AgentLoop(Plugin, Loop):
                     reason = _incomplete(reply, sink.reasoning)
                     if reason == "empty_reply" and reply.finish_reason == "length":
                         reason = "truncated_empty"
+                    if reason == "unparsed_tool_call":
+                        restored = _restored_call(reply.text, sink.reasoning)
+                        if restored is not None:
+                            # The call leaked into the text channel with its
+                            # parameters whole: run it instead of discarding
+                            # the work behind a corrective retry.
+                            reply = msgspec.structs.replace(
+                                reply, content="", tool_calls=(restored,)
+                            )
+                            reason = None
                     if reason is not None:
                         if not resumed:
                             # The turn's one retry, a fresh sink: the discarded

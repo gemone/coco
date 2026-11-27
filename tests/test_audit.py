@@ -624,6 +624,34 @@ async def test_a_template_in_the_thought_for_the_same_call_is_detected():
     assert outcome.session.messages[-1].content == "the answer"
 
 
+async def test_a_leaked_template_with_whole_parameters_runs_instead_of_retrying():
+    """A ``to=<tool>`` marker followed by complete ``<rfl:parameter>`` blocks
+    carries the call: the loop restores it, runs it, and the leaked text never
+    lands in the ledger."""
+    VaryingTool.results = {"value-a": "found"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        Message.agent(
+            "assistant to=vary_thing<|channel|>analysis <|constrain|>xml<|message|>"
+            '<rfl:parameter name="k">value-a</rfl:parameter>>|assistant to=vary_thing'
+        ),
+        Message.agent("done"),
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert VaryingTool.ran_with == [{"k": "value-a"}]
+    assistant = outcome.session.messages[1]
+    assert assistant.tool_calls and assistant.tool_calls[0].name == "vary_thing"
+    assert assistant.text == ""
+    assert outcome.session.messages[2].text == "found"
+    assert outcome.session.messages[-1].text == "done"
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION], (
+        "the leak was run, not retried"
+    )
+    assert not [e for e in outcome.events if e.kind is EventKind.RETRY]
+
+
 async def test_plain_prose_is_never_mistaken_for_an_unparsed_tool_call():
     """Only the distinctive template markers count: prose that merely uses
     ``to=`` is an ordinary answer and ends the turn without a retry."""
