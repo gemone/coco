@@ -141,6 +141,19 @@ def _clip(text: str, limit: int = _CLIP) -> str:
     return text[:limit] + "…(clipped)"
 
 
+#: The ledger cap for one tool result, in characters: the model re-derives
+#: almost nothing useful from a 260k-character HTML dump, while the context
+#: cost compounds every later round. ``tool_result_chars: 0`` disables it.
+_TOOL_RESULT_CHARS = 16_000
+
+
+def _ledger_result(text: str, limit: int) -> str:
+    """``text``, head-clipped for the session ledger when it runs long."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n…(clipped {len(text) - limit} chars)"
+
+
 def _digest(text: str) -> str:
     """A stable digest for a tool call's arguments or its result."""
     return hashlib.sha256(text.encode()).hexdigest()
@@ -312,7 +325,8 @@ class AgentLoop(Plugin, Loop):
     ``"allow"`` when ``read_only``, as ``"ask"`` otherwise -- and
     ``strict_final_answer`` (default false) makes the loop ask once for a
     bare one-line answer when the final reply arrives wrapped in prose or
-    markdown. When a
+    markdown. ``tool_result_chars`` (default 16000) head-clips one tool
+    result into the ledger, marker included; ``0`` disables it. When a
     ``review_tool`` implementation is assembled, every non-read-only call is
     reviewed before the gate: an ``allow`` verdict is the approval, so the
     operator prompt is skipped; a ``deny`` verdict becomes the call's result
@@ -329,6 +343,7 @@ class AgentLoop(Plugin, Loop):
         self._max_rounds = 40
         self._permissions: dict[str, str] = {}
         self._strict_final_answer = False
+        self._tool_result_chars = _TOOL_RESULT_CHARS
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
@@ -340,6 +355,9 @@ class AgentLoop(Plugin, Loop):
         self._max_rounds = section.get("max_rounds", self._max_rounds)
         self._permissions = dict(section.get("permissions", {}))
         self._strict_final_answer = section.get("strict_final_answer") is True
+        raw = section.get("tool_result_chars")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            self._tool_result_chars = raw
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
@@ -982,7 +1000,7 @@ class AgentLoop(Plugin, Loop):
                         },
                     )
                 )
-                batch.results[call.id] = resolved
+                batch.results[call.id] = _ledger_result(resolved, self._tool_result_chars)
             else:
                 plans.append(resolved)
         if plans:
@@ -1024,7 +1042,7 @@ class AgentLoop(Plugin, Loop):
                 detail={"call": call.id, "tool": call.name, "result": _clip(result, _RESULT_CLIP)},
             )
         )
-        results[call.id] = result
+        results[call.id] = _ledger_result(result, self._tool_result_chars)
 
     async def _resolve(
         self, ctx: Context, call: ToolCall, tools: Sequence[Tool], model: Model, spec: ModelSpec

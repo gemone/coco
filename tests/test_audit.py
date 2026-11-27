@@ -23,6 +23,7 @@ from coco.agent.loop import (
     _FINAL_ANSWER_NUDGE,
     _GUARD_NUDGE,
     _STRICT_CAPILOGUE_PROMPT,
+    _TOOL_RESULT_CHARS,
     _TRUNCATED_NUDGE,
     _UNPARSED_NUDGE,
     _UNPARSED_REPLY_MARKER,
@@ -1098,6 +1099,58 @@ async def test_tool_rejections_are_neutral_and_leave_the_streak():
     assert StreakGuard.snapshots[0].observations[-1].neutral is True
     assert StreakGuard.snapshots[1].observations[-1].repeat is True
     assert StreakGuard.snapshots[1].observations[-1].neutral is True
+
+
+async def test_a_long_tool_result_is_clipped_into_the_ledger():
+    """A tool result past the cap keeps its head and a marker: the ledger
+    carries 16000 characters, the event keeps its own short clip."""
+    VaryingTool.results = {"big": "x" * 20000}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "big"),
+        Message.agent("done"),
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    body = outcome.session.messages[-2].text
+    assert len(body) == _TOOL_RESULT_CHARS + len("\n…(clipped 4000 chars)")
+    assert body.endswith("\n…(clipped 4000 chars)")
+    finished = [e.detail for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert any(
+        isinstance(d, dict) and str(d.get("result", "")).endswith("…(clipped)")
+        for d in finished
+    ), "the event clip stays at its own 4000-char budget"
+
+
+async def test_zero_disables_tool_result_clipping():
+    VaryingTool.results = {"big": "x" * 20000}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "big"),
+        Message.agent("done"),
+        loop_config={"tool_result_chars": 0},
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-2].text == "x" * 20000
+
+
+async def test_a_small_cap_clips_at_the_cap():
+    VaryingTool.results = {"big": "x" * 500}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "big"),
+        Message.agent("done"),
+        loop_config={"tool_result_chars": 100},
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    body = outcome.session.messages[-2].text
+    assert len(body) == 100 + len("\n…(clipped 400 chars)")
+    assert body.startswith("x" * 100)
 
 
 async def test_a_live_background_job_freezes_the_streak():
