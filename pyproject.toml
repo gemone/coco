@@ -48,9 +48,6 @@ testpaths = ["tests"]
 [tool.ruff]
 target-version = "py314"
 line-length = 110
-# The local eval harness is an optimization instrument for this checkout,
-# not part of the tool; it escapes the repo gates by design.
-extend-exclude = ["eval"]
 
 # Rule groups the tree passes with zero violations; the point is to keep them
 # passing. Groups still outside this list were measured and rejected: TC (38

@@ -39,7 +39,3 @@ htmlcov/
 .omc/
 .claude/
 .import_linter_cache/
-
-# The local eval harness: an optimization instrument for this checkout,
-# deliberately not part of the tool or its history going forward.
-/eval/
