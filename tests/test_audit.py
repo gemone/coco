@@ -457,6 +457,41 @@ async def test_a_persistently_truncated_model_ends_after_one_retry():
     assert [e.detail for e in assistant_finishes] == [{"reply": ""}]
 
 
+async def test_a_committed_round_re_arms_the_truncated_retry():
+    """The retry budget is per attempt pair, not per turn: a retry that lands
+    with a tool call makes progress, the round re-arms the guard, and a later
+    truncation in the same turn gets its corrective call instead of closing
+    on the marker."""
+    outcome = await scripted_turn(
+        truncated(),
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        truncated(),
+        Message.agent("the answer"),
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 4, "the committed round re-armed"
+    assert ThingTool.ran_with == [{}], "the retry's call ran, as usual"
+    assert [(m.role, m.content) for m in outcome.session.messages] == [
+        ("user", "hi"),
+        ("assistant", ""),
+        ("tool", "the content"),
+        ("assistant", "the answer"),
+    ]
+    corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert [(e.detail or {}).get("reason") for e in corrections] == [
+        "truncated_empty",
+        "truncated_empty",
+    ]
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [
+        {"reason": "truncated_empty", "attempt": "1"},
+        {"reason": "truncated_empty", "attempt": "1"},
+    ]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "the answer"}
+
+
 async def test_an_empty_stop_reply_recovers_with_one_corrective_message():
     """An empty reply with a clean ``stop`` produced nothing usable either:
     the guard fires once, the empty attempt never lands, and the retry's

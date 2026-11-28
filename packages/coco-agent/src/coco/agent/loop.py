@@ -139,7 +139,8 @@ _DEGENERATE_REPLY_MARKER = "(degenerate reply)"
 _UNPARSED_REPLY_MARKER = "(unparsed tool call)"
 
 #: The close marker for each guard reason: used when no usable reply is
-#: committed -- the turn's one retry is spent, or the retry was rejected too.
+#: committed -- the attempt pair's retry is spent, or the retry was rejected
+#: too.
 _REPLY_MARKERS = {
     "truncated_empty": _EMPTY_REPLY_MARKER,
     "empty_reply": _EMPTY_REPLY_MARKER,
@@ -475,9 +476,11 @@ class AgentLoop(Plugin, Loop):
             spec = self._system(ctx, session, spec)
             ctx.emit(Event(kind=EventKind.TURN_STARTED))
             rounds = 0
-            # The turn's one incomplete-reply retry; the capilogue reply's
-            # text once the round budget is spent; and the turn's explicit
-            # marker when a retry produced nothing to commit.
+            # The incomplete-reply retry, one per attempt pair: every committed
+            # round re-arms it, so a long turn is not left unguarded by an
+            # early retry; the capilogue reply's text once the round budget is
+            # spent; and the turn's explicit marker when a retry produced
+            # nothing to commit.
             resumed = False
             final_retry = False
             capilogue = ""
@@ -527,10 +530,10 @@ class AgentLoop(Plugin, Loop):
                     # transaction: the corrective prompt is a call-time-only
                     # message and the incomplete reply never lands, so the
                     # ledger keeps the retry's reply, never the failed
-                    # attempt. One retry per turn, with the toolset as usual.
-                    # The "length" path keeps its own nudge and reason; any
-                    # other finish reason that lands empty is the
-                    # ``empty_reply`` guard's.
+                    # attempt. One retry per attempt pair -- a committed round
+                    # re-arms it -- with the toolset as usual. The "length"
+                    # path keeps its own nudge and reason; any other finish
+                    # reason that lands empty is the ``empty_reply`` guard's.
                     reason = _incomplete(reply, sink.reasoning)
                     if reason == "empty_reply" and reply.finish_reason == "length":
                         reason = "truncated_empty"
@@ -689,6 +692,11 @@ class AgentLoop(Plugin, Loop):
                 )
                 rounds += 1
                 tool_calls += len(batch_calls)
+                # A committed round is progress: the incomplete-reply retry
+                # re-arms, so the guard's budget tracks attempt pairs rather
+                # than the whole turn. Consecutive failures still close the
+                # turn -- the retry gets no second chance within the pair.
+                resumed = False
                 if guard_active:
                     batch_observations = self._observe(
                         batch_calls, seen, result_digests
