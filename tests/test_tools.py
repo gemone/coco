@@ -38,14 +38,28 @@ async def test_a_missing_read_raises_oserror(tmp_path, monkeypatch):
         await builtin.ReadFile().run({"path": "nope.txt"})
 
 
-async def test_write_file_creates_parents_and_reports_the_byte_count(tmp_path, monkeypatch):
+async def test_write_file_creates_parents_and_reports_lines_and_bytes(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    out = await builtin.WriteFile().run({"path": "deep/dir/file.txt", "content": "héllo"})
-    assert out == (
-        f"wrote {tmp_path / 'deep' / 'dir' / 'file.txt'}"
-        f" ({len('héllo'.encode())} bytes)"
-    )
-    assert (tmp_path / "deep" / "dir" / "file.txt").read_text() == "héllo"
+    out = await builtin.WriteFile().run({"path": "deep/dir/file.txt", "content": "héllo\nworld\n"})
+    assert out == "created deep/dir/file.txt (2 lines, 13 bytes)"
+    assert (tmp_path / "deep" / "dir" / "file.txt").read_text() == "héllo\nworld\n"
+
+
+async def test_write_file_says_when_it_overwrote_an_existing_file(tmp_path, monkeypatch):
+    """The rail's one line tells created from overwritten: a write that
+    replaces a file is the case a reader most wants named."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("old\n")
+    out = await builtin.WriteFile().run({"path": "f.txt", "content": "new\n"})
+    assert out == "overwrote f.txt (1 lines, 4 bytes)"
+    assert (tmp_path / "f.txt").read_text() == "new\n"
+
+
+async def test_write_file_counts_an_empty_file_as_no_lines(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.WriteFile().run({"path": "empty.txt", "content": ""})
+    assert out == "created empty.txt (0 lines, 0 bytes)"
+    assert (tmp_path / "empty.txt").read_text() == ""
 
 
 async def test_edit_file_replaces_the_one_match(tmp_path, monkeypatch):
@@ -54,8 +68,19 @@ async def test_edit_file_replaces_the_one_match(tmp_path, monkeypatch):
     out = await builtin.EditFile().run(
         {"path": "f.txt", "old_string": "beta", "new_string": "BETA"}
     )
-    assert out == f"edited {tmp_path / 'f.txt'}"
+    assert out == "edited f.txt (1 -> 1 lines)"
     assert (tmp_path / "f.txt").read_text() == "alpha BETA"
+
+
+async def test_edit_file_reports_a_multi_line_replacement(tmp_path, monkeypatch):
+    """The line delta is what the rail's one line can say about the change."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("one\ntwo\n")
+    out = await builtin.EditFile().run(
+        {"path": "f.txt", "old_string": "one\ntwo", "new_string": "one\ntwo\nthree"}
+    )
+    assert out == "edited f.txt (2 -> 3 lines)"
+    assert (tmp_path / "f.txt").read_text() == "one\ntwo\nthree\n"
 
 
 async def test_edit_file_without_a_match_raises(tmp_path, monkeypatch):

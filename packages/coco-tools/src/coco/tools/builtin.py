@@ -64,6 +64,15 @@ def _display(path: Path, root: Path) -> str:
     return str(path)
 
 
+def _lines(text: str) -> int:
+    """How many lines ``text`` occupies: the rail counts this the same way.
+
+    Empty content is no lines, not one; a trailing newline closes the last line
+    rather than opening an empty one; a carriage return is not a line break.
+    """
+    return len(text.splitlines())
+
+
 class ReadFile:
     """``read_file``: one text file, head-clipped at the module caps."""
 
@@ -115,15 +124,25 @@ class WriteFile:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        path = Path.cwd() / arguments["path"]
+        root = Path.cwd()
+        path = root / arguments["path"]
         content = arguments["content"]
 
-        def write() -> None:
+        def write() -> bool:
+            """Write the file; answer whether it existed before."""
+            existed = path.exists()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
+            return existed
 
-        await anyio.to_thread.run_sync(write)
-        return f"wrote {path} ({len(content.encode('utf-8'))} bytes)"
+        existed = await anyio.to_thread.run_sync(write)
+        # One line, sized the way the transcript reads it: created or
+        # overwritten, how many lines, how many bytes.
+        action = "overwrote" if existed else "created"
+        return (
+            f"{action} {_display(path, root)} "
+            f"({_lines(content)} lines, {len(content.encode('utf-8'))} bytes)"
+        )
 
 
 class EditFile:
@@ -144,7 +163,8 @@ class EditFile:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        path = Path.cwd() / arguments["path"]
+        root = Path.cwd()
+        path = root / arguments["path"]
         old = arguments["old_string"]
         new = arguments["new_string"]
 
@@ -164,7 +184,7 @@ class EditFile:
             path.write_text(text.replace(old, new), encoding="utf-8")
 
         await anyio.to_thread.run_sync(write)
-        return f"edited {path}"
+        return f"edited {_display(path, root)} ({_lines(old)} -> {_lines(new)} lines)"
 
 
 #: Process-group leaders (the session leader pid) whose group may still have
