@@ -1,9 +1,10 @@
-"""Quota refusals abort a turn: no retry, no corrective, a visible failure.
+"""Rate limits are waited out, then a spent budget aborts the turn.
 
 The loop's recovery paths -- the truncated-empty retry and the round-budget
-capilogue -- are for replies that produced nothing usable. A quota refusal is
-not one: the provider will refuse the retry too, so the turn stops, keeps an
-ERROR line with the provider's full message, and closes with its category.
+capilogue -- are for replies that produced nothing usable. A rate limit is a
+provider saying *later*: the model call backs off and retries first. One that
+outlasts its waits is not a truncated reply either, so the turn stops, keeps
+an ERROR line with the provider's full message, and closes with its category.
 """
 
 import pytest
@@ -30,14 +31,21 @@ def error_events(outcome):
 
 
 async def test_a_quota_refusal_on_the_first_call_aborts_the_turn():
-    """One model call, no retry, no correction: the exception propagates, the
-    turn closes with ``error="quota"``, and the ERROR line carries the full
-    provider message."""
-    outcome = await scripted_turn(ProviderError("openai: 429 quota exhausted", status=429, reason=RATE_LIMITED))
+    """The waits are spent on the refusal, then it propagates: the turn closes
+    with ``error="rate_limited"`` and the ERROR line carries the full provider
+    message."""
+    refusal = ProviderError(
+        "openai: 429 quota exhausted", status=429, reason=RATE_LIMITED
+    )
+    outcome = await scripted_turn(
+        refusal,
+        refusal,
+        loop_config={"rate_limit_retries": 1, "rate_limit_base_seconds": 0},
+    )
 
     assert isinstance(outcome.failure, ProviderError)
     assert outcome.failure.reason == RATE_LIMITED
-    assert len(ScriptedModel.tools_seen) == 1, "no retry follows the refusal"
+    assert len(ScriptedModel.tools_seen) == 2, "one try, one wait"
     assert [m.content for m in outcome.session.messages] == ["hi"], "nothing lands"
     assert [e.detail for e in error_events(outcome)] == [
         {"category": "rate_limited", "status": "429", "text": "openai: 429 quota exhausted"}
@@ -45,25 +53,31 @@ async def test_a_quota_refusal_on_the_first_call_aborts_the_turn():
     assert [e.detail for e in turn_events(outcome)] == [
         {"reply": "", "error": "rate_limited"}
     ], "the turn is visibly failed, not a normal empty reply"
-    assert not [
-        e
-        for e in outcome.events
-        if e.kind in (EventKind.CORRECTION, EventKind.RETRY, EventKind.ROLLBACK)
-    ], "no corrective scaffolding"
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [
+        {"reason": "rate_limited", "attempt": "1"}
+    ], "the wait is on the trace"
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION], (
+        "nothing corrective follows a refusal"
+    )
 
 
 async def test_a_quota_refusal_leaves_no_review_or_capilogue_behind():
-    """The refusal is not a truncated reply: neither the one-shot retry nor the
-    capilogue prompt runs, so the trace holds no CORRECTION and only one model
-    call."""
+    """The refusal is not a truncated reply: after its wait is spent neither
+    the corrective retry nor the capilogue prompt runs."""
+    refusal = ProviderError(
+        "anthropic: rate limit reached", status=429, reason=RATE_LIMITED
+    )
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
-        ProviderError("anthropic: rate limit reached", status=429, reason=RATE_LIMITED),
+        refusal,
+        refusal,
+        loop_config={"rate_limit_retries": 1, "rate_limit_base_seconds": 0},
     )
 
     assert isinstance(outcome.failure, ProviderError)
     assert outcome.failure.reason == RATE_LIMITED
-    assert len(ScriptedModel.tools_seen) == 2, "first call plus the refused one"
+    assert len(ScriptedModel.tools_seen) == 3, "the round, the refusal, its wait"
     assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
     assert [e.detail for e in turn_events(outcome)] == [
         {"reply": "", "error": "rate_limited"}
@@ -72,24 +86,30 @@ async def test_a_quota_refusal_leaves_no_review_or_capilogue_behind():
 
 async def test_a_quota_refusal_during_the_capilogue_aborts_the_turn():
     """The budget's last call is refused: the capilogue's own prompt was
-    already staged, but the refusal propagates with the same category and no
-    second attempt."""
+    already staged, but the refusal propagates with the same category once its
+    wait is spent."""
     outcome = await scripted_turn(
         call(1),
         call(2),
         call(3),
         ProviderError("openai: 429", status=429, reason=RATE_LIMITED),
-        loop_config={"max_rounds": 2},
+        ProviderError("openai: 429", status=429, reason=RATE_LIMITED),
+        loop_config={
+            "max_rounds": 2,
+            "rate_limit_retries": 1,
+            "rate_limit_base_seconds": 0,
+        },
     )
 
     assert isinstance(outcome.failure, ProviderError)
     assert outcome.failure.reason == RATE_LIMITED
-    assert len(ScriptedModel.tools_seen) == 4, "the capilogue call is the last"
+    assert len(ScriptedModel.tools_seen) == 5, "the capilogue's try and its wait"
     assert ScriptedModel.tools_seen[3] == (), "the capilogue carries no tools"
+    assert ScriptedModel.tools_seen[4] == (), "its wait carries no tools either"
     corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
     assert [e.detail for e in corrections] == [
         {"text": _CAPILOGUE_PROMPT, "reason": "round_limit"}
-    ], "only the capilogue's own prompt, no retry"
+    ], "only the capilogue's own prompt, no corrective retry"
     assert [e.detail for e in error_events(outcome)] == [
         {"category": "rate_limited", "status": "429", "text": "openai: 429"}
     ]

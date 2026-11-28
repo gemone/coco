@@ -31,6 +31,7 @@ from coco.agent.loop import (
     _UNPARSED_REPLY_MARKER,
     _WORK_GUARD_STOP,
 )
+from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.hooks import TurnSnapshot, TurnVerdict, hookimpl
 from coco.api.models import EventKind, Message, Session, ToolCall
 from coco.api.provider import Delta, DeltaKind
@@ -490,6 +491,55 @@ async def test_a_committed_round_re_arms_the_truncated_retry():
     ]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": "the answer"}
+
+
+async def test_a_rate_limited_call_waits_it_out():
+    """A 429 says later: the call backs off and retries inside the turn, the
+    failed attempt lands nothing, and the trace names the wait."""
+    outcome = await scripted_turn(
+        ProviderError("busy", status=429, reason=RATE_LIMITED),
+        Message.agent("the answer"),
+        loop_config={"rate_limit_base_seconds": 0},
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2, "one wait, one retry"
+    assert [m.content for m in outcome.session.messages] == ["hi", "the answer"]
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [
+        {"reason": "rate_limited", "attempt": "1"}
+    ]
+
+
+async def test_a_rate_limit_that_outlasts_its_waits_aborts_the_turn():
+    """The waits are bounded: once spent, the rate limit propagates as the
+    turn's failure, with the waits already on the trace."""
+    outcome = await scripted_turn(
+        ProviderError("busy", status=429, reason=RATE_LIMITED),
+        ProviderError("busy", status=429, reason=RATE_LIMITED),
+        loop_config={"rate_limit_retries": 1, "rate_limit_base_seconds": 0},
+    )
+
+    assert isinstance(outcome.failure, ProviderError)
+    assert len(ScriptedModel.tools_seen) == 2, "one try, one wait"
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [
+        {"reason": "rate_limited", "attempt": "1"}
+    ]
+
+
+async def test_another_provider_failure_never_waits():
+    """An auth failure heals by nothing the loop can wait out: it propagates
+    on the first try, with no RETRY event."""
+    outcome = await scripted_turn(
+        ProviderError("bad key", status=401, reason="auth"),
+        Message.agent("never"),
+        loop_config={"rate_limit_base_seconds": 0},
+    )
+
+    assert isinstance(outcome.failure, ProviderError)
+    assert len(ScriptedModel.tools_seen) == 1
+    assert not [e for e in outcome.events if e.kind is EventKind.RETRY]
 
 
 async def test_an_empty_stop_reply_recovers_with_one_corrective_message():

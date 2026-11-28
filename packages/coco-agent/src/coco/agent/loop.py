@@ -28,7 +28,7 @@ from coco.api.hooks import (
 )
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import DeltaCoalescer, Model, ModelSpec
+from coco.api.provider import DeltaCoalescer, DeltaSink, Model, ModelSpec
 from coco.api.tools import Tool
 
 #: Subscriber payloads -- event details and gate previews -- are clipped to
@@ -160,6 +160,15 @@ def _clip(text: str, limit: int = _CLIP) -> str:
 #: almost nothing useful from a 260k-character HTML dump, while the context
 #: cost compounds every later round. ``tool_result_chars: 0`` disables it.
 _TOOL_RESULT_CHARS = 16_000
+
+#: How many times one model call retries after a rate limit (HTTP 429), and
+#: the first wait in seconds; the delay doubles per wait. A rate limit is the
+#: provider saying *later*, not *never*: the turn waits it out instead of
+#: aborting. ``rate_limit_retries: 0`` disables the wait.
+_RATE_LIMIT_RETRIES = 4
+_RATE_LIMIT_BASE_SECONDS = 2.0
+#: The longest one wait may run, however the base is configured.
+_RATE_LIMIT_CAP_SECONDS = 60.0
 
 
 def _ledger_result(text: str, limit: int) -> str:
@@ -383,7 +392,11 @@ class AgentLoop(Plugin, Loop):
     ``strict_final_answer`` (default false) makes the loop ask once for a
     bare one-line answer when the final reply arrives wrapped in prose or
     markdown. ``tool_result_chars`` (default 16000) head-clips one tool
-    result into the ledger, marker included; ``0`` disables it. When a
+    result into the ledger, marker included; ``0`` disables it.
+    ``rate_limit_retries`` (default 4) bounds the waits one model call makes
+    after a rate limit, each a doubling delay that starts at
+    ``rate_limit_base_seconds`` (default 2) and never exceeds 60 seconds;
+    ``0`` retries disables the waits. When a
     ``review_tool`` implementation is assembled, every non-read-only call is
     reviewed before the gate: an ``allow`` verdict is the approval, so the
     operator prompt is skipped; a ``deny`` verdict becomes the call's result
@@ -401,6 +414,8 @@ class AgentLoop(Plugin, Loop):
         self._permissions: dict[str, str] = {}
         self._strict_final_answer = False
         self._tool_result_chars = _TOOL_RESULT_CHARS
+        self._rate_limit_retries = _RATE_LIMIT_RETRIES
+        self._rate_limit_base = _RATE_LIMIT_BASE_SECONDS
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
@@ -415,6 +430,12 @@ class AgentLoop(Plugin, Loop):
         raw = section.get("tool_result_chars")
         if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
             self._tool_result_chars = raw
+        raw = section.get("rate_limit_retries")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            self._rate_limit_retries = raw
+        raw = section.get("rate_limit_base_seconds")
+        if isinstance(raw, float | int) and not isinstance(raw, bool) and raw >= 0:
+            self._rate_limit_base = float(raw)
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
@@ -517,9 +538,14 @@ class AgentLoop(Plugin, Loop):
                         if pending_nudge
                         else list(session.messages)
                     )
-                    count_model_call()
-                    reply = await model.complete(
-                        outgoing, spec=spec, tools=tools, on_delta=sink.feed
+                    reply = await self._complete(
+                        ctx,
+                        model,
+                        outgoing,
+                        spec=spec,
+                        tools=tools,
+                        on_delta=sink.feed,
+                        on_call=count_model_call,
                     )
                     pending_nudge = ""
                     sink.flush()
@@ -549,7 +575,7 @@ class AgentLoop(Plugin, Loop):
                             reason = None
                     if reason is not None:
                         if not resumed:
-                            # The turn's one retry, a fresh sink: the discarded
+                            # The pair's one retry, a fresh sink: the discarded
                             # attempt's thinking was already emitted, so the
                             # reply that lands carries only the retry's.
                             resumed = True
@@ -574,12 +600,14 @@ class AgentLoop(Plugin, Loop):
                                 )
                             )
                             sink = DeltaCoalescer(ctx)
-                            count_model_call()
-                            reply = await model.complete(
+                            reply = await self._complete(
+                                ctx,
+                                model,
                                 [*base.messages, correction],
                                 spec=spec,
                                 tools=tools,
                                 on_delta=sink.feed,
+                                on_call=count_model_call,
                             )
                             sink.flush()
                             # The retry is checked like any other call, but it
@@ -595,7 +623,7 @@ class AgentLoop(Plugin, Loop):
                             if retry_reason is not None:
                                 final_marker = _REPLY_MARKERS[retry_reason]
                         else:
-                            # The turn's one retry is already spent and the
+                            # The pair's one retry is already spent and the
                             # guard fired again: nothing is committed, and the
                             # close names the drop -- whatever the reason,
                             # including a truncated-empty retry or a lost call.
@@ -643,12 +671,14 @@ class AgentLoop(Plugin, Loop):
                         )
                         base = session.fork()
                         retry_sink = DeltaCoalescer(ctx)
-                        count_model_call()
-                        retry_reply = await model.complete(
+                        retry_reply = await self._complete(
+                            ctx,
+                            model,
                             [*base.messages, Message.human(_FINAL_ANSWER_NUDGE)],
                             spec=spec,
                             tools=tools,
                             on_delta=retry_sink.feed,
+                            on_call=count_model_call,
                         )
                         retry_sink.flush()
                         if _incomplete(retry_reply, retry_sink.reasoning) is None:
@@ -775,13 +805,14 @@ class AgentLoop(Plugin, Loop):
             ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
             finished = True
         except ProviderError as exc:
-            # A provider failure aborts the turn: there is no retry and no
-            # corrective call. The failure keeps its own ERROR line with the
-            # provider's full message -- a console line may clip it -- and the
-            # turn closes with its category, so a failed turn is never
-            # mistaken for a normal empty reply. ``finished`` suppresses the
-            # generic close in the finally. ``QuotaExceeded`` needs nothing
-            # more: it is the abort, never a retry.
+            # A provider failure aborts the turn. A rate limit was already
+            # backed off inside the call; one that reaches here outlasted its
+            # waits, and every other category -- auth, billing, a 5xx --
+            # heals by nothing this loop can do. The failure keeps its own
+            # ERROR line with the provider's full message -- a console line
+            # may clip it -- and the turn closes with its category, so a
+            # failed turn is never mistaken for a normal empty reply.
+            # ``finished`` suppresses the generic close in the finally.
             category = exc.reason or "provider"
             with contextlib.suppress(Exception):
                 ctx.emit(
@@ -813,6 +844,47 @@ class AgentLoop(Plugin, Loop):
                 with contextlib.suppress(Exception):
                     ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": ""}))
             tracing.pop(token)
+
+    async def _complete(
+        self,
+        ctx: Context,
+        model: Model,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Sequence[Tool] | None,
+        on_delta: DeltaSink | None = None,
+        on_call: Callable[[], None] | None = None,
+    ) -> Message:
+        """One model call, a rate limit backed off instead of raised.
+
+        A 429 says *later*, not *never*: the call waits a doubling delay and
+        tries again, up to ``rate_limit_retries`` waits, one ``RETRY`` event
+        per wait naming ``rate_limited``. Any other provider failure -- auth,
+        billing, a 5xx -- propagates unchanged: waiting heals none of those.
+        Every attempt counts against the turn guard's model-call budget, the
+        first try included.
+        """
+        waits = 0
+        while True:
+            if on_call is not None:
+                on_call()
+            try:
+                return await model.complete(
+                    messages, spec=spec, tools=tools, on_delta=on_delta
+                )
+            except ProviderError as exc:
+                if exc.reason != RATE_LIMITED or waits >= self._rate_limit_retries:
+                    raise
+                waits += 1
+                ctx.emit(
+                    Event(
+                        kind=EventKind.RETRY,
+                        detail={"reason": "rate_limited", "attempt": str(waits)},
+                    )
+                )
+                delay = min(self._rate_limit_base * 2 ** (waits - 1), _RATE_LIMIT_CAP_SECONDS)
+                await anyio.sleep(delay)
 
     async def _capilogue(
         self,
@@ -855,10 +927,14 @@ class AgentLoop(Plugin, Loop):
         )
         sink = DeltaCoalescer(ctx)
         try:
-            if on_call is not None:
-                on_call()
-            reply = await model.complete(
-                [*base.messages, correction], spec=spec, tools=(), on_delta=sink.feed
+            reply = await self._complete(
+                ctx,
+                model,
+                [*base.messages, correction],
+                spec=spec,
+                tools=(),
+                on_delta=sink.feed,
+                on_call=on_call,
             )
         except BaseException:
             with contextlib.suppress(Exception):
@@ -894,13 +970,14 @@ class AgentLoop(Plugin, Loop):
             )
             retry_sink = DeltaCoalescer(ctx)
             try:
-                if on_call is not None:
-                    on_call()
-                retry = await model.complete(
+                retry = await self._complete(
+                    ctx,
+                    model,
                     [*base.messages, Message.human(_FINAL_ANSWER_NUDGE)],
                     spec=spec,
                     tools=(),
                     on_delta=retry_sink.feed,
+                    on_call=on_call,
                 )
             except BaseException:
                 with contextlib.suppress(Exception):
