@@ -70,3 +70,14 @@ async def test_the_rendered_page_converts_like_any_other():
 
     assert "# Heading One" in out
     assert calls == ["https://example.com/js"]
+
+
+async def test_plain_text_bodies_pass_through_verbatim():
+    """A raw test file or a JSON document is not a conversion job: the body
+    comes back whole, beyond the 2000-character fallback head."""
+    body = "\n".join(f"def test_{i}(): ...  " + "x" * 60 for i in range(80))
+    fetcher = lambda url: body
+
+    out = await WebFetchTool(fetch=fetcher).run({"url": "https://example.com/tests.py"})
+
+    assert out == body, "plain text is returned verbatim, no sniff, no clip"

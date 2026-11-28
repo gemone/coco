@@ -41,12 +41,22 @@ def _http_get(url: str) -> str:
         raise ValueError(f"web_fetch: {url}: {exc.reason}") from exc
 
 
-def _markdown(html: str) -> str | None:
-    """The page's main content as Markdown, or ``None`` when nothing reads as
-    content -- a shell, an empty page, a format trafilatura cannot parse."""
+def _looks_like_html(body: str) -> bool:
+    """Whether the body is HTML at all: plain text (a raw test file, a JSON
+    document) passes through verbatim and never meets the extractor."""
+    head = body[:512].lstrip().lower()
+    return head.startswith(("<!doctype html", "<html")) or "<html" in head
+
+
+def _markdown(body: str) -> str | None:
+    """The page's main content as Markdown. Plain text is not a conversion
+    job: it comes back whole. HTML that yields no main content -- a shell, an
+    empty page -- returns ``None`` for the fallback."""
+    if not _looks_like_html(body):
+        return None
     try:
         extracted = trafilatura.extract(
-            html,
+            body,
             output_format="markdown",
             include_links=True,
             include_tables=True,
@@ -111,14 +121,17 @@ class WebFetchTool:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         url = arguments["url"]
         rendered = bool(arguments.get("render", False))
-        if rendered:
-            html = await anyio.to_thread.run_sync(self._render, url)
-        else:
-            html = await anyio.to_thread.run_sync(self._fetch, url)
-        markdown = _markdown(html)
+        body = await anyio.to_thread.run_sync(
+            self._render if rendered else self._fetch, url
+        )
+        if not rendered and not _looks_like_html(body):
+            # Plain text -- a raw test file, a JSON document -- is already the
+            # readable shape: it passes through whole, the ledger clips it.
+            return body
+        markdown = _markdown(body)
         if markdown is not None:
             return markdown
-        return _fallback(url, html, rendered)
+        return _fallback(url, body, rendered)
 
 
 class WebFetchPlugin(ToolPlugin):
