@@ -11,7 +11,11 @@ default, a clear error names the two commands that enable it.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -29,16 +33,16 @@ _FALLBACK_CHARS = 2000
 _USER_AGENT = "coco-web-fetch/0.1"
 
 
-def _http_get(url: str) -> str:
+def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
     """The page body as text; connection and HTTP failures name the URL."""
-    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, **(headers or {})})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        raise ValueError(f"web_fetch: {url}: HTTP {exc.code}") from exc
+        raise ValueError(f"{url}: HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
-        raise ValueError(f"web_fetch: {url}: {exc.reason}") from exc
+        raise ValueError(f"{url}: {exc.reason}") from exc
 
 
 def _looks_like_html(body: str) -> bool:
@@ -135,19 +139,119 @@ class WebFetchTool:
 
 
 class WebFetchPlugin(ToolPlugin):
-    """Provides the web fetch tool through the tools extension point."""
+    """Provides the web fetch and web search tools through the tools
+    extension point.
+
+    Its ``web-fetch`` config section: ``brave_key`` -- a Brave Search API key
+    that switches ``web_search`` to the reliable backend; the ``BRAVE_API_KEY``
+    environment variable is the fallback, and with neither the keyless
+    DuckDuckGo backend takes over, best-effort against bot challenges.
+    """
 
     def __init__(self) -> None:
         self._tools: tuple[Tool, ...] | None = None
+        self._key = ""
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point and this implementation; the toolset
         is built once, after setup, on the first round."""
         await super().setup(ctx)
+        section = ctx.config()
+        key = section.get("brave_key", os.environ.get("BRAVE_API_KEY", ""))
+        self._key = key if isinstance(key, str) else ""
         self._tools = None
 
     @hookimpl
     def tools(self) -> Iterable[Tool]:
         if self._tools is None:
-            self._tools = (WebFetchTool(),)
+            self._tools = (WebFetchTool(), WebSearchTool(key=self._key))
         return self._tools
+
+
+class WebSearchTool:
+    """``web_search``: a web search, the results as ``title — url`` lines.
+
+    Two backends, chosen at construction: a Brave Search key is the reliable
+    path; the keyless DuckDuckGo Lite backend is best-effort and loses to bot
+    challenges, where the error says what to configure.
+    """
+
+    def __init__(self, key: str = "", get=None) -> None:
+        self._key = key.strip()
+        self._get = get or _http_get
+        self.name = "web_search"
+        self.description = (
+            "Search the web and return the top results as 'title — url' lines."
+        )
+        self.parameters: Mapping[str, Any] = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "count": {"type": "integer", "description": "results, default 8"},
+            },
+            "required": ["query"],
+        }
+        self.read_only = True
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        query = arguments["query"]
+        count = int(arguments.get("count", 8))
+        if self._key:
+            body = await anyio.to_thread.run_sync(self._brave, query, count)
+            return _brave_results(body, count)
+        body = await anyio.to_thread.run_sync(self._duckduckgo, query)
+        return _lite_results(body, count)
+
+    def _brave(self, query: str, count: int) -> str:
+        url = (
+            "https://api.search.brave.com/res/v1/web/search"
+            f"?q={urllib.parse.quote_plus(query)}&count={count}"
+        )
+        return self._get(
+            url,
+            headers={
+                "X-Subscription-Token": self._key,
+                "Accept": "application/json",
+                "User-Agent": _USER_AGENT,
+            },
+        )
+
+    def _duckduckgo(self, query: str) -> str:
+        url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote_plus(query)
+        return self._get(url, headers={"User-Agent": _USER_AGENT})
+
+
+def _brave_results(body: str, count: int) -> str:
+    """The Brave JSON payload as 'title — url' lines."""
+    data = json.loads(body)
+    results = (data.get("web") or {}).get("results") or []
+    if not results:
+        return "(web_search: no results)"
+    return "\n".join(
+        f"{row.get('title', '').strip()} — {row.get('url', '')}"
+        for row in results[:count]
+        if row.get("url")
+    )
+
+
+def _lite_results(body: str, count: int) -> str:
+    """The DuckDuckGo Lite page as 'title — url' lines; a bot challenge is a
+    configuration error, not empty results."""
+    if "anomaly-modal" in body:
+        raise ValueError(
+            "web_search: the keyless DuckDuckGo backend hit a bot challenge -- "
+            "configure a Brave key (web-fetch.brave_key or BRAVE_API_KEY)"
+        )
+    rows = re.findall(
+        r'href="(https?://[^"]+)"[^>]*class=.result-link.[^>]*>([^<]+)</a>', body
+    )
+    seen: set[str] = set()
+    lines: list[str] = []
+    for url, title in rows:
+        if url in seen:
+            continue
+        seen.add(url)
+        lines.append(f"{title.strip()} — {url}")
+        if len(lines) >= count:
+            break
+    return "\n".join(lines) if lines else "(web_search: no results)"
