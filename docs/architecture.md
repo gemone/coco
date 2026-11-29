@@ -159,9 +159,11 @@ packages/
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
   coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/实际耗时/轮数预算）
   coco-web-fetch/           # 发行版：web_fetch（GET → trafilatura 主内容 Markdown；render=true 走可选 playwright 渲染，插件 web-fetch）
+  coco-monitor/             # 发行版：监控角色（插件 monitor，提供 Model 适配器：包住真实适配器，对「工作未完成」的回复做一次独立审查，回传方向并重试；不改主循环）
 ```
 
 真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
+多角色协作不另起循环：`coco-monitor` 把自己做成一个 `Model` 适配器，驱动的 provider 配置用 `type: monitor` 选中它，它把调用原样转给内层适配器（`monitor.inner`），只在回复不带工具调用且自述「未完成」时才介入——用独立角色提示、任务与最近工具结果的压缩视图做一次不带工具的判定，回答 `ACCEPT`（原样释放回复）或 `CONTINUE: <下一步>`（以人工消息回传给 agent 并再调一次内层，agent 若返回工具调用则回合自然继续）。审查可路由到另一个模型（`monitor.model`）或另一个端点（`monitor.url`/`monitor.secret_name`）；失败一律 fail-open，连续审查次数受 `monitor.max_retries` 限制、主 agent 每次有进展即重置。裁决以 `guard` 事件（`action="monitor"`）与 `correction` 事件（`reason="monitor_direction"`）留痕。
 
 ## 事件总线的内循环
 

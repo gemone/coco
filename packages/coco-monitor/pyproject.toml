@@ -1,0 +1,28 @@
+# The monitor plugin: an independent supervising role that reviews a reply
+# that reports the work unfinished, decides whether to accept it, and hands a
+# direction back so the agent takes another step. Depends on the contract
+# (coco-api) -- never on the application or the core.
+
+[project]
+name = "coco-monitor"
+version = "0.1.0"
+description = "A supervising model role that reviews give-up replies and hands a direction back."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+]
+
+[project.entry-points."coco.plugins"]
+monitor = "coco.monitor:MonitorModel"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

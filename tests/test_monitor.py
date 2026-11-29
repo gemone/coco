@@ -1,0 +1,264 @@
+"""The monitor plugin: give-up detection, the review session, and fail-open.
+
+The wrapper is exercised directly with a scripted inner adapter -- a fake ctx
+hands it one -- because every behavior worth pinning is the wrapper's own:
+which replies are reviewed, what the review sees, and what the turn gets back.
+"""
+
+from collections.abc import Mapping
+from typing import Any, cast
+
+import pytest
+from coco.api.context import Context
+from coco.api.models import Event, EventKind, Message, ToolCall
+from coco.api.provider import ModelSpec
+from coco.monitor import MonitorModel, _GIVE_UP, _is_give_up, _verdict
+
+pytestmark = pytest.mark.anyio
+
+
+class ScriptedInner:
+    """The adapter underneath: pops one scripted step per call -- a reply or an
+    exception -- and records the arguments of every call."""
+
+    def __init__(self, *steps: Message | Exception) -> None:
+        self._steps = list(steps)
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Any = None,
+        on_delta: Any = None,
+    ) -> Message:
+        self.calls.append(
+            {"messages": list(messages), "spec": spec, "tools": tools}
+        )
+        step = self._steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+class FakeCtx:
+    """The slice of the plugin context the wrapper touches."""
+
+    def __init__(self, section: Mapping[str, Any], inner: Any) -> None:
+        self._section = section
+        self._inner = inner
+        self.provided: Any = None
+        self.emitted: list[Event] = []
+
+    def config(self) -> Mapping[str, Any]:
+        return self._section
+
+    def provide(self, cap: type, name: str, obj: Any) -> None:
+        self.provided = (cap, name, obj)
+
+    def select(self, cap: type, name: str | None = None) -> Any:
+        return self._inner
+
+    def emit(self, event: Event) -> None:
+        self.emitted.append(event)
+
+
+def give_up(text: str = "The task is not complete: the file was not generated.") -> Message:
+    return Message.agent(text)
+
+
+def monitor_says(text: str) -> Message:
+    return Message.agent(text)
+
+
+def working() -> Message:
+    return Message.agent("", tool_calls=(ToolCall(id="t1", name="read_file"),))
+
+
+async def monitor(
+    inner: ScriptedInner, section: Mapping[str, Any] | None = None
+) -> tuple[MonitorModel, FakeCtx]:
+    plugin = MonitorModel()
+    ctx = FakeCtx(section or {}, inner)
+    await plugin.setup(cast("Context", ctx))
+    return plugin, ctx
+
+
+def spec() -> ModelSpec:
+    return ModelSpec(id="wire", params={"max_tokens": 16384})
+
+
+async def test_a_give_up_reply_is_reviewed_and_the_direction_reaches_the_agent():
+    """The review answers CONTINUE: the agent is called again with that
+    direction as a human message, and its second reply is the turn's."""
+    second = Message.agent("done", tool_calls=())
+    inner = ScriptedInner(give_up(), monitor_says("CONTINUE: write /app/org.json"), second)
+    plugin, _ctx = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("build the json")], spec=spec())
+
+    assert reply is second
+    assert len(inner.calls) == 3, "the turn, the review, the retry"
+    review_call, retry_call = inner.calls[1], inner.calls[2]
+    assert review_call["tools"] is None, "the review works without tools"
+    assert "build the json" in review_call["messages"][0].text, "the review sees the task"
+    assert retry_call["messages"][-1].role == "user"
+    assert "write /app/org.json" in retry_call["messages"][-1].text
+    assert retry_call["messages"][-2].text == give_up().text, (
+        "the give-up reply rides into the retry, so the agent sees what it said"
+    )
+
+
+async def test_the_review_sees_the_request_and_the_recent_work():
+    """The review session's prompt carries the task, the tool calls with their
+    results, and the reply under review -- its whole view."""
+    tool_message = Message.tool("t1", "exit 0\nstdout: 42 lines")
+    conversation = [
+        Message.human("compute the answer"),
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "wc -l"}'),)),
+        tool_message,
+    ]
+    inner = ScriptedInner(give_up("unable to finish"), monitor_says("ACCEPT"))
+    plugin, _ = await monitor(inner)
+
+    await plugin.complete(conversation, spec=spec())
+
+    prompt = inner.calls[1]["messages"][0].text
+    assert "compute the answer" in prompt
+    assert "run_command" in prompt
+    assert "42 lines" in prompt
+    assert "unable to finish" in prompt
+
+
+async def test_a_review_that_accepts_releases_the_reply_unchanged():
+    original = give_up()
+    inner = ScriptedInner(original, monitor_says("ACCEPT"))
+    plugin, ctx = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("go")], spec=spec())
+
+    assert reply is original
+    assert len(inner.calls) == 2, "no retry follows an accept"
+    assert [e.detail for e in ctx.emitted if e.kind is EventKind.GUARD] == [
+        {"action": "monitor", "reason": "accepted", "attempt": "1"}
+    ]
+
+
+async def test_a_working_reply_is_never_reviewed():
+    """A reply carrying tool calls is the agent still working, whatever its
+    text says."""
+    inner = ScriptedInner(working())
+    plugin, ctx = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("go")], spec=spec())
+
+    assert reply.tool_calls
+    assert len(inner.calls) == 1
+    assert ctx.emitted == []
+
+
+async def test_a_normal_answer_is_never_reviewed():
+    inner = ScriptedInner(Message.agent("All tests pass."))
+    plugin, _ctx = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("go")], spec=spec())
+
+    assert reply.text == "All tests pass."
+    assert len(inner.calls) == 1
+
+
+async def test_a_failing_review_releases_the_reply():
+    """The monitor is a supervisor, never a blocker: its failure costs the
+    agent nothing, and the trace names it."""
+    original = give_up()
+    inner = ScriptedInner(original, RuntimeError("gateway down"))
+    plugin, ctx = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("go")], spec=spec())
+
+    assert reply is original
+    assert [e.detail for e in ctx.emitted if e.kind is EventKind.GUARD] == [
+        {"action": "monitor", "reason": "failed", "attempt": "1"}
+    ]
+
+
+async def test_the_review_budget_is_bounded_and_resets_on_progress():
+    """Two give-ups in a row with max_retries=1: the second is released
+    without a review. A working reply in between resets the count."""
+    inner = ScriptedInner(
+        give_up(), monitor_says("CONTINUE: read /app/x"), give_up("still not complete"),
+        working(),
+        give_up("not complete again"), monitor_says("ACCEPT"),
+    )
+    plugin, _ = await monitor(inner, {"max_retries": 1})
+
+    first = await plugin.complete([Message.human("go")], spec=spec())
+    assert first.text == "still not complete"
+    assert len(inner.calls) == 3, "the second give-up got no review"
+
+    await plugin.complete([Message.human("go")], spec=spec())  # working reply resets
+    await plugin.complete([Message.human("go")], spec=spec())
+
+    assert len(inner.calls) == 6, "the review ran again after progress"
+
+
+async def test_the_review_routes_to_its_own_model_and_caps_tokens():
+    inner = ScriptedInner(give_up(), monitor_says("CONTINUE: read /app/x"), working())
+    plugin, _ = await monitor(
+        inner, {"model": "supervisor", "max_tokens": 256, "params": {"temperature": 0}}
+    )
+
+    await plugin.complete([Message.human("go")], spec=spec())
+
+    review_spec = inner.calls[1]["spec"]
+    assert review_spec.id == "supervisor"
+    assert review_spec.params["max_tokens"] == 256
+    assert review_spec.params["temperature"] == 0
+    assert review_spec.system, "the review carries its own role prompt"
+    assert inner.calls[2]["spec"].id == "wire", "the agent keeps its own model"
+
+
+async def test_a_disabled_monitor_is_pure_passthrough():
+    original = give_up()
+    inner = ScriptedInner(original)
+    plugin, _ = await monitor(inner, {"enabled": False})
+
+    reply = await plugin.complete([Message.human("go")], spec=spec())
+
+    assert reply is original
+    assert len(inner.calls) == 1
+
+
+def test_the_give_up_phrases_are_read_conservatively():
+    for text in (
+        "The task is not complete: x",
+        "Task incomplete — I read the file",
+        "I was unable to complete the task within the session.",
+        "I couldn't finish the fit.",
+        "I have not yet generated the output.",
+        "I cannot complete this.",
+    ):
+        assert _GIVE_UP.search(text), text
+    for text in (
+        "All tests pass.",
+        "Created /app/hello.txt containing Hello, world!",
+        "Implemented the detector; both scripts run in ~20 ms.",
+        "The file now contains the completed table.",
+    ):
+        assert not _GIVE_UP.search(text), text
+
+
+def test_a_reply_with_tool_calls_is_never_a_give_up():
+    assert not _is_give_up(
+        Message.agent("task incomplete", tool_calls=(ToolCall(id="t", name="x"),))
+    )
+
+
+def test_the_verdict_protocol_reads_the_first_line():
+    assert _verdict("ACCEPT") is None
+    assert _verdict("accept - nothing left") is None
+    assert _verdict("CONTINUE: write /app/out.json") == "write /app/out.json"
+    assert _verdict("continue: run the tests") == "run the tests"
+    assert _verdict("read /app/x and retry") == "read /app/x and retry"
+    assert _verdict("") is None
