@@ -182,7 +182,8 @@ class ReadFile:
         self.description = (
             "Read a text file from the working directory, search it for a "
             "pattern, list a directory, or read a line range. Output is "
-            "clipped past 2000 lines or 256 KB."
+            "clipped past 2000 lines or 256 KB; pattern and glob return at "
+            "most 200 matches."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -640,8 +641,9 @@ class RunCommand:
         self.name = "run_command"
         self.description = (
             "Run a shell command with bash and return its exit code and "
-            "output. Use the file tools to read or change files; run programs "
-            "here."
+            "output; foreground runs default to 60 s, cap at 180 s, and a "
+            "timeout kills the process group, so use background=true for "
+            "longer work. Change files with the file tools, not the shell."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -839,7 +841,7 @@ class Glob:
 
     def __init__(self) -> None:
         self.name = "glob"
-        self.description = "List files matching a glob pattern."
+        self.description = "List files matching a glob pattern, at most 200 entries."
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
@@ -875,7 +877,10 @@ class Grep:
 
     def __init__(self) -> None:
         self.name = "grep"
-        self.description = "Search files line by line for a regular expression."
+        self.description = (
+            "Search files line by line for a regular expression, at most 200 "
+            "hits; files over 1 MB are skipped."
+        )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {

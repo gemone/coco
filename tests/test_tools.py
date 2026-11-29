@@ -617,3 +617,14 @@ async def test_read_file_names_the_glob_hint_for_a_directory(tmp_path, monkeypat
 
     with pytest.raises(ValueError, match="pass glob="):
         await builtin.ReadFile().run({"path": "src"})
+
+
+def test_tool_descriptions_state_their_hard_limits():
+    """A limit the model cannot see is a limit it walks into: every cap the
+    tool enforces is stated where the model reads it."""
+    assert "2000 lines" in builtin.ReadFile().description
+    assert "200 matches" in builtin.ReadFile().description
+    assert "180 s" in builtin.RunCommand().description
+    assert "background=true" in builtin.RunCommand().description
+    assert "200 entries" in builtin.Glob().description
+    assert "200 hits" in builtin.Grep().description
