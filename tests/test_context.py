@@ -39,6 +39,15 @@ async def test_the_standing_instructions_name_the_working_directory(tmp_path):
     assert "PROJECT_NOTES.md" not in fragment, "no file was found, so none is announced"
 
 
+async def test_the_standing_instructions_route_file_changes_to_the_file_tools(tmp_path):
+    """The brief names the edit path: file tools change files, run_command
+    runs programs."""
+    fragment = await system(tmp_path)
+
+    assert "write_file, edit_file" in fragment
+    assert "run_command is for running programs" in fragment
+
+
 async def test_a_project_file_is_announced_and_read(tmp_path):
     """A discovered file arrives as a section naming its path, contents
     verbatim."""

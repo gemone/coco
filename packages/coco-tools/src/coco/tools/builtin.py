@@ -78,10 +78,18 @@ class ReadFile:
 
     def __init__(self) -> None:
         self.name = "read_file"
-        self.description = "Read a text file from the working tree."
+        self.description = (
+            "Read a text file from the working directory. Output is clipped "
+            "past 2000 lines or 256 KB."
+        )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
-            "properties": {"path": {"type": "string"}},
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "path relative to the working directory",
+                }
+            },
             "required": ["path"],
         }
         self.read_only = True
@@ -112,12 +120,21 @@ class WriteFile:
 
     def __init__(self) -> None:
         self.name = "write_file"
-        self.description = "Create or overwrite a text file in the working tree."
+        self.description = (
+            "Create or overwrite a text file, creating parent directories. To "
+            "change part of an existing file, use edit_file."
+        )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"},
+                "path": {
+                    "type": "string",
+                    "description": "relative path; an existing file is overwritten",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "the file's complete new text",
+                },
             },
             "required": ["path", "content"],
         }
@@ -150,13 +167,23 @@ class EditFile:
 
     def __init__(self) -> None:
         self.name = "edit_file"
-        self.description = "Replace one exact occurrence of old_string in a file."
+        self.description = (
+            "Replace one exact occurrence of old_string in a file. old_string "
+            "must match the file byte for byte, whitespace included, and occur "
+            "exactly once."
+        )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
-                "old_string": {"type": "string"},
-                "new_string": {"type": "string"},
+                "path": {"type": "string", "description": "relative path"},
+                "old_string": {
+                    "type": "string",
+                    "description": "exact text to replace; must occur exactly once in the file",
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "replacement text",
+                },
             },
             "required": ["path", "old_string", "new_string"],
         }
@@ -418,13 +445,29 @@ class RunCommand:
     def __init__(self, timeout_cap: float = _FOREGROUND_CAP) -> None:
         self._timeout_cap = timeout_cap
         self.name = "run_command"
-        self.description = "Run a shell command with bash and return its exit code and output."
+        self.description = (
+            "Run a shell command with bash and return its exit code and "
+            "output. Use the file tools to read or change files; run programs "
+            "here."
+        )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
-                "command": {"type": "string"},
-                "timeout": {"type": "number", "description": "seconds"},
-                "background": {"type": "boolean"},
+                "command": {
+                    "type": "string",
+                    "description": "the bash command line",
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "seconds",
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": (
+                        "run as a background task and return its task id "
+                        "instead of waiting"
+                    ),
+                },
             },
             "required": ["command"],
         }
@@ -536,9 +579,16 @@ class Task:
                 "action": {
                     "type": "string",
                     "enum": ["status", "logs", "stop", "list"],
+                    "description": "which task operation to run",
                 },
-                "id": {"type": "string"},
-                "lines": {"type": "integer"},
+                "id": {
+                    "type": "string",
+                    "description": "task id, as returned by run_command",
+                },
+                "lines": {
+                    "type": "integer",
+                    "description": "log lines to read, for action=logs",
+                },
             },
             "required": ["action"],
         }
@@ -589,7 +639,12 @@ class Glob:
         self.description = "List files matching a glob pattern."
         self.parameters: Mapping[str, Any] = {
             "type": "object",
-            "properties": {"pattern": {"type": "string"}},
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "glob pattern, relative to the working directory",
+                }
+            },
             "required": ["pattern"],
         }
         self.read_only = True
@@ -621,8 +676,14 @@ class Grep:
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string"},
-                "path": {"type": "string"},
+                "pattern": {
+                    "type": "string",
+                    "description": "regular expression to match per line",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "file or directory to search, default the working directory",
+                },
             },
             "required": ["pattern"],
         }

@@ -434,3 +434,20 @@ async def test_background_jobs_reports_only_live_jobs(tmp_path, monkeypatch):
 
     await builtin.Task().run({"action": "stop", "id": task_id})
     assert plugin.background_jobs() == 0
+
+
+def test_every_tool_parameter_carries_a_description():
+    """The wire schema is the model's only account of a parameter: a bare
+    type tells it nothing about the value."""
+    tools = [
+        builtin.ReadFile(),
+        builtin.WriteFile(),
+        builtin.EditFile(),
+        builtin.RunCommand(),
+        builtin.Task(),
+        builtin.Glob(),
+        builtin.Grep(),
+    ]
+    for tool in tools:
+        for name, prop in tool.parameters["properties"].items():
+            assert prop.get("description"), f"{tool.name}.{name} has no description"

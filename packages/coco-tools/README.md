@@ -2,6 +2,9 @@
 
 The built-in coco coding tools: seven tools over the working tree --
 `read_file`, `write_file`, `edit_file`, `run_command`, `task`, `glob`, `grep`.
+The file tools are the way to read and change files; `run_command` runs
+programs and pipelines. Their schemas describe every parameter, because the
+wire schema is the only account of a parameter the model gets.
 Depends only on `coco-api` -- the tools extension point -- plus `anyio` for
 worker threads, and registers through the same `coco.plugins` entry point any
 third-party toolset would use.

@@ -44,6 +44,26 @@ def test_task_schema_matches_the_builtin():
     assert ours.parameters["required"] == ["action"]
 
 
+@pytest.mark.parametrize(
+    ("ours", "theirs"),
+    [
+        (sandbox.ReadFile, builtin.ReadFile),
+        (sandbox.WriteFile, builtin.WriteFile),
+        (sandbox.EditFile, builtin.EditFile),
+    ],
+    ids=["read_file", "write_file", "edit_file"],
+)
+def test_file_tool_wire_contracts_match_the_builtin(ours, theirs):
+    """The three file tools are the same offer in both tool sets: same
+    description, same schema -- only where commands run differs."""
+    mine = ours()
+    yours = theirs()
+    assert mine.name == yours.name
+    assert mine.read_only == yours.read_only
+    assert mine.description == yours.description
+    assert dict(mine.parameters) == dict(yours.parameters)
+
+
 def test_the_toolset_includes_the_task_tool():
     tools = {tool.name for tool in sandbox.SandboxTools().tools()}
     assert "task" in tools
