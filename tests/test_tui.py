@@ -1281,6 +1281,44 @@ async def test_a_failed_tool_shows_its_reason_on_the_rail():
         assert tool_blocks(app)[1].state == "failed"
 
 
+async def test_a_one_line_result_lives_on_the_rail_and_does_not_fold():
+    """A result already on the rail in full is not foldable: it lands as the
+    rail's right-hand metadata, gets no ``n lines`` detail line, and never
+    becomes ctrl+t's target -- the earlier foldable block stays the target."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.show_tool({"call": "t1", "tool": "write_file", "args": '{"path": "n.txt"}'})
+        app.show_tool(
+            {"call": "t1", "tool": "write_file", "result": "created n.txt (3 lines, 13 bytes)"}
+        )
+        written = tool_blocks(app)[0]
+        assert written.state == "done"
+        assert not written.has_detail
+        assert "created n.txt (3 lines, 13 bytes)" in block_text(written)
+        assert "  │ " not in block_text(written)
+        # Nothing foldable has completed yet, so there is nothing to hint at.
+        assert "ctrl+t" not in status_text(app)
+
+        # A foldable result lands and takes the hint; the one-line result after
+        # it is not a target, so the hint stays on the block that has a fold.
+        app.show_tool({"call": "t2", "tool": "read_file", "result": "alpha\nbeta"})
+        app.show_tool({"call": "t3", "tool": "write_file", "result": "created m.txt (1 lines, 4 bytes)"})
+        assert app._last_detail is tool_blocks(app)[1]
+        assert "ctrl+t expand" in status_text(app)
+
+
+async def test_the_fold_count_is_the_lines_it_shows():
+    """The count is ``splitlines``: a result ending in a newline has no
+    trailing blank line, and the fold shows exactly what it counted."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.show_tool({"tool": "read", "result": "alpha\nbeta\n"})
+        block = tool_blocks(app)[0]
+        assert block.has_detail
+        assert "2 lines" in block_text(block)
+        assert "ctrl+t expand" in status_text(app)
+
+
 async def test_ctrl_t_folds_the_latest_tool_result():
     """A completed result folds to one dim summary line; ctrl+t unfolds the
     stored text, folds it back, and follows the latest completion."""
@@ -2213,12 +2251,16 @@ async def test_the_layout_aligns_chrome_with_the_editors_inner_column():
 
 async def test_the_status_fold_hint_appears_only_with_a_result_to_fold():
     """A second status line carries ctrl+t only while a completed result can
-    be folded or unfolded; with nothing to fold the line does not exist."""
+    be folded or unfolded; a one-line result is already on the rail, so it
+    offers no hint at all."""
     app = ChatApp(Bridge())
     async with app.run_test(size=(100, 30)) as pilot:
         assert "ctrl+t" not in status_text(app)
         app.show_tool({"call": "t1", "tool": "read_file", "args": '{"path": "x"}'})
-        app.show_tool({"call": "t1", "tool": "read_file", "result": "line"})
+        app.show_tool({"call": "t1", "tool": "read_file", "result": "one line only"})
+        await pilot.pause()
+        assert "ctrl+t" not in status_text(app)
+        app.show_tool({"call": "t2", "tool": "read_file", "result": "line\nanother"})
         await pilot.pause()
         assert "ctrl+t expand" in status_text(app)
         app.action_toggle_detail()

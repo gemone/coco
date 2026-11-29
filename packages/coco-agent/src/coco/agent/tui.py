@@ -196,11 +196,23 @@ def _tool_state(result: str) -> str:
 
 
 def _tool_meta(state: str, result: str, error: str) -> Text | None:
-    """The right-aligned rail metadata: the failure reason, or the exit code."""
-    first = result.splitlines()[0] if result else ""
+    """The right-aligned rail metadata: the failure reason, or the result
+    itself when it fits on one line.
+
+    A single-line result has no detail line to live under, so the rail carries
+    it: ``created n.txt (3 lines, 13 bytes)``, ``exit 0``. A longer result
+    folds beneath instead, and the rail then keeps only the exit code, which is
+    the part worth reading at a glance.
+    """
+    lines = result.splitlines()
+    first = lines[0] if lines else ""
     if state == "failed" and first:
         return Text(first, style=error)
-    if state == "done" and first.startswith("exit "):
+    if state != "done":
+        return None
+    if len(lines) == 1 and first:
+        return Text(first, style="dim")
+    if first.startswith("exit "):
         return Text(first, style="dim")
     return None
 
@@ -402,6 +414,9 @@ class ReasoningBlock(Static):
         self.result = ""
         #: Whether the reasoning text is shown; folded once the body starts.
         self.expanded = True
+        #: Always foldable: even empty, the header and its char count are two
+        #: states, so the fold hint keeps pointing at a block that has one.
+        self.has_detail = True
         self._muted = muted
         super().__init__(self._content())
 
@@ -444,9 +459,11 @@ class NoticeBlock(Static):
 class ToolBlock(Static):
     """One tool call; the same widget walks running -> done/failed in place.
 
-    A completed call with a non-empty result grows one dim detail line under
-    the rail (``n lines``); ``expanded`` unfolds the stored result
-    beneath it. The loop already bounds results, so the whole text lives on
+    A completed call whose result runs to more than one line grows one dim
+    detail line under the rail (``n lines``); ``expanded`` unfolds the stored
+    result beneath it. A one-line result -- ``wrote notes.txt (3 lines, 12
+    bytes)``, ``exit 0`` -- has nothing to unfold, so it stays on the rail and
+    offers no fold. The loop already bounds results, so the whole text lives on
     the block and the fold adds no state of its own.
     """
 
@@ -503,14 +520,19 @@ class ToolBlock(Static):
 
     def toggle(self) -> None:
         """Fold or unfold the stored result; idle states have nothing to fold."""
-        if not self._has_detail():
+        if not self.has_detail:
             return
         self.expanded = not self.expanded
         self._paint()
 
-    def _has_detail(self) -> bool:
-        """Only a settled call carrying a result has a detail line."""
-        return self.state != "running" and bool(self.result)
+    @property
+    def has_detail(self) -> bool:
+        """Whether there is a fold at all: only a settled call whose result runs
+        to more than one line. A one-line result is already on the rail in
+        full, so folding it would show nothing new. Derived rather than stored:
+        ``state`` and ``result`` are written from several places, and this is
+        the one reading of them the fold hint depends on."""
+        return self.state != "running" and len(self.result.splitlines()) > 1
 
     def _content(self) -> Text | Table | Group:
         """The rail line, plus the fold summary and the result when unfolded."""
@@ -524,14 +546,16 @@ class ToolBlock(Static):
             error=self._error,
             narrow=self._narrow(),
         )
-        if not self._has_detail():
+        if not self.has_detail:
             return main
-        count = self.result.count("\n") + 1
+        #: ``splitlines``, not ``split("\\n")``: a result ending in a newline
+        #: has no trailing blank line, and the count says what the fold shows.
+        lines = self.result.splitlines()
         #: The block's own CSS indent is two columns; two more spaces put the
         #: detail rail at the design's four-column indent.
-        details = [Text(f"  │ {count} lines", style=self._muted)]
+        details = [Text(f"  │ {len(lines)} lines", style=self._muted)]
         if self.expanded:
-            details.extend(Text(f"  │ {line}", style=self._muted) for line in self.result.split("\n"))
+            details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
         return Group(main, *details)
 
     def _paint(self) -> None:
@@ -540,13 +564,19 @@ class ToolBlock(Static):
 
 class _Foldable(Protocol):
     """The ctrl+t surface a completed block offers: the text it folds, whether
-    it is unfolded, and the toggle between the two. ``ToolBlock`` and
-    ``ReasoningBlock`` match it structurally; no union has to widen when the
-    next foldable block lands.
+    it is unfolded, whether it has anything to unfold at all, and the toggle
+    between the two. ``ToolBlock`` and ``ReasoningBlock`` match it
+    structurally; no union has to widen when the next foldable block lands.
+
+    ``has_detail`` is what the fold hint asks: a one-line result is on screen
+    in full, so pointing ctrl+t at it would promise text that is already there.
     """
 
     result: str
     expanded: bool
+
+    @property
+    def has_detail(self) -> bool: ...
 
     def toggle(self) -> None: ...
 
@@ -1548,10 +1578,11 @@ class ChatApp(App[None]):
         self._transcript().scroll_end(animate=False)
 
     def _remember_detail(self, block: _Foldable) -> None:
-        """The latest completed call carrying a result -- or the thinking block
-        just folded -- becomes ctrl+t's target; the status block's fold hint
-        follows it."""
-        if block.result:
+        """The latest completed call that can be unfolded -- or the thinking
+        block just folded -- becomes ctrl+t's target; the status block's fold
+        hint follows it. A result already on the rail in full is skipped: its
+        fold would show nothing new, and hinting it would point at nothing."""
+        if block.expanded or block.has_detail:
             self._last_detail = block
             self._paint_ribbon()
 
@@ -1699,11 +1730,12 @@ class ChatApp(App[None]):
     def _fold_hint(self) -> str | None:
         """The contextual hint line: a pending ctrl+c exit outranks the fold
         hint, which appears only while a completed result or folded thinking
-        text can be expanded or collapsed; nothing else is ever hinted at."""
+        text can actually be expanded or collapsed; nothing else is ever hinted
+        at, and a result already shown in full is not."""
         if self._exit_armed is not None and time.monotonic() - self._exit_armed <= _EXIT_WINDOW:
             return "ctrl+c again to quit"
         block = self._last_detail
-        if block is None or not block.result:
+        if block is None or not block.has_detail:
             return None
         return "ctrl+t collapse" if block.expanded else "ctrl+t expand"
 
