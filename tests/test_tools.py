@@ -451,3 +451,169 @@ def test_every_tool_parameter_carries_a_description():
     for tool in tools:
         for name, prop in tool.parameters["properties"].items():
             assert prop.get("description"), f"{tool.name}.{name} has no description"
+
+
+# --- the command policy -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "tool", "arguments"),
+    [
+        ("cat notes.txt", "read_file", {"path": "notes.txt"}),
+        ("head notes.txt", "read_file", {"path": "notes.txt", "limit": 10}),
+        ("head -n 20 notes.txt", "read_file", {"path": "notes.txt", "limit": 20}),
+        ("ls", "glob", {"pattern": "*"}),
+        ("ls src", "glob", {"pattern": "src/*"}),
+        ("grep TODO notes.txt", "read_file", {"path": "notes.txt", "pattern": "TODO"}),
+        (
+            "grep -n TODO notes.txt",
+            "read_file",
+            {"path": "notes.txt", "pattern": "TODO"},
+        ),
+    ],
+)
+def test_the_command_policy_serves_a_simple_read(command, tool, arguments):
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None
+    assert (verdict.action, verdict.tool, dict(verdict.arguments)) == (
+        "serve",
+        tool,
+        arguments,
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "replacement"),
+    [
+        ("sed -i 's/x/y/' notes.txt", "edit_file on notes.txt"),
+        ("tee notes.txt", "write_file on notes.txt"),
+        ("echo hi > notes.txt", "write_file on notes.txt"),
+        ("printf x >> notes.txt", "write_file on notes.txt"),
+    ],
+)
+def test_the_command_policy_denies_a_simple_write(command, replacement):
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None
+    assert verdict.action == "deny"
+    assert replacement in verdict.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat a.txt | head",
+        "grep -r x .",
+        "ls -la",
+        "sed 's/x/y/' notes.txt",
+        "echo hi > /dev/null",
+        "echo hi > /tmp/log",
+        "make test",
+        "cat *",
+        "echo $(date) > f",
+    ],
+)
+def test_the_command_policy_stays_out_of_everything_else(command):
+    assert builtin._command_policy(command) is None
+
+
+async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("alpha\nbeta\n")
+    tool = builtin.RunCommand(
+        servants={"read_file": builtin.ReadFile()}, policy=builtin._command_policy
+    )
+
+    out = await tool.run({"command": "cat notes.txt"})
+
+    assert out == "[served by read_file]\nalpha\nbeta", "the shell never ran"
+
+
+async def test_run_command_refuses_an_intercepted_write(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tool = builtin.RunCommand(policy=builtin._command_policy)
+
+    with pytest.raises(ValueError, match=r"use edit_file on notes\.txt"):
+        await tool.run({"command": "sed -i 's/x/y/' notes.txt"})
+
+
+async def test_the_assembled_run_command_serves_a_simple_read(tmp_path, monkeypatch):
+    """The built-in hookimpl rides the real pluggy relay: the assembled
+    ``run_command`` carries the policy its plugin registered."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("alpha\n")
+    plan = plan_of(builtin.CodingTools)
+
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        command = next(tool for tool in tools if tool.name == "run_command")
+        out = await command.run({"command": "cat notes.txt"})
+
+    assert out == "[served by read_file]\nalpha"
+
+
+async def test_intercept_commands_false_turns_the_policy_off(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = AppConfig(plugin_config={"CodingTools": {"intercept_commands": False}})
+    plan = plan_of(builtin.CodingTools)
+
+    async with assembly(plan, config=config) as (ctx, asm):
+        await asm.setup_all()
+        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        command = next(tool for tool in tools if tool.name == "run_command")
+        out = await command.run({"command": "echo hi > out.txt"})
+
+    assert out.startswith("exit 0")
+    assert (tmp_path / "out.txt").read_text() == "hi\n", "the shell ran as written"
+
+
+async def test_read_file_searches_with_a_pattern(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("alpha\nbeta\nalpha two\n")
+
+    out = await builtin.ReadFile().run({"path": "notes.txt", "pattern": "^alpha"})
+
+    assert out == "notes.txt:1: alpha\nnotes.txt:3: alpha two"
+
+
+async def test_read_file_search_reports_no_hits_and_a_bad_pattern(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("alpha\n")
+
+    assert await builtin.ReadFile().run({"path": "notes.txt", "pattern": "zzz"}) == (
+        "(no matches)"
+    )
+    with pytest.raises(ValueError, match="invalid pattern"):
+        await builtin.ReadFile().run({"path": "notes.txt", "pattern": "("})
+
+
+async def test_read_file_lists_a_directory_with_a_glob(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("")
+    (tmp_path / "src" / "b.txt").write_text("")
+
+    assert await builtin.ReadFile().run({"path": "src", "glob": "*.py"}) == "src/a.py"
+    with pytest.raises(ValueError, match="not a directory"):
+        await builtin.ReadFile().run({"path": "src/a.py", "glob": "*.py"})
+
+
+async def test_read_file_reads_a_line_range(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("1\n2\n3\n4\n5\n")
+
+    out = await builtin.ReadFile().run({"path": "notes.txt", "offset": 2, "limit": 2})
+
+    assert out == "2\n3"
+    with pytest.raises(ValueError, match="offset must be a positive integer"):
+        await builtin.ReadFile().run({"path": "notes.txt", "offset": 0})
+
+
+async def test_read_file_names_the_glob_hint_for_a_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+
+    with pytest.raises(ValueError, match="pass glob="):
+        await builtin.ReadFile().run({"path": "src"})

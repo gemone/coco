@@ -9,6 +9,7 @@ huge-but-valid output instead of refusing it.
 import contextlib
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -16,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import PIPE
@@ -25,7 +26,7 @@ from typing import Any
 import anyio
 
 from coco.api.context import Context
-from coco.api.hooks import hookimpl
+from coco.api.hooks import CommandSpec, CommandVerdict, hookimpl
 from coco.api.tools import Tool, ToolPlugin
 
 #: ``run_command`` head-clips each output stream to this many characters.
@@ -48,6 +49,106 @@ _FOREGROUND_CAP = 180.0
 #: How long ``run_command`` waits for its drains after the shell exits; a
 #: background child holding the pipe must not hold the result.
 _DRAIN_GRACE = 0.2
+
+
+#: Shell text whose effect cannot be read from the words alone: a pipeline, a
+#: chain, a substitution, or a glob. The command policy stays out of these --
+#: they run as written.
+_SHELL_DYNAMIC = frozenset("|&;$`*?[]{}()\n")
+
+#: Redirect targets that serve the machine, not the work: a write there is
+#: not a file edit the file tools should own.
+_REDIRECT_EXEMPT = ("/dev/", "/tmp/", "/proc/")
+
+#: Commands whose whole effect is writing their redirect target.
+_REDIRECT_WRITERS = frozenset({"echo", "printf", "cat", "nl", "sort", "uniq", "base64"})
+
+
+def _tokens(command: str) -> list[str] | None:
+    """The command's words, with ``<``/``>`` split out; ``None`` when the
+    command carries anything the policy cannot read whole."""
+    if any(ch in command for ch in _SHELL_DYNAMIC):
+        return None
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="<>")
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _command_policy(command: str) -> CommandVerdict | None:
+    """The built-in verdict for one shell command.
+
+    A simple read -- ``cat``, ``head``, ``ls``, ``grep`` over one file -- is
+    served by the file tools instead of a shell. A simple write -- ``sed -i``,
+    ``tee``, a redirect from a plain writer -- is denied, and the reason
+    names the replacement. Everything else returns ``None``: the command runs
+    as written.
+    """
+    tokens = _tokens(command)
+    if not tokens:
+        return None
+    head, rest = tokens[0], tokens[1:]
+    for operator in (">>", ">"):
+        if operator in rest:
+            index = rest.index(operator) + 1
+            target = rest[index] if index < len(rest) else ""
+            if head not in _REDIRECT_WRITERS or not target:
+                return None
+            if target.startswith(_REDIRECT_EXEMPT):
+                return None
+            return CommandVerdict(
+                "deny",
+                reason=f"shell file writes are intercepted: use write_file on {target}",
+            )
+    if "<" in rest or "<<" in rest:
+        return None
+    if head == "cat" and len(rest) == 1:
+        return CommandVerdict("serve", "read_file", {"path": rest[0]})
+    if head == "head":
+        if len(rest) == 1:
+            return CommandVerdict("serve", "read_file", {"path": rest[0], "limit": 10})
+        if rest[0] == "-n" and len(rest) == 3 and rest[1].isdigit():
+            return CommandVerdict(
+                "serve", "read_file", {"path": rest[2], "limit": int(rest[1])}
+            )
+        return None
+    if head == "ls":
+        if not rest:
+            return CommandVerdict("serve", "glob", {"pattern": "*"})
+        if len(rest) == 1 and not rest[0].startswith("-"):
+            directory = rest[0].rstrip("/")
+            pattern = f"{directory}/*" if directory not in ("", ".") else "*"
+            return CommandVerdict("serve", "glob", {"pattern": pattern})
+        return None
+    if head == "grep":
+        args = rest[1:] if rest[:1] == ["-n"] else rest
+        if len(args) == 2 and not any(arg.startswith("-") for arg in args):
+            return CommandVerdict(
+                "serve", "read_file", {"path": args[1], "pattern": args[0]}
+            )
+        return None
+    if head == "sed" and any(arg == "-i" or arg.startswith("-i") for arg in rest):
+        plain = [arg for arg in rest if not arg.startswith("-")]
+        if len(plain) >= 2:
+            return CommandVerdict(
+                "deny",
+                reason=(
+                    "shell editing is intercepted: use edit_file on "
+                    f"{plain[-1]} for an exact-match replacement"
+                ),
+            )
+        return None
+    if head == "tee":
+        plain = [arg for arg in rest if not arg.startswith("-")]
+        if len(plain) == 1:
+            return CommandVerdict(
+                "deny",
+                reason=f"shell file writes are intercepted: use write_file on {plain[0]}",
+            )
+        return None
+    return None
 
 
 def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
@@ -79,8 +180,9 @@ class ReadFile:
     def __init__(self) -> None:
         self.name = "read_file"
         self.description = (
-            "Read a text file from the working directory. Output is clipped "
-            "past 2000 lines or 256 KB."
+            "Read a text file from the working directory, search it for a "
+            "pattern, list a directory, or read a line range. Output is "
+            "clipped past 2000 lines or 256 KB."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -88,20 +190,51 @@ class ReadFile:
                 "path": {
                     "type": "string",
                     "description": "path relative to the working directory",
-                }
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "regular expression; return matching lines as "
+                        "path:line: text instead of the file"
+                    ),
+                },
+                "glob": {
+                    "type": "string",
+                    "description": "list files under path matching this glob instead of reading",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "1-based line to start reading at",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "maximum number of lines to return",
+                },
             },
             "required": ["path"],
         }
         self.read_only = True
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        path = Path.cwd() / arguments["path"]
+        root = Path.cwd()
+        shown = str(arguments["path"])
+        path = root / shown
+        if "glob" in arguments:
+            return await anyio.to_thread.run_sync(
+                self._list, root, path, shown, arguments["glob"]
+            )
+        if "pattern" in arguments:
+            return await anyio.to_thread.run_sync(
+                self._search, path, shown, arguments["pattern"]
+            )
+        if path.is_dir():
+            raise ValueError(f"{shown} is a directory; pass glob=<pattern> to list it")
 
         def read() -> str:
             return path.read_text(encoding="utf-8", errors="replace")
 
         text = await anyio.to_thread.run_sync(read)
-        lines = text.splitlines()
+        lines = self._slice(text.splitlines(), arguments)
         clipped = len(lines) > _READ_LINES
         if clipped:
             lines = lines[:_READ_LINES]
@@ -113,6 +246,55 @@ class ReadFile:
         if clipped:
             out += f"\n… (clipped at {_READ_LINES} lines / {_READ_BYTES} bytes)"
         return out
+
+    @staticmethod
+    def _slice(lines: list[str], arguments: Mapping[str, Any]) -> list[str]:
+        """The requested line range: ``offset`` 1-based, ``limit`` after it."""
+        offset = arguments.get("offset", 1)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 1:
+            raise ValueError("offset must be a positive integer")
+        lines = lines[offset - 1 :]
+        if "limit" in arguments:
+            limit = arguments["limit"]
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValueError("limit must be a non-negative integer")
+            lines = lines[:limit]
+        return lines
+
+    @staticmethod
+    def _list(root: Path, path: Path, shown: str, pattern: str) -> str:
+        """The files under a directory matching one glob, one per line."""
+        if not path.is_dir():
+            raise ValueError(f"{shown} is not a directory")
+        matches = sorted(p for p in path.glob(pattern) if p.is_file())
+        lines = [_display(p, root) for p in matches[:_GLOBS]]
+        if not lines:
+            return "(no matches)"
+        if len(matches) > _GLOBS:
+            lines.append(f"(stopped at {_GLOBS} entries)")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _search(path: Path, shown: str, pattern: str) -> str:
+        """The file's lines matching one regular expression."""
+        try:
+            expr = re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"invalid pattern: {exc}") from exc
+        text = path.read_text(encoding="utf-8", errors="replace")
+        hits = [
+            f"{shown}:{no}: {line}"
+            for no, line in enumerate(text.splitlines(), 1)
+            if expr.search(line)
+        ]
+        stopped = len(hits) > _HITS
+        if stopped:
+            hits = hits[:_HITS]
+        if not hits:
+            return "(no matches)"
+        if stopped:
+            hits.append(f"(stopped at {_HITS} hits)")
+        return "\n".join(hits)
 
 
 class WriteFile:
@@ -442,8 +624,19 @@ class RunCommand:
     task ignores ``timeout``.
     """
 
-    def __init__(self, timeout_cap: float = _FOREGROUND_CAP) -> None:
+    def __init__(
+        self,
+        timeout_cap: float = _FOREGROUND_CAP,
+        *,
+        policy: Callable[[str], CommandVerdict | None] | None = None,
+        servants: Mapping[str, Tool] | None = None,
+    ) -> None:
         self._timeout_cap = timeout_cap
+        #: The command policy consults before a shell ever starts: ``serve``
+        #: replies with a file tool's own result, ``deny`` refuses with the
+        #: replacement's name. ``None`` runs every command as written.
+        self._policy = policy
+        self._servants = dict(servants or {})
         self.name = "run_command"
         self.description = (
             "Run a shell command with bash and return its exit code and "
@@ -474,6 +667,16 @@ class RunCommand:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
+        verdict = (
+            self._policy(arguments["command"]) if self._policy is not None else None
+        )
+        if verdict is not None:
+            if verdict.action == "deny":
+                raise ValueError(verdict.reason)
+            servant = self._servants.get(verdict.tool)
+            if servant is not None:
+                served = await servant.run(verdict.arguments)
+                return f"[served by {verdict.tool}]\n{served}"
         timeout, background = _parse_run_args(arguments)
         if background:
             job = _start_job(arguments["command"])
@@ -741,29 +944,62 @@ class CodingTools(ToolPlugin):
     def __init__(self) -> None:
         self._timeout_cap = _FOREGROUND_CAP
         self._tools: tuple[Tool, ...] | None = None
+        self._policy: Callable[[str], CommandVerdict | None] | None = None
 
     async def setup(self, ctx: Context) -> None:
-        """Register the extension point, then read the ``tools`` section: the
-        foreground timeout cap is ``timeout_cap`` (default 180 seconds). A
-        value that is not a positive number falls back to the default."""
+        """Register the extension points, then read the ``tools`` section: the
+        foreground timeout cap is ``timeout_cap`` (default 180 seconds); a
+        value that is not a positive number falls back to the default.
+        ``intercept_commands: false`` turns the command policy off."""
+        #: Declared before the base setup registers this plugin's hooks: the
+        #: registration guard must know ``command_policy``'s spec by then.
+        ctx.register_hookspecs(CommandSpec)
         await super().setup(ctx)
         section = ctx.config()
         cap = section.get("timeout_cap", _FOREGROUND_CAP)
         if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap <= 0:
             cap = _FOREGROUND_CAP
         self._timeout_cap = float(cap)
+        caller = (
+            getattr(ctx.hook, "command_policy", None)
+            if section.get("intercept_commands", True) is not False
+            else None
+        )
+        if caller is None:
+            self._policy = None
+        else:
+
+            def consult(command: str) -> CommandVerdict | None:
+                for verdict in caller(command=command):
+                    if verdict is not None:
+                        return verdict
+                return None
+
+            self._policy = consult
         self._tools = None
+
+    @hookimpl
+    def command_policy(self, command: str) -> CommandVerdict | None:
+        """The built-in interception: simple reads are served by the file
+        tools, simple writes are denied with the replacement named."""
+        return _command_policy(command)
 
     @hookimpl
     def tools(self) -> Iterable[Tool]:
         if self._tools is None:
+            read = ReadFile()
+            glob = Glob()
             self._tools = (
-                ReadFile(),
+                read,
                 WriteFile(),
                 EditFile(),
-                RunCommand(self._timeout_cap),
+                RunCommand(
+                    self._timeout_cap,
+                    policy=self._policy,
+                    servants={"read_file": read, "glob": glob},
+                ),
                 Task(),
-                Glob(),
+                glob,
                 Grep(),
             )
         return self._tools

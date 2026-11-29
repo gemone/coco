@@ -117,12 +117,20 @@ async def test_background_ignores_the_timeout_cap(monkeypatch):
     assert seen == ["sleep 600"]
 
 
+class _Hooks:
+    """The hook relay slice ``setup`` reads: the built-in policy answers."""
+
+    def command_policy(self, command):
+        return [sandbox._command_policy(command=command)]
+
+
 class _Ctx:
     """The slice of the plugin context ``setup`` touches."""
 
     def __init__(self, section):
         self._section = section
         self.provided = None
+        self.hook = _Hooks()
 
     def register_hookspecs(self, spec):
         pass
@@ -247,3 +255,45 @@ async def test_task_list_without_jobs_says_so():
 def test_background_jobs_is_zero_without_a_container(monkeypatch):
     monkeypatch.delenv("COCO_SANDBOX_CONTAINER", raising=False)
     assert sandbox.SandboxTools().background_jobs() == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat notes.txt",
+        "head -n 5 notes.txt",
+        "ls src",
+        "grep -n TODO notes.txt",
+        "sed -i 's/x/y/' notes.txt",
+        "tee out.txt",
+        "echo hi > out.txt",
+        "cat a | head",
+        "make test",
+    ],
+)
+def test_the_command_policy_matches_the_builtin(command):
+    """One policy in two tool sets: the same command gets the same verdict."""
+    assert sandbox._command_policy(command) == builtin._command_policy(command)
+
+
+async def test_the_sandbox_run_command_serves_through_the_named_tool(monkeypatch):
+    monkeypatch.setenv("COCO_SANDBOX_CONTAINER", "task-container")
+
+    async def fake_exec(container, script, **kwargs):
+        return 0, b"alpha\nbeta\n", b""
+
+    monkeypatch.setattr(sandbox, "_exec", fake_exec)
+    tool = sandbox.RunCommand(
+        servants={"read_file": sandbox.ReadFile()}, policy=sandbox._command_policy
+    )
+
+    out = await tool.run({"command": "cat notes.txt"})
+
+    assert out == "[served by read_file]\nalpha\nbeta", "the container shell never ran"
+
+
+async def test_the_sandbox_run_command_refuses_an_intercepted_write():
+    tool = sandbox.RunCommand(policy=sandbox._command_policy)
+
+    with pytest.raises(ValueError, match=r"use edit_file on notes\.txt"):
+        await tool.run({"command": "sed -i 's/x/y/' notes.txt"})
