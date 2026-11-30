@@ -739,6 +739,106 @@ async def test_a_leaked_template_with_whole_parameters_runs_instead_of_retrying(
     assert not [e for e in outcome.events if e.kind is EventKind.RETRY]
 
 
+async def test_a_call_template_with_parameters_runs_instead_of_retrying():
+    """The ``<call><function=...><parameter=...>`` family carries its
+    parameters whole: the loop restores the call with every argument, runs it,
+    and the leaked text never lands in the ledger."""
+    VaryingTool.results = {"value-a": "found"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        Message.agent(
+            "<call> <function=vary_thing> "
+            "<parameter=k> value-a </parameter> "
+            "<parameter=note> a second value </parameter> "
+            "</function> </call>"
+        ),
+        Message.agent("done"),
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert VaryingTool.ran_with == [{"k": "value-a", "note": "a second value"}]
+    assistant = outcome.session.messages[1]
+    assert assistant.tool_calls and assistant.tool_calls[0].name == "vary_thing"
+    assert assistant.text == ""
+    assert outcome.session.messages[2].text == "found"
+    assert outcome.session.messages[-1].text == "done"
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert not [e for e in outcome.events if e.kind is EventKind.RETRY]
+
+
+async def test_several_leaked_call_blocks_all_run():
+    """A reply may carry several ``<call>`` blocks: every complete block
+    becomes one structured call, and the results land in call order."""
+    VaryingTool.results = {"a": "first", "b": "second"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        Message.agent(
+            "<call><function=vary_thing><parameter=k>a</parameter></function></call>\n"
+            "<call><function=vary_thing><parameter=k>b</parameter></function></call>"
+        ),
+        Message.agent("done"),
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert sorted(VaryingTool.ran_with, key=lambda args: args["k"]) == [
+        {"k": "a"},
+        {"k": "b"},
+    ]
+    assert [m.text for m in outcome.session.messages if m.role == "tool"] == [
+        "first",
+        "second",
+    ]
+    assert len(outcome.session.messages[1].tool_calls) == 2
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+
+
+async def test_a_leaked_call_without_parameters_restores_with_empty_arguments():
+    """A complete ``<call>`` block with no parameters is a real call to a
+    tool that takes none: it runs with ``{}`` instead of spending the retry."""
+    outcome = await scripted_turn(
+        Message.agent("<call><function=read_thing></function></call>"),
+        Message.agent("done"),
+    )
+
+    assert outcome.failure is None
+    assert outcome.session.messages[1].tool_calls[0].arguments == "{}"
+    assert outcome.session.messages[2].text == "the content"
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+
+
+async def test_an_unterminated_call_template_restores_nothing():
+    """A ``<call>`` block missing its closing tags is a half-received call:
+    nothing runs, and the reply takes the corrective retry."""
+    leaked = (
+        "<call> <function=vary_thing> <parameter=k> value-a </parameter> </function>"
+    )
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        Message.agent(leaked), Message.agent("the answer"), tool_plugin=VaryingTools
+    )
+
+    assert outcome.failure is None
+    assert VaryingTool.ran_with == []
+    assert len(ScriptedModel.tools_seen) == 2, "one retry follows the lost call"
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [{"text": _UNPARSED_NUDGE, "reason": "unparsed_tool_call"}]
+    assert outcome.session.messages[-1].content == "the answer"
+
+
+async def test_prose_that_names_the_call_tag_is_not_a_leak():
+    """``<call>`` alone is ordinary prose: the guard needs the function or
+    parameter tag before it treats a reply as a lost call."""
+    prose = "The template wraps a call in <call> tags, and this sentence calls nothing."
+    outcome = await scripted_turn(Message.agent(prose))
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 1, "no retry"
+    assert outcome.session.messages[-1].content == prose
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+
+
 async def test_plain_prose_is_never_mistaken_for_an_unparsed_tool_call():
     """Only the distinctive template markers count: prose that merely uses
     ``to=`` is an ordinary answer and ends the turn without a retry."""

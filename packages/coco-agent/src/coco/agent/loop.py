@@ -118,6 +118,11 @@ _UNPARSED_MARKERS = (
     # in XML-ish tags with one arg_key/arg_value pair per parameter.
     "<tool_call>",
     "<arg_key>",
+    # A third family wraps the call in ``<call>`` with a ``<function=name>``
+    # body and one ``<parameter=k>v</parameter>`` per argument. ``<call>``
+    # alone is ordinary prose; the function and parameter tags are the tell.
+    "<function=",
+    "<parameter=",
 )
 
 #: The degenerate-reply nudge: a tool-less reply whose body collapsed into
@@ -338,14 +343,16 @@ def _degenerate(text: str) -> bool:
 def _restored_calls(text: str, reasoning: str) -> list[ToolCall]:
     """The structured calls inside a leaked tool-call template, if any.
 
-    Two template families leak when the provider emits channel markup as text
-    instead of structured ``tool_calls`` entries. A ``to=<tool>`` marker
+    Three template families leak when the provider emits channel markup as
+    text instead of structured ``tool_calls`` entries. A ``to=<tool>`` marker
     followed by complete ``<rfl:parameter name="...">value</rfl:parameter>``
     blocks is the first: one call, each block one argument, verbatim. The
     second wraps each call in ``<tool_call>name<arg_key>k</arg_key>
-    <arg_value>v</arg_value></tool_call>`` and a reply may carry several. An
-    unterminated call restores nothing -- a half-received command is worse
-    than the corrective retry.
+    <arg_value>v</arg_value></tool_call>`` and a reply may carry several. The
+    third wraps each call in ``<call><function=name>`` with one
+    ``<parameter=k>v</parameter>`` per argument; its values are padded with
+    spacing, so they are trimmed. An unterminated call restores nothing -- a
+    half-received command is worse than the corrective retry.
     """
     blob = f"{text}\n{reasoning}"
     restored: list[ToolCall] = []
@@ -366,6 +373,26 @@ def _restored_calls(text: str, reasoning: str) -> list[ToolCall]:
                     arguments=arguments,
                 )
             )
+    if restored:
+        return restored
+    for call in re.finditer(
+        r"<call>\s*<function=([A-Za-z_][A-Za-z0-9_]*)>(.*?)</function>\s*</call>",
+        blob,
+        re.DOTALL,
+    ):
+        params = re.findall(
+            r"<parameter=([A-Za-z_][A-Za-z0-9_]*)>(.*?)</parameter>",
+            call.group(2),
+            re.DOTALL,
+        )
+        arguments = json.dumps({key: value.strip() for key, value in params})
+        restored.append(
+            ToolCall(
+                id=f"restored-{_digest(arguments)[:8]}",
+                name=call.group(1),
+                arguments=arguments,
+            )
+        )
     if restored:
         return restored
     markers = list(re.finditer(r"to=([A-Za-z_][A-Za-z0-9_]*)", blob))
