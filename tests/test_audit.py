@@ -1001,6 +1001,22 @@ class AlwaysNudge(RecordingGuard):
         return TurnVerdict(action="nudge", reason="always-nudge")
 
 
+class RepeatGuard(RecordingGuard):
+    """The shipped repeat thresholds once a snapshot carries a repeat count:
+    nudge at three, stop at five after the nudge."""
+
+    verdicts: ClassVar[list[TurnVerdict | None]] = []
+
+    @hookimpl
+    def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        type(self).snapshots.append(snapshot)
+        if snapshot.max_repeat >= 5:
+            return TurnVerdict(action="stop", reason="repeat_stop")
+        if snapshot.max_repeat >= 3 and not snapshot.nudged:
+            return TurnVerdict(action="nudge", reason="repeat")
+        return None
+
+
 class AlwaysStop(RecordingGuard):
     """A guard that always stops."""
 
@@ -1332,6 +1348,76 @@ async def test_a_live_background_job_freezes_the_streak():
         for observation in snapshot.observations
     ), "the rounds were unproductive; only the background job kept the streak frozen"
     assert not [e for e in outcome.events if e.kind is EventKind.GUARD]
+
+
+async def test_a_live_background_job_leaves_the_repeat_record_alone():
+    """The same call repeated while a background job runs is a poll, not a
+    stall: the batch does not enter the repeat record, so the guard's repeat
+    rules cannot fire while the job runs or the moment it ends."""
+    VaryingTool.results = {"a": "same output"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        vary(3, "a"),
+        Message.agent("done"),
+        guard=SilentGuard,
+        tool_plugin=BackgroundTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.max_repeat for s in SilentGuard.snapshots] == [0, 0, 0]
+    assert all(
+        not observation.repeat
+        for snapshot in SilentGuard.snapshots
+        for observation in snapshot.observations
+    )
+
+
+async def test_a_live_background_job_keeps_repeat_polls_out_of_the_repeat_guard():
+    """Six identical calls would reach the repeat guard's stop at five. With a
+    live job they are polling, and the turn finishes on its own reply instead
+    of a capilogue."""
+    VaryingTool.results = {"a": "same output"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        vary(3, "a"),
+        vary(4, "a"),
+        vary(5, "a"),
+        vary(6, "a"),
+        Message.agent("done"),
+        guard=RepeatGuard,
+        tool_plugin=BackgroundTools,
+    )
+
+    assert outcome.failure is None
+    assert not [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert outcome.session.messages[-1].content == "done"
+
+
+async def test_identical_calls_still_reach_the_repeat_guard_without_a_job():
+    """The same script with no live job is what the repeat rule is for: the
+    guard nudges at three and stops the turn at five."""
+    VaryingTool.results = {"a": "same output"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        vary(1, "a"),
+        vary(2, "a"),
+        vary(3, "a"),
+        vary(4, "a"),
+        vary(5, "a"),
+        Message.agent("stopped by the guard"),
+        guard=RepeatGuard,
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    guards = [e.detail for e in outcome.events if e.kind is EventKind.GUARD]
+    assert [(d or {}).get("action") for d in guards] == ["nudge", "stop"]
+    assert [(d or {}).get("reason") for d in guards] == ["repeat", "repeat_stop"]
+    assert outcome.session.messages[-1].content == "stopped by the guard"
 
 
 async def test_a_stop_beats_a_nudge_and_no_correction_follows():

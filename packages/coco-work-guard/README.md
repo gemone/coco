@@ -10,6 +10,9 @@ apply only after that nudge, ending a turn that did not change course. A
 wall-clock stop additionally requires a no-progress streak -- time alone is not
 evidence of being stuck. The wall-clock nudge is suppressed while background
 jobs are running: a turn waiting on a background task is working, not stuck.
+Calls made while a background job runs do not advance the repeat count for the
+same reason: polling the same running task is the intended way to watch it, not
+a stall.
 
 | Signal | Nudge | Stop (after the nudge) |
 | --- | --- | --- |

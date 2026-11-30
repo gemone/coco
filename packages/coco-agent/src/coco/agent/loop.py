@@ -766,14 +766,22 @@ class AgentLoop(Plugin, Loop):
                 # turn -- the retry gets no second chance within the pair.
                 resumed = False
                 if guard_active:
-                    batch_observations = self._observe(
-                        batch_calls, seen, result_digests
-                    )
-                    # A turn waiting on a background job is working, not stuck:
-                    # its streak neither grows nor resets.
+                    # A turn waiting on a background job is working, not
+                    # stuck: its streak neither grows nor resets, and the calls
+                    # it makes while waiting leave the repeat record alone.
+                    # Polling the same running task is the intended way to
+                    # watch it; counted, those polls would reach the repeat
+                    # stop while the job still runs -- and trip it the moment
+                    # the job ends, just as its output became readable.
                     background_caller = getattr(ctx.hook, "background_jobs", None)
                     background_running = (
                         sum(background_caller()) if background_caller else 0
+                    )
+                    batch_observations = self._observe(
+                        batch_calls,
+                        seen,
+                        result_digests,
+                        waiting=background_running > 0,
                     )
                     if background_running == 0:
                         if not batch_observations or any(
@@ -1100,6 +1108,8 @@ class AgentLoop(Plugin, Loop):
         calls: Sequence[tuple[ToolCall, str]],
         seen: dict[tuple[str, str], int],
         result_digests: set[str],
+        *,
+        waiting: bool = False,
     ) -> list[ToolObservation]:
         """One batch's turn-guard observations, advancing the repeat record.
 
@@ -1107,6 +1117,13 @@ class AgentLoop(Plugin, Loop):
         ``(tool, arguments)`` pair, the same result text -- before the
         observation joins the record, so a first occurrence is never flagged
         as a repeat. Returns the observations in call order.
+
+        ``waiting`` says a background job was live when the batch landed: the
+        round was the turn waiting on work, so the batch is observed but does
+        not advance the record. The same ``task status`` poll repeated while
+        a job runs is the intended way to watch it, not a stall; recorded, it
+        would raise the repeat count to the guard's stop threshold while the
+        job still runs, and trip it the moment the job ended.
         """
         observations: list[ToolObservation] = []
         for call, result in calls:
@@ -1125,8 +1142,9 @@ class AgentLoop(Plugin, Loop):
                 or _failed_exit(stripped)
                 or neutral
             )
-            seen[(call.name, args_digest)] = count + 1
-            result_digests.add(result_digest)
+            if not waiting:
+                seen[(call.name, args_digest)] = count + 1
+                result_digests.add(result_digest)
             observations.append(
                 ToolObservation(
                     tool=call.name,

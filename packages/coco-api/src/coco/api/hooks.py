@@ -237,7 +237,9 @@ class TurnSnapshot:
     monotonic seconds since the turn started; ``nudged`` -- whether an earlier
     guard already nudged this turn; ``no_progress_streak`` -- the number of
     consecutive rounds the loop judged as making no progress; ``max_repeat`` --
-    the largest repeat count of one ``(tool, args)`` pair within the turn;
+    the largest repeat count of one ``(tool, args)`` pair within the turn, not
+    counting calls made while a background job was running (waiting on a job
+    is work, and polling it with the same call is how that work is watched);
     ``background_running`` -- live background tasks across every tool plugin;
     ``observations`` -- the latest round's executed and refused calls, in
     execution order.
