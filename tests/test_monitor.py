@@ -16,6 +16,9 @@ from coco.monitor import MonitorModel, _GIVE_UP, _is_give_up, _verdict
 
 pytestmark = pytest.mark.anyio
 
+#: The wrapper only asks whether a call could act at all.
+_TOOLS: tuple[Any, ...] = (object(),)
+
 
 class ScriptedInner:
     """The adapter underneath: pops one scripted step per call -- a reply or an
@@ -96,7 +99,7 @@ async def test_a_give_up_reply_is_reviewed_and_the_direction_reaches_the_agent()
     inner = ScriptedInner(give_up(), monitor_says("CONTINUE: write /app/org.json"), second)
     plugin, _ctx = await monitor(inner)
 
-    reply = await plugin.complete([Message.human("build the json")], spec=spec())
+    reply = await plugin.complete([Message.human("build the json")], spec=spec(), tools=_TOOLS)
 
     assert reply is second
     assert len(inner.calls) == 3, "the turn, the review, the retry"
@@ -122,7 +125,7 @@ async def test_the_review_sees_the_request_and_the_recent_work():
     inner = ScriptedInner(give_up("unable to finish"), monitor_says("ACCEPT"))
     plugin, _ = await monitor(inner)
 
-    await plugin.complete(conversation, spec=spec())
+    await plugin.complete(conversation, spec=spec(), tools=_TOOLS)
 
     prompt = inner.calls[1]["messages"][0].text
     assert "compute the answer" in prompt
@@ -136,7 +139,7 @@ async def test_a_review_that_accepts_releases_the_reply_unchanged():
     inner = ScriptedInner(original, monitor_says("ACCEPT"))
     plugin, ctx = await monitor(inner)
 
-    reply = await plugin.complete([Message.human("go")], spec=spec())
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     assert reply is original
     assert len(inner.calls) == 2, "no retry follows an accept"
@@ -151,7 +154,7 @@ async def test_a_working_reply_is_never_reviewed():
     inner = ScriptedInner(working())
     plugin, ctx = await monitor(inner)
 
-    reply = await plugin.complete([Message.human("go")], spec=spec())
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     assert reply.tool_calls
     assert len(inner.calls) == 1
@@ -162,7 +165,7 @@ async def test_a_normal_answer_is_never_reviewed():
     inner = ScriptedInner(Message.agent("All tests pass."))
     plugin, _ctx = await monitor(inner)
 
-    reply = await plugin.complete([Message.human("go")], spec=spec())
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     assert reply.text == "All tests pass."
     assert len(inner.calls) == 1
@@ -175,7 +178,7 @@ async def test_a_failing_review_releases_the_reply():
     inner = ScriptedInner(original, RuntimeError("gateway down"))
     plugin, ctx = await monitor(inner)
 
-    reply = await plugin.complete([Message.human("go")], spec=spec())
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     assert reply is original
     assert [e.detail for e in ctx.emitted if e.kind is EventKind.GUARD] == [
@@ -193,12 +196,12 @@ async def test_the_review_budget_is_bounded_and_resets_on_progress():
     )
     plugin, _ = await monitor(inner, {"max_retries": 1})
 
-    first = await plugin.complete([Message.human("go")], spec=spec())
+    first = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
     assert first.text == "still not complete"
     assert len(inner.calls) == 3, "the second give-up got no review"
 
-    await plugin.complete([Message.human("go")], spec=spec())  # working reply resets
-    await plugin.complete([Message.human("go")], spec=spec())
+    await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)  # working reply resets
+    await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     assert len(inner.calls) == 6, "the review ran again after progress"
 
@@ -209,7 +212,7 @@ async def test_the_review_routes_to_its_own_model_and_caps_tokens():
         inner, {"model": "supervisor", "max_tokens": 256, "params": {"temperature": 0}}
     )
 
-    await plugin.complete([Message.human("go")], spec=spec())
+    await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     review_spec = inner.calls[1]["spec"]
     assert review_spec.id == "supervisor"
@@ -224,7 +227,7 @@ async def test_a_disabled_monitor_is_pure_passthrough():
     inner = ScriptedInner(original)
     plugin, _ = await monitor(inner, {"enabled": False})
 
-    reply = await plugin.complete([Message.human("go")], spec=spec())
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     assert reply is original
     assert len(inner.calls) == 1
@@ -262,3 +265,32 @@ def test_the_verdict_protocol_reads_the_first_line():
     assert _verdict("continue: run the tests") == "run the tests"
     assert _verdict("read /app/x and retry") == "read /app/x and retry"
     assert _verdict("") is None
+
+
+async def test_a_direction_that_is_a_leaked_template_is_discarded():
+    """A review that answers with a pseudo tool tag reproduced the failure it
+    was asked to fix: the reply is released and the trace names it."""
+    original = give_up()
+    inner = ScriptedInner(original, monitor_says("CONTINUE: <read_file> /app/x </read_file>"))
+    plugin, ctx = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+
+    assert reply is original
+    assert len(inner.calls) == 2, "the review ran; its answer was discarded"
+    assert [e.detail for e in ctx.emitted if e.kind is EventKind.GUARD] == [
+        {"action": "monitor", "reason": "failed", "attempt": "1"}
+    ]
+
+
+async def test_a_call_without_tools_is_never_reviewed():
+    """The closing round passes no tools; a direction there could not act, so
+    the wrapper stays out of it."""
+    original = give_up()
+    inner = ScriptedInner(original)
+    plugin, _ctx = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=())
+
+    assert reply is original
+    assert len(inner.calls) == 1

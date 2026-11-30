@@ -77,6 +77,12 @@ _TASK_CHARS = 2000
 _DIRECTION_CHARS = 400
 #: The monitor's answer budget; it is a judgement, not an essay.
 _MONITOR_MAX_TOKENS = 512
+#: A direction that is itself a leaked tool template -- "<read_file> /app/x
+#: </read_file>" -- is not a direction: the supervising model reproduced the
+#: failure it was asked to fix, and handing it back would teach the agent
+#: nothing.
+_TEMPLATE = re.compile(r"</?[A-Za-z_][A-Za-z0-9_]*>|<arg_key>|<arg_value>")
+
 #: The sentence that frames the direction for the agent.
 _DIRECTION_FRAME = (
     "A monitor reviewed your work and this is the next step: {direction}\n"
@@ -237,6 +243,10 @@ class MonitorModel(FacadePlugin):
             # Progress: the next give-up gets a fresh budget.
             self._reviews = 0
             return reply
+        if not tools:
+            # The turn's closing round runs without tools: a direction there
+            # could only reword the last text, never act on it.
+            return reply
         if (
             not self._enabled
             or self._reviews >= self._max_retries
@@ -260,6 +270,12 @@ class MonitorModel(FacadePlugin):
             self._emit(
                 EventKind.GUARD,
                 {"action": "monitor", "reason": "accepted", "attempt": str(self._reviews)},
+            )
+            return reply
+        if _TEMPLATE.search(direction):
+            self._emit(
+                EventKind.GUARD,
+                {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
             )
             return reply
         self._emit(
