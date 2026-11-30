@@ -628,3 +628,39 @@ def test_tool_descriptions_state_their_hard_limits():
     assert "background=true" in builtin.RunCommand().description
     assert "200 entries" in builtin.Glob().description
     assert "200 hits" in builtin.Grep().description
+
+
+async def test_edit_file_names_the_whitespace_only_mismatch(tmp_path, monkeypatch):
+    """The common miss is whitespace the caller cannot see: the error names
+    the block that matches after stripping each line, with the file's own
+    lines so the next attempt can copy them verbatim."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.py").write_text("alpha\ndef beta():\n    return 1\n")
+
+    with pytest.raises(ValueError, match="lines 2-3 match after stripping whitespace") as raised:
+        await builtin.EditFile().run(
+            {"path": "f.py", "old_string": "def beta():\n  return 1", "new_string": "x"}
+        )
+    assert "2: 'def beta():'" in str(raised.value)
+    assert "3: '    return 1'" in str(raised.value)
+
+
+async def test_edit_file_names_the_closest_line_when_nothing_matches(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.py").write_text("alpha\ndef delta():\n    return 1\n")
+
+    with pytest.raises(ValueError, match="the closest line is 2") as raised:
+        await builtin.EditFile().run(
+            {"path": "f.py", "old_string": "def gamma():", "new_string": "x"}
+        )
+    assert "'def delta():'" in str(raised.value)
+
+
+async def test_edit_file_names_the_lines_of_each_ambiguous_match(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("x\ny\nx\n")
+
+    with pytest.raises(ValueError, match=r"matches 2 times .*lines 1, 3"):
+        await builtin.EditFile().run(
+            {"path": "f.txt", "old_string": "x", "new_string": "b"}
+        )

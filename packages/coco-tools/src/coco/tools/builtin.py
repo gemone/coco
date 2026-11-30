@@ -7,6 +7,7 @@ huge-but-valid output instead of refusing it.
 """
 
 import contextlib
+import difflib
 import os
 import re
 import shlex
@@ -345,6 +346,49 @@ class WriteFile:
         )
 
 
+def _match_lines(text: str, old: str) -> str:
+    """The 1-based line of every occurrence, for the not-unique diagnostic."""
+    numbers: list[str] = []
+    start = 0
+    while (index := text.find(old, start)) != -1:
+        numbers.append(str(text.count("\n", 0, index) + 1))
+        start = index + 1
+    return ", ".join(numbers)
+
+
+def _edit_miss(text: str, old: str, path: Path) -> str:
+    """Why an exact match failed, in terms the caller can act on.
+
+    A bare "not found" leaves the model re-sending the same old_string: the
+    common miss is whitespace the caller cannot see. Name the block when it
+    matches after stripping each line, or the closest line when it does not,
+    so the next attempt can copy the file verbatim.
+    """
+    lines = text.splitlines()
+    wanted = [line.strip() for line in old.splitlines()]
+    trimmed = [line.strip() for line in lines]
+    window = len(wanted)
+    if wanted and window:
+        for start in range(len(trimmed) - window + 1):
+            if trimmed[start : start + window] == wanted:
+                first, last = start + 1, start + window
+                block = "\n".join(
+                    f"{no}: {line!r}" for no, line in enumerate(lines[start:last], first)
+                )
+                return (
+                    f"old_string not found in {path}; lines {first}-{last} match "
+                    f"after stripping whitespace:\n{block}"
+                )
+    closest = difflib.get_close_matches(wanted[0], trimmed, n=1, cutoff=0.6) if wanted else []
+    if closest:
+        index = trimmed.index(closest[0]) + 1
+        return (
+            f"old_string not found in {path}; the closest line is "
+            f"{index}: {lines[index - 1]!r}"
+        )
+    return f"old_string not found in {path}"
+
+
 class EditFile:
     """``edit_file``: one exact occurrence replaced, uniqueness required."""
 
@@ -384,10 +428,11 @@ class EditFile:
         text = await anyio.to_thread.run_sync(read)
         count = text.count(old)
         if count == 0:
-            raise ValueError(f"old_string not found in {path}")
+            raise ValueError(_edit_miss(text, old, path))
         if count > 1:
             raise ValueError(
-                f"old_string matches {count} times in {path}; edit needs a unique match"
+                f"old_string matches {count} times in {path} (lines "
+                f"{_match_lines(text, old)}); edit needs a unique match"
             )
 
         def write() -> None:
