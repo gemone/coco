@@ -1355,3 +1355,43 @@ async def test_a_guard_stop_with_an_empty_capilogue_marks_the_drop():
     rollbacks = [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
     assert [e.detail for e in rollbacks] == [{"reason": "empty_capilogue"}]
     assert ScriptedModel.tools_seen[1] == (), "the capilogue call carries no tools"
+
+
+async def test_a_tool_call_tag_template_is_restored_and_run():
+    """The second template family -- ``<tool_call>name<arg_key>k</arg_key>
+    <arg_value>v</arg_value></tool_call>`` -- is read back into structured
+    calls, every call in the reply, and runs instead of costing a retry."""
+    leaked = (
+        "<tool_call>read_thing<arg_key>path</arg_key>"
+        "<arg_value>/app/TASK.md</arg_value></tool_call>"
+        "<tool_call>read_thing<arg_key>path</arg_key>"
+        "<arg_value>/app/schema.json</arg_value></tool_call>"
+    )
+    outcome = await scripted_turn(Message.agent(leaked), Message.agent("done"))
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2, "the restored calls ran, no retry"
+    assistant = outcome.session.messages[1]
+    assert [call.name for call in assistant.tool_calls] == ["read_thing", "read_thing"]
+    assert sorted(ThingTool.ran_with, key=lambda a: a["path"]) == [
+        {"path": "/app/TASK.md"},
+        {"path": "/app/schema.json"},
+    ], "every restored call ran"
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert not [e for e in outcome.events if e.kind is EventKind.RETRY]
+
+
+async def test_an_unterminated_tool_call_tag_still_takes_the_corrective_retry():
+    """Half a call restores nothing: the corrective retry runs, and the
+    narration never lands as the answer."""
+    half = "<tool_call>read_thing<arg_key>path</arg_key><arg_value>/app/T"
+    outcome = await scripted_turn(Message.agent(half), Message.agent("done"))
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2
+    assert [
+        (e.detail or {}).get("reason")
+        for e in outcome.events
+        if e.kind is EventKind.CORRECTION
+    ] == ["unparsed_tool_call"]
+    assert outcome.session.messages[-1].content == "done"

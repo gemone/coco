@@ -114,6 +114,10 @@ _UNPARSED_MARKERS = (
     "<rfl:parameter",
     "to=read_file",
     "to=write_file",
+    # A second template family some providers leak as text: the call wrapped
+    # in XML-ish tags with one arg_key/arg_value pair per parameter.
+    "<tool_call>",
+    "<arg_key>",
 )
 
 #: The degenerate-reply nudge: a tool-less reply whose body collapsed into
@@ -322,17 +326,39 @@ def _degenerate(text: str) -> bool:
     return max(Counter(lines).values()) >= 4
 
 
-def _restored_call(text: str, reasoning: str) -> ToolCall | None:
-    """The structured call inside a leaked tool-call template, if any.
+def _restored_calls(text: str, reasoning: str) -> list[ToolCall]:
+    """The structured calls inside a leaked tool-call template, if any.
 
-    The template leaks when the provider emits its channel markup as text
-    instead of a structured ``tool_calls`` entry. A ``to=<tool>`` marker
+    Two template families leak when the provider emits channel markup as text
+    instead of structured ``tool_calls`` entries. A ``to=<tool>`` marker
     followed by complete ``<rfl:parameter name="...">value</rfl:parameter>``
-    blocks carries the call; each block is one argument, verbatim. An
-    unterminated block -- the common truncated case -- restores nothing: a
-    half-received command is worse than the corrective retry.
+    blocks is the first: one call, each block one argument, verbatim. The
+    second wraps each call in ``<tool_call>name<arg_key>k</arg_key>
+    <arg_value>v</arg_value></tool_call>`` and a reply may carry several. An
+    unterminated call restores nothing -- a half-received command is worse
+    than the corrective retry.
     """
     blob = f"{text}\n{reasoning}"
+    restored: list[ToolCall] = []
+    for call in re.finditer(
+        r"<tool_call>\s*([A-Za-z_][A-Za-z0-9_]*)(.*?)</tool_call>", blob, re.DOTALL
+    ):
+        params = re.findall(
+            r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>",
+            call.group(2),
+            re.DOTALL,
+        )
+        if params:
+            arguments = json.dumps({key.strip(): value for key, value in params})
+            restored.append(
+                ToolCall(
+                    id=f"restored-{_digest(arguments)[:8]}",
+                    name=call.group(1),
+                    arguments=arguments,
+                )
+            )
+    if restored:
+        return restored
     markers = list(re.finditer(r"to=([A-Za-z_][A-Za-z0-9_]*)", blob))
     for index, marker in enumerate(markers):
         window = blob[marker.end() : markers[index + 1].start() if index + 1 < len(markers) else len(blob)]
@@ -341,12 +367,14 @@ def _restored_call(text: str, reasoning: str) -> ToolCall | None:
         )
         if params:
             arguments = json.dumps(dict(params))
-            return ToolCall(
-                id=f"restored-{_digest(arguments)[:8]}",
-                name=marker.group(1),
-                arguments=arguments,
+            restored.append(
+                ToolCall(
+                    id=f"restored-{_digest(arguments)[:8]}",
+                    name=marker.group(1),
+                    arguments=arguments,
+                )
             )
-    return None
+    return restored
 
 
 @dataclass(frozen=True, slots=True)
@@ -564,13 +592,13 @@ class AgentLoop(Plugin, Loop):
                     if reason == "empty_reply" and reply.finish_reason == "length":
                         reason = "truncated_empty"
                     if reason == "unparsed_tool_call":
-                        restored = _restored_call(reply.text, sink.reasoning)
-                        if restored is not None:
-                            # The call leaked into the text channel with its
-                            # parameters whole: run it instead of discarding
+                        restored = _restored_calls(reply.text, sink.reasoning)
+                        if restored:
+                            # The calls leaked into the text channel with their
+                            # parameters whole: run them instead of discarding
                             # the work behind a corrective retry.
                             reply = msgspec.structs.replace(
-                                reply, content="", tool_calls=(restored,)
+                                reply, content="", tool_calls=tuple(restored)
                             )
                             reason = None
                     if reason is not None:
