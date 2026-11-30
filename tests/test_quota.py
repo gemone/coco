@@ -189,3 +189,46 @@ async def test_the_drive_stops_the_session_on_a_rate_limited_turn(coco_home, mon
         isinstance(e, ProviderError) and e.reason == RATE_LIMITED
         for e in leaves(raised.value)
     ), "the drive lets the refusal out"
+
+
+@pytest.mark.parametrize("reason", ["billing", "auth"])
+async def test_the_drive_stops_the_session_on_a_terminal_provider_failure(
+    reason, coco_home, monkeypatch
+):
+    """Billing and auth failures are terminal like a rate limit: an invalid
+    key heals by nothing the drive can do, so the process exits on them
+    instead of printing the error and driving the next line."""
+    from coco.agent.capabilities import Loop
+    from coco.api.errors import ProviderError
+    from coco.api.plugin import Plugin
+    from test_agent import model_config, remember, run_drive
+
+    class TerminalLoop(Plugin, Loop):
+        provides = ((Loop, "terminal"),)
+
+        async def setup(self, ctx):
+            ctx.provide(Loop, "terminal", self)
+
+        async def run_turn(self, ctx, session, *, model, spec):
+            raise ProviderError(f"boom: {reason}", status=401, reason=reason)
+
+    remember(coco_home, "local/fast")
+    with pytest.raises(BaseExceptionGroup) as raised:
+        await run_drive(
+            ["hi"],
+            config=model_config(("local", "fast", "echo", "wire-fast")),
+            monkeypatch=monkeypatch,
+            loop_plugin=TerminalLoop,
+        )
+
+    def leaves(exc):
+        for e in getattr(exc, "exceptions", [exc]):
+            if isinstance(e, BaseExceptionGroup):
+                yield from leaves(e)
+            else:
+                yield e
+
+    assert any(
+        isinstance(e, ProviderError) and e.reason == reason
+        for e in leaves(raised.value)
+    ), "the drive lets the failure out"

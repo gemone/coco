@@ -21,7 +21,14 @@ from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
 from coco.agent.tui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
 from coco.api import ReviewGuard, SessionInfo, Sessions
 from coco.api.config import AppConfig
-from coco.api.errors import BILLING, RATE_LIMITED, CapabilityNotFound, CocoError, ProviderError
+from coco.api.errors import (
+    AUTH,
+    BILLING,
+    RATE_LIMITED,
+    CapabilityNotFound,
+    CocoError,
+    ProviderError,
+)
 from coco.api.models import Message, Session
 from coco.api.provider import Model
 from coco.cli import _fail
@@ -665,9 +672,10 @@ async def _drive(
                 await loop.run_turn(ctx, session, model=adapter, spec=choice.spec)
             except ProviderError as exc:
                 console.report(f"({exc})")
-                if exc.reason in (RATE_LIMITED, BILLING):
-                    # The quota/billing contract says the session cannot
-                    # continue this run: surface it to the process exit
+                if exc.reason in (RATE_LIMITED, BILLING, AUTH):
+                    # The quota/billing/auth contract says the session cannot
+                    # continue this run -- an invalid key heals by nothing the
+                    # drive can do -- so surface it to the process exit
                     # instead of reporting and driving the next line.
                     raise
             finally:
