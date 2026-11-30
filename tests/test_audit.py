@@ -1247,10 +1247,12 @@ async def test_tool_rejections_are_neutral_and_leave_the_streak():
     assert StreakGuard.snapshots[1].observations[-1].neutral is True
 
 
-async def test_a_long_tool_result_is_clipped_into_the_ledger():
-    """A tool result past the cap keeps its head and a marker: the ledger
-    carries 16000 characters, the event keeps its own short clip."""
-    VaryingTool.results = {"big": "x" * 20000}
+async def test_a_long_tool_result_keeps_its_head_and_tail():
+    """A tool result past the cap keeps both edges around the marker: the
+    ledger spends its 16000 characters half on the head and half on the tail,
+    the middle is dropped, and the event keeps its own short clip."""
+    text = "HEAD-" + "x" * 20000 + "-TAIL"
+    VaryingTool.results = {"big": text}
     VaryingTool.ran_with = []
     outcome = await scripted_turn(
         vary(1, "big"),
@@ -1260,8 +1262,15 @@ async def test_a_long_tool_result_is_clipped_into_the_ledger():
 
     assert outcome.failure is None
     body = outcome.session.messages[-2].text
-    assert len(body) == _TOOL_RESULT_CHARS + len("\n…(clipped 4000 chars)")
-    assert body.endswith("\n…(clipped 4000 chars)")
+    half = _TOOL_RESULT_CHARS // 2
+    assert body == (
+        text[:half]
+        + f"\n…(clipped {len(text) - _TOOL_RESULT_CHARS} chars)\n"
+        + text[-half:]
+    )
+    assert body.startswith("HEAD-")
+    assert body.endswith("-TAIL")
+    assert "…(clipped 4010 chars)" in body
     finished = [e.detail for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
     assert any(
         isinstance(d, dict) and str(d.get("result", "")).endswith("…(clipped)")
@@ -1283,8 +1292,9 @@ async def test_zero_disables_tool_result_clipping():
     assert outcome.session.messages[-2].text == "x" * 20000
 
 
-async def test_a_small_cap_clips_at_the_cap():
-    VaryingTool.results = {"big": "x" * 500}
+async def test_a_small_cap_splits_between_head_and_tail():
+    text = "HEAD-" + "x" * 490 + "-TAIL"
+    VaryingTool.results = {"big": text}
     VaryingTool.ran_with = []
     outcome = await scripted_turn(
         vary(1, "big"),
@@ -1295,8 +1305,9 @@ async def test_a_small_cap_clips_at_the_cap():
 
     assert outcome.failure is None
     body = outcome.session.messages[-2].text
-    assert len(body) == 100 + len("\n…(clipped 400 chars)")
-    assert body.startswith("x" * 100)
+    assert body == "HEAD-" + "x" * 45 + "\n…(clipped 400 chars)\n" + "x" * 45 + "-TAIL"
+    assert body.startswith("HEAD-")
+    assert body.endswith("-TAIL")
 
 
 async def test_a_live_background_job_freezes_the_streak():

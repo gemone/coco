@@ -17,8 +17,9 @@ the core never imports.
   long explanation, markdown emphasis or code, or a list opening each earn one
   corrective call asking for the bare value. The wrapped reply never lands; a
   correction that comes back unusable keeps it, since the wrapped answer still
-  beats a marker. `tool_result_chars` (default 16000, `0` disables) head-clips
-  one tool result into the ledger with a `…(clipped N chars)` marker, so a
+  beats a marker. `tool_result_chars` (default 16000, `0` disables) clips one
+  tool result into the ledger, keeping its head and tail around a
+  `…(clipped N chars)` marker, so a
   260k-character HTML dump cannot compound through every later round. The turn emits `TURN_STARTED`,
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
   `TOOL_STARTED`, `TOOL_FINISHED`, `GUARD` and `TURN_FINISHED` on one causal

@@ -176,10 +176,19 @@ _RATE_LIMIT_CAP_SECONDS = 60.0
 
 
 def _ledger_result(text: str, limit: int) -> str:
-    """``text``, head-clipped for the session ledger when it runs long."""
+    """``text``, head-and-tail-clipped for the session ledger when it runs long.
+
+    Both edges survive; the middle is dropped. A tool result's useful part is
+    as often its end as its start -- a test run's summary, a build's final
+    metrics, a JSON document's closing fields -- so a head-only clip throws
+    away exactly the lines a turn needs. The marker names how many characters
+    the elision swallowed, so a truncated result never reads as a short one.
+    """
     if limit <= 0 or len(text) <= limit:
         return text
-    return f"{text[:limit]}\n…(clipped {len(text) - limit} chars)"
+    head = limit // 2
+    tail = limit - head
+    return f"{text[:head]}\n…(clipped {len(text) - head - tail} chars)\n{text[-tail:]}"
 
 
 def _digest(text: str) -> str:
@@ -419,8 +428,9 @@ class AgentLoop(Plugin, Loop):
     ``"allow"`` when ``read_only``, as ``"ask"`` otherwise -- and
     ``strict_final_answer`` (default false) makes the loop ask once for a
     bare one-line answer when the final reply arrives wrapped in prose or
-    markdown. ``tool_result_chars`` (default 16000) head-clips one tool
-    result into the ledger, marker included; ``0`` disables it.
+    markdown. ``tool_result_chars`` (default 16000) clips one tool result
+    into the ledger, keeping its head and tail around a marker that names
+    the dropped count; ``0`` disables it.
     ``rate_limit_retries`` (default 4) bounds the waits one model call makes
     after a rate limit, each a doubling delay that starts at
     ``rate_limit_base_seconds`` (default 2) and never exceeds 60 seconds;
