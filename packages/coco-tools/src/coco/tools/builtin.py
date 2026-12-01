@@ -8,6 +8,7 @@ huge-but-valid output instead of refusing it.
 
 import contextlib
 import difflib
+import hashlib
 import os
 import re
 import shlex
@@ -175,6 +176,39 @@ def _lines(text: str) -> int:
     return len(text.splitlines())
 
 
+#: What this process last handed back per file: the content digest and size.
+#: A repeat read of an unchanged file answers with a one-line digest instead
+#: of the whole text -- the model already has it -- and ``force=true``
+#: restores the full read after a compaction dropped it from context.
+_last_reads: dict[str, tuple[str, int, int]] = {}
+_reads_lock = threading.Lock()
+_READS_REMEMBERED = 512
+
+
+def _repeat_read(path: Path, text: str) -> str | None:
+    """The digest line for a repeat read of unchanged content, else ``None``.
+
+    Remembers this read either way: the next identical read short-circuits.
+    The cache is the process's, which is the session's scope in every drive
+    that runs one conversation per process.
+    """
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    entry = (digest, len(text.splitlines()), len(text.encode("utf-8")))
+    key = str(path)
+    with _reads_lock:
+        previous = _last_reads.get(key)
+        _last_reads[key] = entry
+        while len(_last_reads) > _READS_REMEMBERED:
+            _last_reads.pop(next(iter(_last_reads)))
+    if previous is None or previous[0] != digest:
+        return None
+    lines, size = previous[1], previous[2]
+    return (
+        f"(unchanged since your earlier read of {path.name}: {lines} lines, "
+        f"{size} bytes, sha256:{digest}; pass force=true to read it again)"
+    )
+
+
 class ReadFile:
     """``read_file``: one text file, head-clipped at the module caps."""
 
@@ -184,7 +218,8 @@ class ReadFile:
             "Read a text file from the working directory, search it for a "
             "pattern, list a directory, or read a line range. Output is "
             "clipped past 2000 lines or 256 KB; pattern and glob return at "
-            "most 200 matches."
+            "most 200 matches. A repeat read of an unchanged file returns a "
+            "one-line digest instead of the text."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -212,6 +247,10 @@ class ReadFile:
                     "type": "integer",
                     "description": "maximum number of lines to return",
                 },
+                "force": {
+                    "type": "boolean",
+                    "description": "read the full text even when it is unchanged since an earlier read",
+                },
             },
             "required": ["path"],
         }
@@ -236,6 +275,10 @@ class ReadFile:
             return path.read_text(encoding="utf-8", errors="replace")
 
         text = await anyio.to_thread.run_sync(read)
+        if not arguments.get("force") and not {"pattern", "glob", "offset", "limit"} & arguments.keys():
+            repeat = await anyio.to_thread.run_sync(_repeat_read, path, text)
+            if repeat is not None:
+                return repeat
         lines = self._slice(text.splitlines(), arguments)
         clipped = len(lines) > _READ_LINES
         if clipped:

@@ -664,3 +664,40 @@ async def test_edit_file_names_the_lines_of_each_ambiguous_match(tmp_path, monke
         await builtin.EditFile().run(
             {"path": "f.txt", "old_string": "x", "new_string": "b"}
         )
+
+
+async def test_a_repeat_read_of_an_unchanged_file_returns_a_digest(tmp_path, monkeypatch):
+    """The model already holds the text: a repeat read answers with the digest
+    line, and force=true is the way back to the bytes."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("alpha\nbeta\n")
+    tool = builtin.ReadFile()
+
+    assert await tool.run({"path": "f.txt"}) == "alpha\nbeta"
+    repeat = await tool.run({"path": "f.txt"})
+
+    assert repeat.startswith(
+        "(unchanged since your earlier read of f.txt: 2 lines, 11 bytes, sha256:"
+    )
+    assert "force=true" in repeat
+
+
+async def test_a_forced_or_changed_repeat_read_returns_the_text(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("alpha\n")
+    tool = builtin.ReadFile()
+    await tool.run({"path": "f.txt"})
+
+    assert await tool.run({"path": "f.txt", "force": True}) == "alpha"
+
+    (tmp_path / "f.txt").write_text("gamma\n")
+    assert await tool.run({"path": "f.txt"}) == "gamma"
+
+
+async def test_a_paged_read_is_never_short_circuited(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("1\n2\n3\n")
+    tool = builtin.ReadFile()
+    await tool.run({"path": "f.txt"})
+
+    assert await tool.run({"path": "f.txt", "offset": 2, "limit": 1}) == "2"

@@ -11,7 +11,10 @@ third-party toolset would use.
 
 `read_file` reads one text file, and also lists a directory (`glob`), searches
 the file line by line (`pattern`), and reads a line range (`offset`/`limit`);
-its output stays clipped at 2000 lines / 256 KB.
+its output stays clipped at 2000 lines / 256 KB. A repeat read of an unchanged
+file answers with a one-line digest instead of the text -- the model already
+has it -- and `force=true` reads the bytes again, which is the way back after
+a compaction dropped them.
 
 `run_command` consults a command policy before a shell starts. The built-in
 policy serves a simple read through the file tools -- `cat`, `head`, `ls`,
