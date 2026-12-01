@@ -1077,8 +1077,15 @@ class AgentLoop(Plugin, Loop):
         ctx.emit(
             Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.text})
         )
-        if not reply.text:
-            ctx.emit(Event(kind=EventKind.ROLLBACK, detail={"reason": "empty_capilogue"}))
+        unusable = _incomplete(reply, sink.reasoning)
+        if not reply.text or unusable is not None:
+            # The closing round must land a final answer; a leaked tool-call
+            # template is not one -- it is the model still reaching for a
+            # tool this round no longer offers.
+            reason = (
+                "empty_capilogue" if not reply.text else (unusable or "empty_capilogue")
+            )
+            ctx.emit(Event(kind=EventKind.ROLLBACK, detail={"reason": reason}))
             return marker
         session.append(reply)
         return reply.text

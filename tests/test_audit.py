@@ -1623,3 +1623,24 @@ async def test_an_unchanged_read_digest_never_grows_the_repeat_record():
         0,
     ]
     assert not [e for e in outcome.events if e.kind is EventKind.GUARD]
+
+
+async def test_a_capilogue_that_leaks_a_template_closes_on_the_marker():
+    """The closing round that answers with a leaked tool-call template has
+    not landed a final answer: it is rolled back like an empty one, and the
+    turn closes on the limit marker instead of shipping the template."""
+    template = (
+        "<tool_call>read_thing<arg_key>path</arg_key>"
+        "<arg_value>/app/TASK.md</arg_value></tool_call>"
+    )
+    outcome = await scripted_turn(
+        call(1), call(2), call(3), Message.agent(template),
+        loop_config={"max_rounds": 2},
+    )
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].content != template
+    rollbacks = [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
+    assert [e.detail for e in rollbacks] == [{"reason": "unparsed_tool_call"}]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "(round limit reached)"}
