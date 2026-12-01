@@ -220,6 +220,11 @@ _NO_INFO_RESULTS = ("(no matches)", "(no output)")
 #: on the tool surface, not repeating itself, so these leave the streak alone.
 _NEUTRAL_PREFIXES = ("(invalid arguments", "(unknown tool", "(error:")
 
+#: The digest line a repeat read answers with: the call cost nothing and
+#: taught the model nothing new. It neither counts as progress nor as a
+#: repeated call.
+_UNCHANGED_PREFIX = "(unchanged since your earlier read"
+
 
 def _no_info(text: str) -> bool:
     """Whether the already-stripped ``result`` tells a turn guard nothing new.
@@ -1150,7 +1155,10 @@ class AgentLoop(Plugin, Loop):
         not advance the record. The same ``task status`` poll repeated while
         a job runs is the intended way to watch it, not a stall; recorded, it
         would raise the repeat count to the guard's stop threshold while the
-        job still runs, and trip it the moment the job ended.
+        job still runs, and trip it the moment the job ended. A read answered
+        with the unchanged-digest line is the same kind of call: the tool
+        charged nothing for it, so it neither advances the record nor grows
+        the no-progress streak -- re-orienting is not a stall.
         """
         observations: list[ToolObservation] = []
         for call, result in calls:
@@ -1161,7 +1169,8 @@ class AgentLoop(Plugin, Loop):
             repeat = count > 0
             duplicate_result = result_digest in result_digests
             no_info = _no_info(stripped)
-            neutral = _neutral(stripped)
+            unchanged = stripped.startswith(_UNCHANGED_PREFIX)
+            neutral = _neutral(stripped) or unchanged
             ok = not (
                 repeat
                 or duplicate_result
@@ -1169,7 +1178,7 @@ class AgentLoop(Plugin, Loop):
                 or _failed_exit(stripped)
                 or neutral
             )
-            if not waiting:
+            if not waiting and not unchanged:
                 seen[(call.name, args_digest)] = count + 1
                 result_digests.add(result_digest)
             observations.append(
