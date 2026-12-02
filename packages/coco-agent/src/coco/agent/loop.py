@@ -1,6 +1,7 @@
 """The agent loop: one turn from the user's message to the assistant's reply."""
 
 import contextlib
+import difflib
 import hashlib
 import json
 import re
@@ -37,6 +38,16 @@ from coco.api.tools import Tool
 #: returned, while arguments and previews only need enough to identify the call.
 _CLIP = 200
 _RESULT_CLIP = 4000
+
+#: An approval preview may run longer than an event detail: the operator is
+#: deciding on the call itself, so a file edit shows its hunks and a long
+#: argument block stays readable. Head-and-tail clipped like a result.
+_APPROVAL_CLIP = 600
+
+#: Below this raw-argument length the compact ``name {json}`` line stays: the
+#: whole call fits, and a familiar one-line prompt is easier to scan than a
+#: reformatted block.
+_APPROVAL_COMPACT = 120
 
 #: The round-budget capilogue: when the budget is spent and the reply still
 #: carries tool calls, the hanging calls get their limit marker and the model
@@ -194,6 +205,47 @@ def _ledger_result(text: str, limit: int) -> str:
     head = limit // 2
     tail = limit - head
     return f"{text[:head]}\n…(clipped {len(text) - head - tail} chars)\n{text[-tail:]}"
+
+
+def _approval_preview(name: str, arguments: Mapping[str, Any], raw: str) -> str:
+    """The gate's decision text: the call, made readable for the operator.
+
+    A short call keeps the familiar one-line ``name {json}``. A long one is
+    reformatted: a file edit (arguments carrying ``old_string`` and
+    ``new_string``) renders as a unified diff so the operator sees the change
+    itself; anything else renders as indented JSON, which beats a line clipped
+    mid-token. Both are head-and-tail clipped at ``_APPROVAL_CLIP``.
+    """
+    if len(raw) <= _APPROVAL_COMPACT:
+        return f"{name} {raw}"
+    body = _edit_diff(name, arguments)
+    if body is None:
+        body = json.dumps(arguments, indent=2, ensure_ascii=False)
+    return _ledger_result(f"{name}\n{body}", _APPROVAL_CLIP)
+
+
+def _edit_diff(name: str, arguments: Mapping[str, Any]) -> str | None:
+    """The change an edit calls for, as a unified diff; None for other calls.
+
+    Keyed on the argument names rather than the tool name: any tool taking
+    ``old_string`` and ``new_string`` means the same thing, and the preview
+    stays a property of the arguments. ``path`` labels the file when present.
+    """
+    old = arguments.get("old_string")
+    new = arguments.get("new_string")
+    if not isinstance(old, str) or not isinstance(new, str):
+        return None
+    path = arguments.get("path")
+    label = path if isinstance(path, str) and path else name
+    lines = difflib.unified_diff(
+        old.splitlines(),
+        new.splitlines(),
+        fromfile=f"a/{label}",
+        tofile=f"b/{label}",
+        lineterm="",
+        n=2,
+    )
+    return "\n".join(lines) or "(no change)"
 
 
 def _digest(text: str) -> str:
@@ -1353,7 +1405,7 @@ class AgentLoop(Plugin, Loop):
                 denial = f"(denied: {call.name} needs approval and no UI is attached)"
                 self._report_review(ctx, call, denial)
                 return denial
-            question = _clip(f"{call.name} {call.arguments}")
+            question = _approval_preview(call.name, arguments, call.arguments)
             self._report_review(ctx, call, f"approval required: {question}")
             if not await gate.ask(call.name, question):
                 self._report_review(ctx, call, "(denied by operator)")
@@ -1443,10 +1495,8 @@ class AgentLoop(Plugin, Loop):
                 denial = f"(auto-review escalated: {tool.name} needs approval and no UI is attached)"
                 self._report_review(ctx, call, denial)
                 return denial
-            question = _clip(
-                f"{tool.name} {call.arguments} — auto-review: "
-                f"{verdict.reason or 'reviewer wants a human confirm'}"
-            )
+            reason = _clip(verdict.reason or "reviewer wants a human confirm")
+            question = f"{_approval_preview(tool.name, arguments, call.arguments)} — auto-review: {reason}"
             # The gate path leaves a trail too: the consultation carries the
             # reviewer's reason, and a refusal lands its own line.
             self._report_review(

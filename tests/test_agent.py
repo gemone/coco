@@ -20,7 +20,7 @@ import pluggy
 import pytest
 from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
-from coco.agent.loop import AgentLoop
+from coco.agent.loop import AgentLoop, _approval_preview
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.agent.tui import LineUI
@@ -3553,3 +3553,38 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
         ("t2", "the content"),
         ("t1", "(turn interrupted)"),
     ]
+
+
+def test_a_short_approval_preview_keeps_the_one_line_form():
+    """A call that fits stays the familiar ``name {json}`` line; the operator
+    scans it faster than a reformatted block."""
+    args = {"x": 1}
+
+    assert _approval_preview("write_thing", args, '{"x": 1}') == 'write_thing {"x": 1}'
+
+
+def test_a_long_edit_preview_renders_the_change_as_a_diff():
+    """An edit's approval shows the hunks rather than a JSON line clipped
+    mid-token: the operator decides on the change itself. Head and tail both
+    survive the clip."""
+    old = "def f():\n    return 1\n" + "stable = 0\n" * 40 + "last = 1\n"
+    new = "def f():\n    return 2\n" + "stable = 0\n" * 40 + "last = 2\n"
+    args = {"path": "src/mod.py", "old_string": old, "new_string": new}
+
+    text = _approval_preview("edit_file", args, json.dumps(args))
+
+    assert text.startswith("edit_file\n--- a/src/mod.py\n+++ b/src/mod.py\n")
+    assert "-    return 1" in text
+    assert "+    return 2" in text
+    assert "+last = 2" in text, "the tail of the hunk survives the clip"
+
+
+def test_a_long_non_edit_preview_renders_indented_json():
+    """A long call without edit pairs renders as indented JSON, which does not
+    cut a value mid-token the way the one-line form's clip does."""
+    args = {"command": "uv run pytest -q " + "tests/test_core.py " * 20}
+
+    text = _approval_preview("run_command", args, json.dumps(args))
+
+    assert text.startswith('run_command\n{\n  "command": "uv run pytest -q ')
+    assert text.rstrip().endswith("}"), "the closing brace survives the clip"
