@@ -27,12 +27,11 @@ from typing import Any, ClassVar, Literal, Protocol
 
 import anyio
 import typer
-from coco.agent import attachments, keymap
+from coco.agent import attachments, keymap, state
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
 from coco.agent.provider import ECHO_IMPL
-from coco.agent.state import read_selection
 from coco.api import SessionInfo
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
@@ -1107,6 +1106,8 @@ class ChatApp(App[None]):
         open_menu: bool = False,
         commands: Sequence[tuple[str, str]] = (),
         notice: str | None = None,
+        history: Sequence[str] = (),
+        on_history: Callable[[Sequence[str]], None] | None = None,
         on_ready: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
@@ -1126,7 +1127,11 @@ class ChatApp(App[None]):
         #: front's own commands ride alongside the drive's; only the front
         #: answers them.
         self.commands: Sequence[tuple[str, str]] = (*_FRONT_COMMANDS, *commands)
-        self._history: list[str] = []
+        #: Submitted lines, oldest first; ``history`` seeds it from the state
+        #: file and ``on_history`` writes it back. A direct construction with
+        #: neither is a front that keeps history for its own session only.
+        self._history: list[str] = list(history)
+        self._on_history = on_history
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
         #: The drive's active selection; None means nothing is selected.
@@ -1462,9 +1467,16 @@ class ChatApp(App[None]):
         hint.display = False
 
     def _remember(self, line: str) -> None:
-        """Ring the submitted lines: adjacent dupes collapse, the cursor resets."""
+        """Ring the submitted lines: adjacent dupes collapse, the cursor resets.
+
+        Persistence is best-effort: a state file that cannot be written must
+        never lose the line the user just submitted.
+        """
         if line and (not self._history or line != self._history[-1]):
             self._history.append(line)
+            if self._on_history is not None:
+                with contextlib.suppress(Exception):
+                    self._on_history(self._history)
         self._cursor = len(self._history)
         self._draft = ""
 
@@ -2100,6 +2112,8 @@ class ChatUI(Plugin, Gate, Console):
             open_menu=front.open_menu,
             commands=self._commands(ctx),
             notice=front.notice or front.error,
+            history=state.read_history(),
+            on_history=state.write_history,
             on_ready=self._on_app_ready,
         )
         bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
@@ -2153,7 +2167,7 @@ class ChatUI(Plugin, Gate, Console):
         except CatalogueError as exc:
             error = f"cannot read the model catalogue: {exc}"
             found_choices, found_providers = (), ()
-        selection = read_selection()
+        selection = state.read_selection()
         notice = None
         if error is not None:
             # The catalogue is unreadable: show the error and the add path,

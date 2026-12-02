@@ -18,12 +18,18 @@ from typing import Any, ClassVar, cast
 import anyio
 import pluggy
 import pytest
+from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
 from coco.agent.loop import AgentLoop, _approval_preview
 from coco.agent.provider import EchoModel
-from coco.agent.state import read_selection, write_selection
-from coco.agent.tui import LineUI
+from coco.agent.state import (
+    read_history,
+    read_selection,
+    write_history,
+    write_selection,
+)
+from coco.agent.tui import ChatApp, LineUI
 from coco.api import ReviewGuard, Sessions
 from coco.auto_review import AutoReview
 from coco.api.commands import CommandPlugin
@@ -3588,3 +3594,68 @@ def test_a_long_non_edit_preview_renders_indented_json():
 
     assert text.startswith('run_command\n{\n  "command": "uv run pytest -q ')
     assert text.rstrip().endswith("}"), "the closing brace survives the clip"
+
+
+def test_history_survives_a_round_trip_and_keeps_the_selection(coco_home):
+    """The two state keys share one file without erasing each other: writing
+    prompts preserves the remembered model, and dropping the model keeps the
+    history."""
+    write_selection("local/fast")
+    write_history(["first", "second"])
+
+    assert read_history() == ["first", "second"]
+    assert read_selection() == "local/fast"
+
+    write_selection(None)
+
+    assert read_history() == ["first", "second"]
+    assert read_selection() is None
+
+
+def test_history_is_bounded_and_skips_oversized_lines(coco_home):
+    """The state file keeps the last hundred prompts; a pasted document larger
+    than the entry cap stays in the session but never lands on disk."""
+    write_history([f"line {number}" for number in range(150)])
+
+    kept = read_history()
+
+    assert len(kept) == 100
+    assert kept[0] == "line 50"
+    assert kept[-1] == "line 149"
+
+    write_history(["x" * 2_001])
+
+    assert read_history() == []
+
+
+def test_a_malformed_state_file_reads_as_empty_history(coco_home):
+    """State is not configuration: a document that is not a mapping is simply
+    nothing remembered, never an error."""
+    (coco_home / "state.yaml").write_text("- not a mapping\n", encoding="utf-8")
+
+    assert read_history() == []
+
+
+def test_the_front_loads_and_persists_the_prompt_history():
+    """The app seeds its ring from the stored history and writes it back on
+    each new line, so ctrl+p survives a restart."""
+    saved: list[Sequence[str]] = []
+    app = ChatApp(Bridge(), history=("older",), on_history=saved.append)
+
+    app._remember("new prompt")
+
+    assert app._history == ["older", "new prompt"]
+    assert saved[-1] == ["older", "new prompt"]
+
+
+def test_a_failing_history_write_keeps_the_submitted_line_in_the_ring():
+    """Persistence is best-effort: an unwritable state file must not crash the
+    front or lose the line the user just submitted."""
+    def explode(_lines):
+        raise OSError("disk full")
+
+    app = ChatApp(Bridge(), on_history=explode)
+
+    app._remember("still here")
+
+    assert app._history == ["still here"]
