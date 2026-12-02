@@ -727,6 +727,29 @@ async def test_the_approval_modal_renders_its_question_and_hint():
         assert ("answer", True) in queued(bridge)
 
 
+async def test_a_long_approval_preview_scrolls_instead_of_overflowing():
+    """On a short terminal a long preview is bounded: the modal and its key
+    hints stay on screen, and the body scrolls with the arrows."""
+    app = ChatApp(Bridge())
+    question = "edit_file\n" + "\n".join(f"+ line {number} " + "x" * 60 for number in range(20))
+    async with app.run_test(size=(70, 12)) as pilot:
+        await pilot.pause()
+        app.ask_approval(question)
+        await pilot.pause()
+        box = app.screen.query_one("#approval")
+        hint = app.screen.query_one("#approval-hint")
+        body = app.screen.query_one("#approval-body", VerticalScroll)
+
+        assert box.region.y + box.size.height <= 12
+        assert hint.region.y + hint.size.height <= 12, "the keys stay visible"
+        assert body.max_scroll_y > 0, "the overflowing preview is scrollable"
+
+        await pilot.press("down")
+        await pilot.pause()
+
+        assert body.scroll_offset.y > 0
+
+
 async def test_the_session_opens_empty_with_a_ready_ribbon():
     """The head of the screen belongs to the conversation, so a fresh session
     starts with no blocks at all; the ribbon sinks to the bottom at ready and

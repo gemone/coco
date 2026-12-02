@@ -62,13 +62,17 @@ class ApprovalScreen(ModalScreen[bool]):
 
     The question is the drive's preview line -- tool name plus arguments --
     so the title repeats only its leading tool name. The body is one wrapped
-    fact line: the preview already carries everything the modal knows.
+    fact line: the preview already carries everything the modal knows. A long
+    preview on a short terminal scrolls inside the body rather than pushing
+    the key hints off screen.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "approve", "approve"),
         Binding("n", "refuse", "refuse"),
         Binding("escape", "refuse", "refuse"),
+        Binding("up", "scroll(-1)", "scroll up", show=False),
+        Binding("down", "scroll(1)", "scroll down", show=False),
     ]
 
     def __init__(self, question: str) -> None:
@@ -79,8 +83,25 @@ class ApprovalScreen(ModalScreen[bool]):
         tool = self._question.split(maxsplit=1)[0] if self._question.strip() else ""
         with Container(id="approval") as box:
             box.border_title = f"approve {tool}" if tool else "approve"
-            yield Static(Text(self._question), id="approval-question")
+            with VerticalScroll(id="approval-body"):
+                yield Static(Text(self._question), id="approval-question")
             yield Static("y allow    n deny    esc deny", id="approval-hint")
+
+    def on_mount(self) -> None:
+        """Bound the body to the rows a screen leaves around the modal.
+
+        Border, padding, the hint line and the bottom margin take the rest;
+        below the bound the body scrolls (arrows), so the hints stay visible
+        however long the preview is.
+        """
+        body = self.query_one("#approval-body", VerticalScroll)
+        body.styles.max_height = max(3, self.app.size.height - 10)
+
+    def action_scroll(self, direction: int) -> None:
+        """Move the body by a few rows when the preview overflows."""
+        self.query_one("#approval-body", VerticalScroll).scroll_relative(
+            y=direction * 3, animate=False
+        )
 
     def action_approve(self) -> None:
         self.dismiss(True)
@@ -1066,6 +1087,7 @@ class ChatApp(App[None]):
     Input:focus { border: round $primary; }
     ApprovalScreen { align: center bottom; }
     #approval { width: 70; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
+    #approval-body { height: auto; }
     #approval-question { width: 1fr; }
     #approval-hint { height: 1; color: $text-muted; }
     #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
