@@ -9,6 +9,7 @@ implementation: stdin lines, typer.echo rendering, no prompts.
 
 import asyncio
 import contextlib
+import io
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
 import anyio
@@ -41,6 +43,7 @@ from coco.core.config import load
 from coco.core.discovery import plugins
 from coco.core.paths import config_file, project_config_file
 from coco.core.yaml import read_yaml, write_yaml
+from rich.console import Console as RichConsole
 from rich.console import Group
 from rich.errors import StyleSyntaxError
 from rich.markdown import Markdown
@@ -119,6 +122,11 @@ _PASTE_TIMEOUT = 6.0
 #: How long the second ctrl+c may follow the first for the app to exit. The
 #: first press cancels the turn and arms the exit; a later press starts over.
 _EXIT_WINDOW = 2.0
+
+#: Commands the front answers itself, offered alongside the drive's catalogue
+#: in completion. ``export`` never crosses the bridge: it writes what the
+#: screen shows, which only the front holds.
+_FRONT_COMMANDS = (("export", "write the transcript to a Markdown file"),)
 
 #: The front contract: the automatic tty probe, the TUI-only entry, and the
 #: print entry.
@@ -555,6 +563,19 @@ class ToolBlock(Static):
         self.expanded = not self.expanded
         self._paint()
 
+    def export_text(self) -> str:
+        """The block as plain text for the transcript export: the rail line,
+        then the whole result.
+
+        The fold bounds the screen, not a copy: the export is where the full
+        output is worth having, so it is not limited to the detail line.
+        """
+        head = f"{self.tool}  {self.args_summary}".rstrip()
+        if not self.result:
+            return head
+        body = "\n".join(f"    {line}" for line in self.result.splitlines())
+        return f"{head}\n{body}"
+
     @property
     def has_detail(self) -> bool:
         """Whether there is a fold at all: only a settled call whose result runs
@@ -590,6 +611,32 @@ class ToolBlock(Static):
 
     def _paint(self) -> None:
         self.update(self._content())
+
+
+def _export_block(block: Static, width: int) -> str:
+    """One transcript block as plain text for the export.
+
+    An agent reply exports its Markdown source -- the exact text the block
+    renders, without paying a full re-render for a long one. Everything else
+    exports through a plain Rich console, which is what the screen shows: a
+    folded thinking block lands folded, a notice keeps its glyph.
+    """
+    if isinstance(block, AgentBlock):
+        return block.text
+    if isinstance(block, ToolBlock):
+        return block.export_text()
+    content = block.content
+    if isinstance(content, Text):
+        return content.plain
+    console = RichConsole(
+        width=width,
+        record=True,
+        file=io.StringIO(),
+        color_system=None,
+        force_terminal=False,
+    )
+    console.print(content)
+    return console.export_text().rstrip("\n")
 
 
 class _Foldable(Protocol):
@@ -1075,8 +1122,10 @@ class ChatApp(App[None]):
         self._open_menu = open_menu
         #: A setup-time problem to report once the front is mounted.
         self._notice = notice
-        #: The completion catalogue: (bare name, one-line summary) pairs.
-        self.commands: Sequence[tuple[str, str]] = commands
+        #: The completion catalogue: (bare name, one-line summary) pairs. The
+        #: front's own commands ride alongside the drive's; only the front
+        #: answers them.
+        self.commands: Sequence[tuple[str, str]] = (*_FRONT_COMMANDS, *commands)
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
@@ -1319,6 +1368,14 @@ class ChatApp(App[None]):
             self.close_commands()
             self._clear_attachment_hint()
             self.toggle_menu()
+            return
+        command = text.strip()
+        if command == "/export" or command.startswith("/export "):
+            editor.clear()
+            self._remember(text)
+            self.close_commands()
+            self._clear_attachment_hint()
+            self.export_transcript(command[len("/export") :].strip())
             return
         if self._accept_command():
             return
@@ -1622,6 +1679,42 @@ class ChatApp(App[None]):
     def show_review(self, text: str) -> None:
         """One review report: a dim plain line, never markup."""
         self._append(Static(Text(text, style=self._token("text-muted", "dim"))))
+
+    def export_transcript(self, argument: str) -> None:
+        """Write what the screen shows to a Markdown file and report the path.
+
+        The full-screen app keeps the transcript out of the terminal's own
+        scrollback, so copying it by selecting text is not available; this is
+        the copy path. ``argument`` names the file (expanduser applied, a
+        quoting pair stripped); empty picks a timestamped name in the working
+        directory so a second export never overwrites the first. A write
+        failure is a notice -- the transcript stays on screen.
+        """
+        name = argument.strip().strip("\"'") if argument else ""
+        path = (
+            Path(name).expanduser()
+            if name
+            else Path(f"coco-transcript-{time.strftime('%Y%m%d-%H%M%S')}.md")
+        )
+        try:
+            path.write_text(self._transcript_markdown(), encoding="utf-8")
+        except OSError as exc:
+            self.show_notice(f"(export failed: {exc})")
+            return
+        self.show_notice(f"exported transcript to {path.resolve()}")
+
+    def _transcript_markdown(self) -> str:
+        """The transcript blocks as Markdown, in mount order, blocks separated
+        by one blank line. The banner is the front's own placeholder, not part
+        of the conversation."""
+        log = self._transcript()
+        width = max(_NARROW, self.size.width)
+        parts = [
+            _export_block(child, width)
+            for child in log.children
+            if isinstance(child, Static) and not child.has_class("banner")
+        ]
+        return "\n\n".join(part for part in parts if part.strip()) + "\n"
 
     def load_history(self, messages: Sequence[Message]) -> None:
         """Replay a session's messages onto a cleared transcript.

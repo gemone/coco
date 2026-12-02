@@ -303,8 +303,8 @@ async def test_the_completion_panel_renders_its_rows():
         panel = command_panel(app)
         assert panel is not None
         options = panel.query_one(OptionList)
-        assert options.size.height == 2
-        assert "/model" in options.render_line(0).text
+        assert options.size.height == 3, "two drive commands plus the front's export"
+        assert "/export" in options.render_line(0).text
 
 
 async def test_resizing_reanchors_the_menu_above_the_prompt():
@@ -2168,6 +2168,7 @@ async def test_a_slash_shows_every_command_and_the_word_narrows_it():
         await pilot.pause()
         assert command_panel(app) is not None
         assert command_names(app) == [
+            "export",
             "model",
             "reload",
             "sessions",
@@ -2239,11 +2240,11 @@ async def test_down_and_up_move_the_completion_highlight():
         await pilot.pause()
         panel = command_panel(app)
         assert panel is not None
-        assert panel.selected() == "model"
+        assert panel.selected() == "export"
         await pilot.press("down")
-        assert panel.selected() == "reload"
-        await pilot.press("up")
         assert panel.selected() == "model"
+        await pilot.press("up")
+        assert panel.selected() == "export"
 
 
 async def test_escape_closes_the_completion_panel():
@@ -2508,3 +2509,73 @@ def test_session_list_names_an_empty_store():
     """An empty store reads ``no saved sessions``, not an empty report."""
     assert session_list(()) == "no saved sessions"
     assert "1. s1" in session_list((info("s1", "t", "2026-11-08 15:30:12", 1),))
+
+
+async def test_export_writes_the_visible_transcript_to_the_named_file(tmp_path):
+    """/export never crosses the bridge: the front answers it with the blocks
+    the screen holds. A tool's folded detail exports in full -- the fold
+    bounds the screen, not a copy."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    target = tmp_path / "out.md"
+    async with app.run_test() as pilot:
+        app.show_user("why?")
+        app.show_delta("the answer")
+        app._tick()
+        app.finish_assistant("the answer")
+        app.show_tool(
+            {"tool": "read_file", "args": '{"path": "a.txt"}', "result": "one\ntwo"}
+        )
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = f"/export {target}"
+        await pilot.press("enter")
+        await pilot.pause()
+
+    text = target.read_text(encoding="utf-8")
+    assert f"{USER_GLYPH} why?" in text
+    assert "the answer" in text
+    assert "read_file  a.txt" in text
+    assert "    one\n    two" in text, "the whole result lands, not the fold line"
+    assert queued(bridge) == [], "a front command never reaches the drive"
+
+
+async def test_export_defaults_to_a_timestamped_file_in_the_working_directory(
+    tmp_path, monkeypatch
+):
+    """A bare /export picks a timestamped name in the working directory, so a
+    second export never overwrites the first."""
+    monkeypatch.chdir(tmp_path)
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.show_user("hello")
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = "/export"
+        await pilot.press("enter")
+        await pilot.pause()
+
+    found = list(tmp_path.glob("coco-transcript-*.md"))
+    assert len(found) == 1
+    assert "hello" in found[0].read_text(encoding="utf-8")
+
+
+async def test_export_reports_a_write_failure_as_a_notice(tmp_path):
+    """A directory named by mistake leaves the transcript on screen and says
+    why the write failed."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.show_user("hello")
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = f"/export {tmp_path}"
+        await pilot.press("enter")
+        await pilot.pause()
+        notices = [block for block in blocks(app) if isinstance(block, NoticeBlock)]
+    assert notices
+    assert "export failed" in block_text(notices[-1])
+
+
+def test_the_completion_catalogue_offers_export():
+    """The front's own command is offered beside the drive's catalogue."""
+    app = ChatApp(Bridge(), commands=(("tools", "list the toolset"),))
+
+    assert ("export", "write the transcript to a Markdown file") in app.commands
+    assert ("tools", "list the toolset") in app.commands
