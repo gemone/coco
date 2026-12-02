@@ -93,18 +93,23 @@ _ARG_SUMMARY = 24
 #: The ribbon's spinner frames, one per 0.12s tick while a turn runs.
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
-#: A live reply repaints its whole buffer as Markdown, and a paint costs about
-#: the buffer's size -- roughly 10ms at 10k characters, 100ms at 120k. The app
-#: thread also feeds keystrokes and every ``call_from_thread`` from the loop, so
-#: an unthrottled long stream saturates it: input echo measured 0.15s early in a
-#: reply and 2.6s near 100k characters. Below the limit the block paints on
-#: every tick; above it a paint waits ``_LIVE_PAINT_SECONDS`` or long enough
-#: for the redraw to take a fixed share of the thread (``bytes / rate``),
-#: whichever is longer. The finish always renders once more, so nothing
-#: streamed is ever left unpainted.
+#: A live reply renders at most its trailing ``_LIVE_PAINT_LIMIT`` characters
+#: while streaming; the finish renders the whole buffer once. Rendering the
+#: whole buffer made a paint cost grow with the reply -- measured 0.24s at 10k
+#: characters and 2.8s at 250k -- and the app thread also feeds keystrokes and
+#: every ``call_from_thread`` from the loop, so a long stream starved input
+#: (echo measured 2.6s near 100k). The tail keeps each paint near 0.1s however
+#: long the reply grows. Above the limit a paint still waits
+#: ``_LIVE_PAINT_SECONDS``, so the bounded paint stays a small share of the
+#: thread. The finish always renders everything, so nothing streamed is left
+#: unpainted.
 _LIVE_PAINT_LIMIT = 12_000
 _LIVE_PAINT_SECONDS = 0.5
 _LIVE_PAINT_RATE = 150_000
+
+#: Prefixed to a live block's windowed tail so a reader scrolled up can see the
+#: text is cut, not the whole reply. Retired by the finish's full render.
+_LIVE_TAIL_MARK = "…\n\n"
 
 #: How long the clipboard probe may run off the app thread before the action
 #: gives up. The tool itself has its own timeout inside ``attachments``; this
@@ -138,6 +143,17 @@ def _paint_due(last: float, size: int, now: float) -> bool:
 def _clip(text: str, width: int = _ARG_SUMMARY) -> str:
     """Clip text to ``width`` characters, marking the cut with an ellipsis."""
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _live_tail(text: str) -> str:
+    """The text a live block paints: the whole buffer, or its marked tail.
+
+    Bounded at ``_LIVE_PAINT_LIMIT`` so a paint's cost does not grow with the
+    reply; the finish renders the whole text once.
+    """
+    if len(text) <= _LIVE_PAINT_LIMIT:
+        return text
+    return _LIVE_TAIL_MARK + text[-_LIVE_PAINT_LIMIT:]
 
 
 def _char_count(count: int) -> str:
@@ -392,8 +408,13 @@ class AgentBlock(Static):
         self._buffer += chunk
 
     def repaint(self) -> None:
-        """Re-render the buffer as Markdown."""
-        self.update(Markdown(self._buffer))
+        """Re-render the buffer as Markdown, bounded to the tail while live.
+
+        A streamed paint renders at most ``_LIVE_PAINT_LIMIT`` trailing
+        characters so a long reply does not make every tick cost more; the
+        finish renders the whole text once.
+        """
+        self.update(Markdown(_live_tail(self._buffer)))
 
     def finalize(self, text: str) -> None:
         """Replace the streamed buffer with the authoritative reply."""
@@ -417,6 +438,9 @@ class ReasoningBlock(Static):
         #: Always foldable: even empty, the header and its char count are two
         #: states, so the fold hint keeps pointing at a block that has one.
         self.has_detail = True
+        #: While the call streams, paints are bounded to the tail; folding ends
+        #: the stream, so a later expand renders the whole text once.
+        self._streaming = True
         self._muted = muted
         super().__init__(self._content())
 
@@ -426,6 +450,7 @@ class ReasoningBlock(Static):
 
     def collapse(self) -> None:
         """Fold to the one-line summary; an already folded block stays folded."""
+        self._streaming = False
         if self.expanded:
             self.expanded = False
             self.repaint()
@@ -436,11 +461,16 @@ class ReasoningBlock(Static):
         self.repaint()
 
     def _content(self) -> Group:
-        """The header and text while expanded, the summary line when folded."""
+        """The header and text while expanded, the summary line when folded.
+
+        An expanded streaming block shows the tail window; the whole text lands
+        when the fold ends the stream and the reader expands it again.
+        """
         if self.expanded:
+            text = _live_tail(self.result) if self._streaming else self.result
             return Group(
                 Text("thinking", style=self._muted),
-                Text(self.result, style=self._muted),
+                Text(text, style=self._muted),
             )
         return Group(Text(f"thinking · {_char_count(len(self.result))} chars", style=self._muted))
 

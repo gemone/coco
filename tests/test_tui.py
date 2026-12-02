@@ -41,6 +41,7 @@ from coco.agent.tui import (
     ToolBlock,
     UserBlock,
     _LIVE_PAINT_LIMIT,
+    _LIVE_TAIL_MARK,
     _args_summary,
     _char_count,
     _parse_params,
@@ -51,7 +52,7 @@ from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
 from coco.core.paths import config_file, credentials_file
 from coco.core.yaml import read_yaml, write_yaml
 from conftest import RecordingFront
-from rich.console import Console
+from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
@@ -920,7 +921,59 @@ async def test_a_long_thinking_block_paints_on_the_same_budget():
         assert block.result.endswith("s" * 5_000 + "t" * 1_000)
 
 
-async def test_the_finish_pins_the_authoritative_reply_as_markdown():
+async def test_a_long_live_reply_paints_only_its_tail_window():
+    """A streamed paint renders at most the trailing window: the cost of a
+    paint stays flat however long the reply grows (measured 0.24s at 10k
+    characters and 2.8s at 250k when the whole buffer rendered). The finish
+    still renders every character once."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        head = "h" * 5_000
+        app.show_delta(head + "m" * (_LIVE_PAINT_LIMIT + 2_000))
+        app._tick()
+        live = blocks(app)[0]
+        assert isinstance(live, AgentBlock)
+        rendered = live.content
+        assert isinstance(rendered, Markdown)
+        assert rendered.markup == _LIVE_TAIL_MARK + ("m" * (_LIVE_PAINT_LIMIT + 2_000))[-_LIVE_PAINT_LIMIT:]
+        assert head not in rendered.markup, "the head waits for the finish"
+
+        app.finish_assistant("")
+        final = blocks(app)[-1]
+        assert isinstance(final, AgentBlock)
+        full = final.content
+        assert isinstance(full, Markdown)
+        assert full.markup == head + "m" * (_LIVE_PAINT_LIMIT + 2_000)
+
+
+async def test_a_long_thinking_block_paints_its_tail_until_the_fold():
+    """Expanded streaming shows the same tail window; the fold ends the
+    stream, so expanding it again renders the whole text once."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.turn_started()
+        app.show_reasoning("r" * (_LIVE_PAINT_LIMIT + 2_000))
+        app._tick()
+        block = blocks(app)[0]
+        assert isinstance(block, ReasoningBlock)
+        content = block.content
+        assert isinstance(content, Group)
+        live_text = content.renderables[1]
+        assert isinstance(live_text, Text)
+        assert live_text.plain == _LIVE_TAIL_MARK + "r" * _LIVE_PAINT_LIMIT
+
+        app._collapse_reasoning()
+        assert not block.expanded
+        block.toggle()
+        expanded = block.content
+        assert isinstance(expanded, Group)
+        whole = expanded.renderables[1]
+        assert isinstance(whole, Text)
+        assert whole.plain == "r" * (_LIVE_PAINT_LIMIT + 2_000)
+
+
+
     """The streamed draft gives way to the authoritative reply; a reply that
     adds formatting renders as Markdown in the same block."""
     app = ChatApp(Bridge())
