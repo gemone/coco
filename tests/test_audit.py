@@ -1594,9 +1594,9 @@ async def test_an_unterminated_tool_call_tag_still_takes_the_corrective_retry():
     assert outcome.session.messages[-1].content == "done"
 
 
-async def test_an_unchanged_read_digest_never_grows_the_repeat_record():
-    """Four identical reads answered with the unchanged-digest line cost the
-    turn nothing: the guard must not read re-orienting as a stalled loop."""
+async def test_an_unchanged_read_digest_is_exempt_up_to_a_budget():
+    """A few re-orienting reads of one file are free: the guard must not read
+    them as a stalled loop -- but the record resumes after the budget."""
     digest = (
         "(unchanged since your earlier read of TASK.md: 1 lines, 3 bytes, "
         "sha256:abc123; pass force=true to read it again)"
@@ -1615,7 +1615,7 @@ async def test_an_unchanged_read_digest_never_grows_the_repeat_record():
 
     assert outcome.failure is None
     assert len(RecordingGuard.snapshots) == 4
-    assert [snapshot.max_repeat for snapshot in RecordingGuard.snapshots] == [0, 0, 0, 0]
+    assert [snapshot.max_repeat for snapshot in RecordingGuard.snapshots] == [0, 0, 0, 1]
     assert [snapshot.no_progress_streak for snapshot in RecordingGuard.snapshots] == [
         0,
         0,
@@ -1644,3 +1644,26 @@ async def test_a_capilogue_that_leaks_a_template_closes_on_the_marker():
     assert [e.detail for e in rollbacks] == [{"reason": "unparsed_tool_call"}]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": "(round limit reached)"}
+
+
+async def test_a_re_read_loop_still_reaches_the_repeat_guard():
+    """Past the exemption budget the digest reads count again: a model that
+    re-reads one file over and over is in a loop, and the guard must see it
+    (one evaluated turn re-read the task spec 123 times)."""
+    digest = (
+        "(unchanged since your earlier read of TASK.md: 1 lines, 3 bytes, "
+        "sha256:abc123; pass force=true to read it again)"
+    )
+    VaryingTool.results = {"a": digest}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        *[vary(n, "a") for n in range(1, 9)],
+        Message.agent("done"),
+        tool_plugin=VaryingTools,
+        guard=RecordingGuard,
+    )
+
+    assert outcome.failure is None
+    counts = [snapshot.max_repeat for snapshot in RecordingGuard.snapshots]
+    assert counts[:3] == [0, 0, 0], "the first reads are free"
+    assert counts[-1] >= 3, "the loop reaches the guard's stop threshold"

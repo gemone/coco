@@ -225,6 +225,11 @@ _NEUTRAL_PREFIXES = ("(invalid arguments", "(unknown tool", "(error:")
 #: repeated call.
 _UNCHANGED_PREFIX = "(unchanged since your earlier read"
 
+#: How many unchanged-digest reads of the same call are exempt from the
+#: repeat record before they count again: re-orienting a few times is not
+#: a stall, a hundred re-reads of the same file is.
+_UNCHANGED_EXEMPT = 3
+
 
 def _no_info(text: str) -> bool:
     """Whether the already-stripped ``result`` tells a turn guard nothing new.
@@ -585,6 +590,7 @@ class AgentLoop(Plugin, Loop):
             nudged = False
             pending_nudge = ""
             seen: dict[tuple[str, str], int] = {}
+            unchanged_seen: dict[tuple[str, str], int] = {}
             result_digests: set[str] = set()
             streak = 0
             guard_caller = getattr(ctx.hook, "turn_guard", None)
@@ -813,6 +819,7 @@ class AgentLoop(Plugin, Loop):
                         batch_calls,
                         seen,
                         result_digests,
+                        unchanged_seen,
                         waiting=background_running > 0,
                     )
                     if background_running == 0:
@@ -1147,6 +1154,7 @@ class AgentLoop(Plugin, Loop):
         calls: Sequence[tuple[ToolCall, str]],
         seen: dict[tuple[str, str], int],
         result_digests: set[str],
+        unchanged_seen: dict[tuple[str, str], int],
         *,
         waiting: bool = False,
     ) -> list[ToolObservation]:
@@ -1163,9 +1171,10 @@ class AgentLoop(Plugin, Loop):
         a job runs is the intended way to watch it, not a stall; recorded, it
         would raise the repeat count to the guard's stop threshold while the
         job still runs, and trip it the moment the job ended. A read answered
-        with the unchanged-digest line is the same kind of call: the tool
-        charged nothing for it, so it neither advances the record nor grows
-        the no-progress streak -- re-orienting is not a stall.
+        with the unchanged-digest line is the same kind of call -- the tool
+        charged nothing for it -- but only for ``_UNCHANGED_EXEMPT`` reads of
+        one call: beyond that the model is re-reading in a loop, and the
+        record counts again.
         """
         observations: list[ToolObservation] = []
         for call, result in calls:
@@ -1177,6 +1186,11 @@ class AgentLoop(Plugin, Loop):
             duplicate_result = result_digest in result_digests
             no_info = _no_info(stripped)
             unchanged = stripped.startswith(_UNCHANGED_PREFIX)
+            exempt = False
+            if unchanged:
+                uses = unchanged_seen.get((call.name, args_digest), 0) + 1
+                unchanged_seen[(call.name, args_digest)] = uses
+                exempt = uses <= _UNCHANGED_EXEMPT
             neutral = _neutral(stripped) or unchanged
             ok = not (
                 repeat
@@ -1185,7 +1199,7 @@ class AgentLoop(Plugin, Loop):
                 or _failed_exit(stripped)
                 or neutral
             )
-            if not waiting and not unchanged:
+            if not waiting and not exempt:
                 seen[(call.name, args_digest)] = count + 1
                 result_digests.add(result_digest)
             observations.append(

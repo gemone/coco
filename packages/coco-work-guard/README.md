@@ -11,9 +11,9 @@ wall-clock stop additionally requires a no-progress streak -- time alone is not
 evidence of being stuck. The wall-clock nudge is suppressed while background
 jobs are running: a turn waiting on a background task is working, not stuck.
 Calls made while a background job runs do not advance the repeat count for the
-same reason, and neither does a read answered with the unchanged-digest line:
-the tool charged nothing for it, so re-reading a file it already has neither
-counts as progress nor as a stall.
+same reason, and neither does a read answered with the unchanged-digest line --
+the tool charged nothing for it -- but only for three reads of one call:
+beyond that a re-read loop is a loop, and the record counts again.
 same reason: polling the same running task is the intended way to watch it, not
 a stall.
 
