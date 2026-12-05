@@ -24,7 +24,7 @@ PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 4
 
 import pytest
 from msgspec.structs import replace
-from coco.agent import attachments
+from coco.agent import attachments, statusbar
 from coco.agent.bridge import Bridge
 from coco.agent.catalogue import choices, providers
 from coco.agent.tui import (
@@ -40,6 +40,7 @@ from coco.agent.tui import (
     SessionsPanel,
     ToolBlock,
     UserBlock,
+    ViewerScreen,
     _LIVE_PAINT_LIMIT,
     _LIVE_TAIL_MARK,
     _args_summary,
@@ -49,7 +50,7 @@ from coco.agent.tui import (
 )
 from coco.api import SessionInfo
 from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
-from coco.core.paths import config_file, credentials_file
+from coco.core.paths import config_file, credentials_file, status_file
 from coco.core.yaml import read_yaml, write_yaml
 from conftest import RecordingFront
 from rich.console import Console, Group
@@ -122,11 +123,14 @@ def transcript(app: ChatApp) -> VerticalScroll:
 
 
 def blocks(app: ChatApp) -> list[Static]:
-    """The transcript's blocks in mount order, without the banner."""
+    """The transcript's blocks in mount order, without the banner or the
+    transient thinking row."""
     return [
         child
         for child in transcript(app).children
-        if isinstance(child, Static) and not child.has_class("banner")
+        if isinstance(child, Static)
+        and not child.has_class("banner")
+        and not child.has_class("thinking-row")
     ]
 
 
@@ -681,7 +685,8 @@ async def test_ctrl_d_edits_in_the_editor_and_never_exits():
 
 async def test_the_approval_modal_answers_through_the_bridge():
     """An ask pushes the modal; y answers True, escape answers False. While the
-    modal holds the floor the ribbon waits; the answer flips it to thinking."""
+    modal holds the floor the ribbon waits; the answer returns the thinking row
+    to the transcript."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
@@ -690,7 +695,9 @@ async def test_the_approval_modal_answers_through_the_bridge():
         assert "⚠ waiting for approval" in status_text(app)
         await pilot.press("y")
         assert ("answer", True) in queued(bridge)
-        assert "⠋ thinking" in status_text(app)
+        await pilot.pause()
+        assert app.query(".thinking-row")
+        assert "thinking" not in status_text(app)
 
         app.ask_approval('t {"x": 1}')
         await pilot.pause()
@@ -763,31 +770,37 @@ async def test_the_session_opens_empty_with_a_ready_ribbon():
 
 
 async def test_the_ribbon_tracks_the_turn_state():
-    """Turn events walk the right side: thinking, the running tool, thinking
-    again, ready on the reply."""
+    """Turn events walk the right side: thinking leaves it empty (the
+    transcript row owns that state), the running tool names itself, thinking
+    empties it again, and ready closes the turn."""
     bridge = Bridge()
     app = ChatApp(bridge)
-    async with app.run_test():
+    async with app.run_test() as pilot:
         app.turn_started()
-        assert "⠋ thinking" in status_text(app)
+        await pilot.pause()
+        assert app._state_text() == ""
+        assert "thinking" not in status_text(app)
 
         app.tool_started("x")
         assert "▸ running x" in status_text(app)
 
         app.tool_finished()
-        assert "⠋ thinking" in status_text(app)
+        await pilot.pause()
+        assert app._state_text() == ""
 
         app.turn_finished()
         assert status_text(app).strip().endswith("ready")
 
 
 async def test_the_ribbon_counts_seconds_since_the_turn_started():
-    """The elapsed field is mm:ss from TURN_STARTED -- the first seconds of a
-    turn read 0:0x, and tool states keep the same clock running."""
+    """The elapsed field is mm:ss from TURN_STARTED -- the thinking row shows
+    it while the turn thinks, and tool states keep the same clock running."""
     app = ChatApp(Bridge())
-    async with app.run_test():
+    async with app.run_test() as pilot:
         app.turn_started()
-        assert "  0:0" in status_text(app)
+        await pilot.pause()
+        assert "0:0" in block_text(app.query_one(".thinking-row", Static))
+
         app.tool_started("x")
         assert "▸ running x  0:0" in status_text(app)
 
@@ -860,6 +873,7 @@ async def test_render_drives_the_tui_sequence():
         ("show_reasoning", ("hmm",)),
         ("show_delta", ("echo",)),
         ("finish_assistant", ("echo: hi",)),
+        ("show_usage", ({"reply": "echo: hi"},)),
         ("show_tool", ({"tool": "t", "args": '{"a": 1}'},)),
         ("tool_started", ("t",)),
         ("show_tool", ({"tool": "t", "result": "ok"},)),
@@ -2690,3 +2704,237 @@ async def test_a_configured_keymap_moves_the_fold_selection():
         await pilot.press("alt+up")
         await pilot.pause()
         assert app._detail_target is tool_blocks(app)[0], "the default chord is gone"
+
+
+async def test_the_thinking_row_tracks_the_turn_states():
+    """The thinking row is mounted at the transcript tail while the turn
+    thinks, removed while a tool runs or an approval waits, remounted when
+    the turn returns to thinking, and gone once the turn ends. An appended
+    block leaves the row last."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.turn_started()
+        await pilot.pause()
+        row = app.query_one(".thinking-row", Static)
+        assert transcript(app).children[-1] is row
+        assert "thinking" in block_text(row)
+
+        app.show_notice("note")
+        await pilot.pause()
+        assert transcript(app).children[-1] is row, "an appended block leaves the row last"
+
+        app.tool_started("x")
+        await pilot.pause()
+        assert not app.query(".thinking-row")
+
+        app.tool_finished()
+        await pilot.pause()
+        assert transcript(app).children[-1] is app.query_one(".thinking-row", Static)
+
+        app.approval_waiting()
+        await pilot.pause()
+        assert not app.query(".thinking-row")
+
+        app.approval_answered()
+        await pilot.pause()
+        assert transcript(app).children[-1] is app.query_one(".thinking-row", Static)
+
+        app.turn_finished()
+        await pilot.pause()
+        assert not app.query(".thinking-row")
+
+
+async def test_the_state_segment_is_empty_while_thinking():
+    """Thinking names nothing on the bar: its row lives in the transcript."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.turn_started()
+        await pilot.pause()
+        assert app._state_text() == ""
+
+        app.tool_started("x")
+        assert app._state_text().startswith("▸ running x")
+
+        app.tool_finished()
+        await pilot.pause()
+        assert app._state_text() == ""
+
+
+async def test_a_finish_with_counts_feeds_the_ctx_segment():
+    """One committed call's counts are recorded and the newest input count
+    rides the ctx segment; an empty or malformed finish records nothing."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_usage({"input_tokens": "45200", "output_tokens": "1200"})
+        app.show_usage({})
+        app.show_usage({"input_tokens": "nope", "output_tokens": "1200"})
+        await pilot.pause()
+        assert app._usage_log == [(45200, 1200)]
+        assert "ctx 45.2k" in status_text(app)
+
+
+async def test_the_status_layout_reads_each_side_from_the_constructor():
+    """The constructor's sides choose the segments and their order: a ctx
+    left side and a model right side render where they were asked to."""
+    app = chat(status=(("ctx",), ("model",)))
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_model("glm/fast")
+        app.show_usage({"input_tokens": "45200", "output_tokens": "1200"})
+        await pilot.pause()
+        row = status_text(app)
+        assert "ctx 45.2k" in row
+        assert "glm / fast (glm-4.5-flash)" in row
+        assert row.index("ctx 45.2k") < row.index("glm / fast")
+
+
+async def test_ctrl_o_opens_the_selected_folds_whole_text():
+    """The viewer takes the selected foldable's full result under a title
+    naming it and its size; escape closes it."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_tool({"tool": "read_file", "args": '{"path": "a.txt"}', "result": "one\ntwo\nthree"})
+        await pilot.pause()
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        viewer = app.screen
+        assert isinstance(viewer, ViewerScreen)
+        assert viewer._title == "read_file · 13 chars"
+        assert "one\ntwo\nthree" in block_text(viewer.query_one("#viewer-text", Static))
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, ViewerScreen)
+
+
+async def test_ctrl_o_falls_back_to_the_live_replys_whole_buffer():
+    """With no foldable selected, ctrl+o shows the streaming reply's complete
+    buffer, including the head the live tail window hides."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_delta("head\n" + "x" * (_LIVE_PAINT_LIMIT + 10))
+        app._paint_live()
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        viewer = app.screen
+        assert isinstance(viewer, ViewerScreen)
+        assert viewer._title.startswith("reply · ")
+        assert "head" in block_text(viewer.query_one("#viewer-text", Static))
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, ViewerScreen)
+
+
+async def test_ctrl_u_opens_the_token_ledger():
+    """Every recorded call lists its input and output counts under the
+    session totals; the title counts the calls."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_usage({"input_tokens": "100", "output_tokens": "5"})
+        app.show_usage({"input_tokens": "200", "output_tokens": "6"})
+        await pilot.press("ctrl+u")
+        await pilot.pause()
+        viewer = app.screen
+        assert isinstance(viewer, ViewerScreen)
+        assert viewer._title == "usage · 2 calls"
+        body = block_text(viewer.query_one("#viewer-text", Static))
+        assert "total  in 300  out 11" in body
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, ViewerScreen)
+
+
+async def test_ctrl_u_with_no_record_opens_nothing():
+    """An empty ledger has nothing to show: the key does nothing."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+u")
+        await pilot.pause()
+        assert not isinstance(app.screen, ViewerScreen)
+
+
+async def test_the_viewer_keys_yield_while_the_menu_holds_the_floor():
+    """The menu owns the floor: neither viewer chord fires beneath it."""
+    app = chat()
+    async with app.run_test() as pilot:
+        app.toggle_menu()
+        await pilot.pause()
+        assert app.check_action("open_detail", ()) is False
+        assert app.check_action("open_usage", ()) is False
+
+
+async def test_a_configured_keymap_moves_the_viewer_keys():
+    """keymap.yaml's overrides reach both viewers: the configured chords open
+    them and the default ctrl+o and ctrl+u no longer do."""
+    from coco.agent import keymap
+
+    app = ChatApp.configured(keymap.bindings({"open_detail": ("f6",), "open_usage": ("f7",)}))(
+        Bridge()
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_tool({"tool": "read_file", "args": '{"path": "a.txt"}', "result": "one\ntwo"})
+        app.show_usage({"input_tokens": "100", "output_tokens": "5"})
+        await pilot.press("f6")
+        await pilot.pause()
+        assert isinstance(app.screen, ViewerScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        await pilot.press("f7")
+        await pilot.pause()
+        assert isinstance(app.screen, ViewerScreen)
+        assert app.screen._title == "usage · 1 call"
+
+
+def test_the_status_layout_defaults_to_identity_and_turn_state():
+    """A missing document leaves the shipped layout: model and review left,
+    ctx and state right."""
+    assert statusbar.parse(None) == (*statusbar.DEFAULTS, ())
+
+
+def test_a_non_mapping_status_file_is_reported_and_ignored():
+    """The file must be a table of sides to segment lists."""
+    left, right, problems = statusbar.parse(["model"])
+
+    assert (left, right) == statusbar.DEFAULTS
+    assert problems and "table" in problems[0]
+
+
+def test_an_unknown_status_segment_is_reported_and_dropped():
+    """An unknown name costs its entry, not the side's known entries."""
+    left, right, problems = statusbar.parse({"left": ["ctx", "nope"]})
+
+    assert left == ("ctx",)
+    assert right == statusbar.DEFAULTS[1]
+    assert any("nope" in problem for problem in problems)
+
+
+def test_an_empty_status_side_stays_empty():
+    """An explicitly empty side paints nothing rather than falling back."""
+    assert statusbar.parse({"left": []}) == ((), statusbar.DEFAULTS[1], ())
+
+
+def test_a_status_file_is_read_from_the_config_home(coco_home):
+    """Both sides come from status.yaml beside state.yaml."""
+    write_yaml(status_file(), {"left": ["ctx"], "right": ["review", "state"]})
+
+    assert statusbar.read() == (("ctx",), ("review", "state"), ())
+
+
+def test_an_absent_status_file_is_the_defaults(coco_home):
+    """No file is the shipped layout, not a problem."""
+    left, right, problems = statusbar.read()
+
+    assert (left, right) == statusbar.DEFAULTS
+    assert problems == ()
+
+
+def test_a_malformed_status_file_is_a_problem_and_the_defaults(coco_home):
+    """An unreadable file is one problem and the defaults."""
+    status_file().write_text("not: [valid", encoding="utf-8")
+
+    left, right, problems = statusbar.read()
+
+    assert (left, right) == statusbar.DEFAULTS
+    assert problems and "cannot read" in problems[0]

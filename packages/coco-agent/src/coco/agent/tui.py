@@ -27,7 +27,7 @@ from typing import Any, ClassVar, Literal, Protocol
 
 import anyio
 import typer
-from coco.agent import attachments, keymap, state
+from coco.agent import attachments, keymap, state, statusbar
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
@@ -108,6 +108,47 @@ class ApprovalScreen(ModalScreen[bool]):
 
     def action_refuse(self) -> None:
         self.dismiss(False)
+
+
+class ViewerScreen(ModalScreen[None]):
+    """A scrollable overlay holding one block's full text.
+
+    The transcript bounds a live reply to a tail window and folds tool results,
+    so the viewer is where the whole text is readable. The title names the
+    source and its size; the body scrolls with the arrows, and escape closes.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "close", "close"),
+        Binding("up", "scroll(-1)", "scroll up", show=False),
+        Binding("down", "scroll(1)", "scroll down", show=False),
+    ]
+
+    def __init__(self, title: str, body: str) -> None:
+        super().__init__()
+        self._title = title
+        self._body = body
+
+    def compose(self) -> ComposeResult:
+        with Container(id="viewer") as box:
+            box.border_title = self._title
+            with VerticalScroll(id="viewer-body"):
+                yield Static(Text(self._body), id="viewer-text")
+
+    def on_mount(self) -> None:
+        """Bound the body to the rows a screen leaves around the modal, so the
+        title stays visible and the body scrolls beneath it."""
+        body = self.query_one("#viewer-body", VerticalScroll)
+        body.styles.max_height = max(3, self.app.size.height - 10)
+
+    def action_scroll(self, direction: int) -> None:
+        """Move the body by a few rows when the text overflows."""
+        self.query_one("#viewer-body", VerticalScroll).scroll_relative(
+            y=direction * 3, animate=False
+        )
+
+    def action_close(self) -> None:
+        self.dismiss(None)
 
 
 #: The tool rail's argument summary width, ellipsis included.
@@ -1123,6 +1164,10 @@ class ChatApp(App[None]):
     #approval-body { height: auto; }
     #approval-question { width: 1fr; }
     #approval-hint { height: 1; color: $text-muted; }
+    ViewerScreen { align: center bottom; }
+    #viewer { width: 90; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
+    #viewer-body { height: auto; }
+    #viewer-text { width: 1fr; }
     #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
     #add-model { border: round $primary; background: $panel; padding: 1 2; width: 46; }
     """
@@ -1163,6 +1208,7 @@ class ChatApp(App[None]):
         notice: str | None = None,
         history: Sequence[str] = (),
         on_history: Callable[[Sequence[str]], None] | None = None,
+        status: Sequence[Sequence[str]] = (),
         on_ready: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
@@ -1225,6 +1271,16 @@ class ChatApp(App[None]):
         self._reasoning: ReasoningBlock | None = None
         #: Reasoning streamed but not yet painted; empty when nothing is pending.
         self._reasoning_pending = ""
+        #: One (input, output) token pair per committed call, oldest first; the
+        #: bar's ``ctx`` segment reads the newest and ctrl+u lists them all.
+        self._usage_log: list[tuple[int, int]] = []
+        #: The in-place thinking row while the turn sits in its thinking state;
+        #: None otherwise. Re-mounted at the tail whenever a block appends.
+        self._thinking: Static | None = None
+        #: The bar's segment layout, each side in display order; ``status.yaml``
+        #: supplies it through the constructor.
+        self._status_left = tuple(status[0]) if status else statusbar.DEFAULTS[0]
+        self._status_right = tuple(status[1]) if status else statusbar.DEFAULTS[1]
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="log")
@@ -1397,7 +1453,7 @@ class ChatApp(App[None]):
         holds it, enter and shift+enter stay theirs."""
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
-        if action in ("detail_up", "detail_down"):
+        if action in ("detail_up", "detail_down", "open_detail", "open_usage"):
             return (
                 not isinstance(self.screen, ModalScreen)
                 and self._menu is None
@@ -1674,6 +1730,17 @@ class ChatApp(App[None]):
         elif reply:
             self.show_assistant(reply)
 
+    def show_usage(self, detail: Mapping[str, str]) -> None:
+        """One committed call's token accounting: appended when the finish
+        carries both counts, so the ``ctx`` segment reads the newest call and
+        ctrl+u lists them all; a finish without counts is not a record."""
+        try:
+            pair = (int(detail["input_tokens"]), int(detail["output_tokens"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        self._usage_log.append(pair)
+        self._paint_ribbon()
+
     def _paint_live(self) -> None:
         """Feed the unpainted text to the live block and follow it.
 
@@ -1819,7 +1886,9 @@ class ChatApp(App[None]):
         parts = [
             _export_block(child, width)
             for child in log.children
-            if isinstance(child, Static) and not child.has_class("banner")
+            if isinstance(child, Static)
+            and not child.has_class("banner")
+            and not child.has_class("thinking-row")
         ]
         return "\n\n".join(part for part in parts if part.strip()) + "\n"
 
@@ -1887,33 +1956,39 @@ class ChatApp(App[None]):
         self._turn_started = time.monotonic()
         self._frame = 0
         self._state = "thinking"
+        self._thinking_show()
         self._paint_ribbon()
 
     def tool_started(self, tool: str) -> None:
         """One call began: the ribbon names it; the clock keeps running."""
         self._state = "running"
         self._tool = tool
+        self._thinking_hide()
         self._paint_ribbon()
 
     def tool_finished(self) -> None:
         """A call settled: back to thinking until the turn ends."""
         self._state = "thinking"
+        self._thinking_show()
         self._paint_ribbon()
 
     def turn_finished(self) -> None:
         """The turn ended: ready, and the clock stops."""
         self._turn_started = None
         self._state = "ready"
+        self._thinking_hide()
         self._paint_ribbon()
 
     def approval_waiting(self) -> None:
         """The approval modal holds the floor."""
         self._state = "waiting"
+        self._thinking_hide()
         self._paint_ribbon()
 
     def approval_answered(self) -> None:
         """The answer landed: the turn is thinking again."""
         self._state = "thinking"
+        self._thinking_show()
         self._paint_ribbon()
 
     def action_toggle_detail(self) -> None:
@@ -1929,6 +2004,39 @@ class ChatApp(App[None]):
             block.toggle()
             self._paint_ribbon()
 
+    def action_open_detail(self) -> None:
+        """ctrl+o: the selected foldable's whole text in the viewer; with none
+        selected, the live reply's complete buffer -- including the head the
+        tail window keeps off screen."""
+        block = self._detail_target
+        if block is not None:
+            text = block.result
+            title = f"{block.label} · {_char_count(len(text))} chars"
+        else:
+            live = self._live
+            if live is None:
+                return
+            text = live.text + self._pending
+            title = f"reply · {_char_count(len(text))} chars"
+        self.push_screen(ViewerScreen(title, text))
+
+    def action_open_usage(self) -> None:
+        """ctrl+u: the token ledger in the viewer -- every committed call's
+        input/output counts and the session's totals; with no record the key
+        does nothing."""
+        if not self._usage_log:
+            return
+        lines = [
+            f"call {index}  in {_char_count(tokens_in)}  out {_char_count(tokens_out)}"
+            for index, (tokens_in, tokens_out) in enumerate(self._usage_log, 1)
+        ]
+        total_in = sum(pair[0] for pair in self._usage_log)
+        total_out = sum(pair[1] for pair in self._usage_log)
+        calls = len(self._usage_log)
+        lines.extend(("", f"total  in {_char_count(total_in)}  out {_char_count(total_out)}"))
+        title = f"usage · {calls} call" + ("" if calls == 1 else "s")
+        self.push_screen(ViewerScreen(title, "\n".join(lines)))
+
     def action_detail_up(self) -> None:
         """alt+up: the selection moves one foldable older; at the oldest it
         stays. The ribbon hint names whatever it lands on."""
@@ -1940,10 +2048,11 @@ class ChatApp(App[None]):
 
     def _tick(self) -> None:
         """Advance the spinner, repainting a dirty live reply or thinking
-        block first; the ribbon itself stays put unless a turn is running or
-        an armed exit window just lapsed."""
+        block first; a running turn's tick also repaints the ribbon (the
+        elapsed clock moves) and the thinking row (the frame advances)."""
         self._paint_live()
         self._paint_reasoning()
+        self._paint_thinking()
         if self._exit_armed is not None and time.monotonic() - self._exit_armed > _EXIT_WINDOW:
             self._exit_armed = None
             self._paint_ribbon()
@@ -1951,21 +2060,49 @@ class ChatApp(App[None]):
             return
         self._frame = (self._frame + 1) % len(_SPINNER)
         self._paint_ribbon()
+        self._paint_thinking()
 
     def _paint_ribbon(self) -> None:
-        """Repaint the status block under the editor, kimi-style: the slots
-        line (model left, turn state right) and, only while one applies, a
-        contextual hint line -- the fold hint appears when there is a result
-        to fold, and retires with it."""
-        right = Text("" if _is_narrow(self.size.width) else self._state_text())
-        left = Text(self._model_label())
-        if self._review:
-            left.append("  ")
-            left.append("🛡 auto-review", style=self._token("success", "green"))
-        slots = _two_column(left, right)
+        """Repaint the status block under the editor: the segment line per the
+        layout read from ``status.yaml`` (each side's named segments, in
+        order) and, only while one applies, a contextual hint line -- the fold
+        hint appears when there is a result to fold, and retires with it."""
+        slots = _two_column(
+            self._bar_side(self._status_left), self._bar_side(self._status_right)
+        )
         hint = self._fold_hint()
         content: Table | Group = slots if hint is None else Group(slots, Text(hint, style="dim"))
         self.query_one("#status", Static).update(content)
+
+    def _bar_side(self, segments: Sequence[str]) -> Text:
+        """One side of the bar: the named segments in order, two spaces apart;
+        a segment with no text is skipped rather than padded."""
+        line = Text()
+        for name in segments:
+            piece = self._segment(name)
+            if not piece.plain:
+                continue
+            if line.plain:
+                line.append("  ")
+            line.append_text(piece)
+        return line
+
+    def _segment(self, name: str) -> Text:
+        """One segment's text: empty when it has nothing to say, so a laid-out
+        slot collapses instead of leaving a gap."""
+        if name == "model":
+            return Text(self._model_label())
+        if name == "review":
+            if not self._review:
+                return Text()
+            return Text("🛡 auto-review", style=self._token("success", "green"))
+        if name == "ctx":
+            if not self._usage_log:
+                return Text()
+            return Text(f"ctx {_char_count(self._usage_log[-1][0])}")
+        if name == "state":
+            return Text("" if _is_narrow(self.size.width) else self._state_text())
+        return Text()
 
     def _fold_hint(self) -> str | None:
         """The contextual hint line: a pending ctrl+c exit outranks the fold
@@ -1993,8 +2130,35 @@ class ChatApp(App[None]):
         choice = next((found for found in self.choices if found.selection == selection), None)
         return choice.label if choice is not None else selection
 
+    def _thinking_show(self) -> None:
+        """Mount the in-place thinking row at the transcript tail: the
+        ``⠋ thinking`` line with its right-aligned elapsed, refreshed by the
+        tick, retired by any state change. Never part of the record."""
+        if self._thinking is not None:
+            return
+        self._thinking = Static(classes="thinking-row")
+        self._transcript().mount(self._thinking)
+        self._paint_thinking()
+
+    def _thinking_hide(self) -> None:
+        """Remove the thinking row: the record keeps no spinner."""
+        row, self._thinking = self._thinking, None
+        if row is not None:
+            row.remove()
+
+    def _paint_thinking(self) -> None:
+        """One paint of the thinking row: the frame and the elapsed, muted."""
+        if self._thinking is None:
+            return
+        left = Text(f"{_SPINNER[self._frame]} thinking", style=self._token("text-muted", "dim"))
+        right = Text("" if _is_narrow(self.size.width) else self._elapsed())
+        self._thinking.update(_two_column(left, right))
+        self._transcript().scroll_end(animate=False)
+
     def _state_text(self) -> str:
-        """The right half: the turn state, with elapsed seconds while it runs."""
+        """The state segment's text: ready, the running and waiting lines
+        with their elapsed. Thinking names nothing here -- it shows in the
+        transcript's own row, so the state side stays empty while it runs."""
         if self._state == "ready":
             return "ready"
         elapsed = self._elapsed()
@@ -2002,7 +2166,7 @@ class ChatApp(App[None]):
             return f"▸ running {self._tool}  {elapsed}"
         if self._state == "waiting":
             return "⚠ waiting for approval"
-        return f"{_SPINNER[self._frame]} thinking  {elapsed}"
+        return ""
 
     def _elapsed(self) -> str:
         """Seconds since TURN_STARTED as mm:ss; 0:00 before the first turn."""
@@ -2068,9 +2232,12 @@ class ChatApp(App[None]):
 
     def _append(self, block: Static) -> None:
         """Mount one block at the tail and follow it. The prompt's placeholder
-        belongs to an empty session, so the first block retires it."""
+        belongs to an empty session, so the first block retires it. The
+        thinking row always stays the transcript's last child."""
         log = self._transcript()
         log.mount(block)
+        if self._thinking is not None:
+            log.move_child(self._thinking, after=block)
         log.scroll_end(animate=False)
         self.query_one("#prompt-editor", TextArea).placeholder = ""
 
@@ -2144,11 +2311,18 @@ class ChatUI(Plugin, Gate, Console):
         #: The TUI's binding list; ``setup`` replaces it with ``keymap.yaml``'s
         #: overrides. Line mode never uses it.
         self._bindings: list[BindingType] = keymap.default_bindings()
+        #: The bar's segment layout; ``setup`` replaces it with ``status.yaml``'s
+        #: sides. Line mode never uses it.
+        self._status: tuple[tuple[str, ...], tuple[str, ...]] = statusbar.DEFAULTS
 
     async def setup(self, ctx: Context) -> None:
         self._bindings, problems = keymap.read()
         for problem in problems:
             typer.echo(f"coco: {problem}", err=True)
+        left, right, problems = statusbar.read()
+        for problem in problems:
+            typer.echo(f"coco: {problem}", err=True)
+        self._status = (left, right)
         ctx.provide(Gate, "ui", self)
         ctx.provide(Console, "ui", self)
         front = self._front(self._types())
@@ -2219,6 +2393,7 @@ class ChatUI(Plugin, Gate, Console):
             notice=front.notice or front.error,
             history=state.read_history(),
             on_history=state.write_history,
+            status=self._status,
             on_ready=self._on_app_ready,
         )
         bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
@@ -2375,8 +2550,8 @@ class ChatUI(Plugin, Gate, Console):
 
     async def _render(self, event: Event) -> None:
         """Deliver the turn's flow to whichever front is attached: streamed
-        reasoning and body fragments, each model call's finish, tool starts
-        and results, and the turn boundaries. The reply arrives as deltas and
+        reasoning and body fragments, each model call's finish and its token
+        accounting, tool starts and results, and the turn boundaries. The reply arrives as deltas and
         is pinned by ``ASSISTANT_FINISHED``; ``TURN_FINISHED`` only stops the
         ribbon. The TUI takes the ribbon's state per event (thinking, running,
         ready) and shows reasoning as a dim thinking block; line mode streams
@@ -2395,6 +2570,7 @@ class ChatUI(Plugin, Gate, Console):
                 self._to_app(self._app.show_delta, detail["text"])
             elif event.kind is EventKind.ASSISTANT_FINISHED:
                 self._to_app(self._app.finish_assistant, detail["reply"])
+                self._to_app(self._app.show_usage, detail)
             elif event.kind is EventKind.REVIEW:
                 self._to_app(self._app.show_review, detail["text"])
             elif tool_line:

@@ -80,6 +80,11 @@ def keymap_file() -> Path:
     return config_home() / "keymap.yaml"
 
 
+def status_file() -> Path:
+    """The terminal front's status-bar layout, kept apart from configuration."""
+    return config_home() / "status.yaml"
+
+
 def keyfile() -> Path:
     """The machine-local key that decrypts ``enc:`` credential values."""
     return config_home() / ".keyfile"

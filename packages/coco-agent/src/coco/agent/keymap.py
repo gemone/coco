@@ -56,6 +56,8 @@ DEFAULTS: tuple[Action, ...] = (
     Action("detail_up", ("alt+up",), "older", show=True),
     Action("detail_down", ("alt+down",), "newer", show=True),
     Action("toggle_detail", ("ctrl+t",), "expand", priority=True, show=True),
+    Action("open_detail", ("ctrl+o",), "view", priority=True, show=True),
+    Action("open_usage", ("ctrl+u",), "usage", priority=True, show=True),
     Action("paste_image", ("alt+v",), "image", priority=True, show=True),
 )
 

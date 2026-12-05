@@ -226,6 +226,7 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
             "show_reasoning",
             "show_delta",
             "finish_assistant",
+            "show_usage",
             "show_tool",
             "tool_started",
             "turn_finished",
