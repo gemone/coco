@@ -2464,6 +2464,9 @@ class ChatUI(Plugin, Gate, Console):
         self._ctx: Context | None = None
         #: The panel names a clash was already reported under.
         self._clashes: set[str] = set()
+        #: The failure signatures already reported for the view relay, so a
+        #: broken contributor reports once -- not once per tool event.
+        self._view_failures: set[str] = set()
 
     async def setup(self, ctx: Context) -> None:
         # The specs come first, so the extension points exist before any event
@@ -2873,7 +2876,8 @@ class ChatUI(Plugin, Gate, Console):
         The relay is first non-``None`` wins over what pluggy delivers. It
         runs here, on the loop's thread, and the frozen view crosses to the
         app thread beside the event. A contributor that raises is reported
-        once and the call renders generic: the display layer fails open, so a
+        once per failure signature -- ``tool: message`` -- and thereafter the
+        call renders generic silently: the display layer fails open, so a
         broken view never costs the rail its line. A duration that does not
         parse is simply absent.
         """
@@ -2893,7 +2897,10 @@ class ChatUI(Plugin, Gate, Console):
                 duration=duration,
             )
         except Exception as exc:  # a view is display only; it must not stop the front
-            self.report(f"(tool view for {tool} failed: {exc})")
+            signature = f"{tool}: {exc}"
+            if signature not in self._view_failures:
+                self._view_failures.add(signature)
+                self.report(f"(tool view for {tool} failed: {exc})")
             return None
         for view in relay:
             if view is not None:

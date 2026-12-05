@@ -1262,8 +1262,10 @@ async def test_a_declining_relay_leaves_the_generic_rail():
 
 
 async def test_a_broken_view_is_reported_once_and_the_rail_survives():
-    """A contributor that raises fails open: the front reports it once, the
-    event still crosses -- with no view -- and the next call asks again."""
+    """A contributor that raises fails open: the front reports the first
+    failure -- once, by its ``tool: message`` signature -- the events still
+    cross with no view, and every rail after the first renders generic
+    silently."""
 
     def broken(**call: Any) -> list[ToolView | None]:
         raise RuntimeError("boom")
@@ -1277,7 +1279,6 @@ async def test_a_broken_view_is_reported_once_and_the_rail_survives():
         ("show_notice", ("(tool view for read_file failed: boom)",)),
         ("show_tool", ({"tool": "read_file", "args": "{}"}, None)),
         ("tool_started", ("read_file",)),
-        ("show_notice", ("(tool view for read_file failed: boom)",)),
         ("show_tool", ({"tool": "read_file", "result": "gamma"}, None)),
         ("tool_finished", ()),
     ]
