@@ -709,3 +709,22 @@ async def test_a_paged_read_is_never_short_circuited(tmp_path, monkeypatch):
     await tool.run({"path": "f.txt"})
 
     assert await tool.run({"path": "f.txt", "offset": 2, "limit": 1}) == "2"
+
+
+async def test_the_assembly_serves_tool_views():
+    """``CodingTools.setup`` declares the tool-view spec and registers the
+    module's views beside the tools: the assembled relay answers with a
+    failed row for a non-zero exit."""
+    plan = plan_of(builtin.CodingTools)
+
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+        (view,) = ctx.hook.tool_view(
+            tool="run_command",
+            arguments={"command": "pytest"},
+            result="exit 1\nstdout:\nhi\n",
+            duration=0.4,
+        )
+
+    assert view.failed is True
+    assert view.meta == "exit 1"

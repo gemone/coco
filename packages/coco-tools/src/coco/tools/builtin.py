@@ -31,6 +31,8 @@ from coco.api.context import Context
 from coco.api.hooks import CommandSpec, CommandVerdict, hookimpl
 from coco.api.tools import Tool, ToolPlugin
 from coco.api.shells import invocation, shell_name
+from coco.api.ui import UiSpec
+from coco.tools.views import ToolViews
 
 #: ``run_command`` head-clips each output stream to this many characters.
 _OUTPUT_LIMIT = 30_000
@@ -1052,7 +1054,9 @@ class CodingTools(ToolPlugin):
         #: Declared before the base setup registers this plugin's hooks: the
         #: registration guard must know ``command_policy``'s spec by then.
         ctx.register_hookspecs(CommandSpec)
+        ctx.register_hookspecs(UiSpec)
         await super().setup(ctx)
+        ctx.register_hooks(ToolViews())
         section = ctx.config()
         cap = section.get("timeout_cap", _FOREGROUND_CAP)
         if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap <= 0:

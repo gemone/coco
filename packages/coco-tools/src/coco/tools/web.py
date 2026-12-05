@@ -28,6 +28,8 @@ import trafilatura
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.api.tools import Tool, ToolPlugin
+from coco.api.ui import UiSpec
+from coco.tools.views import WebViews
 
 #: How much raw HTML the no-content fallback keeps: enough to see the shell's
 #: shape, never enough to bury the model.
@@ -155,9 +157,12 @@ class WebFetchPlugin(ToolPlugin):
         self._key = ""
 
     async def setup(self, ctx: Context) -> None:
-        """Register the extension point and this implementation; the toolset
-        is built once, after setup, on the first round."""
+        """Register the extension points and this module's implementations --
+        the tools and their views; the toolset is built once, after setup, on
+        the first round."""
+        ctx.register_hookspecs(UiSpec)
         await super().setup(ctx)
+        ctx.register_hooks(WebViews())
         section = ctx.config()
         key = section.get("brave_key", os.environ.get("BRAVE_API_KEY", ""))
         self._key = key if isinstance(key, str) else ""
