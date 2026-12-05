@@ -18,6 +18,7 @@ from typing import Any, ClassVar, cast
 import anyio
 import pluggy
 import pytest
+from msgspec.structs import replace
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
@@ -260,6 +261,20 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
         (EventKind.TURN_FINISHED, {"reply": "echo: hi"}),
     ]
     assert len({e.trace_id for e in events}) == 1, "the turn is one causal chain"
+
+
+async def test_a_usage_reporting_reply_rides_the_finished_detail():
+    """A committed call's provider-reported accounting rides
+    ASSISTANT_FINISHED as decimal strings; a call reporting no usage keeps the
+    reply-only detail."""
+    outcome = await scripted_turn(
+        replace(Message.agent("done"), usage={"input_tokens": 12, "output_tokens": 34})
+    )
+
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert [e.detail for e in finishes] == [
+        {"reply": "done", "input_tokens": "12", "output_tokens": "34"}
+    ]
 
 
 def test_chat_replies_through_the_whole_stack(coco_home, monkeypatch):

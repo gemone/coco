@@ -182,8 +182,10 @@ class EventKind(StrEnum):
     ``Event.detail`` conventions: ``ASSISTANT_REASONING`` carries ``{text}``,
     one streamed fragment of the model's thinking; ``ASSISTANT_DELTA``
     ``{text}``, one streamed fragment of the reply body; ``ASSISTANT_FINISHED``
-    ``{reply}``, the authoritative reply of a committed model call, one per
-    committed reply -- an attempt a turn transaction discards emits deltas
+    ``{reply[, input_tokens, output_tokens]}``, the authoritative reply of a
+    committed model call, one per committed reply -- the token counts ride a
+    finish when the provider reported the call's accounting; an attempt a
+    turn transaction discards emits deltas
     only, except the capilogue's rejected reply, which emits one empty finish
     before its ``ROLLBACK``; a turn closed on a marker emits one such event
     with an empty reply, so a front can close its live block; a call that

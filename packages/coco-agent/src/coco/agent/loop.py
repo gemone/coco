@@ -364,6 +364,16 @@ def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, 
     }
 
 
+def _finished_detail(reply: Message) -> dict[str, str]:
+    """One committed call's finish detail: the reply, plus its token
+    accounting when the provider reported any."""
+    detail = {"reply": reply.text}
+    if reply.usage:
+        detail["input_tokens"] = str(reply.usage.get("input_tokens", 0))
+        detail["output_tokens"] = str(reply.usage.get("output_tokens", 0))
+    return detail
+
+
 def _incomplete(reply: Message, reasoning: str) -> str | None:
     """Why ``reply`` cannot end the turn, or ``None`` when it can.
 
@@ -822,7 +832,10 @@ class AgentLoop(Plugin, Loop):
                 )
                 session.append(reply)
                 ctx.emit(
-                    Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.text})
+                    Event(
+                        kind=EventKind.ASSISTANT_FINISHED,
+                        detail=_finished_detail(reply),
+                    )
                 )
                 if not reply.tool_calls:
                     break
@@ -1134,7 +1147,10 @@ class AgentLoop(Plugin, Loop):
                     timestamp=time.time(),
                 )
         ctx.emit(
-            Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": reply.text})
+            Event(
+                kind=EventKind.ASSISTANT_FINISHED,
+                detail=_finished_detail(reply),
+            )
         )
         unusable = _incomplete(reply, sink.reasoning)
         if not reply.text or unusable is not None:
