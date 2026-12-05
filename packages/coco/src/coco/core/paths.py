@@ -95,6 +95,11 @@ def state_file() -> Path:
     return state_home() / "state.yaml"
 
 
+def history_file() -> Path:
+    """The front's per-session prompt history, keyed by session id."""
+    return state_home() / "history.yaml"
+
+
 def keymap_file() -> Path:
     """The terminal front's key overrides, kept apart from configuration."""
     return config_home() / "keymap.yaml"

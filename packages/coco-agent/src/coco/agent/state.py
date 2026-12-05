@@ -11,18 +11,19 @@ from collections.abc import Sequence
 from typing import Any
 
 from coco.api.errors import CocoError
-from coco.core.paths import config_home, state_file
+from coco.core.paths import config_home, history_file, state_file
 from coco.core.yaml import read_yaml, write_yaml
 
 _SECTION = "chat"
 _KEY = "model"
-_HISTORY = "history"
 
-#: The prompt history kept across runs: the last entries, and the longest line
-#: worth storing. A pasted document stays in the session's history but never
-#: lands in the state file.
+#: The prompt ring's bounds per session, and the longest line worth storing: a
+#: pasted document stays in the session's ring but never lands in the file.
+#: The file keeps a bounded set of sessions' rings; rings not written lately
+#: drop out, oldest first.
 _MAX_HISTORY = 100
 _MAX_ENTRY = 2_000
+_MAX_SESSIONS = 16
 
 #: Writers run on different threads -- the front appends a prompt while the
 #: drive remembers a model switch -- so one read-modify-write at a time keeps
@@ -81,11 +82,14 @@ def write_selection(selection: str | None) -> None:
     """Remember one selection, preserving sections this module does not own.
 
     File errors reach the caller: a switch that cannot be remembered still
-    happened, and the caller decides how loudly to say so.
+    happened, and the caller decides how loudly to say so. The legacy
+    ``chat.history`` key goes with the write: the prompt rings moved to their
+    own file, keyed by session.
     """
     with _lock:
         raw = _read()
         section = _section(raw)
+        section.pop("history", None)  # the legacy key; rings live in history.yaml now
         if selection is None:
             section.pop(_KEY, None)
         else:
@@ -93,27 +97,37 @@ def write_selection(selection: str | None) -> None:
         write_yaml(state_file(), raw)
 
 
-def read_history() -> list[str]:
-    """The remembered prompt history, oldest first; empty when none is stored."""
-    section = _read().get(_SECTION)
-    if not isinstance(section, dict):
+def _read_history_file() -> dict[str, Any]:
+    """The per-session rings' mapping, or an empty one when it cannot be read."""
+    try:
+        raw = read_yaml(history_file(), what="prompt history")
+    except (CocoError, OSError):
+        return {}
+    return {key: value for key, value in raw.items() if isinstance(value, list)}
+
+
+def read_session_history(session_id: str) -> list[str]:
+    """One session's prompt ring, oldest first; empty when none is stored."""
+    ring = _read_history_file().get(session_id)
+    if not isinstance(ring, list):
         return []
-    values = section.get(_HISTORY)
-    if not isinstance(values, list):
-        return []
-    return [value for value in values if isinstance(value, str)]
+    return [line for line in ring if isinstance(line, str)]
 
 
-def write_history(lines: Sequence[str]) -> None:
-    """Remember the prompt history, preserving sections this module does not own.
+def write_session_history(session_id: str, lines: Sequence[str]) -> None:
+    """Persist one session's ring, preserving the other sessions' rings.
 
-    The last ``_MAX_HISTORY`` entries are kept; a line longer than
-    ``_MAX_ENTRY`` is dropped -- pasted documents do not belong in the state
-    file. File errors reach the caller, which treats persistence as
+    The last ``_MAX_HISTORY`` limits each ring and a line longer than
+    ``_MAX_ENTRY`` is dropped -- pasted documents do not belong in the file.
+    Past the session bound the rings not written lately drop out, oldest
+    first. File errors reach the caller, which treats persistence as
     best-effort.
     """
     kept = [line for line in lines if line and len(line) <= _MAX_ENTRY][-_MAX_HISTORY:]
     with _lock:
-        raw = _read()
-        _section(raw)[_HISTORY] = kept
-        write_yaml(state_file(), raw)
+        raw = _read_history_file()
+        raw.pop(session_id, None)
+        raw[session_id] = kept  # re-inserted last: the file keeps write recency order
+        while len(raw) > _MAX_SESSIONS:
+            raw.pop(next(iter(raw)))
+        write_yaml(history_file(), raw)

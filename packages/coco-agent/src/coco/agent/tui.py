@@ -1217,8 +1217,8 @@ class ChatApp(App[None]):
         open_menu: bool = False,
         commands: Sequence[tuple[str, str]] = (),
         notice: str | None = None,
-        history: Sequence[str] = (),
-        on_history: Callable[[Sequence[str]], None] | None = None,
+        history_of: Callable[[str], Sequence[str]] | None = None,
+        on_history: Callable[[str, Sequence[str]], None] | None = None,
         status: Sequence[Sequence[str]] = (),
         on_ready: Callable[[], None] | None = None,
     ) -> None:
@@ -1239,13 +1239,17 @@ class ChatApp(App[None]):
         #: front's own commands ride alongside the drive's; only the front
         #: answers them.
         self.commands: Sequence[tuple[str, str]] = (*_FRONT_COMMANDS, *commands)
-        #: Submitted lines, oldest first; ``history`` seeds it from the state
-        #: file and ``on_history`` writes it back. A direct construction with
-        #: neither is a front that keeps history for its own session only.
-        self._history: list[str] = list(history)
+        #: Submitted lines, oldest first; ``history_of`` reads the active
+        #: session's ring and ``on_history`` persists it. A front built with
+        #: neither keeps the ring for its own process only.
+        self._history_of = history_of
         self._on_history = on_history
+        self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
+        #: The active session's id, reported by the drive once its store has
+        #: begun the session; None keeps no persistent ring (ephemeral runs).
+        self._session_id: str | None = None
         #: The drive's active selection; None means nothing is selected.
         self._selection: str | None = selection
         #: Whether tool-call review is in effect; the status row badges it.
@@ -1605,9 +1609,9 @@ class ChatApp(App[None]):
         """
         if line and (not self._history or line != self._history[-1]):
             self._history.append(line)
-            if self._on_history is not None:
+            if self._on_history is not None and self._session_id is not None:
                 with contextlib.suppress(Exception):
-                    self._on_history(self._history)
+                    self._on_history(self._session_id, self._history)
         self._cursor = len(self._history)
         self._draft = ""
 
@@ -1744,6 +1748,19 @@ class ChatApp(App[None]):
             self._transcript().scroll_end(animate=False)
         elif reply:
             self.show_assistant(reply)
+
+    def set_session(self, session_id: str | None) -> None:
+        """The drive's active session: its ring loads, writes key on it.
+
+        None -- no session storage, an ephemeral run -- empties the ring and
+        stops writes: an anonymous run keeps no prompt memory.
+        """
+        self._session_id = session_id
+        if self._history_of is not None and session_id:
+            self._history = list(self._history_of(session_id))
+        else:
+            self._history = []
+        self._cursor = len(self._history)
 
     def show_usage(self, detail: Mapping[str, str]) -> None:
         """One committed call's token accounting: appended when the finish
@@ -2420,8 +2437,8 @@ class ChatUI(Plugin, Gate, Console):
             open_menu=front.open_menu,
             commands=self._commands(ctx),
             notice=front.notice or front.error,
-            history=state.read_history(),
-            on_history=state.write_history,
+            history_of=state.read_session_history,
+            on_history=state.write_session_history,
             status=self._status,
             on_ready=self._on_app_ready,
         )
@@ -2705,6 +2722,12 @@ class ChatUI(Plugin, Gate, Console):
         to clear, so it does nothing there."""
         if self._app is not None:
             self._to_app(self._app.load_history, list(messages))
+
+    def set_session(self, session_id: str | None) -> None:
+        """The drive's active session; the tty front keys its prompt ring on
+        it. Line mode keeps no input ring and does nothing."""
+        if self._app is not None:
+            self._to_app(self._app.set_session, session_id)
 
     def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
         """The session picker: the tty front docks the panel above the editor;

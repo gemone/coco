@@ -25,9 +25,9 @@ from coco.agent.cli import register
 from coco.agent.loop import AgentLoop, _approval_preview
 from coco.agent.provider import EchoModel
 from coco.agent.state import (
-    read_history,
     read_selection,
-    write_history,
+    read_session_history,
+    write_session_history,
     write_selection,
 )
 from coco.agent.tui import ChatApp, LineUI
@@ -725,6 +725,7 @@ class RecordingConsole(Plugin, Console):
     refreshes: ClassVar[int] = 0
     history: ClassVar[list[list[Message]]] = []
     pickers: ClassVar[list[tuple]] = []
+    sessions: ClassVar[list[str | None]] = []
 
     async def setup(self, ctx):
         ctx.provide(Console, "recording", self)
@@ -750,6 +751,9 @@ class RecordingConsole(Plugin, Console):
 
     def load_history(self, messages):
         RecordingConsole.history.append(list(messages))
+
+    def set_session(self, session_id):
+        RecordingConsole.sessions.append(session_id)
 
     def open_sessions(self, infos):
         RecordingConsole.pickers.append(tuple(infos))
@@ -3611,62 +3615,92 @@ def test_a_long_non_edit_preview_renders_indented_json():
     assert text.rstrip().endswith("}"), "the closing brace survives the clip"
 
 
-def test_history_survives_a_round_trip_and_keeps_the_selection(coco_home):
-    """The two state keys share one file without erasing each other: writing
-    prompts preserves the remembered model, and dropping the model keeps the
-    history."""
-    write_selection("local/fast")
-    write_history(["first", "second"])
+def test_an_old_state_file_migrates_to_the_state_home(coco_home, tmp_path, monkeypatch):
+    """A pre-state-home state.yaml moves on the first read: the remembered
+    selection lands intact in the state home, the old file is gone."""
+    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path / "state"))
+    (coco_home / "state.yaml").write_text("chat:\n  model: a/b\n  history:\n  - hello\n")
 
-    assert read_history() == ["first", "second"]
-    assert read_selection() == "local/fast"
+    assert read_selection() == "a/b"
+    assert not (coco_home / "state.yaml").exists()
+    assert (tmp_path / "state" / "state.yaml").exists()
 
-    write_selection(None)
 
-    assert read_history() == ["first", "second"]
-    assert read_selection() is None
+def test_history_survives_a_round_trip_per_session(coco_home):
+    """Each session's ring reads back what was written; another session's
+    ring is not this one's."""
+    write_session_history("s1", ["a", "b"])
+    write_session_history("s2", ["c"])
+
+    assert read_session_history("s1") == ["a", "b"]
+    assert read_session_history("s2") == ["c"]
+    assert read_session_history("s3") == []
 
 
 def test_history_is_bounded_and_skips_oversized_lines(coco_home):
-    """The state file keeps the last hundred prompts; a pasted document larger
-    than the entry cap stays in the session but never lands on disk."""
-    write_history([f"line {number}" for number in range(150)])
+    """The ring keeps the last entries; a pasted document never lands."""
+    write_session_history("s1", ["a", "x" * 3000, "b"])
 
-    kept = read_history()
+    assert read_session_history("s1") == ["a", "b"]
 
-    assert len(kept) == 100
-    assert kept[0] == "line 50"
-    assert kept[-1] == "line 149"
-
-    write_history(["x" * 2_001])
-
-    assert read_history() == []
+    write_session_history("s1", [f"line {n}" for n in range(150)])
+    kept = read_session_history("s1")
+    assert len(kept) == 100 and kept[0] == "line 50"
 
 
-def test_a_malformed_state_file_reads_as_empty_history(coco_home):
-    """State is not configuration: a document that is not a mapping is simply
-    nothing remembered, never an error."""
-    (coco_home / "state.yaml").write_text("- not a mapping\n", encoding="utf-8")
+def test_the_history_file_keeps_a_bounded_set_of_sessions(coco_home):
+    """Rings not written lately drop out past the session bound."""
+    for n in range(17):
+        write_session_history(f"s{n}", [f"line {n}"])
 
-    assert read_history() == []
+    write_session_history("s17", ["newest"])
+    assert read_session_history("s0") == []
+    assert read_session_history("s1") == []
+    assert read_session_history("s2") == ["line 2"]
+    assert read_session_history("s17") == ["newest"]
 
 
-def test_the_front_loads_and_persists_the_prompt_history():
-    """The app seeds its ring from the stored history and writes it back on
-    each new line, so ctrl+p survives a restart."""
-    saved: list[Sequence[str]] = []
-    app = ChatApp(Bridge(), history=("older",), on_history=saved.append)
+def test_a_malformed_history_file_reads_as_empty(coco_home):
+    """A file that is not a session mapping costs the rings, not the front."""
+    (coco_home / "history.yaml").write_text("[]\n")
+
+    assert read_session_history("s1") == []
+
+
+def test_the_front_loads_and_persists_the_session_ring():
+    """The app seeds its ring from the reported session's stored history and
+    writes it back keyed on that session."""
+    saved: list[tuple[str | None, Sequence[str]]] = []
+    app = ChatApp(
+        Bridge(),
+        history_of=lambda sid: ["older"] if sid == "s1" else [],
+        on_history=lambda sid, lines: saved.append((sid, list(lines))),
+    )
+
+    app.set_session("s1")
+    assert app._history == ["older"]
 
     app._remember("new prompt")
-
     assert app._history == ["older", "new prompt"]
-    assert saved[-1] == ["older", "new prompt"]
+    assert saved[-1] == ("s1", ["older", "new prompt"])
+
+
+def test_an_ephemeral_run_keeps_no_persistent_ring():
+    """None as the reported session empties the ring and stops the writes."""
+    saved: list[tuple[str | None, Sequence[str]]] = []
+    app = ChatApp(Bridge(), on_history=lambda sid, lines: saved.append((sid, list(lines))))
+
+    app.set_session(None)
+    app._remember("gone when the process exits")
+
+    assert app._history == ["gone when the process exits"]
+    assert saved == []
 
 
 def test_a_failing_history_write_keeps_the_submitted_line_in_the_ring():
-    """Persistence is best-effort: an unwritable state file must not crash the
+    """Persistence is best-effort: an unwritable file must not crash the
     front or lose the line the user just submitted."""
-    def explode(_lines):
+    def explode(_sid, _lines):
         raise OSError("disk full")
 
     app = ChatApp(Bridge(), on_history=explode)
@@ -3674,15 +3708,3 @@ def test_a_failing_history_write_keeps_the_submitted_line_in_the_ring():
     app._remember("still here")
 
     assert app._history == ["still here"]
-
-
-def test_an_old_state_file_migrates_to_the_state_home(coco_home, tmp_path, monkeypatch):
-    """A pre-state-home state.yaml moves on the first read: selection and
-    history land intact in the state home, the old file is gone."""
-    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path / "state"))
-    (coco_home / "state.yaml").write_text("chat:\n  model: a/b\n  history:\n  - hello\n")
-
-    assert read_selection() == "a/b"
-    assert read_history() == ["hello"]
-    assert not (coco_home / "state.yaml").exists()
-    assert (tmp_path / "state" / "state.yaml").exists()
