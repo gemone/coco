@@ -228,12 +228,6 @@ class EventKind(StrEnum):
     guard nudges or stops a turn: ``action`` is the applied verdict
     (``"nudge"`` or ``"stop"``), ``reason`` the rule that produced it, and the
     remaining fields are the snapshot's counts at that instant.
-
-    This enum is the core vocabulary only. A plugin's own events are not
-    members: the producer owns them, namespaced by its entry-point key
-    (``"sessions.begun"`` from the ``sessions`` plugin, say), and ``kind``
-    is a plain string, so the bus, the journalers and the fronts treat them
-    like any other event.
     """
 
     TURN_STARTED = "turn.started"

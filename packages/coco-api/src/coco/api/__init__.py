@@ -37,6 +37,7 @@ from coco.api.hooks import (
     hookspec,
 )
 from coco.api.review import ReviewGuard
+from coco.api.history import PromptHistory
 from coco.api.sessions import SessionInfo, Sessions
 from coco.api.models import (
     ContentPart,
@@ -91,6 +92,7 @@ __all__ = [
     "Plugin",
     "PluginSetupError",
     "Priority",
+    "PromptHistory",
     "Provenance",
     "ProviderError",
     "ReviewGuard",
