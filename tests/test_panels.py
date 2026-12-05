@@ -1,6 +1,7 @@
 """The agent's panels: the approval panel's view and answer, the sessions
-panel's rows and switch line, the plugin's registration, and the front's
-panel server resolving and dispatching over them.
+panel's rows and switch line, the model panel's rows, forms and saved
+configurations, the plugin's registration, and the front's panel server
+resolving and dispatching over them.
 
 The panel tests need no assembly: a panel is a plain object, its context a
 namespace answering ``try_select``, and its host a recorder. The server tests
@@ -15,27 +16,61 @@ from typing import Any, cast
 
 import anyio
 import pytest
+from coco.agent import panels
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.panels import (
+    ADD,
+    ADD_MODEL,
     ALLOW,
     APPROVAL,
     DENY,
+    MODEL,
     NEW,
     SESSIONS,
     AgentPanels,
     ApprovalPanel,
+    ModelPanel,
     SessionsPanel,
 )
 from coco.agent.tui import ChatApp, ChatUI
-from coco.api import PanelAction, PanelOption, PanelPlugin, PanelSpec, PanelView, SessionInfo, Sessions
+from coco.api import PanelAction, PanelField, PanelOption, PanelPlugin, PanelSpec, PanelView, SessionInfo, Sessions
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.core.discovery import plugins
+from coco.core.paths import config_file
+from coco.core.yaml import read_yaml, write_yaml
 from conftest import RecordingFront, assembly, plan_of
 
 pytestmark = pytest.mark.anyio
 
-CTX = cast(Context, None)  # the shipped approval panel reads nothing off the context
+CTX = cast(Context, None)  # the shipped approval and model panels read nothing off the context
+
+#: The provider configuration the model panel tests seed into config.yaml.
+CATALOGUE: dict[str, Any] = {
+    "provider": {
+        "glm": {
+            "type": "openai",
+            "url": "https://gw.example.com/v1",
+            "secret": "glm_api_key",
+            "model": {
+                "glm-5.3": {"id": "glm-4.5", "params": {"max_tokens": 8192}},
+                "fast": {"id": "glm-4.5-flash"},
+            },
+        },
+        "anthropic": {"type": "anthropic", "model": {"big": {"id": "claude-opus-5-5"}}},
+    }
+}
+
+#: The adapters the new-provider form may name, pinned so the real discovery
+#: never decides what a test accepts.
+TYPES = ("anthropic", "openai")
+
+
+@pytest.fixture(autouse=True)
+def adapter_types(monkeypatch):
+    """The adapter names the model panel's new-provider form offers and
+    validates against."""
+    monkeypatch.setattr(panels, "_adapter_types", lambda: TYPES)
 
 
 class Host:
@@ -139,19 +174,20 @@ async def test_the_sessions_panel_sends_the_chosen_row_through_the_host():
     assert host.answers == []
 
 
-def test_the_plugin_offers_both_panels():
-    """``AgentPanels.panels`` delivers the approval panel and the sessions
-    panel, in that order."""
-    first, second = AgentPanels().panels()
+def test_the_plugin_offers_every_panel():
+    """``AgentPanels.panels`` delivers the approval panel, the sessions
+    panel and the model panel, in that order."""
+    first, second, third = AgentPanels().panels()
     assert isinstance(first, ApprovalPanel)
     assert isinstance(second, SessionsPanel)
-    assert (first.name, second.name) == (APPROVAL, SESSIONS)
+    assert isinstance(third, ModelPanel)
+    assert (first.name, second.name, third.name) == (APPROVAL, SESSIONS, MODEL)
 
 
 async def test_the_panels_plugin_declares_the_spec_and_itself(coco_home):
     """Through the live assembly: setup declares PanelSpec -- once, whoever
     declares it first -- and registers the plugin, so the relay answers with
-    both panels whichever order the plugins set up in."""
+    every panel whichever order the plugins set up in."""
 
     class Front(PanelPlugin):
         """A front shaped like the real one: it declares the same spec."""
@@ -164,7 +200,7 @@ async def test_the_panels_plugin_declares_the_spec_and_itself(coco_home):
         async with assembly(plan_of(*order)) as (ctx, asm):
             await asm.setup_all()
             found = [panel for batch in ctx.hook.panels() for panel in batch]
-            assert [type(panel) for panel in found] == [ApprovalPanel, SessionsPanel]
+            assert [type(panel) for panel in found] == [ApprovalPanel, SessionsPanel, ModelPanel]
 
 
 def test_the_panels_plugin_is_discovered_under_its_own_key():
@@ -172,6 +208,247 @@ def test_the_panels_plugin_is_discovered_under_its_own_key():
     found = plugins()["agent-panels"]
     assert found.cls is AgentPanels
     assert found.dist == "coco-agent"
+
+
+# --- the model panel ---------------------------------------------------------
+
+
+def seed(coco_home, catalogue: dict[str, Any] = CATALOGUE) -> None:
+    """Write the catalogue to the user config, where the panel reads it."""
+    write_yaml(coco_home / "config.yaml", catalogue)
+
+
+def field_names(view: PanelView) -> tuple[str, ...]:
+    """A form view's field names, in order."""
+    return tuple(field.name for field in view.fields)
+
+
+def test_the_model_panel_lists_the_catalogue_under_its_add_rows(coco_home):
+    """``open`` reads the catalogue now: every configured model as
+    ``provider / name (wire id)`` -- the row the front's selection names
+    marked current -- then one ``add model · <provider>`` row per provider,
+    then ``add provider…``; the selection ids ride the rows as their values.
+    No selection marks nothing."""
+    seed(coco_home)
+    panel = ModelPanel()
+    assert panel.name == MODEL
+    view = panel.open(CTX, "glm/fast")
+    assert view == PanelView(
+        kind="options",
+        title=MODEL,
+        options=(
+            PanelOption("glm / glm-5.3 (glm-4.5)", "glm/glm-5.3"),
+            PanelOption("glm / fast (glm-4.5-flash)", "glm/fast", current=True),
+            PanelOption("anthropic / big (claude-opus-5-5)", "anthropic/big"),
+            PanelOption("add model · glm", "add:glm"),
+            PanelOption("add model · anthropic", "add:anthropic"),
+            PanelOption("add provider…", "add"),
+        ),
+    )
+    assert all(not option.current for option in panel.open(CTX).options)
+    assert (ADD, ADD_MODEL) == ("add", "add:")
+
+
+def test_the_model_panel_hides_echo_and_opens_over_a_broken_catalogue(coco_home):
+    """Echo is a development adapter: never offered, as a model or as a
+    provider. A catalogue that does not parse still opens -- on the add row
+    alone, the form being the way out of the broken configuration."""
+    seed(
+        coco_home,
+        {
+            "provider": {
+                "dev": {"type": "echo", "model": {"e": {"id": "echo"}}},
+                "glm": CATALOGUE["provider"]["glm"],
+            }
+        },
+    )
+    assert [option.value for option in ModelPanel().open(CTX).options] == [
+        "glm/glm-5.3",
+        "glm/fast",
+        "add:glm",
+        "add",
+    ]
+    (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
+    assert ModelPanel().open(CTX, "glm/fast") == PanelView(
+        kind="options", title=MODEL, options=(PanelOption("add provider…", ADD),)
+    )
+
+
+async def test_a_model_row_sends_the_selection_line_through_the_host():
+    """``submit`` sends a model row's ``/model provider/model`` through the
+    host and closes silently: the drive's own command path reloads, remembers
+    and repaints."""
+    host = Host()
+    assert await ModelPanel().submit(CTX, "glm/fast", host) is None
+    assert host.lines == ["/model glm/fast"]
+    assert host.answers == []
+
+
+async def test_an_add_row_answers_the_form_for_that_provider_or_a_new_one():
+    """``add:<provider>`` answers a form with the model fields alone, titled
+    with the provider; ``add`` answers one that asks the provider's connection
+    first, the type's placeholder listing the discovered adapters."""
+    panel = ModelPanel()
+    under = await panel.submit(CTX, "add:glm", Host())
+    assert isinstance(under, PanelView)
+    assert (under.kind, under.title) == ("form", "add model · glm")
+    assert field_names(under) == ("name", "model", "params")
+    assert under.error == ""
+
+    fresh = await panel.submit(CTX, ADD, Host())
+    assert isinstance(fresh, PanelView)
+    assert (fresh.kind, fresh.title) == ("form", "add provider")
+    assert field_names(fresh) == ("provider", "type", "url", "secret", "name", "model", "params")
+    assert fresh.fields[1] == PanelField("type", "type", "", "anthropic, openai")
+
+
+@pytest.mark.parametrize(
+    ("form", "error"),
+    [
+        ({"provider": "", "type": "openai", "name": "m", "model": "x"}, "provider: required"),
+        ({"provider": "a/b", "type": "openai", "name": "m", "model": "x"}, "provider: must not contain '/'"),
+        ({"provider": "glm", "type": "openai", "name": "m", "model": "x"}, "provider 'glm' already exists"),
+        ({"provider": "new", "type": "", "name": "m", "model": "x"}, "type: required"),
+        (
+            {"provider": "new", "type": "acme", "name": "m", "model": "x"},
+            "type: unknown adapter 'acme'; available: anthropic, openai",
+        ),
+        ({"provider": "new", "type": "openai", "name": "", "model": "x"}, "model name: required"),
+        ({"provider": "new", "type": "openai", "name": "a/b", "model": "x"}, "model name: must not contain '/'"),
+        ({"name": "glm-5.3", "model": "other"}, "glm/glm-5.3 already exists"),
+        ({"name": "probe", "model": ""}, "model id: required"),
+        ({"name": "probe", "model": "x", "params": "id=evil"}, "params: 'id' is set by the model id field"),
+    ],
+)
+async def test_a_rejected_form_comes_back_with_its_values_and_the_reason(coco_home, form, error):
+    """A form that cannot save is the same form again, carrying what the user
+    typed and the first problem with it; nothing is written or sent. The
+    existing-provider form is told by its missing ``provider`` field and
+    writes under the provider its row named."""
+    seed(coco_home)
+    before = (coco_home / "config.yaml").read_text()
+    panel = ModelPanel()
+    if "provider" in form:
+        await panel.submit(CTX, ADD, Host())
+    else:
+        await panel.submit(CTX, "add:glm", Host())
+    host = Host()
+    view = await panel.submit(CTX, form, host)
+    assert isinstance(view, PanelView)
+    assert view.error == error
+    assert view.title == ("add provider" if "provider" in form else "add model · glm")
+    assert {field.name: field.value for field in view.fields} == {
+        field.name: form.get(field.name, "") for field in view.fields
+    }
+    assert (coco_home / "config.yaml").read_text() == before
+    assert host.lines == []
+
+
+async def test_a_saved_form_writes_the_config_sends_the_line_and_reports(coco_home):
+    """A form that saves writes the configuration layer whole -- the
+    connection and every other model kept, the typed params under the model
+    -- sends ``/model provider/model`` through the host and reports
+    ``selected provider/model`` for the front to close on. No credential is
+    written: ``secret`` is a name."""
+    seed(coco_home)
+    panel = ModelPanel()
+    await panel.submit(CTX, "add:glm", Host())
+    host = Host()
+    assert (
+        await panel.submit(CTX, {"name": "probe", "model": "glm-4.6", "params": " max_tokens=4096, t=0.2 "}, host)
+        == "selected glm/probe"
+    )
+    assert host.lines == ["/model glm/probe"]
+    glm = read_yaml(config_file())["provider"]["glm"]
+    assert (glm["type"], glm["url"], glm["secret"]) == ("openai", "https://gw.example.com/v1", "glm_api_key")
+    assert set(glm["model"]) == {"glm-5.3", "fast", "probe"}
+    assert glm["model"]["probe"] == {"id": "glm-4.6", "params": {"max_tokens": 4096, "t": 0.2}}
+
+
+async def test_the_new_provider_form_writes_the_connection_and_the_first_model(coco_home):
+    """The new-provider form writes type, url, the secret's name and one
+    nested model into the user file -- the empty url and secret left out --
+    sends the new selection's line and reports it. No credential value is
+    ever written."""
+    panel = ModelPanel()
+    await panel.submit(CTX, ADD, Host())
+    host = Host()
+    form = {
+        "provider": "deepseek",
+        "type": "openai",
+        "url": "https://api.deepseek.com/v1",
+        "secret": "deepseek_api_key",
+        "name": "chat",
+        "model": "deepseek-chat",
+        "params": "max_tokens=8192",
+    }
+    assert await panel.submit(CTX, form, host) == "selected deepseek/chat"
+    assert host.lines == ["/model deepseek/chat"]
+    assert read_yaml(config_file())["provider"]["deepseek"] == {
+        "type": "openai",
+        "url": "https://api.deepseek.com/v1",
+        "secret": "deepseek_api_key",
+        "model": {"chat": {"id": "deepseek-chat", "params": {"max_tokens": 8192}}},
+    }
+    panel = ModelPanel()
+    await panel.submit(CTX, ADD, Host())
+    local = {**form, "provider": "local", "url": "", "secret": "", "name": "m", "model": "wire", "params": ""}
+    assert await panel.submit(CTX, local, Host()) == "selected local/m"
+    assert read_yaml(config_file())["provider"]["local"] == {"type": "openai", "model": {"m": {"id": "wire"}}}
+
+
+async def test_the_form_writes_a_project_layer_provider_into_that_layer(coco_home, tmp_path, monkeypatch):
+    """A provider defined in .coco/config.yaml wins the merge; the form adds
+    the model there, not to a shadowed user table."""
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / ".coco" / "config.yaml"
+    write_yaml(project, {"provider": {"glm": {"type": "openai", "model": {"glm-5.3": {"id": "glm-4.5"}}}}})
+    panel = ModelPanel()
+    await panel.submit(CTX, "add:glm", Host())
+    assert await panel.submit(CTX, {"name": "probe", "model": "glm-4.6", "params": ""}, Host()) == "selected glm/probe"
+    assert read_yaml(project)["provider"]["glm"]["model"]["probe"] == {"id": "glm-4.6"}
+    assert not (coco_home / "config.yaml").exists()
+
+
+async def test_a_broken_config_keeps_the_form_up(coco_home):
+    """The save is one file write; a file error comes back as the form with
+    the reason, and nothing is sent -- a dead front must never be the price
+    of a broken configuration."""
+    (coco_home / "config.yaml").write_text("provider: [unclosed\n")
+    panel = ModelPanel()
+    await panel.submit(CTX, ADD, Host())
+    host = Host()
+    view = await panel.submit(CTX, {"provider": "local", "type": "openai", "name": "m", "model": "wire"}, host)
+    assert isinstance(view, PanelView)
+    assert view.error.startswith("cannot save: ")
+    assert field_names(view) == ("provider", "type", "url", "secret", "name", "model", "params")
+    assert host.lines == []
+
+
+async def test_the_model_form_round_trips_through_the_panel_server(coco_home):
+    """Through the server: an add row's form view re-renders the panel in
+    place, a rejected save comes back the same way with its reason, and a
+    saved one closes the panel, reports ``selected provider/model`` and
+    leaves the ``/model`` line for the drive's ``receive`` -- the same
+    outcome the approval and sessions panels have through the server."""
+    seed(coco_home)
+    ui, app, ctx = server(ModelPanel())
+    bridge = await served(
+        ui,
+        app,
+        ctx,
+        Intent("open", MODEL, "glm/fast"),
+        Intent("submit", MODEL, "add:glm"),
+        Intent("submit", MODEL, {"name": "glm-5.3", "model": "other"}),
+        Intent("submit", MODEL, {"name": "probe", "model": "glm-4.6", "params": ""}),
+    )
+    menu, form, rejected = [cast(PanelView, entry[1][1]) for entry in app.log if entry[0] == "show_panel"]
+    assert menu.options[1].current is True, "the open's payload marks the row"
+    assert form.kind == "form" and form.title == "add model · glm"
+    assert rejected.error == "glm/glm-5.3 already exists"
+    assert app.log[-2:] == [("close_panel", ()), ("show_notice", ("selected glm/probe",))]
+    assert await bridge.receive() == "/model glm/probe"
+    assert read_yaml(config_file())["provider"]["glm"]["model"]["probe"] == {"id": "glm-4.6"}
 
 
 # --- the front's panel server -----------------------------------------------

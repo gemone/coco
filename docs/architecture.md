@@ -134,10 +134,10 @@ packages/
       capabilities.py       # Loop / Gate / Console——应用自己的能力
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
       bridge.py             # trio 宿主与 TUI 线程的交接（行、取消、审批答复、面板 intent、关闭）
-      panels.py             # agent-panels：审批面板与会话面板（ApprovalPanel / SessionsPanel，PanelSpec.panels 贡献者；cli 注入，前端按名现查）
+      panels.py             # agent-panels：审批面板、会话面板与模型菜单（ApprovalPanel / SessionsPanel / ModelPanel，PanelSpec.panels 贡献者；cli 注入，前端按名现查）
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
-      tui.py                # ChatUI / AgentUI / LineUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式
+      tui.py                # ChatUI / AgentUI / LineUI：纯宿主 TUI（通用面板面 + Rail 布局，面板语义在贡献者；见 docs/tui-design.md）+ 行模式
       cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
@@ -306,7 +306,7 @@ provider:
           display_name: GLM 5.3
 ```
 
-裸 `/model` 由终端前端打开浮层菜单：已配置模型逐行列出，当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即向驱动发 `/model provider/model`。添加表单写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值；`secret` 只是凭据条目名。
+裸 `/model` 由终端前端按名打开模型菜单——`agent-panels` 贡献的 ModelPanel，每次打开现读目录：已配置模型逐行列出，前端随 intent 交出当前选择、当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即由面板经宿主向驱动发 `/model provider/model`。添加表单是面板返回的 form 视图，前端以模态渲染并在校验失败时原样重渲染；保存写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值，`secret` 只是凭据条目名。
 
 `state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。`keymap.yaml` 也在此目录：按动作名覆盖终端前端的键位，未知动作与非法值在启动时报告并忽略，文件缺失即默认值。
 

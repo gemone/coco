@@ -10,7 +10,7 @@ covered by their own tests.
 import base64
 import io
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -24,21 +24,21 @@ PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 4
 
 import pytest
 from msgspec.structs import replace
-from coco.agent import attachments, statusbar
+from coco.agent import attachments, panels, statusbar
 from coco.agent.bridge import Bridge, Intent
-from coco.agent.catalogue import choices, providers
-from coco.agent.panels import SessionsPanel
+from coco.agent.catalogue import choices
+from coco.agent.panels import ADD, ADD_MODEL, MODEL, ModelPanel, SessionsPanel, _parse_params
 from coco.agent.tui import (
-    AddModelScreen,
     AgentBlock,
     BarSurface,
     ChatApp,
     ChatUI,
     CommandPanel,
+    InfoPanel,
     LineUI,
-    MenuPanel,
     NoticeBlock,
     OptionsPanel,
+    PanelFormScreen,
     ReasoningBlock,
     ToolBlock,
     UserBlock,
@@ -48,11 +48,20 @@ from coco.agent.tui import (
     _args_summary,
     _char_count,
     _duration,
+    _labels,
     _meta_text,
-    _parse_params,
     session_list,
 )
-from coco.api import PanelAction, PanelOption, PanelSpec, PanelView, SessionInfo, ToolView, UiSpec
+from coco.api import (
+    PanelAction,
+    PanelField,
+    PanelOption,
+    PanelSpec,
+    PanelView,
+    SessionInfo,
+    ToolView,
+    UiSpec,
+)
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
 from coco.core.paths import config_file, credentials_file, status_file
@@ -63,7 +72,7 @@ from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.table import Table
 from rich.text import Text
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 
@@ -76,8 +85,16 @@ def anyio_backend():
     return "asyncio"
 
 
-#: The provider configuration the tests feed the catalogue and seed into
-#: config.yaml; the dotted model name is deliberate.
+@pytest.fixture(autouse=True)
+def adapter_types(monkeypatch):
+    """The adapter names the model panel's new-provider form offers and
+    validates against, pinned so the real discovery never decides what a
+    test accepts."""
+    monkeypatch.setattr(panels, "_adapter_types", lambda: TYPES)
+
+
+#: The provider configuration the tests seed into config.yaml; the dotted
+#: model name is deliberate.
 CATALOGUE: dict[str, Any] = {
     "provider": {
         "glm": {
@@ -99,24 +116,26 @@ CATALOGUE: dict[str, Any] = {
 #: The adapters a test front offers the add-provider form.
 TYPES = ("anthropic", "openai")
 
+#: The ribbon labels over the test catalogue: selection id -> label.
+LABELS = {choice.selection: choice.label for choice in choices(CATALOGUE)}
 
-def model_args() -> dict[str, Any]:
-    """The catalogue-derived ``ChatApp`` keyword arguments."""
-    return {
-        "choices": choices(CATALOGUE),
-        "providers": providers(CATALOGUE),
-        "types": TYPES,
-    }
+#: The add-model row for the test catalogue's first provider.
+ADD_GLM = f"{ADD_MODEL}glm"
+
+
+def labels_of(catalogue: Mapping[str, Any]) -> dict[str, str]:
+    """The ribbon labels over a catalogue: every selection id and its label."""
+    return {choice.selection: choice.label for choice in choices(catalogue)}
 
 
 def chat(bridge: Bridge | None = None, **kwargs: Any) -> ChatApp:
-    """A ``ChatApp`` over the test catalogue."""
-    return ChatApp(bridge or Bridge(), **{**model_args(), **kwargs})
+    """A ``ChatApp`` over the test catalogue's ribbon labels."""
+    return ChatApp(bridge or Bridge(), **{"labels": LABELS, **kwargs})
 
 
-def seed_config(coco_home) -> None:
-    """Write the catalogue to the user config, where the form reads it."""
-    write_yaml(coco_home / "config.yaml", CATALOGUE)
+def seed_config(coco_home, catalogue: Mapping[str, Any] = CATALOGUE) -> None:
+    """Write the catalogue to the user config, where the model panel reads it."""
+    write_yaml(coco_home / "config.yaml", catalogue)
 
 
 def queued(bridge: Bridge) -> list[tuple[str, object]]:
@@ -127,6 +146,75 @@ def queued(bridge: Bridge) -> list[tuple[str, object]]:
 def intents(bridge: Bridge) -> list[Intent]:
     """The panel intents queued on the bridge, oldest first."""
     return [cast(Intent, value) for kind, value in queued(bridge) if kind == "intent"]
+
+
+def model_server(app: ChatApp, panel: ModelPanel | None = None) -> ChatUI:
+    """A ``ChatUI`` whose panel registry answers the real model panel --
+    ``panel`` when the test needs its own -- over ``app``: the trio side of
+    the panel server without the thread. The front stays "not ready", so every
+    crossing onto the app thread queues the way a startup call does;
+    ``call_from_thread`` refuses a same-thread call, and the pilot runs the
+    app on this very loop."""
+    ui = ChatUI()
+    served: ModelPanel = panel or ModelPanel()
+    registry = SimpleNamespace(panels=lambda: [(served,)])
+    ui._ctx = cast(Context, SimpleNamespace(hook=registry))
+    ui._app = app
+    return ui
+
+
+async def serve(bridge: Bridge, ui: ChatUI, app: ChatApp) -> None:
+    """The panel server's step by hand: the oldest queued intent is handled
+    against ``ui``'s registry and leaves the queue, as ``next_intent`` pops
+    it, so what the panel sent through the host is what stays queued; then the
+    crossings the handling queued are flushed onto the app, the way the mount
+    hook flushes them."""
+    intent = intents(bridge)[0]
+    bridge._pending.remove(("intent", intent))
+    await ui._handle(intent, cast(Context, ui._ctx), bridge, app)
+    pending, ui._pending = ui._pending, []
+    for method, args in pending:
+        method(*args)
+
+
+async def open_menu(pilot, app: ChatApp, bridge: Bridge, panel: ModelPanel | None = None) -> ChatUI:
+    """The unified entry, the bare ``/model`` line, through the real server:
+    the intent the front queues is handled, so the model panel's own view
+    mounts over the configuration the test seeded."""
+    ui = model_server(app, panel)
+    await pilot.press(*"/model")
+    await pilot.press("enter")
+    await serve(bridge, ui, app)
+    await pilot.pause()
+    await pilot.pause()
+    return ui
+
+
+async def choose_row(pilot, app: ChatApp, value: str) -> None:
+    """Walk the menu's highlight onto the row whose value is ``value`` and
+    choose it."""
+    for _ in range(option_values(app).index(value)):
+        await pilot.press("down")
+    await pilot.press("enter")
+
+
+async def open_form(pilot, app: ChatApp, bridge: Bridge, value: str) -> ChatUI:
+    """The add form over the real panel: ``value`` is the menu row asked for
+    -- ``add:<provider>``, or ``add`` for a whole new provider -- chosen
+    through the menu; the server hands the submission to the panel, whose
+    form view mounts as the modal sheet."""
+    ui = await open_menu(pilot, app, bridge)
+    await choose_row(pilot, app, value)
+    await serve(bridge, ui, app)
+    await pilot.pause()
+    assert isinstance(app.screen, PanelFormScreen)
+    return ui
+
+
+def form_error(app: ChatApp) -> str:
+    """The form sheet's validation message; the sheet must be on screen."""
+    assert isinstance(app.screen, PanelFormScreen)
+    return str(app.screen.query_one("#form-error", Static).content)
 
 
 def bar(question: str) -> PanelView:
@@ -185,10 +273,11 @@ def status_text(app: ChatApp) -> str:
     return block_text(app.query_one("#status", Static))
 
 
-def menu_panel(app) -> MenuPanel | None:
-    """The floating menu while it is mounted; None when closed."""
-    found = list(app.query(MenuPanel))
-    return found[0] if found else None
+def menu_panel(app) -> OptionsPanel | None:
+    """The floating model menu while it is mounted -- the options panel opened
+    under the model panel's name; None when another panel stands or none."""
+    panel = options_panel(app)
+    return panel if panel is not None and panel.panel == MODEL else None
 
 
 def menu_options(app) -> OptionList:
@@ -199,9 +288,17 @@ def menu_options(app) -> OptionList:
 
 
 def option_ids(app) -> list[str]:
-    """The menu rows' ids, in list order."""
+    """The menu rows' ids, in list order: positions, never values."""
     options = menu_options(app)
     return [str(options.get_option_at_index(i).id) for i in range(options.option_count)]
+
+
+def option_values(app) -> list[str]:
+    """The menu rows' values, in list order, read from the widget's table --
+    a ``provider/model`` or an add row's, the slash and all."""
+    panel = menu_panel(app)
+    assert panel is not None
+    return list(panel._values)
 
 
 def option_prompts(app) -> list[str]:
@@ -234,13 +331,6 @@ COMMANDS = [
     ("quit", "leave the session"),
     ("tools", "list the aggregated toolset"),
 ]
-
-
-async def open_menu(pilot) -> None:
-    """The unified entry: the bare /model line, typed into the prompt."""
-    await pilot.press(*"/model")
-    await pilot.press("enter")
-    await pilot.pause()
 
 
 async def test_compose_mounts_the_transcript_and_prompt():
@@ -296,32 +386,32 @@ async def test_the_completion_panel_floats_without_reflowing_the_transcript():
         assert panel.region.bottom <= app.query_one("#prompt-row").region.y
 
 
-async def test_the_menu_floats_without_reflowing_the_transcript():
-    """The unified menu is an overlay too: the conversation behind it keeps its
+async def test_the_menu_floats_without_reflowing_the_transcript(coco_home):
+    """The model menu is an overlay too: the conversation behind it keeps its
     box instead of being squeezed by the panel."""
-    app = ChatApp(Bridge())
+    bridge = Bridge()
+    app = ChatApp(bridge)
     async with app.run_test(size=(80, 24)) as pilot:
         log = app.query_one("#log")
         before = (log.region.y, log.region.height)
-        app.toggle_menu()
-        await pilot.pause()
-        await pilot.pause()
+        await open_menu(pilot, app, bridge)
         panel = menu_panel(app)
         assert panel is not None
         assert (log.region.y, log.region.height) == before, "the transcript did not reflow"
         assert panel.region.bottom <= app.query_one("#prompt-row").region.y
 
 
-async def test_the_menu_panel_renders_its_rows():
+async def test_the_menu_panel_renders_its_rows(coco_home):
     """The floating panel gives the option list a real box: the rows are laid
-    out with height and render their labels (a collapsed list shows nothing)."""
-    app = ChatApp(Bridge())
+    out with height and render their labels (a collapsed list shows nothing).
+    The menu is the model panel's own view, read from the configuration: with
+    nothing configured, the add row is the one row."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
     async with app.run_test(size=(80, 24)) as pilot:
-        app.toggle_menu()
-        await pilot.pause()
-        await pilot.pause()
+        await open_menu(pilot, app, bridge)
         options = menu_options(app)
-        assert options.size.height == len(options.options) >= 1
+        assert options.size.height == len(options.options) == 1
         assert "add provider" in options.render_line(0).text
 
 
@@ -343,14 +433,13 @@ async def test_the_completion_panel_renders_its_rows():
         assert "/export" in options.render_line(0).text
 
 
-async def test_resizing_reanchors_the_menu_above_the_prompt():
+async def test_resizing_reanchors_the_menu_above_the_prompt(coco_home):
     """A terminal resize moves the prompt row: the open panel follows it
     instead of drifting over the editor."""
-    app = ChatApp(Bridge())
+    bridge = Bridge()
+    app = ChatApp(bridge)
     async with app.run_test(size=(80, 24)) as pilot:
-        app.toggle_menu()
-        await pilot.pause()
-        await pilot.pause()
+        await open_menu(pilot, app, bridge)
         panel = menu_panel(app)
         assert panel is not None
         await pilot.resize_terminal(60, 20)
@@ -359,17 +448,14 @@ async def test_resizing_reanchors_the_menu_above_the_prompt():
         assert panel.region.bottom <= app.query_one("#prompt-row").region.y
 
 
-async def test_the_floating_panels_inset_two_columns_on_both_sides():
+async def test_the_floating_panels_inset_two_columns_on_both_sides(coco_home):
     """The panels align with the row's content box: the documented two-column
     gutter on each side, no wider, no narrower."""
-    app = ChatApp(
-        Bridge(), commands=(("model", "switch the model, or pick one"), ("reload", "reload config"))
-    )
+    bridge = Bridge()
+    app = ChatApp(bridge, commands=(("model", "switch the model, or pick one"), ("reload", "reload config")))
     async with app.run_test(size=(80, 24)) as pilot:
         row = app.query_one("#prompt-row")
-        app.toggle_menu()
-        await pilot.pause()
-        await pilot.pause()
+        await open_menu(pilot, app, bridge)
         panel = menu_panel(app)
         assert panel is not None
         assert (panel.region.x, panel.region.width) == (row.content_region.x, row.content_region.width)
@@ -850,16 +936,15 @@ async def test_a_bar_key_without_a_bound_action_submits_nothing():
         assert app._bar is None
 
 
-async def test_an_unsupported_panel_kind_is_reported_and_mounts_nothing():
-    """Only the bar and the options picker have surfaces: another kind is
+async def test_a_kind_with_no_surface_is_reported_and_mounts_nothing():
+    """Every kind the contract names has a surface; a kind it does not is
     reported and the front goes on with no panel up."""
     app = ChatApp(Bridge())
     async with app.run_test():
-        for kind in ("form", "info"):
-            app.show_panel("model", PanelView(kind=kind, title="model"))
-            notice = [block for block in blocks(app) if isinstance(block, NoticeBlock)][-1]
-            assert f"panel kind {kind!r} is not supported yet" in block_text(notice)
-        assert app._bar is None and app._panel is None
+        app.show_panel("model", PanelView(kind=cast(Any, "other"), title="model"))
+        notice = [block for block in blocks(app) if isinstance(block, NoticeBlock)][-1]
+        assert "panel kind 'other' is not supported" in block_text(notice)
+        assert app._bar is None and app._panel is None and app._form is None
         assert not app.query_one("#approval-bar").display
         assert app.query_one("#prompt-editor", TextArea).can_focus is True
 
@@ -885,13 +970,77 @@ async def test_the_options_panel_waits_while_a_bar_is_up():
         assert options_panel(app) is not None
 
 
+async def test_the_form_waits_while_a_bar_is_up():
+    """A form asked for while the gate's bar holds the floor is refused the
+    same way: nothing is pushed, and the bar keeps the floor."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        app.show_panel("approval", bar("run x?"))
+        app.show_panel("model", form_view("add model · glm"))
+        await pilot.pause()
+        assert app._form is None
+        assert not isinstance(app.screen, ModalScreen)
+        (notice,) = [block for block in blocks(app) if isinstance(block, NoticeBlock)]
+        assert "answer the bar first" in block_text(notice)
+        assert app._bar is not None
+        await pilot.press("n")
+        assert intents(bridge) == [Intent("submit", "approval", "deny")]
+
+
+async def test_the_info_panel_floats_its_body_and_escape_closes():
+    """An info view floats where the picker floats -- the sessions panel's
+    no-store view, say -- with its title on the border and nothing to choose:
+    the editor is off the floor while it stands, a second body refills it in
+    place, and escape takes it down, submitting nothing."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.show_panel("sessions", PanelView(kind="info", title="sessions", body="session persistence is off"))
+        await pilot.pause()
+        panel = floating_panel(app)
+        assert isinstance(panel, InfoPanel)
+        assert panel.border_title == "sessions"
+        assert "session persistence is off" in block_text(panel.query_one(Static))
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.can_focus is False, "the editor is off the floor"
+        assert panel.has_focus, "the panel holds the focus for its escape"
+        assert app.check_action("submit_prompt", ()) is False
+
+        app.show_panel("sessions", PanelView(kind="info", title="sessions", body="another line"))
+        await pilot.pause()
+        assert floating_panel(app) is panel, "the standing panel takes the new body"
+        assert "another line" in block_text(panel.query_one(Static))
+        await pilot.press("escape")
+        await pilot.pause()
+        assert floating_panel(app) is None
+        assert editor.can_focus is True and editor.has_focus
+        assert intents(bridge) == []
+
+
+async def test_an_options_view_over_a_standing_info_panel_mounts_the_picker(coco_home):
+    """The floating surface is one place: an options view arriving over an
+    info panel takes it, the picker mounting in its stead."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        app.show_panel("sessions", PanelView(kind="info", title="sessions", body="persistence is off"))
+        await pilot.pause()
+        app.show_panel("sessions", sessions_view("s1"))
+        await pilot.pause()
+        assert isinstance(floating_panel(app), OptionsPanel)
+        assert not app.query(InfoPanel)
+
+
 async def test_open_panel_queues_an_open_intent():
-    """The bare entry asks the panel server for a panel's first view."""
+    """The bare entry asks the panel server for a panel's first view; the
+    opener's payload rides the intent when there is one."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test():
         app.open_panel("model")
-    assert intents(bridge) == [Intent("open", "model")]
+        app.open_panel("model", "glm/fast")
+    assert intents(bridge) == [Intent("open", "model"), Intent("open", "model", "glm/fast")]
 
 
 
@@ -1937,7 +2086,7 @@ def test_the_params_parser_rejects_malformed_entries(text):
 # --- the model menu and the add-model form ------------------------------------
 
 
-async def test_tab_opens_the_menu_and_escape_closes_it():
+async def test_tab_opens_the_menu_and_escape_closes_it(coco_home):
     """The bare /model line docks the menu above the editor -- no screen covers the
     conversation -- and escape takes it down again; tab is not an entry."""
     bridge = Bridge()
@@ -1947,43 +2096,50 @@ async def test_tab_opens_the_menu_and_escape_closes_it():
         await pilot.pause()
         assert menu_panel(app) is None
         assert app.focused is app.query_one("#prompt-editor", TextArea), "tab must not steal the prompt"
-        await open_menu(pilot)
+        await open_menu(pilot, app, bridge)
         assert menu_panel(app) is not None
         assert not isinstance(app.screen, ModalScreen)
         await pilot.press("escape")
         await pilot.pause()
         assert menu_panel(app) is None
+        assert app.query_one("#prompt-editor", TextArea).has_focus
 
 
 async def test_a_modal_keeps_the_menu_from_opening_beneath_it():
-    """The entry is guarded: with the form (a modal) on screen, nothing opens
-    the panel beneath it."""
+    """The entry is guarded: with a form sheet (a modal) on screen, nothing asks
+    for the panel beneath it."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm"))
+        app.show_panel("model", form_view("add model · glm"))
         await pilot.pause()
+        assert isinstance(app.screen, PanelFormScreen)
         app.toggle_menu()
         await pilot.pause()
-        assert isinstance(app.screen, AddModelScreen)
+        assert isinstance(app.screen, PanelFormScreen)
+        assert intents(bridge) == []
         assert menu_panel(app) is None
 
 
-async def test_the_menu_lists_every_choice_and_marks_the_current_one():
+async def test_the_menu_lists_every_choice_and_marks_the_current_one(coco_home):
     """Rows: every configured model as ``provider / name (id)`` with the active
-    one marked, then one add-model row per provider, then add-provider."""
+    one -- the selection the front hands the panel -- marked, then one add-model
+    row per provider, then add-provider; a row's id is only its position, the
+    selection ids ride the widget's table."""
+    seed_config(coco_home)
     bridge = Bridge()
     app = chat(bridge, selection="glm/fast")
     async with app.run_test() as pilot:
-        await open_menu(pilot)
-        assert option_ids(app) == [
-            "model:glm/glm-5.3",
-            "model:glm/fast",
-            "model:anthropic/big",
-            "add:glm",
+        await open_menu(pilot, app, bridge)
+        assert option_values(app) == [
+            "glm/glm-5.3",
+            "glm/fast",
+            "anthropic/big",
+            ADD_GLM,
             "add:anthropic",
-            "add",
+            ADD,
         ]
+        assert option_ids(app) == [f"opt-{index}" for index in range(6)], "a value never rides an id"
         assert option_prompts(app) == [
             "glm / glm-5.3 (glm-4.5)",
             "glm / fast (glm-4.5-flash)  ← current",
@@ -1993,9 +2149,11 @@ async def test_the_menu_lists_every_choice_and_marks_the_current_one():
             "add provider…",
         ]
         assert sum("← current" in prompt for prompt in option_prompts(app)) == 1
+        panel = menu_panel(app)
+        assert panel is not None and panel.border_title == MODEL
 
 
-async def test_the_menu_hides_echo_typed_providers():
+async def test_the_menu_hides_echo_typed_providers(coco_home):
     """Echo is a development adapter: a hand-written provider using it stays
     callable through /model but is never offered by the menu."""
     config = {
@@ -2004,94 +2162,134 @@ async def test_the_menu_hides_echo_typed_providers():
             "glm": CATALOGUE["provider"]["glm"],
         }
     }
-    app = ChatApp(
-        Bridge(),
-        choices=choices(config),
-        providers=providers(config),
-        types=("openai",),
-    )
+    seed_config(coco_home, config)
+    bridge = Bridge()
+    app = ChatApp(bridge, labels=labels_of(config))
     async with app.run_test() as pilot:
-        await open_menu(pilot)
-        assert option_ids(app) == ["model:glm/glm-5.3", "model:glm/fast", "add:glm", "add"]
+        await open_menu(pilot, app, bridge)
+        assert option_values(app) == ["glm/glm-5.3", "glm/fast", ADD_GLM, ADD]
         assert all("dev" not in prompt for prompt in option_prompts(app))
 
 
-async def test_a_model_row_sends_the_drive_the_new_selection():
-    """Choosing a model queues ``/model provider/model`` and closes the menu."""
+async def test_a_model_row_sends_the_drive_the_new_selection(coco_home):
+    """Choosing a model closes the menu at the choice and queues the panel's
+    submission; through the server the panel sends ``/model provider/model``
+    -- the drive's own line, which reloads, remembers and repaints."""
+    seed_config(coco_home)
     bridge = Bridge()
     app = chat(bridge, selection="glm/glm-5.3")
     async with app.run_test() as pilot:
-        await open_menu(pilot)
+        ui = await open_menu(pilot, app, bridge)
         await pilot.press("down")  # from glm/glm-5.3 onto glm/fast
         await pilot.press("enter")
-        await pilot.pause()
+        assert menu_panel(app) is None, "down at the choice, not at the resolution"
+        assert intents(bridge) == [Intent("submit", MODEL, "glm/fast")]
+        assert app.query_one("#prompt-editor", TextArea).has_focus
+        await serve(bridge, ui, app)
         assert queued(bridge) == [("line", "/model glm/fast")]
-        assert menu_panel(app) is None
 
 
-async def test_the_menu_opens_on_first_run_and_offers_a_provider():
+async def test_the_menu_opens_on_first_run_and_offers_a_provider(coco_home):
     """A normal mount lands on the prompt; with nothing selected the front
-    opens on the menu instead, with a notice saying why, and escape still
-    leaves a working prompt behind."""
-    app = ChatApp(Bridge())
+    asks for the model panel instead, with a notice saying why -- the intent
+    carries no selection to mark -- and escape still leaves a working prompt
+    behind."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
     async with app.run_test() as pilot:
         await pilot.pause()
         assert menu_panel(app) is None
+        assert intents(bridge) == []
 
-    first = ChatApp(Bridge(), open_menu=True)
+    first_bridge = Bridge()
+    first = ChatApp(first_bridge, open_panel=MODEL)
     async with first.run_test() as pilot:
         await pilot.pause()
-        assert menu_panel(first) is not None
-        assert option_ids(first) == ["add"]
+        assert intents(first_bridge) == [Intent("open", MODEL)]
         assert any("no model selected" in block_text(block) for block in blocks(first))
+        await serve(first_bridge, model_server(first), first)
+        await pilot.pause()
+        assert menu_panel(first) is not None
+        assert option_values(first) == [ADD]
         await pilot.press("escape")
         await pilot.pause()
         assert menu_panel(first) is None
+        assert first.query_one("#prompt-editor", TextArea).has_focus
 
 
-async def test_the_add_rows_push_the_form_for_that_provider_or_a_new_one():
-    """An ``add model`` row opens the form for its provider; the last row opens
-    the form that adds a provider first."""
-    app = chat()
+async def test_the_add_rows_push_the_form_for_that_provider_or_a_new_one(coco_home):
+    """An ``add model`` row opens the form for its provider -- the model fields
+    alone, titled with the provider; the last row opens the form that adds a
+    provider first, its type placeholder naming the discovered adapters. The
+    sheet is a modal: the editor is off the floor, the first field holds the
+    focus, and asking for a form has sent nothing yet."""
+    seed_config(coco_home)
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        await open_menu(pilot)
-        for _ in range(3):  # onto add:glm
-            await pilot.press("down")
-        await pilot.press("enter")
-        await pilot.pause()
+        await open_form(pilot, app, bridge, ADD_GLM)
         form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert form._provider == "glm"
+        assert isinstance(form, PanelFormScreen)
+        assert form.query_one("#panel-form", Container).border_title == "add model · glm"
+        assert [widget.id for widget in form.query(Input)] == ["field-name", "field-model", "field-params"]
+        assert app.query_one("#prompt-editor", TextArea).can_focus is False
+        assert app.screen.query_one("#field-name", Input).has_focus
+        assert app.check_action("submit_prompt", ()) is False
+        assert app.check_action("open_detail", ()) is False
+        assert queued(bridge) == []
 
-    app = chat()
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        await open_menu(pilot)
-        for _ in range(5):  # onto the last row, add provider
-            await pilot.press("down")
-        await pilot.press("enter")
-        await pilot.pause()
+        await open_form(pilot, app, bridge, ADD)
         form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert form._provider is None
+        assert isinstance(form, PanelFormScreen)
+        assert form.query_one("#panel-form", Container).border_title == "add provider"
+        assert [widget.id for widget in form.query(Input)] == [
+            "field-provider",
+            "field-type",
+            "field-url",
+            "field-secret",
+            "field-name",
+            "field-model",
+            "field-params",
+        ]
+        assert form.query_one("#field-type", Input).placeholder == "anthropic, openai"
 
 
 async def test_the_existing_provider_form_writes_one_model_and_selects_it(coco_home):
     """A filled form lands a nested ``provider.<name>.model.<name>`` entry, preserves
     the provider's connection and every other model, writes no credential, and
-    asks the drive for the new selection."""
+    sends the drive the new selection. The sheet waits for the panel -- the
+    submission is the mapping of its fields -- and the panel's report closes
+    it as a notice; the drive's answer to the line repaints the ribbon from
+    the refreshed catalogue."""
     seed_config(coco_home)
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
-        await pilot.pause()
-        await pilot.press("enter")  # prefilled model name -> id
-        await pilot.press("enter")  # prefilled id -> params
+        ui = await open_form(pilot, app, bridge, ADD_GLM)
+        await pilot.press(*"probe")
+        await pilot.press("enter")  # model name -> id
+        await pilot.press(*"glm-4.6")
+        await pilot.press("enter")  # id -> params
         await pilot.press(*"max_tokens=4096, temperature=0.2")
         await pilot.press("enter")  # params: save
+        assert isinstance(app.screen, PanelFormScreen), "the sheet waits for the panel"
+        assert intents(bridge) == [
+            Intent("submit", MODEL, {"name": "probe", "model": "glm-4.6", "params": "max_tokens=4096, temperature=0.2"})
+        ]
+        await serve(bridge, ui, app)
         await pilot.pause()
-        assert any(choice.selection == "glm/probe" for choice in app.choices), "refreshed"
+        assert not isinstance(app.screen, PanelFormScreen), "saved: the sheet is gone"
         assert any("selected glm/probe" in block_text(block) for block in blocks(app))
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.can_focus is True and editor.has_focus
+        assert queued(bridge) == [("line", "/model glm/probe")]
+        # What the drive does with the line: refresh the labels, then select.
+        app.set_model_labels(_labels())
+        app.show_model("glm/probe")
+        assert status_text(app).strip().startswith("glm / probe (glm-4.6)")
 
     raw = read_yaml(config_file())
     glm = raw["provider"]["glm"]
@@ -2104,7 +2302,6 @@ async def test_the_existing_provider_form_writes_one_model_and_selects_it(coco_h
         "params": {"max_tokens": 4096, "temperature": 0.2},
     }
     assert not credentials_file().exists()
-    assert queued(bridge) == [("line", "/model glm/probe")]
 
 
 async def test_the_new_provider_form_writes_the_connection_and_first_model(coco_home):
@@ -2113,8 +2310,7 @@ async def test_the_new_provider_form_writes_the_connection_and_first_model(coco_
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app))
-        await pilot.pause()
+        ui = await open_form(pilot, app, bridge, ADD)
         await pilot.press(*"deepseek")
         await pilot.press("enter")  # provider -> type
         await pilot.press(*"openai")
@@ -2129,7 +2325,9 @@ async def test_the_new_provider_form_writes_the_connection_and_first_model(coco_
         await pilot.press("enter")  # id -> params
         await pilot.press(*"max_tokens=8192")
         await pilot.press("enter")  # params: save
+        await serve(bridge, ui, app)
         await pilot.pause()
+        assert any("selected deepseek/chat" in block_text(block) for block in blocks(app))
 
     raw = read_yaml(config_file())
     assert raw["provider"]["deepseek"] == {
@@ -2140,7 +2338,6 @@ async def test_the_new_provider_form_writes_the_connection_and_first_model(coco_
     }
     assert not credentials_file().exists()
     assert queued(bridge) == [("line", "/model deepseek/chat")]
-    assert any(choice.selection == "deepseek/chat" for choice in app.choices)
 
 
 async def test_the_new_provider_form_allows_an_empty_url_and_secret(coco_home):
@@ -2149,8 +2346,7 @@ async def test_the_new_provider_form_allows_an_empty_url_and_secret(coco_home):
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app))
-        await pilot.pause()
+        ui = await open_form(pilot, app, bridge, ADD)
         await pilot.press(*"local")
         await pilot.press("enter")  # provider -> type
         await pilot.press(*"openai")
@@ -2162,6 +2358,7 @@ async def test_the_new_provider_form_allows_an_empty_url_and_secret(coco_home):
         await pilot.press(*"wire")
         await pilot.press("enter")  # id -> params
         await pilot.press("enter")  # params: save
+        await serve(bridge, ui, app)
         await pilot.pause()
 
     raw = read_yaml(config_file())
@@ -2170,22 +2367,26 @@ async def test_the_new_provider_form_allows_an_empty_url_and_secret(coco_home):
 
 
 async def test_the_form_validates_before_writing_anything(coco_home):
-    """An empty model id keeps the form up with the reason shown; the config
-    is untouched and nothing is sent."""
+    """An empty model id keeps the form up with the reason shown -- what the
+    user typed stays, and the walk restarts at the first field; the config is
+    untouched and nothing is sent."""
     seed_config(coco_home)
     before = (coco_home / "config.yaml").read_text()
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm", name="probe"))
-        await pilot.pause()
-        await pilot.press("enter")  # prefilled name -> empty id
+        ui = await open_form(pilot, app, bridge, ADD_GLM)
+        await pilot.press(*"probe")
+        await pilot.press("enter")  # name -> empty id
         await pilot.press("enter")  # empty id -> params
         await pilot.press("enter")  # params: save, no id
+        await serve(bridge, ui, app)
         await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert "model id" in str(form.query_one("#error", Static).content)
+        assert isinstance(app.screen, PanelFormScreen), "rejected: the sheet stays"
+        assert "model id" in form_error(app)
+        assert app.screen.query_one("#form-error", Static).display
+        assert app.screen.query_one("#field-name", Input).value == "probe"
+        assert app.screen.query_one("#field-name", Input).has_focus
 
     assert (coco_home / "config.yaml").read_text() == before
     assert queued(bridge) == []
@@ -2197,15 +2398,16 @@ async def test_the_form_rejects_a_model_that_already_exists(coco_home):
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm", name="glm-5.3", model="other"))
+        ui = await open_form(pilot, app, bridge, ADD_GLM)
+        await pilot.press(*"glm-5.3")
+        await pilot.press("enter")
+        await pilot.press(*"other")
+        await pilot.press("enter")
+        await pilot.press("enter")
+        await serve(bridge, ui, app)
         await pilot.pause()
-        await pilot.press("enter")
-        await pilot.press("enter")
-        await pilot.press("enter")
-        await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert "already exists" in str(form.query_one("#error", Static).content)
+        assert isinstance(app.screen, PanelFormScreen)
+        assert "already exists" in form_error(app)
 
     raw = read_yaml(config_file())
     assert raw["provider"]["glm"]["model"]["glm-5.3"] == {
@@ -2219,18 +2421,20 @@ async def test_the_form_rejects_a_params_id_override(coco_home):
     """``id`` is the model's wire id field; a params entry may not shadow it."""
     seed_config(coco_home)
     before = (coco_home / "config.yaml").read_text()
-    app = chat()
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
-        await pilot.pause()
-        await pilot.press("enter")  # name prefilled
-        await pilot.press("enter")  # id prefilled
+        ui = await open_form(pilot, app, bridge, ADD_GLM)
+        await pilot.press(*"probe")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"glm-4.6")
+        await pilot.press("enter")  # id -> params
         await pilot.press(*"id=evil")
         await pilot.press("enter")
+        await serve(bridge, ui, app)
         await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert "model id field" in str(form.query_one("#error", Static).content)
+        assert isinstance(app.screen, PanelFormScreen)
+        assert "model id field" in form_error(app)
 
     assert (coco_home / "config.yaml").read_text() == before
 
@@ -2244,61 +2448,69 @@ async def test_the_form_writes_a_project_layer_provider_into_that_layer(coco_hom
         project,
         {"provider": {"glm": {"type": "openai", "model": {"glm-5.3": {"id": "glm-4.5"}}}}},
     )
-    app = chat()
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
-        await pilot.pause()
-        await pilot.press("enter")  # name prefilled
-        await pilot.press("enter")  # id prefilled
+        ui = await open_form(pilot, app, bridge, ADD_GLM)
+        await pilot.press(*"probe")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"glm-4.6")
+        await pilot.press("enter")  # id -> params
         await pilot.press("enter")  # params empty: save
+        await serve(bridge, ui, app)
         await pilot.pause()
+        assert any("selected glm/probe" in block_text(block) for block in blocks(app))
 
     assert read_yaml(project)["provider"]["glm"]["model"]["probe"] == {"id": "glm-4.6"}
     assert not (coco_home / "config.yaml").exists()
-    assert any(choice.selection == "glm/probe" for choice in app.choices)
+    assert queued(bridge) == [("line", "/model glm/probe")]
 
 
 async def test_the_new_provider_form_rejects_an_existing_provider(coco_home):
     """A provider name already in the catalogue keeps the form up."""
     seed_config(coco_home)
-    app = chat()
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, name="chat", model="x"))
-        await pilot.pause()
+        ui = await open_form(pilot, app, bridge, ADD)
         await pilot.press(*"glm")
         await pilot.press("enter")  # provider -> type
         await pilot.press(*"openai")
         await pilot.press("enter")  # type -> url
         await pilot.press("enter")  # empty url -> secret
         await pilot.press("enter")  # empty secret -> name
-        await pilot.press("enter")  # prefilled name -> id
-        await pilot.press("enter")  # prefilled id -> params
+        await pilot.press(*"chat")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"x")
+        await pilot.press("enter")  # id -> params
         await pilot.press("enter")  # save
+        await serve(bridge, ui, app)
         await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert "already exists" in str(form.query_one("#error", Static).content)
+        assert isinstance(app.screen, PanelFormScreen)
+        assert "already exists" in form_error(app)
 
 
 async def test_the_new_provider_form_rejects_an_unknown_type(coco_home):
     """The type is an adapter name the plugins actually provide."""
-    app = chat()
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, name="chat", model="x"))
-        await pilot.pause()
+        ui = await open_form(pilot, app, bridge, ADD)
         await pilot.press(*"acme")
         await pilot.press("enter")
         await pilot.press(*"mystery")
         await pilot.press("enter")  # type -> url
         await pilot.press("enter")  # empty url -> secret
         await pilot.press("enter")  # empty secret -> name
-        await pilot.press("enter")  # prefilled name -> id
-        await pilot.press("enter")  # prefilled id -> params
+        await pilot.press(*"chat")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"x")
+        await pilot.press("enter")  # id -> params
         await pilot.press("enter")  # save
+        await serve(bridge, ui, app)
         await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        error = str(form.query_one("#error", Static).content)
+        assert isinstance(app.screen, PanelFormScreen)
+        error = form_error(app)
         assert "unknown adapter" in error
         assert "openai" in error, "the message lists the known types"
 
@@ -2319,13 +2531,16 @@ async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
             },
         },
     )
-    app = chat()
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
-        await pilot.pause()
-        await pilot.press("enter")  # name prefilled
-        await pilot.press("enter")  # id prefilled
+        ui = await open_form(pilot, app, bridge, ADD_GLM)
+        await pilot.press(*"probe")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"glm-4.6")
+        await pilot.press("enter")  # id -> params
         await pilot.press("enter")  # params empty: save
+        await serve(bridge, ui, app)
         await pilot.pause()
 
     raw = read_yaml(config_file())
@@ -2338,41 +2553,86 @@ async def test_the_form_keeps_unrelated_sections_and_other_models(coco_home):
 async def test_a_broken_config_keeps_the_form_up(coco_home):
     """The save is one file write; a file error must surface in the form, not
     kill the front -- a dead TUI thread leaves the trio side waiting on the
-    bridge forever."""
+    bridge forever. The broken catalogue reads as no rows, so the add row is
+    the menu, and the new-provider form the one that opens."""
     (coco_home / "config.yaml").write_text("provider: [unclosed\n")
     bridge = Bridge()
     app = chat(bridge)
     async with app.run_test() as pilot:
-        app.push_screen(AddModelScreen(app, provider="glm", name="probe", model="glm-4.6"))
-        await pilot.pause()
-        await pilot.press("enter")  # name prefilled
-        await pilot.press("enter")  # id prefilled
+        ui = await open_form(pilot, app, bridge, ADD)
+        await pilot.press(*"local")
+        await pilot.press("enter")  # provider -> type
+        await pilot.press(*"openai")
+        await pilot.press("enter")  # type -> url
+        await pilot.press("enter")  # empty url -> secret
+        await pilot.press("enter")  # empty secret -> name
+        await pilot.press(*"m")
+        await pilot.press("enter")  # name -> id
+        await pilot.press(*"wire")
+        await pilot.press("enter")  # id -> params
         await pilot.press("enter")  # params: save
+        await serve(bridge, ui, app)
         await pilot.pause()
-        form = app.screen
-        assert isinstance(form, AddModelScreen)
-        assert "cannot save" in str(form.query_one("#error", Static).content)
+        assert isinstance(app.screen, PanelFormScreen)
+        assert "cannot save" in form_error(app)
     assert not bridge.closed()
     assert queued(bridge) == []
 
 
-async def test_refresh_keeps_the_old_catalogue_when_the_config_breaks(coco_home):
-    """A catalogue that no longer parses after a refresh keeps the menu's old
-    data and reports why."""
-    app = chat()
-    before = app.choices
-    (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
+async def test_escape_leaves_the_form_and_a_bar_takes_its_place(coco_home):
+    """escape closes the sheet saving nothing and puts the editor back on the
+    floor; a bar arriving while the sheet stands takes the floor -- the sheet
+    gives way, so the gate's question is seen and answered."""
+    seed_config(coco_home)
+    bridge = Bridge()
+    app = chat(bridge)
+    async with app.run_test() as pilot:
+        await open_form(pilot, app, bridge, ADD_GLM)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._form is None and not isinstance(app.screen, ModalScreen)
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.can_focus is True and editor.has_focus
+        assert queued(bridge) == []
+
+        await open_form(pilot, app, bridge, ADD_GLM)
+        app.show_panel("approval", bar("run x?"))
+        await pilot.pause()
+        assert app._form is None and not isinstance(app.screen, ModalScreen)
+        assert app.query_one("#approval-bar").display
+        await pilot.press("y")
+        assert intents(bridge)[-1] == Intent("submit", "approval", "allow")
+        await pilot.pause()
+        assert editor.can_focus is True and editor.has_focus
+
+
+async def test_refresh_keeps_the_old_labels_when_the_config_breaks(coco_home):
+    """A catalogue that no longer parses after a refresh is reported and hands
+    the app nothing: the ribbon keeps the labels it had."""
+    seed_config(coco_home)
+    bridge = Bridge()
+    app = chat(bridge, selection="glm/fast")
     async with app.run_test():
-        app.refresh_catalogue()
-        assert app.choices == before
-        assert any("cannot reload models" in block_text(block) for block in blocks(app))
+        before = dict(app._labels)
+        (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
+        front = RecordingFront()
+        ui = ChatUI()
+        ui._app = cast(ChatApp, front)
+        ui._ready.set()
+        ui.refresh_models()
+        assert [name for name, _ in front.log] == ["show_notice"]
+        assert "cannot reload models" in str(front.log[0][1][0])
+        assert app._labels == before
+        assert "glm-4.5-flash" in status_text(app)
 
 
 async def test_refresh_updates_the_menu_and_the_ribbon(coco_home):
-    """A refresh after an external edit updates both the menu rows and the
-    status band's wire id."""
+    """A refresh after an external edit hands the app the catalogue's new
+    labels -- the status band's wire id follows -- and the menu, reading the
+    catalogue when it opens, lists the new row."""
     seed_config(coco_home)
-    app = chat(selection="glm/fast")
+    bridge = Bridge()
+    app = chat(bridge, selection="glm/fast")
     updated = {
         "provider": {
             **CATALOGUE["provider"],
@@ -2389,34 +2649,44 @@ async def test_refresh_updates_the_menu_and_the_ribbon(coco_home):
     async with app.run_test() as pilot:
         await pilot.pause()
         assert "glm-4.5-flash" in status_text(app)
-        app.refresh_catalogue()
-        await pilot.pause()
+        front = RecordingFront()
+        ui = ChatUI()
+        ui._app = cast(ChatApp, front)
+        ui._ready.set()
+        ui.refresh_models()
+        assert front.log == [("set_model_labels", (labels_of(updated),))]
+        app.set_model_labels(labels_of(updated))
         assert "glm-4.5-flash-v2" in status_text(app)
-        assert any(choice.spec.id == "glm-4.5-flash-v2" for choice in app.choices)
+        await open_menu(pilot, app, bridge)
+        assert option_prompts(app)[1] == "glm / fast (glm-4.5-flash-v2)  ← current"
 
 
 async def test_a_broken_catalogue_keeps_the_front_alive(coco_home):
-    """Setup's catalogue read is not fatal: the front starts empty and says why
-    instead of leaving the drive without a UI."""
+    """Setup's catalogue read is not fatal: the front starts with no labels and
+    says why instead of leaving the drive without a UI; the model panel still
+    opens, on the add row, the way out of the broken configuration."""
     (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
-    front = ChatUI._front(TYPES)
-    assert front.choices == ()
-    assert front.providers == ()
+    bridge = Bridge()
+    front = ChatUI._front()
+    assert front.labels == {}
     assert front.selection is None
+    assert front.open_panel == MODEL
     assert front.error is not None
     app = ChatApp(
-        Bridge(),
-        choices=front.choices,
-        providers=front.providers,
-        types=front.types,
+        bridge,
+        labels=front.labels,
         selection=front.selection,
-        open_menu=front.open_menu,
+        open_panel=front.open_panel,
         notice=front.error,
     )
     async with app.run_test() as pilot:
         await pilot.pause()
         assert any("unknown keys" in block_text(block) for block in blocks(app))
         assert app.query_one("#prompt-editor", TextArea) is not None
+        assert intents(bridge) == [Intent("open", MODEL)]
+        await serve(bridge, model_server(app), app)
+        await pilot.pause()
+        assert option_values(app) == [ADD]
 
 
 async def test_a_denied_call_shows_as_a_failed_rail_block():
@@ -2465,20 +2735,29 @@ def test_no_color_maps_semantics_to_weight(monkeypatch):
     assert app._token("error", "red") == "bold"
 
 
-async def test_a_bare_model_line_opens_the_panel_and_tab_toggles_it():
+async def test_a_bare_model_line_opens_the_panel_and_tab_toggles_it(coco_home):
     """``/model`` is the unified entry next to tab: the bare line never reaches
-    the drive, the panel docks above the editor, and tab closes what tab opened."""
+    the drive -- it asks the panel server, carrying the selection so the
+    panel can mark the current row -- and the panel docks above the editor;
+    the toggle closes what it opened."""
+    seed_config(coco_home)
     bridge = Bridge()
-    app = ChatApp(bridge)
+    app = chat(bridge, selection="glm/fast")
     async with app.run_test() as pilot:
         await pilot.press(*"/model")
         await pilot.press("enter")
         await pilot.pause()
+        assert menu_panel(app) is None, "the view is the server's to mount"
+        assert intents(bridge) == [Intent("open", MODEL, "glm/fast")]
+        assert queued(bridge) == [("intent", Intent("open", MODEL, "glm/fast"))], "the menu line is the front's own"
+        await serve(bridge, model_server(app), app)
+        await pilot.pause()
         assert menu_panel(app) is not None
-        assert queued(bridge) == [], "the menu line is the front's own"
+        assert "← current" in option_prompts(app)[1]
         app.toggle_menu()
         await pilot.pause()
         assert menu_panel(app) is None
+        assert app.query_one("#prompt-editor", TextArea).has_focus
 
 
 # --- setup and line mode ------------------------------------------------------
@@ -2537,20 +2816,22 @@ def test_the_remembered_selection_opens_the_session_on_it(coco_home):
     """state.yaml's validated selection reaches the front; the menu stays shut."""
     seed_config(coco_home)
     write_yaml(coco_home / "state.yaml", {"chat": {"model": "glm/fast"}})
-    front = ChatUI._front(TYPES)
+    front = ChatUI._front()
     assert front.selection == "glm/fast"
-    assert front.open_menu is False
+    assert front.open_panel is None
     assert front.error is None
+    assert front.labels["glm/fast"] == "glm / fast (glm-4.5-flash)"
 
 
 def test_a_stale_selection_is_dropped_and_opens_the_menu(coco_home):
     """A state file naming a model the catalogue no longer has is no selection;
-    the front carries the notice so the report does not race the app loop."""
+    the front opens on the model panel and carries the notice so the report
+    does not race the app loop."""
     seed_config(coco_home)
     write_yaml(coco_home / "state.yaml", {"chat": {"model": "glm/gone"}})
-    front = ChatUI._front(TYPES)
+    front = ChatUI._front()
     assert front.selection is None
-    assert front.open_menu is True
+    assert front.open_panel == MODEL
     assert front.error is None
     assert front.notice is not None
     assert "last model 'glm/gone' is not configured; run /model <provider>/<model>" in front.notice
@@ -2560,7 +2841,7 @@ def test_line_mode_reports_a_stale_selection(coco_home, capsys):
     """Line mode prints the same stale-selection notice before the drive runs."""
     seed_config(coco_home)
     write_yaml(coco_home / "state.yaml", {"chat": {"model": "glm/gone"}})
-    ChatUI._line_notice(ChatUI._front(TYPES))
+    ChatUI._line_notice(ChatUI._front())
     err = capsys.readouterr().err
     assert "last model 'glm/gone' is not configured; run /model <provider>/<model>" in err
 
@@ -2568,7 +2849,7 @@ def test_line_mode_reports_a_stale_selection(coco_home, capsys):
 def test_line_mode_names_the_selection_command(coco_home, capsys):
     """Line mode has no menu: it says how to select a model instead."""
     seed_config(coco_home)
-    ChatUI._line_notice(ChatUI._front(TYPES))
+    ChatUI._line_notice(ChatUI._front())
     err = capsys.readouterr().err
     assert "no model selected" in err
     assert "/model <provider>/<model>" in err
@@ -2578,7 +2859,7 @@ def test_line_mode_names_the_selection_command(coco_home, capsys):
 def test_line_mode_reports_a_broken_catalogue(coco_home, capsys):
     """A catalogue that does not parse is reported, not swallowed."""
     (coco_home / "config.yaml").write_text("provider:\n  glm:\n    type: openai\n    oops: true\n")
-    ChatUI._line_notice(ChatUI._front(TYPES))
+    ChatUI._line_notice(ChatUI._front())
     err = capsys.readouterr().err
     assert "catalogue" in err
     assert "oops" in err
@@ -2770,10 +3051,11 @@ async def test_escape_closes_the_completion_panel():
         assert app.query_one("#prompt-editor", TextArea).text == "/to"
 
 
-async def test_the_menu_and_the_completion_never_coexist():
+async def test_the_menu_and_the_completion_never_coexist(coco_home):
     """Opening the menu takes the completion panel down; a subsequent accept
     path cannot run against a hidden list."""
-    app = ChatApp(Bridge(), commands=COMMANDS)
+    bridge = Bridge()
+    app = ChatApp(bridge, commands=COMMANDS)
     async with app.run_test() as pilot:
         await pilot.press("/")
         await pilot.pause()
@@ -2781,6 +3063,8 @@ async def test_the_menu_and_the_completion_never_coexist():
         app.toggle_menu()
         await pilot.pause()
         assert command_panel(app) is None
+        await serve(bridge, model_server(app), app)
+        await pilot.pause()
         assert menu_panel(app) is not None
 
 
@@ -2854,10 +3138,28 @@ def sessions_view(*ids: str) -> PanelView:
     )
 
 
+def form_view(title: str, error: str = "") -> PanelView:
+    """A form view shaped like the model panel's add-model form: the model
+    name, wire id and params, under ``title``."""
+    return PanelView(
+        kind="form",
+        title=title,
+        fields=(PanelField("name", "model name"), PanelField("model", "model id"), PanelField("params", "params")),
+        error=error,
+    )
+
+
 def options_panel(app) -> OptionsPanel | None:
-    """The floating options panel while it is mounted; None when closed."""
+    """The floating options panel while it is mounted; None when closed or an
+    info panel stands in its place."""
     found = list(app.query(OptionsPanel))
     return found[0] if found else None
+
+
+def floating_panel(app) -> OptionsPanel | InfoPanel | None:
+    """The floating panel while one stands -- a picker or an info panel, the
+    one surface -- and None with none."""
+    return app._panel
 
 
 def panel_rows(app) -> list[str]:
@@ -3081,40 +3383,45 @@ async def test_an_options_row_marks_the_current_selection_and_shows_its_hint():
         assert panel_row_ids(app) == ["opt-0", "opt-1"], "a slash in a value never reaches an id"
 
 
-async def test_the_menu_and_the_options_panel_never_coexist():
+async def test_the_menu_and_the_options_panel_never_coexist(coco_home):
     """The panels never share the floor: a picker over the open menu takes
-    it, the menu over the picker takes it back, and the list that stands
-    holds the focus either way."""
+    it -- the same floating surface, re-pointed at the sessions -- the menu
+    over the picker takes it back, and the list that stands holds the focus
+    either way."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        app.toggle_menu()
-        await pilot.pause()
+        await open_menu(pilot, app, bridge)
         assert menu_panel(app) is not None
         app.show_panel("sessions", sessions_view("s1"))
         await pilot.pause()
         assert menu_panel(app) is None
         panel = options_panel(app)
         assert panel is not None and panel.query_one(OptionList).has_focus
+        assert panel_rows(app) == ["(new session)", "row s1"], "the standing list took the rows"
         app.toggle_menu()
         await pilot.pause()
-        assert options_panel(app) is None
+        assert intents(bridge)[-1] == Intent("open", MODEL)
+        await serve(bridge, model_server(app), app)
+        await pilot.pause()
         assert menu_panel(app) is not None
         assert menu_options(app).has_focus
-        assert app.query_one("#prompt-editor", TextArea).can_focus is True
+        assert app.query_one("#prompt-editor", TextArea).can_focus is False
 
 
-async def test_a_startup_panel_takes_the_floor_from_the_first_surface_menu():
+async def test_a_startup_panel_takes_the_floor_from_the_first_surface_menu(coco_home):
     """A valueless ``--resume`` opens the sessions panel while the app is still
-    mounting -- the view queues until the app is ready -- and the menu, the
-    session's first surface when nothing is selected, gives way to it: the
-    picker stands and its list holds the focus."""
+    mounting -- the view queues until the app is ready -- and the model panel,
+    the session's first surface when nothing is selected, gives way to it:
+    the picker stands, its list holds the focus, and no model panel is even
+    asked for."""
     bridge = Bridge()
     view = sessions_view("s1")
-    app = ChatApp(bridge, open_menu=True, on_ready=lambda: app.show_panel("sessions", view))
+    app = ChatApp(bridge, open_panel=MODEL, on_ready=lambda: app.show_panel("sessions", view))
     async with app.run_test() as pilot:
         await pilot.pause()
         assert menu_panel(app) is None, "the picker replaces the first-surface menu"
+        assert intents(bridge) == [], "and the front never asked for the menu"
         panel = options_panel(app)
         assert panel is not None and panel.query_one(OptionList).has_focus
         assert "no model selected" in status_text(app), "the ribbon still says why the menu opened"
@@ -3439,12 +3746,13 @@ async def test_ctrl_u_with_no_record_opens_nothing():
         assert not isinstance(app.screen, ViewerScreen)
 
 
-async def test_the_viewer_keys_yield_while_the_menu_holds_the_floor():
+async def test_the_viewer_keys_yield_while_the_menu_holds_the_floor(coco_home):
     """The menu owns the floor: neither viewer chord fires beneath it."""
-    app = chat()
+    bridge = Bridge()
+    app = chat(bridge)
     async with app.run_test() as pilot:
-        app.toggle_menu()
-        await pilot.pause()
+        await open_menu(pilot, app, bridge)
+        assert menu_panel(app) is not None
         assert app.check_action("open_detail", ()) is False
         assert app.check_action("open_usage", ()) is False
 

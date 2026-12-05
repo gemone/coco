@@ -68,37 +68,42 @@ the core never imports.
 - `agent-panels` contributes the front's panels through the panel extension
   point (`coco.api.ui.PanelSpec`): the approval panel -- the gate's
   question as a bar view with allow and deny actions, whose `submit` answers
-  the pending ask through the bridge -- and the sessions panel, whose `open`
+  the pending ask through the bridge -- the sessions panel, whose `open`
   lists the store as a picker view and whose `submit` sends the chosen row's
-  `/sessions <id>` line through the bridge. `coco agent` injects it ahead of the
-  front unless the profile lists it; the front reads the registry per request,
-  so setup order is free, and a profile without the panel has its approvals
-  refused with a notice instead of parking the gate. The front's own panel
-  requests cross the bridge as intents, and a panel server on the loop's
-  thread runs each panel's `open` and `submit` there. The drive's own
-  request -- a bare `/sessions` -- opens the panel by name on the loop's
-  thread with no bridge hop, since the panel reads the store there; a front
-  with no panel surface (line mode) answers so, and the drive lists the
-  sessions itself.
+  `/sessions <id>` line through the bridge -- and the model menu, whose `open`
+  reads the catalogue and whose add rows answer a form view. `coco agent`
+  injects it ahead of the front unless the profile lists it; the front reads
+  the registry per request, so setup order is free, and a profile without the
+  panel has its approvals refused with a notice instead of parking the gate.
+  The front's own panel requests cross the bridge as intents, and a panel
+  server on the loop's thread runs each panel's `open` and `submit` there --
+  the add form's configuration write included. The drive's own request -- a
+  bare `/sessions` -- opens the panel by name on the loop's thread with no
+  bridge hop, since the panel reads the store there; a front with no panel
+  surface (line mode) answers so, and the drive lists the sessions itself.
 - Selection is explicit. `coco agent` and `coco chat` inject every installed `Model` adapter
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing
   configured the menu is the first surface of a chat session.
-- A bare `/model` opens the unified menu -- a floating panel over the editor.
-  Rows are every configured model as `provider / model (wire id)`, the active
-  one marked `← current`, then one `add model · <provider>` row per provider,
-  then `add provider…`. Choosing a model sends `/model provider/model`; the
-  menu closes and the session continues.
-- The add form is one modal. For an existing provider it asks the model name,
-  wire id and optional `key=value,...` request parameters; for a new provider
-  it also asks the provider name, `type`, base URL (optional) and secret name
+- A bare `/model` asks the front's panel server for the model menu, handing
+  over the active selection -- a floating panel over the editor, contributed
+  by `agent-panels` and read from the catalogue each time it opens. Rows are
+  every configured model as `provider / model (wire id)`, the active one
+  marked `← current`, then one `add model · <provider>` row per provider,
+  then `add provider…`. Choosing a model sends `/model provider/model`
+  through the host; the menu closes and the session continues.
+- The add form is the same panel's form view, rendered by the front as one
+  modal. For an existing provider it asks the model name, wire id and
+  optional `key=value,...` request parameters; for a new provider it also
+  asks the provider name, `type`, base URL (optional) and secret name
   (optional). `type` must name a discovered adapter. Saving rewrites the
   configuration layer that defines the provider whole -- the user file for a
   new provider, the project file when the provider lives there -- keeps the
-  sections it does not own, writes no credential value, refreshes the
-  catalogue, and selects the new model in place. Values go to
-  `credentials.yaml` through `coco secret set <name>`; the form records only
-  the name.
+  sections it does not own, writes no credential value, sends
+  `/model provider/model` for the drive to reload on, and reports
+  `selected provider/model`; a rejected form comes back with the reason.
+  Values go to `credentials.yaml` through `coco secret set <name>`; the form
+  records only the name.
 - A model entry in `config.yaml` carries exactly `id`, `params` and `meta`.
   `params` is the only request-parameter table: adapters forward it under the
   wire names and reject the keys they build themselves (`model`, `messages`,

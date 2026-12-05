@@ -197,8 +197,9 @@ class Panel(Protocol):
     name: str
 
     def open(self, ctx: Context, payload: str | None = None) -> PanelView:
-        """Render the panel's first view; ``payload`` is the gate's question
-        when the approval panel is asked for."""
+        """Render the panel's first view. ``payload`` is the opener's context
+        for the panel: the gate's question when the approval panel is asked
+        for, the active selection when the model menu is."""
         ...
 
     async def submit(

@@ -36,7 +36,8 @@ class Intent:
     action: Literal["open", "submit"]
     #: The panel's address -- the name a plugin contributed it under.
     name: str
-    #: The submitted value; ``None`` for an open.
+    #: The submitted value; for an open, the payload the opener hands the
+    #: panel -- the active selection the model menu marks -- or ``None``.
     value: object = None
 
 

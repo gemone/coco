@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import io
 import json
-import math
 import os
 import signal
 import sys
@@ -29,19 +28,24 @@ import typer
 from coco.agent import attachments, keymap, state, statusbar
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console, Gate
-from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
-from coco.agent.panels import APPROVAL, _turn_count
-from coco.agent.provider import ECHO_IMPL
-from coco.api import Panel, PanelOption, PanelSpec, PanelView, PromptHistory, SessionInfo, ToolView, UiSpec
+from coco.agent.catalogue import CatalogueError, choices
+from coco.agent.panels import APPROVAL, MODEL, _turn_count
+from coco.api import (
+    Panel,
+    PanelField,
+    PanelOption,
+    PanelSpec,
+    PanelView,
+    PromptHistory,
+    SessionInfo,
+    ToolView,
+    UiSpec,
+)
 from coco.api.context import Context
-from coco.api.errors import CocoError, DiscoveryError
+from coco.api.errors import CocoError
 from coco.api.models import Event, EventKind, ImagePart, Message
 from coco.api.plugin import Plugin
-from coco.api.provider import Model
 from coco.core.config import load
-from coco.core.discovery import plugins
-from coco.core.paths import config_file, project_config_file
-from coco.core.yaml import read_yaml, write_yaml
 from rich.console import Console as RichConsole
 from rich.console import Group
 from rich.errors import StyleSyntaxError
@@ -177,6 +181,14 @@ def _live_tail(text: str) -> str:
 def _char_count(count: int) -> str:
     """A compact character count: plain below 1000, one decimal above."""
     return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
+
+
+def _labels() -> dict[str, str]:
+    """The catalogue's ribbon labels by selection id, read from configuration
+    now: the panel reads the catalogue itself, so the front only keeps what
+    the ribbon names."""
+    config = load()
+    return {choice.selection: choice.label for choice in choices(config.plugin_config)}
 
 
 def session_list(infos: Sequence[SessionInfo]) -> str:
@@ -316,55 +328,6 @@ def _tool_line(
     if meta is None or narrow:
         return line
     return _two_column(line, meta)
-
-
-def _provider_entry(raw: Any, provider: str) -> Any:
-    """The provider table one configuration layer holds, or None."""
-    if not isinstance(raw, dict):
-        return None
-    section = raw.get("provider")
-    if not isinstance(section, dict):
-        return None
-    return section.get(provider)
-
-
-def _parse_params(text: str) -> dict[str, Any]:
-    """Parse the form's ``key=value,...`` field into request parameters.
-
-    Values read as integers, floats and booleans; everything else stays a
-    string. Empty entries and entries without a key are rejected: they are
-    typos, not parameters.
-    """
-    params: dict[str, Any] = {}
-    if not text.strip():
-        return params
-    for segment in text.split(","):
-        segment = segment.strip()
-        if not segment:
-            raise ValueError("params: empty entry")
-        key, separator, value = segment.partition("=")
-        key = key.strip()
-        if not separator or not key:
-            raise ValueError(f"params: expected key=value, got {segment!r}")
-        if key == "id":
-            raise ValueError("params: 'id' is set by the model id field")
-        params[key] = _parse_value(value.strip())
-    return params
-
-
-def _parse_value(value: str) -> Any:
-    """One parameter value: boolean, integer or float when it reads as one."""
-    if value in ("true", "false"):
-        return value == "true"
-    try:
-        return int(value)
-    except ValueError:
-        pass
-    try:
-        number = float(value)
-    except ValueError:
-        return value
-    return number if math.isfinite(number) else value
 
 
 #: The user rail glyph (U+276F), built from its code point because the lint
@@ -773,69 +736,6 @@ def _size_panel(panel: Container, rows: int, cap: int) -> None:
     panel.styles.height = min(rows, cap) + 2
 
 
-class MenuPanel(Container):
-    """The unified menu: a floating panel above the editor, toggled by a bare
-    ``/model`` line -- it overlays the transcript without reflowing it.
-
-    Rows: every configured model, the active one marked as such (a selection
-    reuses the drive's ``/model <provider>/<model>`` line over the bridge),
-    then one add-model row per configured provider and a final row that adds a
-    whole new provider. A provider with no models is exactly what its add row
-    is for, so no provider is ever offered as an unreachable switch.
-    """
-
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
-
-    def __init__(self, chat: ChatApp) -> None:
-        # The app is passed in, not taken from ``self.app``: that property is
-        # typed ``App``, and the screens need the concrete front.
-        super().__init__()
-        self._chat = chat
-        # The height must be explicit before the first layout: as an overlay
-        # in the prompt row, an auto height cannot measure the list.
-        selectable = [choice for choice in chat.choices if choice.type != ECHO_IMPL]
-        configurable = [provider for provider in chat.providers if provider.type != ECHO_IMPL]
-        _size_panel(self, len(selectable) + len(configurable) + 1, 12)
-
-    def compose(self) -> ComposeResult:
-        app = self._chat
-        # Echo is a development adapter: a hand-written provider using it stays
-        # callable through /model, but it is never offered by the menu.
-        selectable = [choice for choice in app.choices if choice.type != ECHO_IMPL]
-        configurable = [provider for provider in app.providers if provider.type != ECHO_IMPL]
-        options: list[Option] = [
-            Option(
-                choice.label + ("  ← current" if choice.selection == app.selection else ""),
-                id=f"model:{choice.selection}",
-            )
-            for choice in selectable
-        ]
-        options.extend(
-            Option(f"add model · {provider.name}", id=f"add:{provider.name}") for provider in configurable
-        )
-        options.append(Option("add provider…", id="add"))
-        yield OptionList(*options, id="menu", markup=False)
-
-    def on_mount(self) -> None:
-        self.query_one(OptionList).focus()
-
-    def action_close(self) -> None:
-        """escape: leave the menu, changing nothing."""
-        self._chat.close_menu()
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Dispatch one row: send the /model line or push the form; the menu
-        closes unless the form takes over the floor."""
-        option_id = event.option.id or ""
-        self._chat.close_menu()
-        if option_id == "add":
-            self._chat.push_screen(AddModelScreen(self._chat))
-        elif option_id.startswith("add:"):
-            self._chat.push_screen(AddModelScreen(self._chat, option_id.removeprefix("add:")))
-        elif option_id.startswith("model:"):
-            self._chat.switch_model(option_id.removeprefix("model:"))
-
-
 class OptionsPanel(Container):
     """The floating surface an ``options`` panel view mounts: the view's rows
     in a list above the editor, titled with the view's title.
@@ -953,209 +853,145 @@ class CommandPanel(Container):
         return None if index is None else options.get_option_at_index(index).id
 
 
-class AddModelScreen(ModalScreen[None]):
-    """The add-model form: one model under an existing provider, or a whole new
-    provider with its first model.
+class InfoPanel(Container):
+    """The floating surface an ``info`` panel view mounts: the view's body
+    under its title, above the editor -- read-only, no rows and nothing to
+    choose. The panel takes the focus only so escape has a place to land; the
+    editor stays off the floor while it is up, and ``close_panel`` gives the
+    floor back."""
 
-    The provider mode comes from the menu row that pushed the form; ``None``
-    asks for the provider's connection fields too. Saving writes config.yaml
-    only -- the form never sees a credential, ``secret`` is the name of one --
-    then reloads the front's catalogue and asks the drive for the new
-    ``provider/model`` selection. The write happens here, on the TUI thread:
-    one small file rewrite, deliberately tiny I/O with no loops; handing it to
-    the trio side would need a new bridge kind for one write.
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
+
+    can_focus = True
+
+    def __init__(self, chat: ChatApp, name: str, view: PanelView) -> None:
+        # The app is passed in, not taken from ``self.app``: that property is
+        # typed ``App``, and the screens need the concrete front.
+        super().__init__()
+        self._chat = chat
+        self._body = Text()
+        self.show(name, view)
+
+    def show(self, name: str, view: PanelView) -> None:
+        """Point the panel at one info view: the title, the body and the
+        height -- its border plus the body's lines, capped, explicit before
+        the first layout since as an overlay in the prompt row an auto height
+        cannot measure the text. Before the mount the body waits for
+        ``compose``; afterwards the standing text is updated where it is."""
+        self.panel = name
+        self.border_title = view.title
+        self._body = Text(view.body)
+        _size_panel(self, len(view.body.splitlines()), 12)
+        if self.is_mounted:
+            self.query_one(Static).update(self._body)
+            self.refresh(layout=True)
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._body)
+
+    def on_mount(self) -> None:
+        """The focus lands on the panel, so its escape binding has a holder."""
+        self.focus()
+
+    def action_close(self) -> None:
+        """escape: leave the panel, choosing nothing."""
+        self._chat.close_panel()
+
+
+class PanelFormScreen(ModalScreen[None]):
+    """The modal sheet a ``form`` panel view mounts: the view's fields as
+    labelled inputs in order, titled with the view's title.
+
+    The sheet knows no panel semantics: each field is a label and an input
+    whose id is ``field-`` plus the field's name -- an identifier, where a
+    value never goes. Enter walks the inputs in order and the last one submits
+    the form as the mapping of every field's name to its value, the event
+    stopped here so the app's own submitted-line handler never sees it. The
+    sheet stays up while the panel resolves the submission: a rejected form
+    comes back as a view and refills the inputs in place, the reason under
+    them; a saved one is closed by the front. Escape closes it, saving
+    nothing.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "cancel")]
 
-    def __init__(
-        self,
-        chat: ChatApp,
-        provider: str | None = None,
-        *,
-        model: str = "",
-        name: str = "",
-    ) -> None:
+    def __init__(self, chat: ChatApp, name: str, view: PanelView) -> None:
         super().__init__()
         self._chat = chat
-        self._provider = provider
-        self._model_id = model
-        self._name = name
+        #: The panel whose form the sheet shows.
+        self.panel = name
+        self._title = view.title
+        self._preamble = view.body
+        self._fields: tuple[PanelField, ...] = ()
+        self._error = ""
+        self.show(view)
+
+    def show(self, view: PanelView) -> None:
+        """Point the sheet at one form view: the title, the fields and the
+        error. Before the mount the fields wait for ``compose``; afterwards the
+        standing inputs take the new values in place -- textual prunes a
+        removed widget a turn later, so a rebuild under an id still in use
+        clashes -- and the focus returns to the first field."""
+        self._title = view.title
+        self._preamble = view.body
+        self._fields = view.fields
+        self._error = view.error
+        if not self.is_mounted:
+            return
+        self.query_one("#panel-form", Container).border_title = view.title
+        for field in view.fields:
+            self.query_one(f"#field-{field.name}", Input).value = field.value
+        error = self.query_one("#form-error", Static)
+        error.update(Text(view.error))
+        error.display = bool(view.error)
+        self._first().focus()
+
+    def _inputs(self) -> list[Input]:
+        """The inputs in field order."""
+        return [self.query_one(f"#field-{field.name}", Input) for field in self._fields]
+
+    def _first(self) -> Input:
+        """The first field's input, where the focus and the walk start."""
+        return self.query_one(f"#field-{self._fields[0].name}", Input)
 
     def compose(self) -> ComposeResult:
-        new_provider = self._provider is None
-        with Container(id="add-model") as box:
-            box.border_title = "add provider" if new_provider else f"add model · {self._provider}"
-            if new_provider:
-                types = ", ".join(self._chat.types) or "(no adapters discovered)"
-                yield Static("provider")
-                yield Input(id="provider", placeholder="glm")
-                yield Static("type")
-                yield Input(id="type", placeholder=types)
-                yield Static("base url (optional)")
-                yield Input(id="url", placeholder="(adapter default)")
-                yield Static("secret name (optional)")
-                yield Input(id="secret", placeholder="glm_api_key")
-            yield Static("model name")
-            yield Input(id="name", value=self._name, placeholder="glm-5.3")
-            yield Static("model id")
-            yield Input(id="model-id", value=self._model_id, placeholder="glm-4.5")
-            yield Static("params (optional, key=value,...)")
-            yield Input(id="params", placeholder="max_tokens=8192, temperature=0.7")
-            yield Static("", id="error")
+        with Container(id="panel-form") as box:
+            box.border_title = self._title
+            if self._preamble:
+                yield Static(Text(self._preamble))
+            for field in self._fields:
+                yield Static(Text(field.label))
+                yield Input(
+                    field.value,
+                    placeholder=field.placeholder,
+                    password=field.secret,
+                    id=f"field-{field.name}",
+                )
+            error = Static(Text(self._error), id="form-error")
+            error.display = bool(self._error)
+            yield error
 
     def on_mount(self) -> None:
-        self.query_one(f"#{self._fields()[0]}", Input).focus()
-
-    def _fields(self) -> tuple[str, ...]:
-        """The input ids in compose order; enter walks them and the last saves."""
-        if self._provider is None:
-            return ("provider", "type", "url", "secret", "name", "model-id", "params")
-        return ("name", "model-id", "params")
+        if self._fields:
+            self._first().focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """Enter walks the fields in order; the last one submits the form.
         Stopped here so the app's own submitted-line handler never treats a
         form field as a chat line."""
         event.stop()
-        fields = self._fields()
-        field_id = event.input.id or ""
-        index = fields.index(field_id) if field_id in fields else len(fields) - 1
-        if index + 1 >= len(fields):
-            self._save()
+        inputs = self._inputs()
+        index = inputs.index(event.input) if event.input in inputs else len(inputs) - 1
+        if index + 1 >= len(inputs):
+            form = {field.name: widget.value for field, widget in zip(self._fields, inputs, strict=True)}
+            self._chat.submit_panel(self.panel, form)
         else:
-            self.query_one(f"#{fields[index + 1]}", Input).focus()
+            inputs[index + 1].focus()
 
     def action_cancel(self) -> None:
         """escape: leave the form, saving nothing."""
         self.dismiss(None)
-
-    def _save(self) -> None:
-        """Validate, write config.yaml, then select the new model; the form
-        stays up over any problem.
-
-        The config is re-read whole and re-written whole, so sections the form
-        knows nothing about survive.
-        """
-        provider = self._provider
-        type_name = ""
-        url = ""
-        secret = ""
-        if provider is None:
-            provider = self.query_one("#provider", Input).value.strip()
-            type_name = self.query_one("#type", Input).value.strip()
-            url = self.query_one("#url", Input).value.strip()
-            secret = self.query_one("#secret", Input).value.strip()
-        name = self.query_one("#name", Input).value.strip()
-        model_id = self.query_one("#model-id", Input).value.strip()
-        raw_params = self.query_one("#params", Input).value.strip()
-        error = self._reject(provider, type_name, name, model_id)
-        params: dict[str, Any] = {}
-        if error is None:
-            try:
-                params = _parse_params(raw_params)
-            except ValueError as exc:
-                error = str(exc)
-        if error is not None:
-            self.query_one("#error", Static).update(error)
-            return
-        try:
-            selection = self._persist(
-                provider,
-                name,
-                model_id,
-                type_name=type_name,
-                url=url,
-                secret=secret,
-                params=params,
-            )
-        except Exception as exc:  # a broken or unwritable file must not kill the front
-            self.query_one("#error", Static).update(f"cannot save: {exc}")
-            return
-        self._chat.refresh_catalogue()
-        self._chat.switch_model(selection)
-        self._chat.show_notice(f"selected {selection}")
-        self.dismiss()
-
-    def _reject(self, provider: str, type_name: str, name: str, model_id: str) -> str | None:
-        """The first problem with the form's fields, or None when it can save."""
-        if self._provider is None:
-            if not provider:
-                return "provider: required"
-            if "/" in provider:
-                return "provider: must not contain '/'"
-            if any(info.name == provider for info in self._chat.providers):
-                return f"provider {provider!r} already exists"
-            if not type_name:
-                return "type: required"
-            if type_name not in self._chat.types:
-                known = ", ".join(self._chat.types) or "none"
-                return f"type: unknown adapter {type_name!r}; available: {known}"
-        if not name:
-            return "model name: required"
-        if "/" in name:
-            return "model name: must not contain '/'"
-        if any(choice.provider == provider and choice.name == name for choice in self._chat.choices):
-            return f"{provider}/{name} already exists"
-        if not model_id:
-            return "model id: required"
-        return None
-
-    def _persist(
-        self,
-        provider: str,
-        name: str,
-        model_id: str,
-        *,
-        type_name: str,
-        url: str,
-        secret: str,
-        params: dict[str, Any],
-    ) -> str:
-        """One merged rewrite of the configuration layer that owns the provider.
-
-        The layers merge one level deep, so the project layer's provider table
-        replaces the user layer's whole table. A model added to the shadowed
-        user table would never be read; the form therefore writes wherever the
-        provider already lives, and puts a new provider in the user file. The
-        form writes no credential: ``secret`` is only a credential's name.
-        """
-        project_path = project_config_file()
-        project_raw = read_yaml(project_path, what="project configuration")
-        user_path = config_file()
-        user_raw = read_yaml(user_path, what="configuration")
-        if _provider_entry(project_raw, provider) is not None:
-            path, raw = project_path, project_raw
-        else:
-            path, raw = user_path, user_raw
-        section = raw.setdefault("provider", {})
-        if not isinstance(section, dict):
-            raise ValueError("provider: not a table")
-        if self._provider is None:
-            if (
-                _provider_entry(project_raw, provider) is not None
-                or _provider_entry(user_raw, provider) is not None
-            ):
-                raise ValueError(f"provider {provider!r} already exists")
-            section[provider] = {
-                "type": type_name,
-                **({"url": url} if url else {}),
-                **({"secret": secret} if secret else {}),
-            }
-        provider_table = section.get(provider)
-        if not isinstance(provider_table, dict):
-            raise ValueError(f"provider {provider!r} is no longer configured")
-        models = provider_table.setdefault("model", {})
-        if not isinstance(models, dict):
-            raise ValueError(f"provider.{provider}.model: not a table")
-        if name in models:
-            raise ValueError(f"{provider}/{name} already exists")
-        entry: dict[str, Any] = {"id": model_id}
-        if params:
-            entry["params"] = params
-        models[name] = entry
-        write_yaml(path, raw)
-        return f"{provider}/{name}"
+        self._chat.close_panel()
 
 
 class BarSurface(Horizontal):
@@ -1249,12 +1085,12 @@ class ChatApp(App[None]):
     Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
     #attachment-hint { height: 1; width: 1fr; padding: 0 2; }
     #prompt-row { height: auto; width: 1fr; margin-top: 1; border: round $panel; padding: 0 1; }
-    MenuPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
-    MenuPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
-    MenuPanel #menu:focus { border: none; }
     OptionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     OptionsPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     OptionsPanel #menu:focus { border: none; }
+    InfoPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
+    InfoPanel:focus { border: round $panel; }
+    InfoPanel Static { width: 1fr; }
     CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     CommandPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
@@ -1279,7 +1115,7 @@ class ChatApp(App[None]):
     #viewer-body { height: auto; }
     #viewer-text { width: 1fr; }
     #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
-    #add-model { border: round $primary; background: $panel; padding: 1 2; width: 46; }
+    #panel-form { border: round $primary; background: $panel; padding: 1 2; width: 46; }
     """
 
     #: The default chords. ``keymap.yaml`` replaces them per action; the
@@ -1309,11 +1145,9 @@ class ChatApp(App[None]):
         self,
         bridge: Bridge,
         *,
-        choices: Sequence[ModelChoice] = (),
-        providers: Sequence[ProviderInfo] = (),
-        types: Sequence[str] = (),
+        labels: Mapping[str, str] = {},
         selection: str | None = None,
-        open_menu: bool = False,
+        open_panel: str | None = None,
         commands: Sequence[tuple[str, str]] = (),
         notice: str | None = None,
         history_of: Callable[[], Sequence[str]] | None = None,
@@ -1323,15 +1157,13 @@ class ChatApp(App[None]):
     ) -> None:
         super().__init__()
         self._bridge = bridge
-        #: Every selectable model, in configuration order.
-        self.choices: tuple[ModelChoice, ...] = tuple(choices)
-        #: Every configured provider; each gets an add-model row.
-        self.providers: tuple[ProviderInfo, ...] = tuple(providers)
-        #: The adapter names a new provider may use.
-        self.types: tuple[str, ...] = tuple(types)
-        #: No model selected: the menu is the session's first surface, so a
-        #: session never runs with an implied model.
-        self._open_menu = open_menu
+        #: Every selectable model's ribbon label by selection id; the
+        #: catalogue is the panel's to read, the ribbon only names the
+        #: selection.
+        self._labels: dict[str, str] = dict(labels)
+        #: No model selected: the model panel is the session's first surface,
+        #: so a session never runs with an implied model.
+        self._first_panel = open_panel
         #: A setup-time problem to report once the front is mounted.
         self._notice = notice
         #: The completion catalogue: (bare name, one-line summary) pairs. The
@@ -1368,11 +1200,13 @@ class ChatApp(App[None]):
         #: alt+up/alt+down points at. ``ctrl+t`` toggles the selected one.
         self._details: list[_Foldable] = []
         self._detail_index = -1
-        #: The floating menu while it is open; None when closed.
-        self._menu: MenuPanel | None = None
-        #: The floating options panel while one is up -- the panel's rows --
-        #: and None with none; while it is up the editor holds no floor.
-        self._panel: OptionsPanel | None = None
+        #: The floating panel while one is up -- an options view's rows or an
+        #: info view's body -- and None with none; while it is up the editor
+        #: holds no floor.
+        self._panel: OptionsPanel | InfoPanel | None = None
+        #: The form sheet while one is up, and None with none; a modal, so
+        #: the screen itself is the floor's holder, and the editor is off it.
+        self._form: PanelFormScreen | None = None
         #: The slash completion panel while it is up; None when closed.
         self._command_panel: CommandPanel | None = None
         #: Called on the app thread once mounted; ChatUI holds its early
@@ -1418,14 +1252,15 @@ class ChatApp(App[None]):
         self._paint_ribbon()
         if self._notice:
             self.show_notice(self._notice)
-        # What queued while the app was starting lands before the menu: a
-        # valueless --resume asks for the sessions panel, and a menu mounted
-        # first would be pruned before its own compose, its list never built.
+        # What queued while the app was starting lands before the first
+        # surface: a valueless --resume asks for the sessions panel, and a
+        # panel mounted first would be pruned before its own compose, its
+        # list never built.
         if self._on_ready is not None:
             self._on_ready()
-        if self._open_menu and self._bar is None and self._panel is None:
+        if self._first_panel is not None and self._bar is None and self._panel is None and self._form is None:
             self.show_notice("no model selected — choose one from the menu")
-            self.toggle_menu()
+            self.open_panel(self._first_panel)
         self.query_one("#prompt-editor", TextArea).focus()
 
     @property
@@ -1433,22 +1268,10 @@ class ChatApp(App[None]):
         """The active ``provider/model`` selection, or None."""
         return self._selection
 
-    def switch_model(self, selection: str) -> None:
-        """Select one model: the drive's ``/model provider/model`` line."""
-        self._bridge.send(f"/model {selection}")
-
-    def refresh_catalogue(self) -> None:
-        """Re-read the provider configuration after the form wrote it; a broken
-        catalogue keeps the old data and says why."""
-        try:
-            config = load()
-            found_choices = choices(config.plugin_config)
-            found_providers = providers(config.plugin_config)
-        except (CatalogueError, CocoError) as exc:
-            self.show_notice(f"cannot reload models: {exc}")
-            return
-        self.choices = found_choices
-        self.providers = found_providers
+    def set_model_labels(self, labels: Mapping[str, str]) -> None:
+        """The catalogue's labels after the drive reloaded the configuration:
+        every selectable model's ribbon label by selection id, repainted."""
+        self._labels = dict(labels)
         self._paint_ribbon()
 
     def action_swallow_tab(self) -> None:
@@ -1457,26 +1280,20 @@ class ChatApp(App[None]):
         self._accept_command()
 
     def toggle_menu(self) -> None:
-        """Open or close the floating menu above the editor -- the unified entry
-        is a bare ``/model`` line. A modal (the add form) or a pending panel
-        bar owns the floor while it is up, so the entry does nothing then."""
+        """Open or close the model panel above the editor -- the menu a bare
+        ``/model`` line toggles, a contributed panel the front knows only by
+        name. The front hands over the active selection so the panel can mark
+        the current row. A modal (a form) or a pending panel bar owns the
+        floor while it is up, so the entry does nothing then."""
         if isinstance(self.screen, ModalScreen) or self._bar is not None:
             return
-        if self._menu is not None:
-            self.close_menu()
+        panel = self._panel
+        if panel is not None and panel.panel == MODEL:
+            self.close_panel()
             return
         self.close_panel()  # the panels never share the floor
         self.close_commands()
-        panel = MenuPanel(self)
-        self._menu = panel
-        self._float_above_prompt(panel)
-
-    def close_menu(self) -> None:
-        """Take the menu down and put the cursor back in the editor."""
-        panel, self._menu = self._menu, None
-        if panel is not None:
-            panel.remove()
-        self.query_one("#prompt-editor", TextArea).focus()
+        self.open_panel(MODEL, self._selection)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         """Slash completion: a bare ``/word`` opens the candidate list and
@@ -1491,7 +1308,7 @@ class ChatApp(App[None]):
             return
         prefix = value[1:]
         candidates = [(name, summary) for name, summary in self.commands if name.startswith(prefix)]
-        if not candidates or self._menu is not None or self._panel is not None:
+        if not candidates or self._panel is not None:
             self.close_commands()
             return
         panel = self._command_panel
@@ -1549,26 +1366,21 @@ class ChatApp(App[None]):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """The completion keys exist only while the panel is up; with it down
-        the key travels on to the focused widget (the menu's own list, or the
-        editor's own handling). The prompt actions need the editor to own the
-        floor: while a modal (the add form), a pending panel bar, or the
-        menu's or the picker's list holds it, enter and shift+enter stay
-        theirs. The approval keys exist only while a bar is up to answer."""
+        the key travels on to the focused widget (the picker's own list, or
+        the editor's own handling). The prompt actions need the editor to own
+        the floor: while a modal (a form sheet), a pending panel bar, or a
+        floating panel's list holds it, enter and shift+enter stay theirs.
+        The approval keys exist only while a bar is up to answer."""
         if action in ("approve", "refuse"):
             return self._bar is not None
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
         if action in ("detail_up", "detail_down", "open_detail", "open_usage"):
-            return (
-                not isinstance(self.screen, ModalScreen)
-                and self._menu is None
-                and self._panel is None
-            )
+            return not isinstance(self.screen, ModalScreen) and self._panel is None
         if action in ("submit_prompt", "prompt_newline", "paste_image"):
             return (
                 not isinstance(self.screen, ModalScreen)
                 and self._bar is None
-                and self._menu is None
                 and self._panel is None
             )
         return True
@@ -1773,68 +1585,132 @@ class ChatApp(App[None]):
     def show_panel(self, name: str, view: PanelView) -> None:
         """Mount one panel's view; the host knows no panel semantics.
 
-        A ``bar`` takes the floor: the floating panels close, the docked
+        A ``bar`` takes the floor: every other panel closes, the docked
         surface fills with the view and shows, the editor can take no focus
         and submit nothing, and the first button holds the focus so the
         action keys land on the bar. The ribbon reads waiting while the bar
         is the gate's own panel. An ``options`` view floats the picker above
-        the editor -- the menu and the completion close first, since the
-        panels never share the floor -- with the editor off the floor and the
-        rows holding the focus; a second view refills the standing picker in
-        place. A picker asked for while a bar is up is refused and reported:
-        the gate's question owns the floor until it is answered. The other
-        kinds have no surface yet: the front reports that and mounts nothing.
+        the editor and an ``info`` view a read-only panel in the same place;
+        a ``form`` view raises a modal sheet with the editor off the floor
+        and the first field focused. The three give way to one another --
+        the panels never share the floor -- and a second view refills the
+        standing surface in place. Any of them asked for while a bar is up
+        is refused and reported: the gate's question owns the floor until it
+        is answered. A kind the front has no surface for is reported and
+        mounts nothing.
         """
         if view.kind == "options":
             self._show_options(name, view)
             return
-        if view.kind != "bar":
-            self.show_notice(f"panel kind {view.kind!r} is not supported yet")
+        if view.kind == "info":
+            self._show_info(name, view)
             return
-        self.close_menu()
-        panel, self._panel = self._panel, None
-        if panel is not None:
-            panel.remove()
-        self.close_commands()  # the floating panels never share a floor with a bar
+        if view.kind == "form":
+            self._show_form(name, view)
+            return
+        if view.kind != "bar":
+            self.show_notice(f"panel kind {view.kind!r} is not supported")
+            return
+        self._close_floating()  # the floating panels never share a floor with a bar
+        self._close_form()
+        self.close_commands()
         self._bar = (name, view)
         self.query_one("#approval-bar", BarSurface).show(name, view)
         self._floor(False)
         if name == APPROVAL:
             self.approval_waiting()
 
-    def _show_options(self, name: str, view: PanelView) -> None:
-        """Float an ``options`` view above the editor: the menu and the
-        completion give way, the editor leaves the floor, and the standing
-        picker takes the new rows or a fresh one mounts with the focus."""
+    def _floatable(self, name: str) -> bool:
+        """Whether a floating view may mount now. Refused and reported while
+        a bar is up -- the gate's question owns the floor; otherwise the
+        completion gives way and the editor leaves the floor for whatever
+        mounts."""
         if self._bar is not None:
             self.show_notice(f"(panel {name!r} waits: answer the bar first)")
-            return
-        self.close_menu()
-        self.close_commands()  # the floating panels never share the floor
+            return False
+        self.close_commands()
         self._floor(False)
+        return True
+
+    def _show_options(self, name: str, view: PanelView) -> None:
+        """Float an ``options`` view above the editor: the form sheet gives
+        way -- the panels never share the floor -- and the standing picker
+        takes the new rows, or a fresh one mounts with the focus."""
+        if not self._floatable(name):
+            return
+        self._close_form()
         panel = self._panel
-        if panel is None:
-            panel = OptionsPanel(self, name, view)
-            self._panel = panel
-            self._float_above_prompt(panel)
-        else:
+        if isinstance(panel, OptionsPanel):
             panel.show(name, view)
+            return
+        self._close_floating()
+        panel = OptionsPanel(self, name, view)
+        self._panel = panel
+        self._float_above_prompt(panel)
+
+    def _show_info(self, name: str, view: PanelView) -> None:
+        """Float an ``info`` view where the picker floats: the form sheet gives
+        way, and the standing info panel takes the new body, or a fresh one
+        mounts with the focus."""
+        if not self._floatable(name):
+            return
+        self._close_form()
+        panel = self._panel
+        if isinstance(panel, InfoPanel):
+            panel.show(name, view)
+            return
+        self._close_floating()
+        panel = InfoPanel(self, name, view)
+        self._panel = panel
+        self._float_above_prompt(panel)
+
+    def _show_form(self, name: str, view: PanelView) -> None:
+        """Raise a ``form`` view as a modal sheet: the floating panel gives
+        way, and the standing sheet takes a second view in place -- a rejected
+        form comes back with its reason -- or a fresh one is pushed with the
+        first field focused."""
+        if not self._floatable(name):
+            return
+        self._close_floating()
+        form = self._form
+        if form is not None and self.screen is form:
+            form.show(view)
+            return
+        form = PanelFormScreen(self, name, view)
+        self._form = form
+        self.push_screen(form)
+
+    def _close_floating(self) -> None:
+        """Take the floating panel down, if one stands; the floor is the
+        caller's to hand back."""
+        panel, self._panel = self._panel, None
+        if panel is not None:
+            panel.remove()
+
+    def _close_form(self) -> None:
+        """Take the form sheet down when it is the current screen; a sheet
+        buried under another modal is left where it is, since a pop would
+        take the wrong screen."""
+        form, self._form = self._form, None
+        if form is not None and self.screen is form:
+            form.dismiss()
 
     def close_panel(self) -> None:
-        """Take the pending panel down -- the bar, the floating picker, or
-        both -- and put the editor back on the floor; with nothing pending
-        there is nothing to do. The gate's own panel answers the ribbon on
-        its way down."""
+        """Take the pending panel down -- the bar, the floating panel, the
+        form sheet, or any of them together -- and put the editor back on
+        the floor; with nothing pending there is nothing to do. The gate's
+        own panel answers the ribbon on its way down."""
         bar, self._bar = self._bar, None
-        panel, self._panel = self._panel, None
-        if bar is None and panel is None:
+        floating = self._panel is not None
+        sheet = self._form is not None
+        if bar is None and not floating and not sheet:
             return
         if bar is not None:
             self.query_one("#approval-bar", BarSurface).hide()
             if bar[0] == APPROVAL:
                 self.approval_answered()
-        if panel is not None:
-            panel.remove()
+        self._close_floating()
+        self._close_form()
         self._floor(True)
 
     def _floor(self, on: bool) -> None:
@@ -1846,19 +1722,24 @@ class ChatApp(App[None]):
         if on:
             editor.focus()
 
-    def submit_panel(self, name: str, value: str) -> None:
+    def submit_panel(self, name: str, value: str | Mapping[str, str]) -> None:
         """One action on the pending panel -- the bar's button or bound key,
-        the picker's row: the surface comes down at once -- the answer reads
-        snappy -- and the submission crosses to the panel server, where the
-        panel's ``submit`` resolves it."""
-        if self._bar is None and self._panel is None:
+        the picker's row, the form's fields. A bar or a picker comes down at
+        once -- the answer reads snappy -- and the form sheet stays up for
+        its resolution; the submission crosses to the panel server, where
+        the panel's ``submit`` resolves it: the sheet is refilled over a
+        rejected form and closed over a saved one."""
+        if self._bar is None and self._panel is None and self._form is None:
             return
-        self.close_panel()
+        if not isinstance(value, Mapping):
+            self.close_panel()
         self._bridge.intent(Intent("submit", name, value))
 
-    def open_panel(self, name: str) -> None:
-        """Ask the panel server for a panel's first view."""
-        self._bridge.intent(Intent("open", name))
+    def open_panel(self, name: str, payload: str | None = None) -> None:
+        """Ask the panel server for a panel's first view. ``payload`` is the
+        opener's context for the panel: the active selection, which the model
+        menu marks as the current row."""
+        self._bridge.intent(Intent("open", name, payload))
 
     def _press(self, key: str) -> None:
         """A bound action key (``y`` is approve, ``n`` refuse): the pending
@@ -2361,14 +2242,14 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def _model_label(self) -> str:
-        """The left half: the selected choice's label -- provider, model name
-        and wire id; with no selection it says so, and a selection the catalogue
-        no longer knows shows verbatim."""
+        """The left half: the selected model's label -- provider, model name
+        and wire id, as the catalogue named it when the front last read it;
+        with no selection it says so, and a selection the labels do not carry
+        shows verbatim."""
         selection = self._selection
         if selection is None:
             return "no model selected"
-        choice = next((found for found in self.choices if found.selection == selection), None)
-        return choice.label if choice is not None else selection
+        return self._labels.get(selection, selection)
 
     def _thinking_show(self) -> None:
         """Mount the in-place thinking row at the transcript tail: the
@@ -2504,21 +2385,19 @@ class ChatApp(App[None]):
 
 @dataclass(frozen=True, slots=True)
 class Front:
-    """What the front knows before the app starts: every selectable model, the
-    configured providers, the adapter types a new provider may name, the
-    remembered selection, and whether the menu takes the first surface.
+    """What the front knows before the app starts: every selectable model's
+    ribbon label by selection id, the remembered selection, and the panel
+    that takes the first surface when nothing is selected.
 
     ``error`` carries a catalogue that failed to parse: the front still starts
-    -- with no choices -- and reports why instead of dying at setup. ``notice``
+    -- with no labels -- and reports why instead of dying at setup. ``notice``
     carries a remembered selection that no longer resolves, so it is shown at
     mount instead of racing the app loop.
     """
 
-    choices: tuple[ModelChoice, ...]
-    providers: tuple[ProviderInfo, ...]
-    types: tuple[str, ...]
+    labels: Mapping[str, str]
     selection: str | None
-    open_menu: bool
+    open_panel: str | None
     error: str | None = None
     notice: str | None = None
 
@@ -2598,7 +2477,7 @@ class ChatUI(Plugin, Gate, Console):
         self._status = (left, right)
         ctx.provide(Gate, "ui", self)
         ctx.provide(Console, "ui", self)
-        front = self._front(self._types())
+        front = self._front()
         if self._use_tui():
             await self._start_tui(ctx, front)
         else:
@@ -2659,11 +2538,9 @@ class ChatUI(Plugin, Gate, Console):
         plugin = ctx.try_select(PromptHistory)
         app = ChatApp.configured(self._bindings)(
             bridge,
-            choices=front.choices,
-            providers=front.providers,
-            types=front.types,
+            labels=front.labels,
             selection=front.selection,
-            open_menu=front.open_menu,
+            open_panel=front.open_panel,
             commands=self._commands(ctx),
             notice=front.notice or front.error,
             history_of=plugin.current if plugin is not None else None,
@@ -2764,14 +2641,16 @@ class ChatUI(Plugin, Gate, Console):
                 self.report(f"(panel {intent.name!r} failed: {exc})")
 
     async def _handle(self, intent: Intent, ctx: Context, bridge: Bridge, app: ChatApp) -> None:
-        """One intent. An open shows the panel's first view, or says the
-        profile has none. A submission hands the value to the panel with the
-        bridge as its host, and the panel's answer decides what follows: a
-        string closes the panel and reports, a view re-renders the panel in
-        place, ``None`` closes it silently."""
+        """One intent. An open shows the panel's first view -- with the
+        opener's payload, a string when it carried one -- or says the profile
+        has none. A submission hands the value to the panel with the bridge as
+        its host, and the panel's answer decides what follows: a string
+        closes the panel and reports, a view re-renders the panel in place,
+        ``None`` closes it silently."""
         name = intent.name
         if intent.action == "open":
-            view = self._open_panel(name)
+            payload = intent.value if isinstance(intent.value, str) else None
+            view = self._open_panel(name, payload)
             if view is None:
                 self.report(f"(no panel {name!r} in this profile)")
             else:
@@ -2817,58 +2696,40 @@ class ChatUI(Plugin, Gate, Console):
         return commands
 
     @staticmethod
-    def _front(types: Sequence[str]) -> Front:
-        """What the front needs before the app starts: the catalogue read from
-        configuration, the adapter types a new provider may name, and the
-        remembered selection when the catalogue still resolves it.
+    def _front() -> Front:
+        """What the front needs before the app starts: the catalogue's labels
+        read from configuration, and the remembered selection when the
+        catalogue still resolves it.
 
-        A catalogue that does not parse empties the menu and carries its error
-        instead of killing setup. A stale remembered selection is dropped and
-        carried as a notice; a missing or malformed state file is simply no
-        selection. No selection opens the menu as the session's first surface.
+        A catalogue that does not parse leaves the labels empty and carries
+        its error instead of killing setup. A stale remembered selection is
+        dropped and carried as a notice; a missing or malformed state file is
+        simply no selection. No selection opens the model panel as the
+        session's first surface -- its add form is the way out of an empty or
+        a broken configuration.
         """
         error = None
         try:
-            config = load()
-            found_choices = choices(config.plugin_config)
-            found_providers = providers(config.plugin_config)
+            labels = _labels()
         except CatalogueError as exc:
             error = f"cannot read the model catalogue: {exc}"
-            found_choices, found_providers = (), ()
+            labels = {}
         selection = state.read_selection()
         notice = None
         if error is not None:
             # The catalogue is unreadable: show the error and the add path,
             # and leave the remembered selection for the drive to keep.
             selection = None
-        elif selection is not None and all(choice.selection != selection for choice in found_choices):
+        elif selection is not None and selection not in labels:
             notice = f"last model {selection!r} is not configured; run /model <provider>/<model>"
             selection = None
         return Front(
-            choices=found_choices,
-            providers=found_providers,
-            types=tuple(types),
+            labels=labels,
             selection=selection,
-            open_menu=selection is None,
+            open_panel=None if selection is not None else MODEL,
             error=error,
             notice=notice,
         )
-
-    @staticmethod
-    def _types() -> tuple[str, ...]:
-        """The adapter names a new provider may use: every discovered plugin
-        that provides ``Model``, by implementation name, sorted for display."""
-        try:
-            found = plugins()
-        except DiscoveryError:
-            return ()
-        names = {
-            impl
-            for discovered in found.values()
-            for capability, impl in discovered.cls.provides
-            if capability is Model and impl != ECHO_IMPL
-        }
-        return tuple(sorted(names))
 
     def _on_app_ready(self) -> None:
         """The app thread's mount hook: open the gate and flush what queued
@@ -3088,10 +2949,19 @@ class ChatUI(Plugin, Gate, Console):
             self._to_app(self._app.set_review, enabled)
 
     def refresh_models(self) -> None:
-        """The drive's configuration changed: re-read the catalogue on the app
-        thread. Line mode has no menu and does nothing."""
-        if self._app is not None:
-            self._to_app(self._app.refresh_catalogue)
+        """The drive's configuration changed: re-read the catalogue's labels
+        here and hand them to the app, which repaints the ribbon; the menu
+        reads the catalogue itself when it next opens. A catalogue that no
+        longer parses is reported and the old labels stay. Line mode has no
+        ribbon and does nothing."""
+        if self._app is None:
+            return
+        try:
+            labels = _labels()
+        except (CatalogueError, CocoError) as exc:
+            self.report(f"cannot reload models: {exc}")
+            return
+        self._to_app(self._app.set_model_labels, labels)
 
     def load_history(self, messages: Sequence[Message]) -> None:
         """Replay a loaded session onto the front; line mode has no transcript
