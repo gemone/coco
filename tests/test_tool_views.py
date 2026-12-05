@@ -156,20 +156,19 @@ def test_glob_counts_and_strips_the_cap_note():
 def test_grep_counts_hits_files_and_skips():
     hits = "notes.txt:1: alpha one\nnotes.txt:3: alpha three"
     v = view("grep", {"pattern": "alpha"}, hits)
-    assert (v.headline, v.meta, v.body) == ("alpha", "2 hits", hits)
-    assert v.detail == "2 hits in 1 files"
+    assert (v.headline, v.meta, v.body) == ("alpha", "2 hits · 1 files", hits)
+    assert v.detail == "", "the counts live on the rail; the fold keeps the line count"
     scoped = view("grep", {"pattern": "alpha", "path": "src"}, "src/a.py:1: alpha")
     assert scoped.headline == "alpha ~src"
-    assert scoped.detail == "1 hits in 1 files"
+    assert scoped.meta == "1 hits · 1 files"
 
 
 def test_grep_cap_and_skip_notes_move_to_the_status():
     capped = view("grep", {"pattern": "x"}, "a.txt:1: x\na.txt:2: x\n(stopped at 2 hits)")
-    assert capped.meta == "2+ hits"
+    assert capped.meta == "2+ hits · 1 files"
     assert capped.body == "a.txt:1: x\na.txt:2: x"
-    assert capped.detail == "2 hits in 1 files"
     skipped = view("grep", {"pattern": "x"}, "small.txt:1: alpha\n(skipped 1 oversized file)")
-    assert skipped.meta == "1 hits · skipped 1 oversized"
+    assert skipped.meta == "1 hits · 1 files · skipped 1 oversized"
     assert view("grep", {"pattern": "zebra"}, "(no matches)").meta == "no hits"
 
 

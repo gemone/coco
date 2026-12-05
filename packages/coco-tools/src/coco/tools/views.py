@@ -217,8 +217,9 @@ def _grep(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
 ) -> ToolView:
     """The rail row for ``grep``: the pattern -- with the searched path when
-    one was named -- as headline, the hit count as the status, the hits as
-    the folded body."""
+    one was named -- as headline, the hit count and the file count as the
+    status, the hits as the folded body. The detail line stays the host's
+    line count: the counts were on the rail twice."""
     pattern = str(arguments.get("pattern", ""))
     path = arguments.get("path")
     headline = f"{pattern} ~{path}" if path else pattern
@@ -230,16 +231,16 @@ def _grep(
         return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta="no hits")
     hits = [line for line in result.splitlines() if not line.startswith("(")]
     stopped = _STOPPED_HITS.search(result)
-    count = f"{stopped[1]}+ hits" if stopped else f"{len(hits)} hits"
-    if (skipped := _SKIPPED.search(result)) is not None:
-        count += f" · skipped {skipped[1]} oversized"
     files = {line.split(":", 1)[0] for line in hits}
-    detail = f"{len(hits)} hits in {len(files)} files" if hits else ""
+    meta = f"{stopped[1]}+ hits" if stopped else f"{len(hits)} hits"
+    if hits:
+        meta += f" · {len(files)} files"
+    if (skipped := _SKIPPED.search(result)) is not None:
+        meta += f" · skipped {skipped[1]} oversized"
     return ToolView(
         headline=_clip(headline, _HEADLINE_CHARS),
-        meta=count,
+        meta=meta,
         body="\n".join(hits) or None,
-        detail=detail,
     )
 
 
