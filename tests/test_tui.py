@@ -53,6 +53,7 @@ from coco.api import SessionInfo, ToolView, UiSpec
 from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
 from coco.core.paths import config_file, credentials_file, status_file
 from coco.core.yaml import read_yaml, write_yaml
+from coco.tools.views import ToolViews
 from conftest import RecordingFront
 from rich.console import Console, Group
 from rich.markdown import Markdown
@@ -1070,6 +1071,72 @@ async def test_a_view_with_a_one_line_body_leaves_the_result_to_the_export():
         assert block.export_text() == "run_command  ls\n    exit 0\n    raw-a\n    raw-b"
 
 
+async def test_a_views_one_line_body_lands_in_the_meta_slot():
+    """A one-line body has no fold to live under, so the rail carries it as
+    the metadata beside the view's status and duration -- a one-line
+    ``read_file`` reads as its path with its content, dim, not the path
+    alone; a failed view's line wears the error style with its status."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.show_tool(
+            {"call": "t1", "tool": "read_file", "args": '{"path": "a.txt"}', "result": "hello"},
+            ToolView(headline="a.txt", body="hello"),
+        )
+        (block,) = tool_blocks(app)
+        assert block.state == "done" and not block.has_detail
+        assert "  │ " not in block_text(block), "nothing to fold"
+        assert block_text(block).rstrip().endswith("hello"), "the line sits at the right edge"
+        assert style_of(block, "hello") == app._token("text-muted", "dim")
+
+        app.show_tool(
+            {"call": "t2", "tool": "grep", "args": '{"pattern": "x"}', "result": "src/a.py:1:x"},
+            ToolView(headline="x", meta="1 hits", body="src/a.py:1:x", duration=0.3),
+        )
+        second = tool_blocks(app)[1]
+        assert "1 hits · 0.3s · src/a.py:1:x" in block_text(second)
+        assert style_of(second, "src/a.py:1:x") == app._token("text-muted", "dim")
+
+        app.show_tool(
+            {"call": "t3", "tool": "run", "args": "{}", "result": "exit 1\nnope"},
+            ToolView(headline="ls", meta="exit 1", body="nope", failed=True),
+        )
+        failed = tool_blocks(app)[2]
+        assert "exit 1 · nope" in block_text(failed)
+        assert style_of(failed, "nope").lower() == app._token("error", "red").lower()
+
+
+async def test_a_one_line_read_file_keeps_its_content_through_the_shipped_views():
+    """End to end through the shipped views: a one-line file shows its
+    content on the rail, while ``write_file``'s one-line result -- already
+    summarized by its status -- adds nothing beside it."""
+    views = ToolViews()
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        read = views.tool_view("read_file", {"path": "a.txt"}, "hello", 0.01)
+        assert read is not None
+        app.show_tool(
+            {"call": "t1", "tool": "read_file", "args": '{"path": "a.txt"}', "result": "hello"}, read
+        )
+        line = tool_blocks(app)[0]
+        assert block_text(line).startswith("● read_file  a.txt")
+        assert block_text(line).rstrip().endswith("hello")
+
+        written = views.tool_view("write_file", {"path": "n.txt"}, "created n.txt (3 lines, 13 bytes)", 0.01)
+        assert written is not None
+        app.show_tool(
+            {
+                "call": "t2",
+                "tool": "write_file",
+                "args": '{"path": "n.txt"}',
+                "result": "created n.txt (3 lines, 13 bytes)",
+            },
+            written,
+        )
+        text = block_text(tool_blocks(app)[1])
+        assert "created (3 lines, 13 bytes)" in text
+        assert text.count("created") == 1, "the status summarizes the result; the line adds no echo"
+
+
 def test_the_duration_reads_as_seconds_then_minutes():
     """Nothing under 0.05s or while the call runs; tenths under a minute;
     ``m:ss`` beyond."""
@@ -1097,11 +1164,37 @@ def test_the_meta_text_joins_the_view_and_falls_back_to_the_result():
     assert meta_text(view, "done", "ignored").style == "dim"
     failed = ToolView(headline="ls", meta="exit 1", failed=True)
     assert meta_text(failed, "failed", "ignored").style == "red"
-    assert _meta_text(ToolView(headline="ls"), "done", "ignored", "red") is None
+    assert _meta_text(ToolView(headline="ls"), "done", "ignored\nsecond", "red") is None
     assert meta_text(None, "failed", "(error: boom)\nmore").plain == "(error: boom)"
     assert meta_text(None, "done", "created n.txt (3 lines, 13 bytes)").style == "dim"
     assert _meta_text(None, "done", "exit 1\nstdout:", "red") is None, "the exit line is a view's job now"
     assert _meta_text(None, "running", "", "red") is None
+
+
+def test_the_meta_text_carries_a_fold_of_one_line():
+    """The fold's single line joins the view's parts: a body the view named
+    always, the raw result only under a view that gave no status (write_file's
+    status already summarizes its result line); a multi-line fold stays off
+    the rail, as does a running row's sketch."""
+    hits = ToolView(headline="x", meta="1 hits", body="src/a.py:1:x", duration=0.3)
+    assert meta_text(hits, "done", "ignored").plain == "1 hits · 0.3s · src/a.py:1:x"
+    assert meta_text(ToolView(headline="a.txt", body="hello"), "done", "raw").plain == "hello"
+    assert meta_text(ToolView(headline="a.txt", body="  hello\n"), "done", "raw").plain == "hello"
+    failed = ToolView(headline="ls", body="nope", failed=True)
+    assert meta_text(failed, "failed", "raw").plain == "nope"
+    assert meta_text(failed, "failed", "raw").style == "red"
+
+    silent = ToolView(headline="t", duration=0.2)
+    assert meta_text(silent, "done", "one line").plain == "0.2s · one line", "no status: the result speaks"
+    stated = ToolView(headline="n.txt", meta="created (3 lines, 13 bytes)")
+    raw = "created n.txt (3 lines, 13 bytes)"
+    assert meta_text(stated, "done", raw).plain == "created (3 lines, 13 bytes)"
+
+    assert meta_text(ToolView(headline="x", meta="1 hits", body="a\nb"), "done", "raw").plain == "1 hits"
+    assert _meta_text(ToolView(headline="x", body="  "), "done", "raw", "red") is None
+    assert _meta_text(ToolView(headline="x"), "done", "two\nlines", "red") is None
+    sketch = ToolView(headline="x", meta="searching", body="sketch")
+    assert meta_text(sketch, "running", "").plain == "searching", "a running row's body is no result yet"
 
 
 async def test_a_streamed_reply_shows_in_one_live_block_before_the_finish():

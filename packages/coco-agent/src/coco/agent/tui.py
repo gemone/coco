@@ -254,17 +254,24 @@ def _meta_text(view: ToolView | None, state: str, result: str, error: str) -> Te
     """The right-aligned rail metadata.
 
     A view decides: its ``meta`` and the duration the host formats join on
-    `` · ``, error-styled when the call failed and dim otherwise. Without a
-    view the rail reads the result itself: a single-line result has no detail
-    line to live under, so the rail carries it (``created n.txt (3 lines, 13
-    bytes)``) and a failure's first line is its reason; a longer result folds
-    beneath instead.
+    `` · ``, error-styled when the call failed and dim otherwise. The fold's
+    one line joins them when nothing unfolds it -- a one-line ``body`` is
+    content the rail would otherwise drop (a one-line ``read_file`` showed
+    only its path), and a raw one-line result stands in the same way when the
+    view gave no status of its own; under a view that did give one the raw
+    line is already summarized there. Without a view the rail reads the
+    result itself: a single-line result has no detail line to live under, so
+    the rail carries it (``created n.txt (3 lines, 13 bytes)``) and a
+    failure's first line is its reason; a longer result folds beneath instead.
     """
     if view is not None:
         parts = [part for part in (view.meta, _duration(view.duration)) if part]
-        if not parts:
-            return None
-        return Text(" · ".join(parts), style=error if view.failed else "dim")
+        fold = view.body if view.body is not None else result
+        lines = fold.splitlines()
+        line = lines[0].strip() if state != "running" and len(lines) == 1 else ""
+        if line and (view.body is not None or not view.meta):
+            parts.append(line)
+        return Text(" · ".join(parts), style=error if view.failed else "dim") if parts else None
     lines = result.splitlines()
     first = lines[0] if lines else ""
     if state == "failed" and first:
@@ -558,8 +565,9 @@ class ToolBlock(Static):
     result text alone shapes it otherwise. A completed call whose folded text
     runs to more than one line grows one dim detail line under the rail
     (``n lines``); ``expanded`` unfolds the stored text beneath it. A one-line
-    result -- ``wrote notes.txt (3 lines, 12 bytes)``, ``exit 0`` -- has
-    nothing to unfold, so it stays on the rail and offers no fold. The loop
+    result -- ``wrote notes.txt (3 lines, 12 bytes)``, ``exit 0``, a view's
+    one-line body -- has nothing to unfold, so it stays on the rail as the
+    metadata and offers no fold. The loop
     already bounds results, so the whole text lives on the block and the fold
     adds no state of its own. The view is display only: the stored result
     stays the raw text, and the export carries that.
