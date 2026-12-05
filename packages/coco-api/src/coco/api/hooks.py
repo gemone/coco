@@ -153,6 +153,29 @@ class ToolReviewSpec:
         ...
 
 
+class CommandRuleSpec:
+    """Extension point: a deterministic verdict on one shell command.
+
+    The loop consults this between its static command rules and the model
+    reviewer, so a plugin can answer for the commands it knows -- path-scoped
+    policies, project conventions, anything a table can express -- without a
+    model round-trip. Implementations answer ``allow`` or ``deny`` with a
+    :class:`ToolVerdict`, or decline with ``None``; an ``ask`` is not a hook
+    answer -- a hook that cannot decide declines, and the reviewer and the
+    gate decide. pluggy hands the caller one coroutine per implementation and
+    the caller walks them in delivery order; the first ``allow`` approves
+    (a REVIEW line names the reason), the first ``deny`` refuses with its
+    reason as the call's result text. A failure unwinds to the caller, which
+    reports it in-band as a REVIEW event and steps past -- a broken hook must
+    not stop the agent and never approves in its place. A hook with no
+    implementations means nothing hooks here.
+    """
+
+    @hookspec
+    async def command_rule(self, command: str) -> ToolVerdict | None:
+        ...
+
+
 @dataclass(frozen=True)
 class CommandVerdict:
     """One policy's answer for a shell command: serve it, deny it, or run it.
