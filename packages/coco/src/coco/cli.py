@@ -8,6 +8,7 @@ at startup -- the core neither knows nor imports them.
 """
 
 import sys
+import warnings
 from functools import partial
 from importlib.metadata import entry_points
 from typing import NoReturn
@@ -26,6 +27,14 @@ app = typer.Typer(
     help="A coding agent named coco: assemble a profile and drive it.",
     context_settings={"help_option_names": ["-h", "--help"]},
 )
+
+#: trafilatura's downloads module imports urllib3's socks contrib at import
+#: time, and urllib3 warns when PySocks is missing. Every installed plugin
+#: distribution's module loads at discovery regardless of the selected
+#: profile, so a workspace with coco-web-fetch installed would print the
+#: warning on every command; coco never configures a SOCKS proxy, so the
+#: warning is noise on this surface.
+warnings.filterwarnings("ignore", message="SOCKS support in urllib3.*")
 
 PROFILE = typer.Option(None, "--profile", "-p", help="Profile name; overrides config.")
 
