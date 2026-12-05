@@ -35,6 +35,7 @@ from coco.agent.provider import ECHO_IMPL
 from coco.api import SessionInfo
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
+from coco.api.history import PromptHistory
 from coco.api.models import Event, EventKind, ImagePart, Message
 from coco.api.plugin import Plugin
 from coco.api.provider import Model
@@ -1217,8 +1218,8 @@ class ChatApp(App[None]):
         open_menu: bool = False,
         commands: Sequence[tuple[str, str]] = (),
         notice: str | None = None,
-        history_of: Callable[[str], Sequence[str]] | None = None,
-        on_history: Callable[[str, Sequence[str]], None] | None = None,
+        history_of: Callable[[], Sequence[str]] | None = None,
+        on_history: Callable[[str], None] | None = None,
         status: Sequence[Sequence[str]] = (),
         on_ready: Callable[[], None] | None = None,
     ) -> None:
@@ -1240,16 +1241,14 @@ class ChatApp(App[None]):
         #: answers them.
         self.commands: Sequence[tuple[str, str]] = (*_FRONT_COMMANDS, *commands)
         #: Submitted lines, oldest first; ``history_of`` reads the active
-        #: session's ring and ``on_history`` persists it. A front built with
-        #: neither keeps the ring for its own process only.
+        #: session's ring and ``on_history`` persists one submitted line. The
+        #: plugin tracks the active session itself. A front built with neither
+        #: keeps the ring for its own process only.
         self._history_of = history_of
         self._on_history = on_history
         self._history: list[str] = []
         self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
         self._draft = ""
-        #: The active session's id, reported by the drive once its store has
-        #: begun the session; None keeps no persistent ring (ephemeral runs).
-        self._session_id: str | None = None
         #: The drive's active selection; None means nothing is selected.
         self._selection: str | None = selection
         #: Whether tool-call review is in effect; the status row badges it.
@@ -1601,18 +1600,32 @@ class ChatApp(App[None]):
         hint.update("")
         hint.display = False
 
+    def _ring(self) -> list[str]:
+        """The current ring, re-read through the adapter so a session switch
+        that happened plugin-side is picked up here; a changed ring resets
+        the walk to the bottom."""
+        if self._history_of is None:
+            return self._history
+        fresh = list(self._history_of())
+        cursor = len(fresh) if fresh != self._history else min(self._cursor, len(fresh))
+        self._history = fresh
+        self._cursor = cursor
+        return self._history
+
     def _remember(self, line: str) -> None:
         """Ring the submitted lines: adjacent dupes collapse, the cursor resets.
 
-        Persistence is best-effort: a state file that cannot be written must
-        never lose the line the user just submitted.
+        Persistence rides the history adapter when there is one -- the plugin
+        keys on the session itself -- and is best-effort: a write that cannot
+        land never loses the line the user just submitted.
         """
-        if line and (not self._history or line != self._history[-1]):
-            self._history.append(line)
-            if self._on_history is not None and self._session_id is not None:
+        ring = self._ring()
+        if line and (not ring or line != ring[-1]):
+            ring.append(line)
+            if self._on_history is not None:
                 with contextlib.suppress(Exception):
-                    self._on_history(self._session_id, self._history)
-        self._cursor = len(self._history)
+                    self._on_history(line)
+        self._cursor = len(ring)
         self._draft = ""
 
     def action_history_prev(self) -> None:
@@ -1620,20 +1633,22 @@ class ChatApp(App[None]):
         if self.focused is not self.query_one("#prompt-editor", TextArea):
             return
         editor = self.query_one("#prompt-editor", TextArea)
-        if self._cursor == len(self._history):
+        ring = self._ring()
+        if self._cursor == len(ring):
             self._draft = editor.text
         if self._cursor > 0:
             self._cursor -= 1
-            self._fill_editor(self._history[self._cursor])
+            self._fill_editor(ring[self._cursor])
 
     def action_history_next(self) -> None:
         """Step forward; past the newest entry the saved draft comes back."""
         if self.focused is not self.query_one("#prompt-editor", TextArea):
             return
-        if self._cursor < len(self._history):
+        ring = self._ring()
+        if self._cursor < len(ring):
             self._cursor += 1
             self._fill_editor(
-                self._history[self._cursor] if self._cursor < len(self._history) else self._draft
+                ring[self._cursor] if self._cursor < len(ring) else self._draft
             )
 
     def action_cancel_turn(self) -> None:
@@ -1748,19 +1763,6 @@ class ChatApp(App[None]):
             self._transcript().scroll_end(animate=False)
         elif reply:
             self.show_assistant(reply)
-
-    def set_session(self, session_id: str | None) -> None:
-        """The drive's active session: its ring loads, writes key on it.
-
-        None -- no session storage, an ephemeral run -- empties the ring and
-        stops writes: an anonymous run keeps no prompt memory.
-        """
-        self._session_id = session_id
-        if self._history_of is not None and session_id:
-            self._history = list(self._history_of(session_id))
-        else:
-            self._history = []
-        self._cursor = len(self._history)
 
     def show_usage(self, detail: Mapping[str, str]) -> None:
         """One committed call's token accounting: appended when the finish
@@ -2428,6 +2430,7 @@ class ChatUI(Plugin, Gate, Console):
         """The tty branch: build the bridge, start the app on its own thread."""
         bridge = Bridge()
         await bridge.start()
+        plugin = ctx.try_select(PromptHistory)
         app = ChatApp.configured(self._bindings)(
             bridge,
             choices=front.choices,
@@ -2437,8 +2440,8 @@ class ChatUI(Plugin, Gate, Console):
             open_menu=front.open_menu,
             commands=self._commands(ctx),
             notice=front.notice or front.error,
-            history_of=state.read_session_history,
-            on_history=state.write_session_history,
+            history_of=plugin.current if plugin is not None else None,
+            on_history=plugin.append if plugin is not None else None,
             status=self._status,
             on_ready=self._on_app_ready,
         )
@@ -2722,12 +2725,6 @@ class ChatUI(Plugin, Gate, Console):
         to clear, so it does nothing there."""
         if self._app is not None:
             self._to_app(self._app.load_history, list(messages))
-
-    def set_session(self, session_id: str | None) -> None:
-        """The drive's active session; the tty front keys its prompt ring on
-        it. Line mode keeps no input ring and does nothing."""
-        if self._app is not None:
-            self._to_app(self._app.set_session, session_id)
 
     def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
         """The session picker: the tty front docks the panel above the editor;

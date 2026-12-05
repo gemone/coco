@@ -151,6 +151,7 @@ packages/
     # ModelSpec，适配器不读配置。
   coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list
   coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）
+  coco-history/             # 发行版：输入历史（插件 history，能力 PromptHistory 来自 coco.api；每个会话一个输入环，随 sessions 的生命周期事件切换）
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
   coco-context/             # 发行版：系统提示词（插件 context，实现 SystemSpec.system_context：基础指令 + AGENTS.md/CLAUDE.md）
   coco-clock/               # 发行版：每回合注入当前本地时间（插件 clock，实现 SystemSpec.system_context）
@@ -192,7 +193,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 **交付永不内联。** 处理器里的那次 `emit` 只追加到全局队列，不重新进入派发。新事件排在当前事件之后，于是栈深恒定，无论级联多深。
 
-事件种类是封闭集：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR` / `CORRECTION` / `RETRY` / `ROLLBACK` / `GUARD`，由 agent 循环发出；`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`（provider 提供了 HTTP 状态码时另带 `{"status"}`），一次中止回合的 provider 错误全文（如 429 原文）；`CORRECTION` 带 `{"text", "reason"}`，一条不落账本、只随下一次调用发出的纠正提示；`RETRY` 带 `{"reason", "attempt"}`，一次即将替换掉不落账本回复的纠正调用；`ROLLBACK` 带 `{"reason"}`，一条被丢弃的分叉尝试；`GUARD` 带 `{"action", "reason", "rounds", "model_calls", "tool_calls", "elapsed_seconds", "no_progress_streak", "max_repeat"}`（值均为字符串），一次回合守卫裁决——`action` 是 `nudge` 或 `stop`，`reason` 是触发规则，其余是裁决瞬间的快照计数；`category` 是适配器按状态码归一化的原因（`rate_limited`/`auth`/`server`/`provider`），core 按契约匹配、不解析文本。
+核心的事件词汇在 `EventKind` 里：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR` / `CORRECTION` / `RETRY` / `ROLLBACK` / `GUARD`，由 agent 循环发出；`Event.kind` 本身是普通字符串，插件事件是生产者自己的、按入口点名命名空间的字符串（如 `sessions.begun`、`history.appended`），核心枚举里没有它们。`detail` 载荷约定见 `EventKind` docstring：`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次模型调用的权威回复，失败或取消时为空串；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`（provider 提供了 HTTP 状态码时另带 `{"status"}`），一次中止回合的 provider 错误全文（如 429 原文）；`CORRECTION` 带 `{"text", "reason"}`，一条不落账本、只随下一次调用发出的纠正提示；`RETRY` 带 `{"reason", "attempt"}`，一次即将替换掉不落账本回复的纠正调用；`ROLLBACK` 带 `{"reason"}`，一条被丢弃的分叉尝试；`GUARD` 带 `{"action", "reason", "rounds", "model_calls", "tool_calls", "elapsed_seconds", "no_progress_streak", "max_repeat"}`（值均为字符串），一次回合守卫裁决——`action` 是 `nudge` 或 `stop`，`reason` 是触发规则，其余是裁决瞬间的快照计数；`category` 是适配器按状态码归一化的原因（`rate_limited`/`auth`/`server`/`provider`），core 按契约匹配、不解析文本。
 
 ## 优先级
 
@@ -244,6 +245,8 @@ emit(e)  →  [入口优先级堆]  →  派发
 `<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`keymap.yaml` 与 `profiles/*.yaml`，随 `COCO_CONFIG_HOME` 搬迁；`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖，`COCO_CONFIG_HOME` 显式设置时与之同目录）。
 
 每个节对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完。结构一律 `frozen=True`，配置因此天然是只读快照。
+
+核心自己的节是 `core`：`profile` 指定装配的 profile，`journal` 控制机器级事件日志——`enabled` 默认关，`path` 缺省为状态主目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖）的 `events.jsonl`。
 
 **已知节里的未知键报错，未知的顶层节放行。** 前者是拼写错误（`core: {profle: fast}` 当场失败），后者是插件自己的命名空间，原样收进 `plugin_config`——核心不认识插件的字段。插件通过 `ctx.config()` 只读到自己那一节（按插件 key 命名空间），`ctx.plugin` 就是它在 profile 里的名字。
 
@@ -367,4 +370,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-trace`、`coco-code-agent`、`coco-auto-review`、`coco-web-fetch` 与 `coco-work-guard` 只依赖 `coco-api` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-trace`、`coco-code-agent`、`coco-auto-review`、`coco-web-fetch` 与 `coco-work-guard` 只依赖 `coco-api` |

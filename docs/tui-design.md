@@ -100,7 +100,7 @@ Status: 已实现
 
 `state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖；`COCO_CONFIG_HOME` 显式设置时与之同目录），`chat.model` 保存上次选择。配置目录里的旧 `state.yaml` 在首次读取时自动搬迁。启动时它仍能解析就恢复并直接进入对话；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态，修好后 `/reload` 可恢复。`/model` 与 `/reload` 都在原会话内生效，记录与装配延续。
 
-输入历史按会话隔离：每个会话的输入环存在状态目录 `history.yaml`（按会话 id 键控，各留最近 100 条、单条上限 2000 字符，文件最多保留 16 个会话的环，最近未写的先淘汰）；驱动经前端通道报告活动会话 id，`/sessions` 切换时载入对应环，`ctrl+p`/`ctrl+n` 翻当前会话的环；无会话存储（`--ephemeral` 或 profile 未带 sessions 插件）时不持久化。每次提交后写入，写入失败不影响本次提交。
+输入历史由 history 插件管理（每个会话一个输入环，随会话切换；agent 只消费 `PromptHistory` 能力）；`ctrl+p`/`ctrl+n` 行为不变；无 history 插件或 `--ephemeral` 时环只在进程内。
 
 ## 审批
 

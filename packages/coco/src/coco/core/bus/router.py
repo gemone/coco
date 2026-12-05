@@ -11,7 +11,7 @@ from collections.abc import Callable, Coroutine, Iterable
 
 from coco.api.context import EventHandler
 from coco.api.errors import BusOverflow
-from coco.api.models import Event, EventKind
+from coco.api.models import Event
 from coco.core.bus.host import Host
 from coco.core.bus.mailbox import Subscription
 from coco.core.bus.queue import PriorityQueue
@@ -36,7 +36,7 @@ class Router:
         self._wildcard: list[Subscription] = []
         #: Subscribers filtered to a kind, indexed by it: routing touches only
         #: who could possibly want the event, not every subscriber there is.
-        self._by_kind: dict[EventKind, list[Subscription]] = {}
+        self._by_kind: dict[str, list[Subscription]] = {}
         self._actors: dict[ActorKey, PriorityQueue] = {}
         self._ids = itertools.count(1)
 
@@ -44,7 +44,7 @@ class Router:
         self,
         handler: EventHandler,
         *,
-        kinds: Iterable[EventKind] | None = None,
+        kinds: Iterable[str] | None = None,
         capacity: int | None = None,
         name: str = "",
         namespace: str = "",

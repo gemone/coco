@@ -91,11 +91,6 @@ the core never imports.
   unparseable catalogue is reported and the entry is kept. Line mode has no
   menu: a bare `/model` there prints the usage line, and selection uses
   `/model <provider>/<model>`.
-- `history.yaml`, beside `state.yaml` in the state home, keeps each session's
-  prompt ring, keyed by session id: the drive reports the active session to
-  the front, `/sessions` loads the matching ring, and a session's ring keeps
-  its last hundred lines. Rings of sessions not written lately drop out; an
-  ephemeral run keeps no persistent ring.
 - Conversations persist through the `sessions` plugin, which ships as its own
   distribution, `coco-sessions` (the application only consumes the `Sessions`
   contract from `coco.api`). Every conversation is one `{id}.jsonl` in the

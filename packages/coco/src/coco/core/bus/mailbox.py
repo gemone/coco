@@ -6,7 +6,7 @@ actor key must still tell them apart.
 """
 
 from coco.api.context import EventHandler
-from coco.api.models import Event, EventKind
+from coco.api.models import Event
 
 
 class Subscription:
@@ -19,7 +19,7 @@ class Subscription:
         sub_id: int,
         handler: EventHandler,
         name: str,
-        kinds: frozenset[EventKind] | None,
+        kinds: frozenset[str] | None,
         capacity: int,
         stream: str,
     ) -> None:

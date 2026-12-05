@@ -244,8 +244,6 @@ class SessionsFront(Protocol):
     session.
     """
 
-    def set_session(self, session_id: str | None) -> None: ...
-
     def load_history(self, messages: Sequence[Message]) -> None: ...
 
     def open_sessions(self, infos: Sequence[SessionInfo]) -> None: ...
@@ -293,10 +291,6 @@ def _open_session(
         session = Session(id="cli")
     if store is not None:
         store.begin(session)
-        if front is not None:
-            # The front keys its prompt ring on the active session, so the
-            # id crosses as soon as the store has begun it.
-            front.set_session(session.id)
         if resumed:
             # The transcript replays so the conversation reads as one
             # continuing session, not a fresh screen with an old id.
@@ -304,8 +298,6 @@ def _open_session(
                 front.load_history(session.messages)
             if notice := _resume_notice(store, session):
                 console.report(notice)
-    elif front is not None:
-        front.set_session(None)
     return session
 
 
@@ -323,7 +315,6 @@ def _fresh_session(
     if store is not None:
         store.begin(session)
     if front is not None:
-        front.set_session(session.id if store is not None else None)
         front.load_history(session.messages)
     console.report(f"new session {session.id}" if store is not None else "new session")
     return session
@@ -506,7 +497,6 @@ async def _drive(
                     console.report(str(exc))
                     continue
                 if front is not None:
-                    front.set_session(session.id)
                     front.load_history(session.messages)
                 # A different conversation has a different size: the crossing
                 # state belongs to the transcript it was computed from.

@@ -62,7 +62,7 @@ import anyio
 from coco.api import tracing
 from coco.api.context import EventHandler
 from coco.api.errors import BusClosed, BusOverflow
-from coco.api.models import Event, EventKind
+from coco.api.models import Event
 from coco.core.bus.host import Host
 from coco.core.bus.intake import Intake
 from coco.core.bus.liveness import Liveness
@@ -130,7 +130,7 @@ class EventBus:
         self,
         handler: EventHandler,
         *,
-        kinds: Iterable[EventKind] | None = None,
+        kinds: Iterable[str] | None = None,
         capacity: int | None = None,
         name: str = "",
         namespace: str = "",

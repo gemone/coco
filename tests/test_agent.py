@@ -24,12 +24,7 @@ from coco.agent.capabilities import Console, Gate, Loop
 from coco.agent.cli import register
 from coco.agent.loop import AgentLoop, _approval_preview
 from coco.agent.provider import EchoModel
-from coco.agent.state import (
-    read_selection,
-    read_session_history,
-    write_session_history,
-    write_selection,
-)
+from coco.agent.state import read_selection, write_selection
 from coco.agent.tui import ChatApp, LineUI
 from coco.api import ReviewGuard, Sessions
 from coco.auto_review import AutoReview
@@ -725,7 +720,6 @@ class RecordingConsole(Plugin, Console):
     refreshes: ClassVar[int] = 0
     history: ClassVar[list[list[Message]]] = []
     pickers: ClassVar[list[tuple]] = []
-    sessions: ClassVar[list[str | None]] = []
 
     async def setup(self, ctx):
         ctx.provide(Console, "recording", self)
@@ -751,9 +745,6 @@ class RecordingConsole(Plugin, Console):
 
     def load_history(self, messages):
         RecordingConsole.history.append(list(messages))
-
-    def set_session(self, session_id):
-        RecordingConsole.sessions.append(session_id)
 
     def open_sessions(self, infos):
         RecordingConsole.pickers.append(tuple(infos))
@@ -3626,85 +3617,63 @@ def test_an_old_state_file_migrates_to_the_state_home(coco_home, tmp_path, monke
     assert (tmp_path / "state" / "state.yaml").exists()
 
 
-def test_history_survives_a_round_trip_per_session(coco_home):
-    """Each session's ring reads back what was written; another session's
-    ring is not this one's."""
-    write_session_history("s1", ["a", "b"])
-    write_session_history("s2", ["c"])
+def test_the_front_walks_the_plugin_ring():
+    """The front reads and writes through the adapters the plugin hands over:
+    a submitted line lands in the plugin's ring and the walk sees it."""
+    ring = ["older"]
+    saved: list[str] = []
 
-    assert read_session_history("s1") == ["a", "b"]
-    assert read_session_history("s2") == ["c"]
-    assert read_session_history("s3") == []
+    def current() -> list[str]:
+        return list(ring)
 
+    def append(line: str) -> None:
+        ring.append(line)
+        saved.append(line)
 
-def test_history_is_bounded_and_skips_oversized_lines(coco_home):
-    """The ring keeps the last entries; a pasted document never lands."""
-    write_session_history("s1", ["a", "x" * 3000, "b"])
+    app = ChatApp(Bridge(), history_of=current, on_history=append)
 
-    assert read_session_history("s1") == ["a", "b"]
+    app._remember("x")
 
-    write_session_history("s1", [f"line {n}" for n in range(150)])
-    kept = read_session_history("s1")
-    assert len(kept) == 100 and kept[0] == "line 50"
-
-
-def test_the_history_file_keeps_a_bounded_set_of_sessions(coco_home):
-    """Rings not written lately drop out past the session bound."""
-    for n in range(17):
-        write_session_history(f"s{n}", [f"line {n}"])
-
-    write_session_history("s17", ["newest"])
-    assert read_session_history("s0") == []
-    assert read_session_history("s1") == []
-    assert read_session_history("s2") == ["line 2"]
-    assert read_session_history("s17") == ["newest"]
+    assert saved == ["x"]
+    assert ring == ["older", "x"]
+    assert app._ring() == ["older", "x"]
+    assert app._cursor == 2
 
 
-def test_a_malformed_history_file_reads_as_empty(coco_home):
-    """A file that is not a session mapping costs the rings, not the front."""
-    (coco_home / "history.yaml").write_text("[]\n")
+def test_a_changed_plugin_ring_resets_the_walk():
+    """A session switch that happened plugin-side shows up as a different
+    ring; the walk resets to the bottom instead of pointing into the old one."""
+    rings = iter([["older"], ["newer"]])
+    app = ChatApp(Bridge(), history_of=lambda: next(rings))
+    app._history = ["older"]
+    app._cursor = 0
 
-    assert read_session_history("s1") == []
-
-
-def test_the_front_loads_and_persists_the_session_ring():
-    """The app seeds its ring from the reported session's stored history and
-    writes it back keyed on that session."""
-    saved: list[tuple[str | None, Sequence[str]]] = []
-    app = ChatApp(
-        Bridge(),
-        history_of=lambda sid: ["older"] if sid == "s1" else [],
-        on_history=lambda sid, lines: saved.append((sid, list(lines))),
-    )
-
-    app.set_session("s1")
-    assert app._history == ["older"]
-
-    app._remember("new prompt")
-    assert app._history == ["older", "new prompt"]
-    assert saved[-1] == ("s1", ["older", "new prompt"])
+    assert app._ring() == ["older"], "the same ring keeps the walk"
+    assert app._ring() == ["newer"], "a different ring resets it"
+    assert app._cursor == 1
 
 
-def test_an_ephemeral_run_keeps_no_persistent_ring():
-    """None as the reported session empties the ring and stops the writes."""
-    saved: list[tuple[str | None, Sequence[str]]] = []
-    app = ChatApp(Bridge(), on_history=lambda sid, lines: saved.append((sid, list(lines))))
+def test_an_absent_plugin_keeps_a_process_local_ring():
+    """No adapters: the ring lives and walks in this process, and the adjacent
+    dupe collapses as usual."""
+    app = ChatApp(Bridge())
 
-    app.set_session(None)
-    app._remember("gone when the process exits")
+    app._remember("one")
+    app._remember("two")
+    app._remember("two")
 
-    assert app._history == ["gone when the process exits"]
-    assert saved == []
+    assert app._ring() == ["one", "two"]
+    assert app._cursor == 2
 
 
 def test_a_failing_history_write_keeps_the_submitted_line_in_the_ring():
     """Persistence is best-effort: an unwritable file must not crash the
     front or lose the line the user just submitted."""
-    def explode(_sid, _lines):
+    def explode(_line):
         raise OSError("disk full")
 
     app = ChatApp(Bridge(), on_history=explode)
 
     app._remember("still here")
 
-    assert app._history == ["still here"]
+    assert app._ring() == ["still here"]

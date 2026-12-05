@@ -23,7 +23,7 @@ from coco.api.config import AppConfig
 from coco.api.context import Context, EventHandler, ShutdownCallback, Subscription
 from coco.api.errors import CapabilityNotFound, ContractViolation
 from coco.api.hooks import PLUGGY_PROJECT
-from coco.api.models import Event, EventKind
+from coco.api.models import Event
 from coco.core import paths
 from coco.core.constants import SHUTDOWN_TIMEOUT
 from coco.core.credentials import load as load_credentials
@@ -214,7 +214,7 @@ class RealContext(Context):
         self,
         handler: EventHandler,
         *,
-        kinds: Iterable[EventKind] | None = None,
+        kinds: Iterable[str] | None = None,
         capacity: int | None = None,
         name: str = "",
     ) -> Subscription:
