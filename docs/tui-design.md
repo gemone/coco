@@ -98,7 +98,7 @@ Status: 已实现
 
 选择 id 是 `provider/model`。状态带左侧显示当前模型的 `provider / 模型名 (线格式 id)`；没有选择时显示 `no model selected`，目录不再认识的选择按原文显示。
 
-`state.yaml` 与 `config.yaml` 同目录，`chat.model` 保存上次选择。启动时它仍能解析就恢复并直接进入对话；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态，修好后 `/reload` 可恢复。`/model` 与 `/reload` 都在原会话内生效，记录与装配延续。
+`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖；`COCO_CONFIG_HOME` 显式设置时与之同目录），`chat.model` 保存上次选择。配置目录里的旧 `state.yaml` 在首次读取时自动搬迁。启动时它仍能解析就恢复并直接进入对话；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态，修好后 `/reload` 可恢复。`/model` 与 `/reload` 都在原会话内生效，记录与装配延续。
 
 同一文件里的 `chat.history` 保存输入历史：最近 100 条，单条超过 2000 字符的输入只留在本次会话；每次提交后写入，写入失败不影响本次提交。
 
@@ -157,9 +157,9 @@ prompt_newline: [alt+enter, f3]
 paste_image: alt+v
 ```
 
-可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
+可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
 
-状态栏布局可在 `<config>/status.yaml` 覆盖：`left` / `right` 各为一个段名列表（段名 `model`、`review`、`ctx`、`tok`、`state`），缺省左侧 `model`、`review`，右侧 `ctx`、`tok`、`state`；未知段名以 stderr 报告并忽略，文件缺失或损坏用默认布局。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
+状态栏布局可在 `<config>/status.yaml` 覆盖：`left` / `right` 各为一个段名列表（段名 `model`、`review`、`ctx`、`tok`、`state`），缺省左侧 `model`、`review`，右侧 `ctx`、`tok`、`state`；未知段名以 stderr 报告并忽略，文件缺失或损坏用默认布局。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
 
 ## 令牌
 

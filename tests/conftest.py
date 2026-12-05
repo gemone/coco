@@ -58,7 +58,8 @@ def real_ctx(*classes: type, config: AppConfig | None = None) -> RealContext:
 @pytest.fixture
 def coco_home(tmp_path, monkeypatch):
     """A relocated user config root: config.yaml, profiles/, credentials.yaml and
-    state.yaml land here, never in the developer's real home."""
+    keymap.yaml land here, and the state file follows (an explicit config home
+    keeps it beside the configuration), never in the developer's real home."""
     home = tmp_path / "coco"
     home.mkdir()
     monkeypatch.setenv("COCO_CONFIG_HOME", str(home))

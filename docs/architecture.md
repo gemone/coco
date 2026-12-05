@@ -241,7 +241,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 | 全局 | `<config>/config.yaml` |
 | 项目 | `.coco/config.yaml`（相对工作树，随仓库走） |
 
-`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`state.yaml`、`keymap.yaml` 与 `profiles/*.yaml`，同样随 `COCO_CONFIG_HOME` 搬迁。
+`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`keymap.yaml` 与 `profiles/*.yaml`，随 `COCO_CONFIG_HOME` 搬迁；`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖，`COCO_CONFIG_HOME` 显式设置时与之同目录）。
 
 每个节对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完。结构一律 `frozen=True`，配置因此天然是只读快照。
 

@@ -3674,3 +3674,15 @@ def test_a_failing_history_write_keeps_the_submitted_line_in_the_ring():
     app._remember("still here")
 
     assert app._history == ["still here"]
+
+
+def test_an_old_state_file_migrates_to_the_state_home(coco_home, tmp_path, monkeypatch):
+    """A pre-state-home state.yaml moves on the first read: selection and
+    history land intact in the state home, the old file is gone."""
+    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path / "state"))
+    (coco_home / "state.yaml").write_text("chat:\n  model: a/b\n  history:\n  - hello\n")
+
+    assert read_selection() == "a/b"
+    assert read_history() == ["hello"]
+    assert not (coco_home / "state.yaml").exists()
+    assert (tmp_path / "state" / "state.yaml").exists()

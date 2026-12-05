@@ -83,7 +83,9 @@ the core never imports.
   `input`, `tools`, `timeout`, `extra_body`, `stream`). `meta` is free-form
   metadata, never sent to an adapter; `ModelChoice.meta` carries it. An unknown
   entry key is a `CatalogueError`, as is a missing `id`.
-- `state.yaml`, beside `config.yaml`, remembers the last `provider/model` in
+- `state.yaml`, in the state home (`~/.local/state/coco/` on Unix;
+  `COCO_STATE_HOME` overrides it, and an explicit `COCO_CONFIG_HOME` keeps it
+  beside the configuration), remembers the last `provider/model` in
   `chat.model`. Startup restores it when the catalogue still resolves it; a
   selection that no longer exists is cleared and the menu opens; an
   unparseable catalogue is reported and the entry is kept. Line mode has no

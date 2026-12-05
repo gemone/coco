@@ -12,7 +12,8 @@ three and would ignore a user's XDG settings on the third.
 The user-side locations take an environment override, so a test or a container
 can relocate them without touching ``$HOME``:
 
-    COCO_CONFIG_HOME   config.yaml, profiles/, credentials.yaml, state.yaml, keymap.yaml
+    COCO_CONFIG_HOME   config.yaml, profiles/, credentials.yaml, keymap.yaml, status.yaml
+    COCO_STATE_HOME    state.yaml -- kept beside an explicit COCO_CONFIG_HOME
 
 The project config does *not*: it is relative to the working tree and travels
 with the repository, so relocating the user's directories must not move it.
@@ -54,6 +55,25 @@ def config_home() -> Path:
     return _home("COCO_CONFIG_HOME", Path(_dirs().user_config_dir))
 
 
+def state_home() -> Path:
+    """The user's state root: ``~/.local/state/coco`` on Unix.
+
+    The front's memory -- the remembered selection and the prompt history --
+    is state, not configuration, so it lives in the state root. An explicit
+    ``COCO_CONFIG_HOME`` keeps it beside the configuration instead: relocating
+    the configuration relocates the memory with it, which is what keeps a
+    hermetic run from reaching the real user's state. ``COCO_STATE_HOME``
+    overrides both readings.
+    """
+    override = os.environ.get("COCO_STATE_HOME")
+    if override:
+        return Path(override).expanduser()
+    explicit = os.environ.get("COCO_CONFIG_HOME")
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path(_dirs().user_state_dir)
+
+
 # --- the files themselves ----------------------------------------------------
 
 
@@ -71,8 +91,8 @@ def credentials_file() -> Path:
 
 
 def state_file() -> Path:
-    """The chat front's remembered state, kept apart from configuration."""
-    return config_home() / "state.yaml"
+    """The chat front's remembered state, kept in the state home."""
+    return state_home() / "state.yaml"
 
 
 def keymap_file() -> Path:

@@ -116,7 +116,7 @@ def test_windows_derived_files_come_from_the_platform_root(windows):
     assert paths.config_file() == root / "config.yaml"
     assert paths.profiles_dir() == root / "profiles"
     assert paths.credentials_file() == root / "credentials.yaml"
-    assert paths.state_file() == root / "state.yaml"
+    assert paths.state_file() == paths.state_home() / "state.yaml"
 
 
 # --- precedence between the two override layers -----------------------------
@@ -146,3 +146,22 @@ def test_the_project_config_ignores_both_override_layers(monkeypatch):
 
     assert paths.project_config_file() == Path(f".{paths.APP_NAME}") / "config.yaml"
     assert not paths.project_config_file().is_absolute()
+
+
+def test_the_state_home_honours_its_override(monkeypatch):
+    """COCO_STATE_HOME wins over everything: the front's memory lands there."""
+    monkeypatch.setenv("COCO_STATE_HOME", "/somewhere/state")
+    monkeypatch.setenv("COCO_CONFIG_HOME", "/somewhere/config")
+
+    assert paths.state_home() == Path("/somewhere/state")
+    assert paths.state_file() == Path("/somewhere/state/state.yaml")
+
+
+def test_the_state_home_sits_beside_an_explicit_config_home(monkeypatch):
+    """A relocated configuration keeps its state beside it, so a hermetic run
+    never reaches the real user's state root."""
+    monkeypatch.delenv("COCO_STATE_HOME", raising=False)
+    monkeypatch.setenv("COCO_CONFIG_HOME", "/somewhere/config")
+
+    assert paths.state_home() == Path("/somewhere/config")
+    assert paths.state_file() == Path("/somewhere/config/state.yaml")

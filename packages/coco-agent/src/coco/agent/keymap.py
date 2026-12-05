@@ -1,8 +1,8 @@
 """The terminal front's keymap: defaults, and ``keymap.yaml`` overrides.
 
 The bindings live in one table so a user can rebind the front without a code
-change. The file is the agent's own, beside ``state.yaml``: absent means the
-defaults, and a malformed entry is reported and ignored rather than keeping
+change. The file is the agent's own, beside the configuration: absent means
+the defaults, and a malformed entry is reported and ignored rather than keeping
 the app from starting. Only actions are overridable -- each maps to one key or
 a list of keys, replacing the default chords for that action.
 """

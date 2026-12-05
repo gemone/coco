@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from coco.api.errors import CocoError
-from coco.core.paths import state_file
+from coco.core.paths import config_home, state_file
 from coco.core.yaml import read_yaml, write_yaml
 
 _SECTION = "chat"
@@ -32,10 +32,31 @@ _lock = threading.Lock()
 
 def _read() -> dict[str, Any]:
     """The state file's content, or an empty mapping when it cannot be read."""
+    _migrate()
     try:
         return read_yaml(state_file(), what="state")
     except (CocoError, OSError):
         return {}
+
+
+def _migrate() -> None:
+    """Move a pre-state-home state file into the state home, once.
+
+    ``state.yaml`` used to live beside the configuration; the first read
+    after this change relocates it, selection and history intact. The move
+    is best effort: a file that cannot be copied or removed stays where it
+    is, and the front keeps reading it until a write lands in the new home.
+    """
+    new = state_file()
+    old = config_home() / "state.yaml"
+    if old == new or new.exists() or not old.exists():
+        return
+    try:
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_bytes(old.read_bytes())
+        old.unlink()
+    except OSError:
+        pass
 
 
 def _section(raw: dict[str, Any]) -> dict[str, Any]:
