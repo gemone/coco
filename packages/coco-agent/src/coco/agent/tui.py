@@ -1121,7 +1121,8 @@ class ChatApp(App[None]):
     #viewer-body { height: auto; }
     #viewer-text { width: 1fr; }
     #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
-    #panel-form { border: round $primary; background: $panel; padding: 1 2; width: 46; }
+    #panel-form { border: round $primary; background: $panel; padding: 1 2; width: 46; height: auto; }
+    PanelFormScreen { align-horizontal: center; }
     """
 
     #: The default chords. ``keymap.yaml`` replaces them per action; the
