@@ -1,6 +1,6 @@
 Title: coco 最小核心
 Author(s): gemo
-Last updated: 2026-11-08
+Last updated: 2026-12-06
 Status: 已实现
 
 本文描述**当前代码**。
@@ -69,7 +69,7 @@ flowchart TD
 
 | 层 | 内容 | 可以 import |
 |:---|:---|:---|
-| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、系统提示词扩展点（`SystemSpec`）、hookspec 标记、错误类型 | 无 coco 层 |
+| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、系统提示词扩展点（`SystemSpec`）、UI 显示契约（`ToolView` / `PanelView`，扩展点 `UiSpec.tool_view` / `PanelSpec.panels`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主、事件日志宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
@@ -152,7 +152,7 @@ packages/
     # id 是线格式模型 id，params 作为请求参数透传，meta 是自由元数据、永不
     # 发给 API。选择 id 是 provider/model，由 chat 驱动选定；每次调用传一份
     # ModelSpec，适配器不读配置。
-  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）与 web 工具（web_fetch：GET → trafilatura 主内容 Markdown，render=true 走可选 playwright 渲染（`coco-tools[render]` extra）；web_search：Brave key 或无键 DuckDuckGo，插件入口键 web-fetch）；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list
+  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）与 web 工具（web.py 装运：web_fetch：GET → trafilatura 主内容 Markdown，render=true 走可选 playwright 渲染（`coco-tools[render]` extra）；web_search：Brave key 或无键 DuckDuckGo，插件入口键 web-fetch）；views.py 逐工具提供轨道行视图（ToolView，仅显示层），builtin.py 与 web.py 在各自 setup 里注册 UiSpec 与自己的视图实现；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list
   coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）
   coco-history/             # 发行版：输入历史（插件 history，能力 PromptHistory 来自 coco.api；每个会话一个输入环，随 sessions 的生命周期事件切换）
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
@@ -306,7 +306,9 @@ provider:
           display_name: GLM 5.3
 ```
 
-裸 `/model` 由终端前端按名打开模型菜单——`agent-panels` 贡献的 ModelPanel，每次打开现读目录：已配置模型逐行列出，前端随 intent 交出当前选择、当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即由面板经宿主向驱动发 `/model provider/model`。添加表单是面板返回的 form 视图，前端以模态渲染并在校验失败时原样重渲染；保存写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值，`secret` 只是凭据条目名。
+裸 `/model` 由终端前端按名打开模型菜单——`agent-panels` 经 `coco.api.ui` 的 `PanelSpec.panels` 扩展点贡献的 ModelPanel，每次打开现读目录：已配置模型逐行列出，前端随 intent 交出当前选择、当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即由面板经宿主向驱动发 `/model provider/model`。添加表单是面板返回的 form 视图，前端以模态渲染并在校验失败时原样重渲染；保存写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值，`secret` 只是凭据条目名。
+
+面板的线程模型在宿主：前端只渲染视图，面板语义在贡献者。`agent-panels` 装运审批栏、会话选择器与模型菜单（含添加表单），cli 把它注入在前端（`ui:`）之前——profile 显式列出该插件则不注入，行模式前端没有面板面、同样不注入；profile 里没有它时，审批被拒绝并通知，裸 `/model` 报告无面板。前端线程的每次打开与提交作为 bridge intent 过桥，ChatUI 以 `ctx.task` 在循环线程开的面板服务器应答：按名现查注册表（`PanelSpec.panels` 每次 intent 现读，setup 顺序无关，同名首个交付者胜并报告冲突一次），跑面板的 `open` / `submit`（后者可 await），把视图、关闭或通知送回应用；驱动侧的请求（裸 `/sessions`）直接在循环线程开面板、不经桥。面板的答复走宿主门面回程：行选择经 `PanelHost.send` 上的既有命令路径，审批裁决经 `PanelHost.answer` 回到 gate。
 
 `state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。`keymap.yaml` 也在此目录：按动作名覆盖终端前端的键位，未知动作与非法值在启动时报告并忽略，文件缺失即默认值。
 
@@ -314,11 +316,11 @@ provider:
 
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
-一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 带本回合的 `{"reply"}`，回合被 provider 错误中止时另带 `{"error"}` 类别，并同时发一条 `ERROR` 事件携带错误全文。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。
+一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 带本回合的 `{"reply"}`，回合被 provider 错误中止时另带 `{"error"}` 类别，并同时发一条 `ERROR` 事件携带错误全文。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。工具轨迹同样上屏：轨道行的标题、状态与折叠体由 `UiSpec.tool_view` 扩展点贡献的 ToolView 绘出（`coco-tools` 逐内置与 web 工具装运视图实现），宿主渲染视图并把 TOOL_FINISHED 的 `duration`（执行的墙钟秒数，字符串）格式化后接在状态之后（`exit 0 · 4.2s`）；无视图的工具回退到参数摘要与原始结果，台账与导出永远携带原始结果文本。
 
 会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——比盘上已折叠数长的列表落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)），不比它长的列表是折叠结果、落 `compact` 行（payload 重置累计）。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`；模型的思考单独落盘：全文追加进 `{id}.reasoning.jsonl`（按调用一行 `{seq, ts, call, text}`），消息行只留 `reasoning_chars`，读侧经 `SessionStore.reasoning()` 取全文，账本不携带思考正文；旧格式会话的内联 `reasoning` 仍照原样读取。带图回合在消息内写入内容部件：文本部件原样，图片部件只存 `media_type`、`name` 与 `ref`；图片字节落在 `assets/{id}/{sha256}.{ext}`，同会话按内容去重，临时文件加原子改名落盘，且先于行追加。读侧只在恢复会话时把 `ref` 回读成 base64 `data`，列表、标题与计数器只做结构折叠、不碰资源目录；资源缺失、`ref` 非法或文件改名导致目录对不上时，该部件降级为 `[image missing: name]` 文本，会话照常打开。`keep` 裁剪会话时一并删除其资源目录。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
 
-三个恢复入口：`coco chat` 默认续上次的会话；`coco agent` 默认新建，只有 `--resume` 才载入存储（`--new` 对两者都强制开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/new` 开新会话（等同于面板首行的 `/sessions new`：存储预留新 id、记录区清空、报告 `new session <id>`），`/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端在编辑框上方停靠会话面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
+三个恢复入口：`coco chat` 默认续上次的会话；`coco agent` 默认新建，只有 `--resume` 才载入存储（`--new` 对两者都强制开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/new` 开新会话（等同于面板首行的 `/sessions new`：存储预留新 id、记录区清空、报告 `new session <id>`），`/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端按名打开 `agent-panels` 贡献的 sessions 面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
 
 `/compact` 把当前会话交给 `session_context` 扩展点修改。契约在 `coco.api.hooks.SessionSpec`：驱动以会话的完整消息列表加当前选择的适配器与已解析 spec 调用 `session_context(messages, model, spec)`；实现是 async 的，pluggy 把各实现的协程一次性交给驱动，驱动按 pluggy 的交付顺序逐个 await，第一个非 None 的回答就是替换列表；`None` 婉拒（上下文不变），实现抛错则向上传播——驱动只上报 `ProviderError`，其余异常与回合失败同路径展开，失败与婉拒是两种结局；没有实现时钩子不存在。装运实现是 `coco-compaction` 发行版（插件 `compaction`，在其 `setup` 里注册 hookspec 与实现）：把最近 `keep_turns`（配置 `compaction: {keep_turns: 2}`）个用户回合之外的旧回合经当前模型摘要。钩子直接 await 模型调用，摘要以 delta 事件流式过总线，折叠收尾发一条空回复的 `ASSISTANT_FINISHED` 关闭前端活动块；provider 失败向上抛出，由驱动上报。压缩是契约的一种装运实现，契约允许任何修改上下文的实现。驱动的流程：无钩子 → 报告 `no compaction plugin in this profile`；全部婉拒 → `nothing folded`；实现抛错 → 以 `(...)` 上报异常；被取消 → `(fold cancelled)`；拿到列表则就地替换会话消息、`turn_done` 落 `compact` 行、前端重放折叠后的记录、报告 `folded N -> M messages`。
 
@@ -355,7 +357,7 @@ provider:
 ## 核心不含什么
 
 - 任何具体协议：`Loop` / `Gate` / `Console` 属于应用层（`coco.agent.capabilities`），`Tool` 与 `Sessions` 契约在 `coco.api`；
-- 任何具体扩展点：`tools()` 之类的 hookspec 由定义它的层注册；
+- 任何具体扩展点：`tools()` 之类的 hookspec 由定义它的层注册，UI 显示契约（`ToolView` / `PanelView`）因此住在 `coco.api.ui`、由消费它的前端声明；
 - 模型调用、工具实现、Agent Loop、会话存储格式、权限规则、沙箱、UI 渲染；
 - 任何 `openai` / `docker` / `react` 这类业务名词；
 - 任何插件实现：内置的也没有，`default` Profile 就是空列表；

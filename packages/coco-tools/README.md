@@ -48,6 +48,30 @@ A foreground command that returns while background children keep running names
 them in its result (`background: N process(es) still running`); teardown kills
 those groups too.
 
+## Rail views
+
+The toolset also ships the front's rail views: `views.py` holds a `ToolView`
+for each built-in and web tool, contributed through the `tool_view` extension
+point (`coco.api.ui`), and they are display-only -- the result text stays
+what the model read, what the ledger keeps and what an export carries. Each
+view reads its row off the call's arguments and result: `read_file` shows the
+path decorated with the read mode (`/{glob}`, ` ~pattern`, `:offset[-end]`)
+and answers a repeat read with the digest as the status; `write_file` and
+`edit_file` reduce the result line to `created (3 lines, 13 bytes)`-shaped
+facts, the edit's folded body a small unified diff; `glob` and `grep` lift
+the counts, the cap notes and the skipped-file note onto the rail; `task`
+reads the job's state line; `web_fetch` strips the URL's scheme, reports the
+body size, and names the `render=true` retry on a no-content page;
+`web_search` counts the rows.
+
+`run_command`'s view lifts the exit line onto the rail: the collapsed command
+line as the headline, `exit 0` as the status with the call's duration the
+host formats after it, the output sections folded beneath. A non-zero exit
+marks the row failed -- `exit 1` reads as a failure on the rail, a
+deliberate change from the old prefix heuristics. Served calls name the
+servant tool, a background start names the task, a timeout carries its
+seconds and reads failed.
+
 ## The web tools
 
 `web_fetch(url, render=false)` -- a read-only GET. trafilatura extracts the

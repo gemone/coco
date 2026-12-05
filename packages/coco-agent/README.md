@@ -46,10 +46,17 @@ the core never imports.
   gutter-aligned blocks, the framed editor, and a two-line status block under
   it. The left slot names the active model as `provider / model (wire id)`
   (`no model selected` when none is), the right slot the turn state; the
-  second line carries a fold hint only while one applies. Each tool call is
-  one rail line that settles in place, `ctrl+t` folds the latest result or
-  thinking block, and approvals appear as a bar above the prompt with
-  clickable allow/deny buttons (the `y`/`n` keys answer them too). ctrl+c cancels the
+  second line carries a fold hint only while one applies. The front is a
+  pure host: composition, rendering and the keymap are its own, the rail
+  lines and the panels come from the `coco.api.ui` extension points
+  (`UiSpec.tool_view` shapes the rail, `PanelSpec.panels` the panels), and
+  the host renders the contributed views. Each tool call is one rail line
+  that settles in place, drawn from a `ToolView` contributed through the
+  tool-view extension point; `coco-tools` ships a view for every built-in
+  and web tool, and a call no view claims keeps the generic rail. `ctrl+t`
+  folds the latest result or thinking block, and approvals appear as a bar
+  above the prompt with clickable allow/deny buttons (the `y`/`n` keys
+  answer them too). ctrl+c cancels the
   in-flight turn and arms the exit -- a second press within two seconds quits.
   The `quit` action ships unbound; a one-key exit is opt-in through
   `keymap.yaml`. alt+enter joins shift+enter and ctrl+j as a

@@ -62,7 +62,7 @@ packages/
   coco/         core, runtime, the CLI, the bundled default profile
   coco-agent/   plugin: agent loop, chat front (TUI / line mode), chat command
   coco-tools/   plugin: read_file / write_file / edit_file / run_command /
-                glob / grep
+                task / glob / grep, plus the web tools (web_fetch / web_search)
   coco-provider-openai/     plugin: Chat Completions + Responses adapters
   coco-provider-anthropic/  plugin: Messages adapter
 ```

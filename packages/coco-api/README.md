@@ -17,9 +17,16 @@ The display contracts are data, not widgets. `ToolView` describes one tool
 call for a front's rail and `UiSpec.tool_view` contributes such views -- first
 non-`None` wins, `None` declines, no implementations leaves the front its
 generic rail. `PanelView`, the `Panel` protocol and `PanelSpec.panels` do the
-same for front panels. Views and panels are display-only: the host renders,
-`None` declines, and a display failure fails open -- the result text stays
-what the model reads and the ledger keeps.
+same for front panels: a panel carries a `name`, `open` renders the first
+view -- `options`, `form`, `bar` or `info` -- and `submit` answers a
+selection or a form through the host facade (`send` posts a driver line,
+`answer` adjudicates a pending approval), returning a report, a re-render,
+or nothing; the front reads the registry per request, so setup order is
+free, and two panels under one name resolve to the first delivered.
+`UiPlugin` and `PanelPlugin` are bases whose `setup` declares the spec,
+then registers their implementations. Views and panels are display-only: the
+host renders, `None` declines, and a display failure fails open -- the
+result text stays what the model reads and the ledger keeps.
 
 `Model` is one wire interface: `complete(messages, *, spec, tools=None,
 on_delta=None)` returns one authoritative `Message`. `on_delta` opts into
