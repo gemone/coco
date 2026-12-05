@@ -89,7 +89,7 @@ async def test_a_clean_json_reply_maps_to_the_verdicts():
     """A reply that reads whole as the JSON object is the clean case: the word
     and its reason land on the verdict, the prompt is one user message with
     agent provenance, no timestamp, the instruction, and the rendered call."""
-    model = RecordingModel('{"verdict": "deny", "reason": "rm -rf is destructive"}')
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "rm -rf is destructive"}')
 
     verdict = await review(model, tool=WriteTool(), arguments={"path": "x"})
 
@@ -98,28 +98,28 @@ async def test_a_clean_json_reply_maps_to_the_verdicts():
     assert prompt.role == "user"
     assert prompt.provenance is Provenance.AGENT
     assert prompt.timestamp is None
-    assert prompt.text.startswith("You are reviewing a tool call")
+    assert prompt.text.startswith("You are reviewing one tool call")
     assert prompt.text.endswith('write_thing {"path": "x"}')
 
-    allow = await review(RecordingModel('{"verdict": "allow", "reason": "fine"}'), tool=WriteTool())
-    assert allow == ToolVerdict("allow", "fine")
+    allow = await review(RecordingModel('{"risk": "low", "decision": "allow"}'), tool=WriteTool())
+    assert allow == ToolVerdict("allow", "")
 
-    ask = await review(RecordingModel('{"verdict": "ask", "reason": "why touch /etc"}'), tool=WriteTool())
+    ask = await review(RecordingModel('{"risk": "medium", "decision": "ask", "reason": "why touch /etc"}'), tool=WriteTool())
     assert ask == ToolVerdict("ask", "why touch /etc")
 
 
 async def test_the_tool_prompt_stays_plain_text():
     """The prompt is text-only: no images enter the review round-trip, so the
     content keeps the bare-string shape and the verdict reads the reply text."""
-    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     verdict = await review(model, tool=WriteTool(), arguments={"path": "x"})
 
-    assert verdict == ToolVerdict("allow", "fine")
+    assert verdict == ToolVerdict("allow", "")
     [prompt] = model.calls[0]
     assert isinstance(prompt.content, str)
     assert prompt.text == prompt.content
-    assert prompt.text.startswith("You are reviewing a tool call")
+    assert prompt.text.startswith("You are reviewing one tool call")
     assert prompt.text.endswith('write_thing {"path": "x"}')
 
 
@@ -127,12 +127,12 @@ async def test_a_reply_wrapped_in_prose_or_a_fence_still_yields_the_verdict():
     """A verdict wrapped in a code fence or in prose: the whole reply fails to
     parse, the first balanced ``{...}`` block carries the answer."""
     for reply in (
-        '```json\n{"verdict": "allow", "reason": "routine edit"}\n```',
-        'Sure: {"verdict": "allow", "reason": "routine edit"} -- nothing risky.',
+        '```json\n{"risk": "low", "decision": "allow"}\n```',
+        'Sure: {"risk": "low", "decision": "allow"} -- nothing risky.',
     ):
         verdict = await review(RecordingModel(reply), tool=WriteTool())
 
-        assert verdict == ToolVerdict("allow", "routine edit")
+        assert verdict == ToolVerdict("allow", "")
 
 
 async def test_a_reply_that_is_no_verdict_is_a_parse_failure():
@@ -142,8 +142,11 @@ async def test_a_reply_that_is_no_verdict_is_a_parse_failure():
         "",
         "total nonsense",
         "[]",
-        '{"verdict": "block", "reason": "no such word"}',
-        '{"reason": "no word at all"}',
+        '{"risk": "low", "decision": "block"}',
+        '{"risk": "medium"}',
+        '{"risk": "low", "decision": "allow", "reason": "out of protocol"}',
+        '{"risk": "medium", "decision": "allow"}',
+        '{"risk": "high", "decision": "ask", "reason": "out of protocol"}',
     ):
         with pytest.raises(ValueError, match="reply is not a review verdict"):
             await review(RecordingModel(reply), tool=WriteTool())
@@ -152,7 +155,7 @@ async def test_a_reply_that_is_no_verdict_is_a_parse_failure():
 async def test_a_null_reason_lands_as_the_empty_string():
     """``"reason": null`` is no reason: the verdict keeps its word and the
     denial text falls back to ``no reason given``, never the word ``None``."""
-    verdict = await review(RecordingModel('{"verdict": "deny", "reason": null}'), tool=WriteTool())
+    verdict = await review(RecordingModel('{"risk": "medium", "decision": "deny", "reason": null}'), tool=WriteTool())
 
     assert verdict == ToolVerdict("deny", "")
 
@@ -160,7 +163,7 @@ async def test_a_null_reason_lands_as_the_empty_string():
 async def test_a_read_only_tool_declines_without_calling_the_model():
     """Read-only tools skip review twice: the loop filters them and the plugin
     declines again -- no model call, no verdict, belt and braces."""
-    model = RecordingModel('{"verdict": "deny", "reason": "nope"}')
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "nope"}')
 
     verdict = await review(model, tool=ReadTool())
 
@@ -179,7 +182,7 @@ async def test_configured_instructions_join_the_prompt():
 
     async with assembly(plan, config=app) as (ctx, asm):
         await asm.setup_all()
-        model = RecordingModel('{"verdict": "allow", "reason": "ok"}')
+        model = RecordingModel('{"risk": "low", "decision": "allow"}')
         answers = ctx.hook.review_tool(
             call=ToolCall(id="t1", name="write_thing", arguments='{"path": "x"}'),
             tool=WriteTool(),
@@ -189,9 +192,9 @@ async def test_configured_instructions_join_the_prompt():
         )
         [verdict] = [await answer for answer in answers]
 
-    assert verdict == ToolVerdict("allow", "ok")
+    assert verdict == ToolVerdict("allow", "")
     [prompt] = model.calls[0]
-    assert prompt.text.index("You are reviewing a tool call") < prompt.text.index(
+    assert prompt.text.index("You are reviewing one tool call") < prompt.text.index(
         "Never allow anything under /etc."
     )
     assert prompt.text.index("Never allow anything under /etc.") < prompt.text.index(
@@ -206,7 +209,7 @@ async def test_a_disabled_reviewer_declines_without_calling_the_model():
     found = {"auto-review": entry("auto-review", AutoReview)}
     app = AppConfig(plugin_config={"auto-review": {"enabled": False}})
     plan = solve(list(found), found, app, "p")
-    model = RecordingModel('{"verdict": "deny", "reason": "nope"}')
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "nope"}')
 
     async with assembly(plan, config=app) as (ctx, asm):
         await asm.setup_all()
@@ -232,7 +235,7 @@ async def test_the_reviewer_is_enabled_by_default():
     found = {"auto-review": entry("auto-review", AutoReview)}
     app = AppConfig()
     plan = solve(list(found), found, app, "p")
-    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     async with assembly(plan, config=app) as (ctx, asm):
         await asm.setup_all()
@@ -248,7 +251,7 @@ async def test_the_reviewer_is_enabled_by_default():
 
     assert guard is not None
     assert guard.enabled is True
-    assert verdict == ToolVerdict("allow", "fine")
+    assert verdict == ToolVerdict("allow", "")
     assert len(model.calls) == 1
 
 
@@ -276,7 +279,7 @@ async def test_junk_instructions_fall_back_to_the_default():
 
     async with assembly(plan, config=app) as (ctx, asm):
         await asm.setup_all()
-        model = RecordingModel('{"verdict": "deny", "reason": "no"}')
+        model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "no"}')
         answers = ctx.hook.review_tool(
             call=ToolCall(id="t1", name="write_thing"),
             tool=WriteTool(),
@@ -294,18 +297,18 @@ async def test_junk_instructions_fall_back_to_the_default():
 async def test_identical_calls_keep_the_verdict_without_a_second_round_trip():
     """The cache answers a repeat (tool, arguments) pair from the first
     verdict: one model call, two identical verdicts."""
-    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
     plugin = AutoReview()
 
     first = await review(model, tool=WriteTool(), plugin=plugin)
     second = await review(model, tool=WriteTool(), plugin=plugin)
 
-    assert first == second == ToolVerdict("allow", "fine")
+    assert first == second == ToolVerdict("allow", "")
     assert len(model.calls) == 1
 
 
 async def test_different_arguments_review_again():
-    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
     plugin = AutoReview()
 
     await review(model, tool=WriteTool(), arguments={"path": "x"}, plugin=plugin)
@@ -318,13 +321,14 @@ async def test_the_verdict_call_uses_a_fraction_of_the_generation_budget():
     """The review round-trip wants a word, not the main call's reasoning
     budget: the spec it forwards caps max_tokens, and a caller-set budget
     below the cap stays."""
-    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     await review(model, tool=WriteTool(), spec=ModelSpec(id="wire", params={"max_tokens": 16384}))
 
     assert model.specs[0].params["max_tokens"] == 256
+    assert model.specs[0].params["temperature"] == 0
 
-    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     await review(model, tool=WriteTool(), spec=ModelSpec(id="wire", params={"max_tokens": 128}))
 
@@ -337,7 +341,7 @@ async def test_disabling_the_cache_reviews_every_call():
     found = {"auto-review": entry("auto-review", AutoReview)}
     app = AppConfig(plugin_config={"auto-review": {"cache": False}})
     plan = solve(list(found), found, app, "p")
-    model = RecordingModel('{"verdict": "allow", "reason": "fine"}')
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     async with assembly(plan, config=app) as (ctx, asm):
         await asm.setup_all()
