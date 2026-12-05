@@ -415,17 +415,32 @@ def _in_scope(path: str | None, cwd: Path | None, home: Path) -> bool:
     return cwd == base or base in cwd.parents
 
 
+def _readable(name: str, arguments: Mapping[str, Any]) -> str | None:
+    """The call spoken the way the operator would say it: ``run_command ·
+    rm -rf build/`` -- the tool's name, then the value of the first known
+    scalar argument that carries the whole call in one string (``command``,
+    ``path``, ``pattern``, ``query``, ``url``); None when no argument fits,
+    leaving the preview to the JSON forms."""
+    for key in ("command", "path", "pattern", "query", "url"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value and "\n" not in value:
+            return f"{name} · {value}"
+    return None
+
+
 def _approval_preview(name: str, arguments: Mapping[str, Any], raw: str) -> str:
     """The gate's decision text: the call, made readable for the operator.
 
-    A short call keeps the familiar one-line ``name {json}``. A long one is
-    reformatted: a file edit (arguments carrying ``old_string`` and
-    ``new_string``) renders as a unified diff so the operator sees the change
-    itself; anything else renders as indented JSON, which beats a line clipped
-    mid-token. Both are head-and-tail clipped at ``_APPROVAL_CLIP``.
+    A short call speaks the value of a known scalar argument when one is
+    present (``run_command · rm -rf build/``) and keeps the familiar one-line
+    ``name {json}`` otherwise. A long call is reformatted: a file edit
+    (arguments carrying ``old_string`` and ``new_string``) renders as a
+    unified diff so the operator sees the change itself; anything else
+    renders as indented JSON, which beats a line clipped mid-token. Both are
+    head-and-tail clipped at ``_APPROVAL_CLIP``.
     """
     if len(raw) <= _APPROVAL_COMPACT:
-        return f"{name} {raw}"
+        return _readable(name, arguments) or f"{name} {raw}"
     body = _edit_diff(name, arguments)
     if body is None:
         body = json.dumps(arguments, indent=2, ensure_ascii=False)

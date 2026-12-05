@@ -2740,7 +2740,7 @@ async def test_a_compound_command_needs_every_subcommand_allowed():
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", 'run_command {"command": "ls && rm x"}')]
+    assert StubGate.asked == [("run_command", "run_command · ls && rm x")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -3982,11 +3982,30 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
 
 
 def test_a_short_approval_preview_keeps_the_one_line_form():
-    """A call that fits stays the familiar ``name {json}`` line; the operator
-    scans it faster than a reformatted block."""
+    """A call that fits stays the familiar ``name {json}`` line -- when no
+    known scalar argument speaks for the call -- faster to scan than a
+    reformatted block."""
     args = {"x": 1}
 
     assert _approval_preview("write_thing", args, '{"x": 1}') == 'write_thing {"x": 1}'
+
+
+def test_a_short_call_with_a_known_scalar_speaks_the_value():
+    """A command the operator can read beats JSON: the compact preview names
+    the tool, then the value itself -- same for the other scalar shapes."""
+    assert (
+        _approval_preview("run_command", {"command": "rm -rf build/"}, '{"command": "rm -rf build/"}')
+        == "run_command · rm -rf build/"
+    )
+    assert _approval_preview("read_file", {"path": "a.txt"}, '{"path": "a.txt"}') == "read_file · a.txt"
+
+
+def test_a_multiline_scalar_keeps_the_one_line_form():
+    """A value with a newline is not one line of anything: the JSON form
+    carries the shape the readable form cannot."""
+    args = {"command": "echo one\necho two"}
+
+    assert _approval_preview("run_command", args, json.dumps(args)) == 'run_command {"command": "echo one\\necho two"}'
 
 
 def test_a_long_edit_preview_renders_the_change_as_a_diff():
