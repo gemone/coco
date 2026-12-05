@@ -555,7 +555,9 @@ class ToolBlock(Static):
         """Derive the rail from a result and its view: running while no
         result has landed, then failed -- the view says so or, without one,
         the result text opens with a tool error -- else done. The headline is
-        the view's, or the arguments' summary when no view contributes one."""
+        the view's when it names one -- a finish carries no ``args``, so an
+        empty view headline keeps the running row's -- else the arguments'
+        summary."""
         self.result = result or ""
         self.view = view
         if result is None:
@@ -564,7 +566,10 @@ class ToolBlock(Static):
             self.state = "failed" if view.failed else "done"
         else:
             self.state = _tool_state(result)
-        self.headline = _clip(view.headline) if view is not None else _args_summary(self.arguments)
+        if view is not None:
+            self.headline = _clip(view.headline) or getattr(self, "headline", "")
+        else:
+            self.headline = _args_summary(self.arguments)
 
     def on_resize(self, _event: object) -> None:
         """The rail's metadata depends on the width; repaint when it changes."""

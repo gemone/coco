@@ -1185,8 +1185,9 @@ def view_front() -> tuple[ChatUI, RecordingFront]:
 
 async def test_a_view_rides_the_tool_event_across_the_thread_seam():
     """``_render`` resolves the view before the crossing: the caller sees the
-    parsed arguments, the result (None while running) and the duration out of
-    the event, and the first non-None view lands beside its event."""
+    arguments the start carries -- a finish names none -- the result (None
+    while running) and the duration out of the event, and the first non-None
+    view lands beside its event."""
     ui, app = view_front()
     seen: list[dict[str, Any]] = []
 
@@ -1201,22 +1202,21 @@ async def test_a_view_rides_the_tool_event_across_the_thread_seam():
     await ui._render(
         Event(
             kind=EventKind.TOOL_FINISHED,
-            detail={"tool": "run_command", "args": '{"command": "pytest -q"}', "result": "exit 0", "duration": "4.200"},
+            detail={"call": "t1", "tool": "run_command", "result": "exit 0", "duration": "4.200"},
         )
     )
 
     assert [name for name, _ in app.log] == ["show_tool", "tool_started", "show_tool", "tool_finished"]
-    args = '{"command": "pytest -q"}'
     view = ToolView(headline="pytest -q", meta="exit 0", duration=4.2)
-    assert app.log[0] == ("show_tool", ({"tool": "run_command", "args": args}, view))
+    assert app.log[0] == ("show_tool", ({"tool": "run_command", "args": '{"command": "pytest -q"}'}, view))
     assert app.log[2] == (
         "show_tool",
-        ({"tool": "run_command", "args": args, "result": "exit 0", "duration": "4.200"}, view),
+        ({"call": "t1", "tool": "run_command", "result": "exit 0", "duration": "4.200"}, view),
     )
     assert seen[0] == {"tool": "run_command", "arguments": {"command": "pytest -q"}, "result": None, "duration": None}
     assert seen[1] == {
         "tool": "run_command",
-        "arguments": {"command": "pytest -q"},
+        "arguments": {},
         "result": "exit 0",
         "duration": 4.2,
     }
@@ -1310,6 +1310,47 @@ async def test_a_view_shapes_the_rail_line_and_the_fold():
         block.toggle()
         assert "  │ stdout:" in block_text(block)
         assert "  │ a" in block_text(block)
+
+
+async def test_a_settled_rail_keeps_its_running_headline():
+    """``TOOL_FINISHED`` carries no ``args`` -- the loop names the call once,
+    at start -- so the shipped views resolve from empty arguments at settle
+    and sketch no headline; the running row's headline stands: the command
+    line, the path."""
+    views = ToolViews()
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        running = views.tool_view("run_command", {"command": "pytest -q"}, None, None)
+        assert running is not None
+        app.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "pytest -q"}'}, running)
+        (block,) = tool_blocks(app)
+        assert block.state == "running"
+        assert block.headline == "pytest -q"
+        settled = views.tool_view("run_command", {}, "exit 0\nout", 1.2)
+        assert settled is not None
+        app.show_tool(
+            {"call": "t1", "tool": "run_command", "result": "exit 0\nout", "duration": "1.200"}, settled
+        )
+        assert block.state == "done"
+        assert block.headline == "pytest -q", "the running headline survives the settle"
+        text = block_text(block)
+        assert text.startswith("● run_command  pytest -q")
+        assert "exit 0 · 1.2s" in text
+
+        start = views.tool_view("read_file", {"path": "a.txt"}, None, None)
+        assert start is not None
+        app.show_tool({"call": "t2", "tool": "read_file", "args": '{"path": "a.txt"}'}, start)
+        read_block = tool_blocks(app)[1]
+        assert read_block.state == "running" and read_block.headline == "a.txt"
+        read_done = views.tool_view("read_file", {}, "hello\nworld", 0.4)
+        assert read_done is not None
+        app.show_tool(
+            {"call": "t2", "tool": "read_file", "result": "hello\nworld", "duration": "0.400"}, read_done
+        )
+        assert read_block.state == "done"
+        assert read_block.headline == "a.txt", "the path survives the settle"
+        assert block_text(read_block).startswith("● read_file  a.txt")
+        assert "  │ 2 lines" in block_text(read_block)
 
 
 async def test_a_failed_view_marks_the_rail_and_colors_its_meta():
