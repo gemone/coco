@@ -1038,7 +1038,8 @@ class BarSurface(Horizontal):
         for index, (button, _) in enumerate(self._actions):
             if index < len(actions):
                 button.label = actions[index].label
-                button.variant = "success" if index == 0 else "error"
+                tone = actions[index].tone
+                button.variant = "success" if tone == "success" else "error" if tone == "error" else "default"
                 button.display = True
                 self._actions[index] = (button, actions[index].value)
             else:

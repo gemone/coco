@@ -219,12 +219,15 @@ def form_error(app: ChatApp) -> str:
 
 def bar(question: str) -> PanelView:
     """A bar view shaped like the approval panel's: allow bound to ``y``,
-    deny to ``n``."""
+    deny to ``n``, the tones the panel names."""
     return PanelView(
         kind="bar",
         title="approval",
         question=question,
-        actions=(PanelAction("allow", "allow (y)", "approve"), PanelAction("deny", "deny (n)", "refuse")),
+        actions=(
+            PanelAction("allow", "allow (y)", "approve", tone="success"),
+            PanelAction("deny", "deny (n)", "refuse", tone="error"),
+        ),
     )
 
 
@@ -847,7 +850,8 @@ async def test_the_bar_answers_through_the_bridge():
 async def test_the_bar_renders_its_question_and_buttons():
     """The question renders wrapped inside the bounded body; the first
     button holds the focus the bar raised, so the action keys have a place
-    to land."""
+    to land; each button wears its action's tone -- success, error -- and a
+    tone-less action renders the default."""
     bridge = Bridge()
     app = ChatApp(bridge)
     question = "run_command  " + "x" * 200
@@ -858,8 +862,16 @@ async def test_the_bar_renders_its_question_and_buttons():
         assert str(static.content) == question
         assert static.size.height > 1, "the long question wraps"
         assert bar_button(app, "allow").has_focus
+        assert bar_button(app, "allow").variant == "success"
+        assert bar_button(app, "deny").variant == "error"
         await pilot.press("y")
         assert intents(bridge) == [Intent("submit", "approval", "allow")]
+        app.show_panel(
+            "plain",
+            PanelView(kind="bar", title="plain", question="plain?", actions=(PanelAction("go", "go"),)),
+        )
+        await pilot.pause()
+        assert bar_button(app, "go").variant == "default", "an empty tone renders the default"
 
 
 async def test_a_long_bar_question_stays_bounded():

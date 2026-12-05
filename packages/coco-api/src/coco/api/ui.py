@@ -137,6 +137,10 @@ class PanelAction:
     #: The key that presses it -- ``y`` for approve, ``n`` for refuse.
     key: str = ""
 
+    #: How the host tints the button -- ``"success"`` or ``"error"``; empty
+    #: renders the default.
+    tone: str = ""
+
 
 @dataclass(frozen=True, slots=True)
 class PanelView:

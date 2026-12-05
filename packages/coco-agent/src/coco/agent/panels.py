@@ -94,8 +94,8 @@ class ApprovalPanel:
             title=APPROVAL,
             question=str(payload or ""),
             actions=(
-                PanelAction(ALLOW, "allow (y)", "approve"),
-                PanelAction(DENY, "deny (n)", "refuse"),
+                PanelAction(ALLOW, "allow (y)", "approve", tone="success"),
+                PanelAction(DENY, "deny (n)", "refuse", tone="error"),
             ),
         )
 
