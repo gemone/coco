@@ -61,13 +61,12 @@ async def run_session(
             async with bus:
                 # Drain may raise; the cleanup report must not be lost when it
                 # does, so it is printed from the finally rather than after it.
-                journal = Journal(config.core.journal.enabled, config.core.journal.path)
-                if journal.on:
+                if config.core.journal.enabled:
                     # The journal is the runtime's own subscriber: owned like a
                     # plugin's, so dispose() unwinds it, and wired before the
                     # plugins so the record starts at the first event.
                     with ctx.installing("journal"):
-                        journal.subscribe(ctx)
+                        Journal(config.core.journal.path).subscribe(ctx)
                 try:
                     await assembler.setup_all()
                     if drive is not None:

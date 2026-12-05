@@ -14,7 +14,9 @@ it provided.
 import inspect
 from collections import defaultdict
 from collections.abc import Awaitable, Iterable, Iterator, Mapping
+import contextlib
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, TypeVar, cast
 
 import anyio
@@ -266,6 +268,19 @@ class RealContext(Context):
         if self._bus is None:
             raise ContractViolation("no event bus: core does not own one, a driver must supply it")
         return self._bus
+
+    def try_emit(self, event: Event) -> None:
+        """Emit without consequence: the bus's refusals drop the event rather
+        than disturbing the caller. For a plugin's own record-keeping, where
+        the emission must never block the operation it describes."""
+        with contextlib.suppress(Exception):
+            self.emit(event)
+
+    def state_home(self) -> Path:
+        """The user's state root, with the relocation levers honored. The one
+        resolution a plugin's own state file should build on, so it lands
+        where the core's state files do."""
+        return paths.state_home()
 
     def reload(self) -> None:
         """Re-read the data the assembly reads, without re-solving it.

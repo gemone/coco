@@ -180,18 +180,16 @@ async def test_the_store_lifecycle_reaches_the_plugin(state_home, data_home):
 
 
 async def test_a_refusing_bus_never_blocks_the_store(state_home, data_home):
-    """The store's emissions are best-effort: a context whose bus raises
-    cannot make begin fail, and the file still lands."""
+    """The store's emissions are best-effort: with the bus closed, try_emit
+    drops the refusal and begin still lands its file."""
     bus = EventBus()
     async with assembly(plan_of(SessionStore), bus=bus, config=AppConfig()) as (ctx, asm):
         await asm.setup_all()
         store = ctx.select(Sessions)
+        # A bus-less context is the closest shape to a refusing bus: the
+        # emission raises a contract violation and try_emit drops it.
+        cast(Any, ctx)._bus = None
 
-        class Refuser:
-            def emit(self, event):
-                raise RuntimeError("bus is gone")
-
-        cast(SessionStore, store)._ctx = cast(Any, Refuser())
         session = Session(id="cli")
         store.begin(session)
         assert (data_home / f"{session.id}.jsonl").exists()

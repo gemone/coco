@@ -529,10 +529,8 @@ class SessionStore(Plugin):
     def _emit(self, kind: str, session_id: str) -> None:
         """One lifecycle event, best-effort: a bus that refuses must never
         block the persistence path."""
-        if self._ctx is None:
-            return
-        with contextlib.suppress(Exception):
-            self._ctx.emit(Event(kind=kind, detail={"id": session_id}))
+        if self._ctx is not None:
+            self._ctx.try_emit(Event(kind=kind, detail={"id": session_id}))
 
     def turn_done(self, session: Session) -> None:
         """Land the session: one line, one write, appended.

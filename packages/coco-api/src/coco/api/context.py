@@ -6,10 +6,11 @@ Runtime owns the task group and the setup / teardown sequence around it.
 """
 
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 import pluggy
-from coco.api.models import Event, EventKind
+from coco.api.models import Event
 
 T = TypeVar("T")
 ShutdownCallback = Callable[[], Awaitable[None] | None]
@@ -165,6 +166,22 @@ class Context(Protocol):
         options. Read it during ``setup``: outside setup there is no plugin the
         question could be about, and asking raises. The mapping is the merged
         snapshot and must not be mutated.
+        """
+        ...
+
+    def try_emit(self, event: Event) -> None:
+        """Emit without consequence: a bus that is closed, overflowing or
+        refusing drops the event instead of disturbing the caller. For a
+        plugin's own record-keeping -- lifecycle notes, journal fodder --
+        where the emission must never block the operation it describes.
+        """
+        ...
+
+    def state_home(self) -> Path:
+        """The user's state root, with the relocation levers honored
+        (``COCO_STATE_HOME``, then a colocating ``COCO_CONFIG_HOME``, then
+        the platform's). The one resolution a plugin's own state file should
+        build on, so it lands where the core's state files do.
         """
         ...
 

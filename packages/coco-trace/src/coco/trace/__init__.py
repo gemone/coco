@@ -21,13 +21,11 @@ subscribe to the bus themselves and filter on their side. Sampling or trimming
 here would silently change what everyone downstream can observe.
 """
 
-import json
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
 from coco.api.context import Context
-from coco.api.models import Event
+from coco.api.models import Event, event_line
 from coco.api.plugin import Plugin
 
 #: Room for a streaming burst: assistant deltas multiply a turn's event count,
@@ -84,12 +82,5 @@ class Trace(Plugin):
         out = self._out
         if out is None:
             return
-        line = {
-            "ts": datetime.now(UTC).isoformat(),
-            "seq": event.seq,
-            "trace_id": event.trace_id,
-            "kind": str(event.kind),
-            "detail": dict(event.detail) if event.detail is not None else None,
-        }
-        out.write(json.dumps(line, ensure_ascii=False) + "\n")
+        out.write(event_line(event) + "\n")
         out.flush()

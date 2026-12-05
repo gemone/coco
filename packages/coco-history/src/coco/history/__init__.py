@@ -8,11 +8,9 @@ sessions plugin, an ephemeral run) the ring stays process-local and never
 persists.
 """
 
-import contextlib
-import os
+import tempfile
 import threading
 from pathlib import Path
-from platformdirs import PlatformDirs
 from typing import Any
 
 import yaml
@@ -43,25 +41,15 @@ _MAX_SESSIONS = 16
 _CAPACITY = 256
 
 
-def _history_file(override: str = "") -> Path:
+def _history_file(home: Path, override: str) -> Path:
     """The ring store: the state home's ``history.yaml`` -- the same file, in
     the same shape, the front's own state module kept before the plugin
-    existed, so existing rings carry over untouched.
-
-    The state-home levers are the core's: ``COCO_STATE_HOME`` relocates it,
-    an explicit ``COCO_CONFIG_HOME`` keeps the file beside the configuration
-    (which is what keeps a hermetic run off the real user's state), and bare
-    ``platformdirs`` is the last resort. The section's ``path`` wins over
-    all three."""
+    existed, so existing rings carry over untouched. The state-home levers
+    are the context's (``state_home``); the section's ``path`` wins over
+    them."""
     if override:
         return Path(override).expanduser()
-    env_state = os.environ.get("COCO_STATE_HOME")
-    if env_state:
-        return Path(env_state).expanduser() / "history.yaml"
-    env_config = os.environ.get("COCO_CONFIG_HOME")
-    if env_config:
-        return Path(env_config).expanduser() / "history.yaml"
-    return Path(PlatformDirs(appname="coco", appauthor=False).user_state_dir) / "history.yaml"
+    return Path(home) / "history.yaml"
 
 
 class History(Plugin):
@@ -82,16 +70,16 @@ class History(Plugin):
         #: the plugin has seen no session lifecycle yet and the ring is the
         #: process's own.
         self._active: str | None = None
-        #: The process-local ring for the no-session-events case.
-        self._local: list[str] = []
+        #: The active session's ring in memory -- the pull-through cache for
+        #: ``current``, loaded on the lifecycle events, mutated by ``append``.
+        self._ring: list[str] = []
         #: Writers from the front thread, events from bus actors: one at a time.
         self._lock = threading.Lock()
-        self._file = _history_file()
 
     async def setup(self, ctx: Context) -> None:
         self._ctx = ctx
         ctx.provide(PromptHistory, "history", self)
-        self._file = _history_file(str(ctx.config().get("path", "")))
+        self._file = _history_file(ctx.state_home(), str(ctx.config().get("path", "")))
         ctx.subscribe(
             self._on_session,
             kinds=(SESSION_BEGUN, SESSION_LOADED),
@@ -105,47 +93,37 @@ class History(Plugin):
         if isinstance(raw, str):
             with self._lock:
                 self._active = raw
+                self._ring = self._read(raw)
 
     def current(self) -> list[str]:
         """The active session's ring, oldest first; empty when none is stored."""
         with self._lock:
-            if self._active is None:
-                return list(self._local)
-            return self._read(self._active)
+            return list(self._ring)
 
     def append(self, line: str) -> None:
         """One submitted line into the active session's ring, with the
-        adjacent-dupe collapse and the caps."""
+        adjacent-dupe collapse and the caps. One read-modify-write under the
+        lock: the event that names a session could land mid-append, and the
+        write must not file the line under the other id."""
         with self._lock:
-            ring = self._local if self._active is None else self._read(self._active)
+            ring = self._ring
             if not line or (ring and line == ring[-1]):
                 return
             ring = ring[-(_MAX_HISTORY - 1):]
             ring.append(line)
+            self._ring = ring
             if self._active is None:
-                self._local = ring
                 return
-            session_id = self._active
-        self._write(session_id, ring)
-        self._emit_appended(session_id, len(ring))
-
-    def _emit_appended(self, session_id: str, lines: int) -> None:
-        """The append as an event, best-effort: a bus that refuses must not
-        disturb the submission."""
-        if self._ctx is None:
-            return
-        with contextlib.suppress(Exception):
-            self._ctx.emit(
-                Event(
-                    kind=HISTORY_APPENDED,
-                    detail={"session": session_id, "lines": str(lines)},
-                )
+            self._write(self._active, ring)
+        if self._ctx is not None:
+            self._ctx.try_emit(
+                Event(kind=HISTORY_APPENDED, detail={"session": self._active, "lines": str(len(ring))})
             )
 
     def _read(self, session_id: str) -> list[str]:
         """One session's ring from the file, filtered to lines."""
         ring = self._read_file().get(session_id)
-        return [line for line in ring if isinstance(line, str)] if isinstance(ring, list) else []
+        return [str(line) for line in ring if line] if isinstance(ring, list) else []
 
     def _read_file(self) -> dict[str, Any]:
         """The rings' mapping, or an empty one when it cannot be read."""
@@ -164,16 +142,19 @@ class History(Plugin):
         persistence, not the submission.
         """
         kept = [line for line in ring if line and len(line) <= _MAX_ENTRY][-_MAX_HISTORY:]
-        with self._lock:
-            raw = self._read_file()
-            raw.pop(session_id, None)
-            raw[session_id] = kept
-            while len(raw) > _MAX_SESSIONS:
-                raw.pop(next(iter(raw)))
-            try:
-                self._file.parent.mkdir(parents=True, exist_ok=True)
-                self._file.write_text(
-                    yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
-                )
-            except OSError:
-                pass
+        raw = self._read_file()
+        raw.pop(session_id, None)
+        raw[session_id] = kept
+        while len(raw) > _MAX_SESSIONS:
+            raw.pop(next(iter(raw)))
+        text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False, default_style='"')
+        try:
+            self._file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=self._file.parent, delete=False
+            ) as handle:
+                handle.write(text)
+                staged = handle.name
+            Path(staged).replace(self._file)
+        except OSError:
+            pass
