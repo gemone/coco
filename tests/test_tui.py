@@ -72,7 +72,7 @@ from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.table import Table
 from rich.text import Text
-from textual.containers import Container, Horizontal, VerticalScroll
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 
@@ -364,7 +364,7 @@ async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar()
         ]
         assert isinstance(children[0], VerticalScroll)
         assert isinstance(children[1], Static)
-        assert isinstance(children[2], Horizontal)
+        assert isinstance(children[2], Vertical)
         assert not children[1].display, "the hint row stays hidden until an image is attached"
         assert not app.query("#hints") and not app.query("Footer")
 

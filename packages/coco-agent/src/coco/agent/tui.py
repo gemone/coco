@@ -55,7 +55,7 @@ from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Container, Horizontal, VerticalScroll
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
@@ -541,8 +541,9 @@ class ToolBlock(Static):
         self.view = view
         #: Whether the stored result is unfolded under the rail.
         self.expanded = False
-        #: Whether alt+up/alt+down currently points here; the fold summary
-        #: line carries the accent while it does.
+        #: Whether alt+up/alt+down currently points here. The selection names
+        #: itself in the ribbon hint; the fold summary stays dim -- a count is
+        #: not a state.
         self.selected = False
         self._accent = accent
         self._ok = ok
@@ -666,10 +667,9 @@ class ToolBlock(Static):
         summary = self.view.detail if self.view is not None else ""
         count = f"{len(lines)} lines"
         #: The block's own CSS indent is two columns; two more spaces put the
-        #: detail rail at the design's four-column indent.
-        details = [
-            Text(f"  │ {summary or count}", style=self._accent if self.selected else self._muted)
-        ]
+        #: detail rail at the design's four-column indent. Dim: a count is not
+        #: a state, and colour stays with status.
+        details = [Text(f"  │ {summary or count}", style=self._muted)]
         if self.expanded:
             details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
         return Group(main, *details)
@@ -999,9 +999,9 @@ class PanelFormScreen(ModalScreen[None]):
         self._chat.close_panel()
 
 
-class BarSurface(Horizontal):
-    """The docked bar a ``bar`` panel view mounts: the question on the left,
-    one button per action on the right; hidden until a panel shows it.
+class BarSurface(Vertical):
+    """The docked bar a ``bar`` panel view mounts: the question on one line,
+    a left-aligned row of buttons under it; hidden until a panel shows it.
 
     The surface knows no panel semantics: it renders the view it is handed
     and reports a pressed button to the app as that panel's submission,
@@ -1023,6 +1023,8 @@ class BarSurface(Horizontal):
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="approval-body"):
             yield Static("", id="approval-question")
+        with Horizontal(id="approval-actions"):
+            pass
 
     def show(self, name: str, view: PanelView) -> None:
         """Fill the question, point the buttons at the view's actions and
@@ -1031,10 +1033,11 @@ class BarSurface(Horizontal):
         self.panel = name
         self.query_one("#approval-question", Static).update(Text(view.question))
         actions = list(view.actions)
+        pool = self.query_one("#approval-actions", Horizontal)
         while len(self._actions) < len(actions):
             button = Button("", id=f"bar-{len(self._actions)}")
             self._actions.append((button, ""))
-            self.mount(button)
+            pool.mount(button)
         for index, (button, _) in enumerate(self._actions):
             if index < len(actions):
                 button.label = actions[index].label
@@ -1112,10 +1115,14 @@ class ChatApp(App[None]):
     #prompt-editor { border: none; height: auto; max-height: 8; padding: 0; width: 1fr; background: transparent; }
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
-    #approval-bar { display: none; height: auto; margin-top: 1; border: round $warning; background: $panel; padding: 0 1; align: left middle; }
-    #approval-body { width: 1fr; height: auto; max-height: 6; }
+    #approval-bar { display: none; height: auto; margin-top: 1; border: round $warning; background: $panel; padding: 0 1; }
+    #approval-body { width: 1fr; height: auto; max-height: 3; }
     #approval-question { width: 1fr; }
-    #approval-bar Button { margin-left: 1; }
+    #approval-actions { width: 1fr; height: auto; }
+    #approval-bar Button { background: transparent; border: round $panel-lighten-1; color: $text-muted; margin: 0 1 0 0; }
+    #approval-bar Button.-success { border: round $success; color: $success; }
+    #approval-bar Button.-error { border: round $error; color: $error; }
+    #approval-bar Button:hover, #approval-bar Button:focus { background: $panel-lighten-1; }
     ViewerScreen { align: center bottom; }
     #viewer { width: 90; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
     #viewer-body { height: auto; }
@@ -1123,6 +1130,8 @@ class ChatApp(App[None]):
     #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
     #panel-form { border: round $primary; background: $panel; padding: 1 2; width: 46; height: auto; }
     PanelFormScreen { align-horizontal: center; }
+    OptionList > .option-list--option-highlighted { background: $panel-lighten-1; text-style: bold; color: $text; }
+    OptionList:focus > .option-list--option-highlighted { background: $panel-lighten-1; text-style: bold; color: $text; }
     """
 
     #: The default chords. ``keymap.yaml`` replaces them per action; the
