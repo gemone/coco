@@ -40,7 +40,14 @@ from platformdirs import PlatformDirs
 
 from coco.api.context import Context
 from coco.api.errors import CocoError
-from coco.api.models import ContentPart, ImagePart, Message, Session, TextPart
+from coco.api.models import (
+    ContentPart,
+    Event,
+    ImagePart,
+    Message,
+    Session,
+    TextPart,
+)
 from coco.api.plugin import Plugin
 from coco.api.sessions import SessionInfo, Sessions
 
@@ -48,6 +55,14 @@ from coco.api.sessions import SessionInfo, Sessions
 #: store module names the session: a session that already carries a real id is
 #: a resumed one and keeps it.
 _PLACEHOLDER = "cli"
+
+#: The store's own event kinds, namespaced by the entry-point key: the
+#: producer owns its vocabulary, and consumers -- the history plugin, the
+#: journalers -- subscribe by these names. ``begun`` rides every ``begin``
+#: (fresh id or resumed one); ``loaded`` rides every stored conversation
+#: coming back (``load`` and ``latest``). Both carry ``{"id": ...}``.
+SESSION_BEGUN = "sessions.begun"
+SESSION_LOADED = "sessions.loaded"
 
 #: Ids are opaque uuid4 hex: uniqueness is probabilistic in the 128-bit space,
 #: with the begin line's exclusive create as the deterministic backstop.
@@ -457,6 +472,9 @@ class SessionStore(Plugin):
     def __init__(self) -> None:
         self._dir = _user_dir()
         self._keep = _DEFAULT_KEEP
+        #: The setup context, kept for the lifecycle events: begin and load
+        #: emit, so every caller of the store lands in the record.
+        self._ctx: Context | None = None
         self._live_map: dict[str, _Live] = {}
         #: Picker lines, memoized against each file's size and mtime. The
         #: listing runs on every landing (the retention pass) as well as in
@@ -468,6 +486,7 @@ class SessionStore(Plugin):
     async def setup(self, ctx: Context) -> None:
         """Resolve the store's directory and retention from its config section."""
         ctx.provide(Sessions, "sessions", self)
+        self._ctx = ctx
         section = ctx.config()
         self._dir = (
             _project_dir()
@@ -487,6 +506,7 @@ class SessionStore(Plugin):
         it in."""
         if session.id != _PLACEHOLDER:
             _segment(session.id)
+            self._emit(SESSION_BEGUN, session.id)
             return
         session.id = self._new_id()
         # The begin line is written exclusively ("xb"): two processes racing
@@ -504,6 +524,15 @@ class SessionStore(Plugin):
                 continue
             break
         self._live_map[session.id] = _Live(messages=0, lines=1)
+        self._emit(SESSION_BEGUN, session.id)
+
+    def _emit(self, kind: str, session_id: str) -> None:
+        """One lifecycle event, best-effort: a bus that refuses must never
+        block the persistence path."""
+        if self._ctx is None:
+            return
+        with contextlib.suppress(Exception):
+            self._ctx.emit(Event(kind=kind, detail={"id": session_id}))
 
     def turn_done(self, session: Session) -> None:
         """Land the session: one line, one write, appended.
@@ -673,13 +702,19 @@ class SessionStore(Plugin):
             raise ValueError(
                 f"{id_prefix!r} matches several sessions: {', '.join(i.id for i in matches)}"
             )
-        return self._read(matches[0].id)
+        session = self._read(matches[0].id)
+        self._emit(SESSION_LOADED, session.id)
+        return session
 
     def latest(self) -> Session | None:
         """The most recently stored session, rebuilt fresh, or ``None`` when
         nothing is stored yet."""
         infos = self.list_sessions()
-        return self._read(infos[0].id) if infos else None
+        if not infos:
+            return None
+        session = self._read(infos[0].id)
+        self._emit(SESSION_LOADED, session.id)
+        return session
 
     def reasoning(self, session_id: str) -> list[dict[str, Any]]:
         """The full thinking one session's sidecar holds, oldest first.
