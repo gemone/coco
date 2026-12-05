@@ -32,10 +32,9 @@ from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
 from coco.agent.provider import ECHO_IMPL
-from coco.api import SessionInfo
+from coco.api import PromptHistory, SessionInfo
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
-from coco.api.history import PromptHistory
 from coco.api.models import Event, EventKind, ImagePart, Message
 from coco.api.plugin import Plugin
 from coco.api.provider import Model
@@ -1944,6 +1943,11 @@ class ChatApp(App[None]):
             child.remove()
         self._details = []
         self._select_detail(-1)
+        # The crossing state belongs to the session it came from: the token
+        # ledger and the thinking row do not survive a switch either.
+        self._usage_log = []
+        self._thinking_hide()
+        self._ring()
         for message in messages:
             if message.reasoning:
                 # A message that thinks shows its thinking, whatever role it

@@ -71,7 +71,7 @@ flowchart TD
 |:---|:---|:---|
 | `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、系统提示词扩展点（`SystemSpec`）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
-| `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主 | `coco.core`、`coco.api` |
+| `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主、事件日志宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
 | `coco.agent` | 应用层：agent 循环（工具回合）、ChatUI（TUI / 行模式）、`coco agent` / `coco chat` 入口 | 全部 |
 
@@ -98,6 +98,7 @@ packages/
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
       provider.py           # Model 协议、ModelSpec、FacadePlugin 基类
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
+      history.py            # PromptHistory 协议（输入环契约：current / append）
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin；ToolsSpec.background_jobs 报告仍在运行的后台任务数）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
@@ -246,7 +247,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 每个节对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完。结构一律 `frozen=True`，配置因此天然是只读快照。
 
-核心自己的节是 `core`：`profile` 指定装配的 profile，`journal` 控制机器级事件日志——`enabled` 默认关，`path` 缺省为状态主目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖）的 `events.jsonl`。
+核心自己的节是 `core`：`profile` 指定装配的 profile，`journal` 控制机器级事件日志——`enabled` 默认关，`path` 缺省为状态主目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖）的 `events.jsonl`。启用时由运行时在自己的装配作用域内持有这个通配订阅，先于所有插件，从第一个事件起全量入账。
 
 **已知节里的未知键报错，未知的顶层节放行。** 前者是拼写错误（`core: {profle: fast}` 当场失败），后者是插件自己的命名空间，原样收进 `plugin_config`——核心不认识插件的字段。插件通过 `ctx.config()` 只读到自己那一节（按插件 key 命名空间），`ctx.plugin` 就是它在 profile 里的名字。
 

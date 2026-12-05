@@ -91,6 +91,10 @@ the core never imports.
   unparseable catalogue is reported and the entry is kept. Line mode has no
   menu: a bare `/model` there prints the usage line, and selection uses
   `/model <provider>/<model>`.
+- Input rings are the `history` plugin's (`PromptHistory`, from
+  `coco.api.history`): the front consumes `current`/`append` and re-reads on
+  every walk, so a session switch the plugin saw on the bus shows its ring
+  here; with no history plugin the ring stays process-local.
 - Conversations persist through the `sessions` plugin, which ships as its own
   distribution, `coco-sessions` (the application only consumes the `Sessions`
   contract from `coco.api`). Every conversation is one `{id}.jsonl` in the
