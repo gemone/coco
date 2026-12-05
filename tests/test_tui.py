@@ -1123,7 +1123,8 @@ async def test_the_first_body_fragment_folds_the_reasoning_block():
         assert "thinking · 13 chars" in rendered
         assert "some thinking" not in rendered
         assert app._reasoning is None
-        assert app._last_detail is reasoning
+        assert app._detail_target is reasoning
+        assert reasoning.selected
 
 
 async def test_the_fold_count_covers_an_unpainted_reasoning_tail():
@@ -1193,7 +1194,8 @@ async def test_a_reasoning_only_call_folds_its_block_on_finish():
         assert not block.expanded
         assert "thinking · 13 chars" in block_text(block)
         assert app._reasoning is None
-        assert app._last_detail is block
+        assert app._detail_target is block
+        assert block.selected
 
 
 async def test_a_cancelled_turn_folds_its_dangling_reasoning_block():
@@ -1209,7 +1211,8 @@ async def test_a_cancelled_turn_folds_its_dangling_reasoning_block():
         assert isinstance(block, ReasoningBlock)
         assert not block.expanded
         assert "half a thought" not in block_text(block)
-        assert app._last_detail is block
+        assert app._detail_target is block
+        assert block.selected
 
 
 async def test_history_walks_submitted_lines():
@@ -1379,7 +1382,7 @@ async def test_a_one_line_result_lives_on_the_rail_and_does_not_fold():
         # it is not a target, so the hint stays on the block that has a fold.
         app.show_tool({"call": "t2", "tool": "read_file", "result": "alpha\nbeta"})
         app.show_tool({"call": "t3", "tool": "write_file", "result": "created m.txt (1 lines, 4 bytes)"})
-        assert app._last_detail is tool_blocks(app)[1]
+        assert app._detail_target is tool_blocks(app)[1]
         assert "ctrl+t expand" in status_text(app)
 
 
@@ -2602,3 +2605,88 @@ def test_the_completion_catalogue_offers_export():
 
     assert ("export", "write the transcript to a Markdown file") in app.commands
     assert ("tools", "list the toolset") in app.commands
+
+
+async def test_alt_arrows_move_the_fold_selection_and_ctrl_t_toggles_it():
+    """alt+up/alt+down walk the completed foldables -- tool results and folded
+    thinking -- so an earlier call's output can be read without losing the
+    newest; the ribbon names the target and ctrl+t toggles exactly it."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.show_tool({"tool": "read_file", "args": '{"path": "a.txt"}', "result": "one\ntwo"})
+        app.show_tool({"tool": "run_command", "args": '{"command": "ls"}', "result": "exit 0\nmore"})
+        app.show_reasoning("deep")
+        app._collapse_reasoning()
+        reasoning = blocks(app)[2]
+        assert isinstance(reasoning, ReasoningBlock)
+
+        assert app._detail_target is reasoning
+        assert "thinking" in status_text(app)
+        assert reasoning.selected
+
+        await pilot.press("alt+up")
+        await pilot.pause()
+        assert app._detail_target is tool_blocks(app)[1]
+        assert "run_command" in status_text(app)
+        assert tool_blocks(app)[1].selected
+        assert not reasoning.selected
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert tool_blocks(app)[1].expanded
+        assert "collapse" in status_text(app)
+
+        await pilot.press("alt+down")
+        await pilot.pause()
+        assert app._detail_target is reasoning
+
+
+async def test_alt_arrows_clamp_at_both_ends_of_the_foldables():
+    """The walk stops at the oldest and at the newest instead of wrapping."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.show_tool({"tool": "read_file", "args": '{"path": "a.txt"}', "result": "one\ntwo"})
+        app.show_tool({"tool": "run_command", "args": '{"command": "ls"}', "result": "exit 0\nmore"})
+        oldest = tool_blocks(app)[0]
+
+        await pilot.press("alt+up")
+        await pilot.press("alt+up")
+        await pilot.pause()
+        assert app._detail_target is oldest
+
+        await pilot.press("alt+down")
+        await pilot.press("alt+down")
+        await pilot.pause()
+        assert app._detail_target is tool_blocks(app)[1]
+
+
+async def test_loading_a_session_resets_the_fold_selection():
+    """A replayed transcript starts with no foldables and no selection: the
+    hint retires with the transcript it pointed into."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.show_tool({"tool": "read_file", "args": '{"path": "a.txt"}', "result": "one\ntwo"})
+        await pilot.pause()
+        app.load_history([Message.human("hello")])
+        await pilot.pause()
+        assert app._details == []
+        assert app._detail_target is None
+        assert "ctrl+t" not in status_text(app)
+
+
+async def test_a_configured_keymap_moves_the_fold_selection():
+    """keymap.yaml's overrides reach the fold walk: the configured chord moves
+    the selection and the default alt+up is gone."""
+    from coco.agent import keymap
+
+    app = ChatApp.configured(keymap.bindings({"detail_up": ("f4",)}))(Bridge())
+    async with app.run_test() as pilot:
+        app.show_tool({"tool": "read_file", "args": '{"path": "a.txt"}', "result": "one\ntwo"})
+        app.show_tool({"tool": "run_command", "args": '{"command": "ls"}', "result": "exit 0\nmore"})
+        await pilot.press("f4")
+        await pilot.pause()
+        assert app._detail_target is tool_blocks(app)[0]
+
+        await pilot.press("alt+up")
+        await pilot.pause()
+        assert app._detail_target is tool_blocks(app)[0], "the default chord is gone"

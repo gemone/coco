@@ -53,6 +53,8 @@ DEFAULTS: tuple[Action, ...] = (
     Action("quit", (), "quit", priority=True, show=True),
     Action("history_prev", ("ctrl+p",), "prev", priority=True, show=True),
     Action("history_next", ("ctrl+n",), "next", priority=True, show=True),
+    Action("detail_up", ("alt+up",), "older", show=True),
+    Action("detail_down", ("alt+down",), "newer", show=True),
     Action("toggle_detail", ("ctrl+t",), "expand", priority=True, show=True),
     Action("paste_image", ("alt+v",), "image", priority=True, show=True),
 )

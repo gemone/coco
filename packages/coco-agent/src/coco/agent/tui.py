@@ -459,16 +459,20 @@ class ReasoningBlock(Static):
     same ctrl+t surface a completed tool block offers.
     """
 
-    def __init__(self, *, muted: str = "dim") -> None:
+    def __init__(self, *, accent: str = "cyan", muted: str = "dim") -> None:
         self.result = ""
         #: Whether the reasoning text is shown; folded once the body starts.
         self.expanded = True
         #: Always foldable: even empty, the header and its char count are two
         #: states, so the fold hint keeps pointing at a block that has one.
         self.has_detail = True
+        #: Whether alt+up/alt+down currently points here; the fold line
+        #: carries the accent while it does.
+        self.selected = False
         #: While the call streams, paints are bounded to the tail; folding ends
         #: the stream, so a later expand renders the whole text once.
         self._streaming = True
+        self._accent = accent
         self._muted = muted
         super().__init__(self._content())
 
@@ -488,6 +492,11 @@ class ReasoningBlock(Static):
         self.expanded = not self.expanded
         self.repaint()
 
+    @property
+    def label(self) -> str:
+        """The name the ribbon hint uses: thinking blocks are not tool calls."""
+        return "thinking"
+
     def _content(self) -> Group:
         """The header and text while expanded, the summary line when folded.
 
@@ -500,7 +509,12 @@ class ReasoningBlock(Static):
                 Text("thinking", style=self._muted),
                 Text(text, style=self._muted),
             )
-        return Group(Text(f"thinking · {_char_count(len(self.result))} chars", style=self._muted))
+        return Group(
+            Text(
+                f"thinking · {_char_count(len(self.result))} chars",
+                style=self._accent if self.selected else self._muted,
+            )
+        )
 
     def repaint(self) -> None:
         """Re-render the block from its accumulated text."""
@@ -544,6 +558,9 @@ class ToolBlock(Static):
         self.result = result or ""
         #: Whether the stored result is unfolded under the rail.
         self.expanded = False
+        #: Whether alt+up/alt+down currently points here; the fold summary
+        #: line carries the accent while it does.
+        self.selected = False
         self._accent = accent
         self._ok = ok
         self._error = error
@@ -582,6 +599,15 @@ class ToolBlock(Static):
             return
         self.expanded = not self.expanded
         self._paint()
+
+    def repaint(self) -> None:
+        """Re-render the block; the selection marker rides the same paint."""
+        self._paint()
+
+    @property
+    def label(self) -> str:
+        """The rail's tool name, as the ribbon hint names it."""
+        return self.tool
 
     def export_text(self) -> str:
         """The block as plain text for the transcript export: the rail line,
@@ -624,7 +650,7 @@ class ToolBlock(Static):
         lines = self.result.splitlines()
         #: The block's own CSS indent is two columns; two more spaces put the
         #: detail rail at the design's four-column indent.
-        details = [Text(f"  │ {len(lines)} lines", style=self._muted)]
+        details = [Text(f"  │ {len(lines)} lines", style=self._accent if self.selected else self._muted)]
         if self.expanded:
             details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
         return Group(main, *details)
@@ -667,15 +693,22 @@ class _Foldable(Protocol):
 
     ``has_detail`` is what the fold hint asks: a one-line result is on screen
     in full, so pointing ctrl+t at it would promise text that is already there.
+    ``selected`` marks the one alt+up/alt+down points at; ``label`` names it
+    in the ribbon hint.
     """
 
     result: str
     expanded: bool
+    selected: bool
+
+    @property
+    def label(self) -> str: ...
 
     @property
     def has_detail(self) -> bool: ...
 
     def toggle(self) -> None: ...
+    def repaint(self) -> None: ...
 
 
 def _size_panel(panel: Container, rows: int, cap: int) -> None:
@@ -1169,7 +1202,10 @@ class ChatApp(App[None]):
         self._exit_armed: float | None = None
         self._frame = 0
         #: ctrl+t's target: the last completed tool result or folded thinking.
-        self._last_detail: _Foldable | None = None
+        #: Every foldable in mount order, oldest first, and the one
+        #: alt+up/alt+down points at. ``ctrl+t`` toggles the selected one.
+        self._details: list[_Foldable] = []
+        self._detail_index = -1
         #: The floating menu while it is open; None when closed.
         self._menu: MenuPanel | None = None
         #: The session picker while it is open; None when closed.
@@ -1361,6 +1397,12 @@ class ChatApp(App[None]):
         holds it, enter and shift+enter stay theirs."""
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
+        if action in ("detail_up", "detail_down"):
+            return (
+                not isinstance(self.screen, ModalScreen)
+                and self._menu is None
+                and self._sessions is None
+            )
         if action in ("submit_prompt", "prompt_newline", "paste_image"):
             return not isinstance(self.screen, ModalScreen) and self._menu is None and self._sessions is None
         return True
@@ -1582,7 +1624,7 @@ class ChatApp(App[None]):
         self._reasoning_pending += text
         block = self._reasoning
         if block is None:
-            block = ReasoningBlock(muted=self._token("text-muted", "dim"))
+            block = ReasoningBlock(accent=self._token("accent", "cyan"), muted=self._token("text-muted", "dim"))
             self._reasoning = block
             self._append(block)
 
@@ -1699,13 +1741,44 @@ class ChatApp(App[None]):
         self._transcript().scroll_end(animate=False)
 
     def _remember_detail(self, block: _Foldable) -> None:
-        """The latest completed call that can be unfolded -- or the thinking
-        block just folded -- becomes ctrl+t's target; the status block's fold
-        hint follows it. A result already on the rail in full is skipped: its
-        fold would show nothing new, and hinting it would point at nothing."""
-        if block.expanded or block.has_detail:
-            self._last_detail = block
+        """A completed call that can be unfolded -- or the thinking block just
+        folded -- joins the navigable foldables, oldest first, and becomes the
+        selection; the ribbon hint follows it. A result already on the rail in
+        full is skipped: its fold would show nothing new, and pointing at it
+        would promise text that is already there."""
+        if not (block.expanded or block.has_detail):
+            return
+        if block not in self._details:
+            self._details.append(block)
+        self._select_detail(len(self._details) - 1)
+
+    def _select_detail(self, index: int) -> None:
+        """Point alt+up/alt+down at one foldable, clamped into the list.
+
+        The block the selection leaves and the one it lands on repaint so the
+        accent marker follows, and the ribbon names the new target.
+        """
+        if not self._details:
+            self._detail_index = -1
             self._paint_ribbon()
+            return
+        index = max(0, min(index, len(self._details) - 1))
+        previous = self._detail_target
+        self._detail_index = index
+        current = self._detail_target
+        for block in (previous, current):
+            if block is not None:
+                block.selected = block is current
+                block.repaint()
+        self._paint_ribbon()
+
+    @property
+    def _detail_target(self) -> _Foldable | None:
+        """The foldable the selection points at, or ``None`` with none."""
+        if not self._details or self._detail_index < 0:
+            return None
+        index = min(self._detail_index, len(self._details) - 1)
+        return self._details[index]
 
     def show_notice(self, text: str) -> None:
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
@@ -1766,15 +1839,15 @@ class ChatApp(App[None]):
         log = self._transcript()
         for child in list(log.children):
             child.remove()
-        self._last_detail = None
-        self._paint_ribbon()
+        self._details = []
+        self._select_detail(-1)
         for message in messages:
             if message.reasoning:
                 # A message that thinks shows its thinking, whatever role it
                 # rides under -- the compaction summary is user-role and
                 # carries the fold's reasoning. The block lands folded,
                 # exactly as the live path folds it when the body starts.
-                block = ReasoningBlock(muted=self._token("text-muted", "dim"))
+                block = ReasoningBlock(accent=self._token("accent", "cyan"), muted=self._token("text-muted", "dim"))
                 block.extend(message.reasoning)
                 block.collapse()
                 self._append(block)
@@ -1844,16 +1917,26 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def action_toggle_detail(self) -> None:
-        """ctrl+t: fold or unfold the latest completed result or thinking.
+        """ctrl+t: fold or unfold the selected result or thinking block --
+        the one alt+up/alt+down last chose, newest by default.
 
         Unflushed reasoning paints first: a toggle must show the full text,
         not the painted prefix.
         """
         self._paint_reasoning()
-        block = self._last_detail
+        block = self._detail_target
         if block is not None:
             block.toggle()
             self._paint_ribbon()
+
+    def action_detail_up(self) -> None:
+        """alt+up: the selection moves one foldable older; at the oldest it
+        stays. The ribbon hint names whatever it lands on."""
+        self._select_detail(self._detail_index - 1)
+
+    def action_detail_down(self) -> None:
+        """alt+down: one foldable newer, clamped at the newest."""
+        self._select_detail(self._detail_index + 1)
 
     def _tick(self) -> None:
         """Advance the spinner, repainting a dirty live reply or thinking
@@ -1891,10 +1974,10 @@ class ChatApp(App[None]):
         at, and a result already shown in full is not."""
         if self._exit_armed is not None and time.monotonic() - self._exit_armed <= _EXIT_WINDOW:
             return "ctrl+c again to quit"
-        block = self._last_detail
+        block = self._detail_target
         if block is None or not block.has_detail:
             return None
-        return "ctrl+t collapse" if block.expanded else "ctrl+t expand"
+        return f"ctrl+t {'collapse' if block.expanded else 'expand'} · {block.label}"
 
     def on_resize(self, _event: object) -> None:
         """The ribbon's right side depends on the width; repaint when it changes."""

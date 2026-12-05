@@ -40,7 +40,7 @@ Status: 已实现
 | 对话区 | 占满头部，左右各留两列与编辑框内文对齐；块列表见「块语言」；新会话从空记录开始 |
 | 编辑框 | 全宽；圆角边框包住 `❯` 与多行编辑器（边框内再留一列，文字正好落在留白列上），聚焦时边框换强调色；随内容行数增高，超过上限后编辑器内部滚动 |
 | 附件提示 | 编辑框上方一行暗色文本 `images: 名称 · 大小`；输入里没有可解析图片时不存在 |
-| 状态带 | 编辑框下方两行：第一行左侧模型（`provider / 模型名 (线格式模型 id)`，未选择时 `no model selected`），自动审查生效时模型与回合状态之间显示 `🛡 auto-review`，右侧回合状态；第二行只在有可折叠内容时出现 `ctrl+t expand`（展开后变为 `ctrl+t collapse`），没有可提示内容时第二行不存在——已经完整显示在铁轨行上的单行工具结果不算可折叠内容。无底色 |
+| 状态带 | 编辑框下方两行：第一行左侧模型（`provider / 模型名 (线格式模型 id)`，未选择时 `no model selected`），自动审查生效时模型与回合状态之间显示 `🛡 auto-review`，右侧回合状态；第二行只在有可折叠内容时出现 `ctrl+t expand · 名称`（展开后变为 `ctrl+t collapse · 名称`；名称是选中折叠块的工具名或 `thinking`），没有可提示内容时第二行不存在——已经完整显示在铁轨行上的单行工具结果不算可折叠内容。无底色 |
 
 菜单、会话面板与补全面板是输入框上方的浮动层（`overlay: screen`），不参与布局：打开或关闭它们不会改变对话区尺寸，也不会触发对话文本重排；它们同样左右留两列。审批与添加模型表单为浮层。块与块之间、记录区与编辑框之间各空一行。界面不设规则线与常驻键位行。
 
@@ -55,7 +55,7 @@ Status: 已实现
 | 工具运行 | `  ▸ 名称  参数摘要` | 并发批次中每个调用一行 |
 | 工具完成 | `  ● 名称  参数摘要` + 右对齐元信息 | 与运行行就地替换；单行结果整条落在右侧元信息上（`created n.txt (3 lines, 13 bytes)`、`exit 0`），多行结果只留首行（`exit 1`） |
 | 工具失败 | `  ✕ 名称  参数摘要` + 失败原因 | 失败原因取结果首行 |
-| 工具细节 | 缩进四列 `│ 摘要`（`12 lines`） | 只在结果超过一行时出现；默认折叠，`ctrl+t` 展开最近一个折叠块，再按收回。单行结果已在铁轨行上，不折叠、不出现提示 |
+| 工具细节 | 缩进四列 `│ 摘要`（`12 lines`） | 只在结果超过一行时出现；默认折叠，选中时摘要行用强调色标示。`alt+up`/`alt+down` 在已完成的折叠块（工具结果与思考块）间移动选择，到头即停；`ctrl+t` 展开/收回选中的折叠块，再按收回。单行结果已在铁轨行上，不折叠、不出现提示 |
 | 通知 | `  ⚠ 正文`，警告色 | 如「no model selected — choose one from the menu」 |
 | 错误 | `  ✕ 正文`，错误色 | 如 provider 错误，一行说清 |
 
@@ -135,7 +135,8 @@ Status: 已实现
 | `tab` | 接受补全；补全面板关闭时无动作，只吞掉焦点切换 |
 | `up` / `down` | 补全面板或会话面板打开时移动高亮；面板关闭时无动作 |
 | `escape` | 补全面板打开时关闭面板；否则交给当前模态（审批、菜单、表单、会话面板） |
-| `ctrl+t` | 展开/收回最近一个折叠块（工具结果或思考） |
+| `ctrl+t` | 展开/收回选中的折叠块（工具结果或思考；`alt+up`/`alt+down` 移动选择，默认最近一个） |
+| `alt+up` / `alt+down` | 在已完成的折叠块（工具结果与思考块）之间移动选择，到头即停；选中块的摘要行以强调色标示 |
 | `ctrl+c` | 取消进行中的回合，并在状态行提示 `ctrl+c again to quit`；2 秒内再按一次退出，超时后重新计为第一次 |
 | `ctrl+p` / `ctrl+n` | 输入历史 |
 | `alt+v` | 从剪贴板取图，路径以 `@<path>` 插入光标处 |
@@ -150,7 +151,7 @@ prompt_newline: [alt+enter, f3]
 paste_image: alt+v
 ```
 
-可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`toggle_detail`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
+可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
 
 ## 令牌
 
@@ -181,4 +182,4 @@ paste_image: alt+v
 
 ## 明确不做
 
-鼠标交互；右侧常驻面板；主题自定义入口；工具输出的逐块键盘导航（`ctrl+t` 只作用于最近一个折叠块）。
+鼠标交互；右侧常驻面板；主题自定义入口。
