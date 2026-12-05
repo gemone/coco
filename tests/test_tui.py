@@ -2938,3 +2938,44 @@ def test_a_malformed_status_file_is_a_problem_and_the_defaults(coco_home):
 
     assert (left, right) == statusbar.DEFAULTS
     assert problems and "cannot read" in problems[0]
+
+
+async def test_the_thinking_row_retires_once_the_body_streams():
+    """The row announces thinking, not output: the first non-empty body
+    fragment removes it, and the next call's thinking brings it back."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.turn_started()
+        await pilot.pause()
+        assert app.query(".thinking-row")
+        app.show_delta("")
+        await pilot.pause()
+        assert app.query(".thinking-row")  # an empty fragment is not output yet
+        app.show_delta("hello")
+        await pilot.pause()
+        assert not app.query(".thinking-row")
+        app.tool_finished()  # the next call begins: thinking again
+        await pilot.pause()
+        assert app.query(".thinking-row")
+
+
+def test_a_folded_thinking_block_stamps_its_duration():
+    """The fold line keeps how long the thinking ran."""
+    block = ReasoningBlock()
+    block.extend("abcdefghij")
+    block.collapse()
+    assert "· 0:00" in block_text(block)
+
+
+async def test_the_tok_segment_and_thinking_row_read_the_session_total():
+    """The bar's tok segment and the thinking row both read the session's
+    running token total."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_usage({"input_tokens": "45200", "output_tokens": "1200"})
+        app.show_usage({"input_tokens": "900", "output_tokens": "100"})
+        await pilot.pause()
+        assert "tok 47.4k" in status_text(app)
+        app.turn_started()
+        await pilot.pause()
+        assert "47.4k tok" in block_text(app.query_one(".thinking-row", Static))

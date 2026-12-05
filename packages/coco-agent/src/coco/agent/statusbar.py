@@ -16,11 +16,14 @@ from coco.core.yaml import read_yaml
 #: The segment catalogue. ``model`` is the provider/model label, ``review``
 #: the auto-review badge, ``ctx`` the last call's input tokens (the context
 #: size), ``state`` the turn state.
-SEGMENTS = ("model", "review", "ctx", "state")
+SEGMENTS = ("model", "review", "ctx", "tok", "state")
 
-#: The shipped layout: identity and review on the left, context size and the
-#: turn state on the right.
-DEFAULTS: tuple[tuple[str, ...], tuple[str, ...]] = (("model", "review"), ("ctx", "state"))
+#: The shipped layout: identity and review on the left, context size, the
+#: session's token total and the turn state on the right.
+DEFAULTS: tuple[tuple[str, ...], tuple[str, ...]] = (
+    ("model", "review"),
+    ("ctx", "tok", "state"),
+)
 
 #: The file's two sides; a side absent from the file keeps its default.
 SIDES = ("left", "right")

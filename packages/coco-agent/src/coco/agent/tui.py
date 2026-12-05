@@ -513,6 +513,10 @@ class ReasoningBlock(Static):
         #: While the call streams, paints are bounded to the tail; folding ends
         #: the stream, so a later expand renders the whole text once.
         self._streaming = True
+        #: When the thinking phase opened (first fragment) and how long it
+        #: ran; the fold line stamps the duration once the block folds.
+        self._started = time.monotonic()
+        self._seconds: float | None = None
         self._accent = accent
         self._muted = muted
         super().__init__(self._content())
@@ -524,6 +528,8 @@ class ReasoningBlock(Static):
     def collapse(self) -> None:
         """Fold to the one-line summary; an already folded block stays folded."""
         self._streaming = False
+        if self._seconds is None:
+            self._seconds = time.monotonic() - self._started
         if self.expanded:
             self.expanded = False
             self.repaint()
@@ -550,9 +556,13 @@ class ReasoningBlock(Static):
                 Text("thinking", style=self._muted),
                 Text(text, style=self._muted),
             )
+        line = f"thinking · {_char_count(len(self.result))} chars"
+        if self._seconds is not None:
+            seconds = int(self._seconds)
+            line += f" · {seconds // 60}:{seconds % 60:02d}"
         return Group(
             Text(
-                f"thinking · {_char_count(len(self.result))} chars",
+                line,
                 style=self._accent if self.selected else self._muted,
             )
         )
@@ -1153,6 +1163,7 @@ class ChatApp(App[None]):
     UserBlock { margin-top: 1; }
     AgentBlock { margin-top: 1; padding-left: 2; }
     ReasoningBlock { margin-top: 1; padding-left: 2; }
+    .thinking-row { margin-top: 1; padding-left: 2; }
     ToolBlock { margin-top: 1; padding-left: 2; }
     NoticeBlock { margin-top: 1; padding-left: 2; }
     #prompt { width: 2; height: 1; color: $accent; }
@@ -1699,7 +1710,9 @@ class ChatApp(App[None]):
     def show_delta(self, text: str) -> None:
         """Append one streamed fragment to the live reply block.
 
-        The first body fragment folds the thinking block that preceded it.
+        The first body fragment folds the thinking block that preceded it,
+        and the first non-empty one retires the thinking row -- the body is
+        speaking, so the thinking label has nothing left to announce.
         Fragments only fill the pending buffer -- the spinner tick repaints,
         keeping the Markdown re-parse off the event path.
         """
@@ -1709,6 +1722,8 @@ class ChatApp(App[None]):
             block = AgentBlock()
             self._live = block
             self._append(block)
+        if text:
+            self._thinking_hide()
         self._pending += text
 
     def finish_assistant(self, reply: str) -> None:
@@ -2100,6 +2115,9 @@ class ChatApp(App[None]):
             if not self._usage_log:
                 return Text()
             return Text(f"ctx {_char_count(self._usage_log[-1][0])}")
+        if name == "tok":
+            total = self._usage_total()
+            return Text(f"tok {_char_count(total)}") if total else Text()
         if name == "state":
             return Text("" if _is_narrow(self.size.width) else self._state_text())
         return Text()
@@ -2151,9 +2169,20 @@ class ChatApp(App[None]):
         if self._thinking is None:
             return
         left = Text(f"{_SPINNER[self._frame]} thinking", style=self._token("text-muted", "dim"))
-        right = Text("" if _is_narrow(self.size.width) else self._elapsed())
+        right = Text("" if _is_narrow(self.size.width) else self._clock_and_tokens())
         self._thinking.update(_two_column(left, right))
         self._transcript().scroll_end(animate=False)
+
+    def _clock_and_tokens(self) -> str:
+        """The thinking row's right side: the elapsed clock and, once the
+        session has token accounting, its running total."""
+        clock = self._elapsed()
+        total = self._usage_total()
+        return f"{clock} · {_char_count(total)} tok" if total else clock
+
+    def _usage_total(self) -> int:
+        """Every committed call's tokens, input and output together."""
+        return sum(inputs + outputs for inputs, outputs in self._usage_log)
 
     def _state_text(self) -> str:
         """The state segment's text: ready, the running and waiting lines

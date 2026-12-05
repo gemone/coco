@@ -40,7 +40,7 @@ Status: 已实现
 | 对话区 | 占满头部，左右各留两列与编辑框内文对齐；块列表见「块语言」；新会话从空记录开始 |
 | 编辑框 | 全宽；圆角边框包住 `❯` 与多行编辑器（边框内再留一列，文字正好落在留白列上），聚焦时边框换强调色；随内容行数增高，超过上限后编辑器内部滚动 |
 | 附件提示 | 编辑框上方一行暗色文本 `images: 名称 · 大小`；输入里没有可解析图片时不存在 |
-| 状态带 | 编辑框下方两行：第一行为段式状态栏，段名 `model` / `review` / `ctx` / `state`；左右两侧的段与顺序由 `<config>/status.yaml` 指定（缺省左 `model`+`review`、右 `ctx`+`state`）；未知段名启动时以 stderr 报告并忽略，文件缺失或损坏时用默认布局；`ctx` 段显示最后一次已提交调用的 input tokens（`ctx 45.2k`），provider 未上报时不显示；`state` 段在 thinking 时为空——thinking 状态行显示在对话区末尾（`⠋ thinking` + 右对齐耗时，不入记录，回合结束消失；窄屏省略耗时）。第二行只在有可折叠内容时出现 `ctrl+t expand · 名称`（展开后变为 `ctrl+t collapse · 名称`；名称是选中折叠块的工具名或 `thinking`），没有可提示内容时第二行不存在——已经完整显示在铁轨行上的单行工具结果不算可折叠内容。无底色 |
+| 状态带 | 编辑框下方两行：第一行为段式状态栏，段名 `model` / `review` / `ctx` / `tok` / `state`；左右两侧的段与顺序由 `<config>/status.yaml` 指定（缺省左 `model`+`review`、右 `ctx`+`tok`+`state`）；未知段名启动时以 stderr 报告并忽略，文件缺失或损坏时用默认布局；`ctx` 段显示最后一次已提交调用的 input tokens（`ctx 45.2k`），provider 未上报时不显示；`tok` 段显示整段会话累计 tokens（`tok 6.3k`），尚无记账时不显示；`state` 段在 thinking 时为空——thinking 状态行显示在对话区末尾（`⠋ thinking` + 右对齐耗时与会话 token 计数，如 `0:12 · 6.3k tok`；思考过程与等待正文期间显示，正文开始输出即收起，回合结束消失；窄屏省略右侧）。第二行只在有可折叠内容时出现 `ctrl+t expand · 名称`（展开后变为 `ctrl+t collapse · 名称`；名称是选中折叠块的工具名或 `thinking`），没有可提示内容时第二行不存在——已经完整显示在铁轨行上的单行工具结果不算可折叠内容。无底色 |
 
 菜单、会话面板与补全面板是输入框上方的浮动层（`overlay: screen`），不参与布局：打开或关闭它们不会改变对话区尺寸，也不会触发对话文本重排；它们同样左右留两列。审批与添加模型表单为浮层。块与块之间、记录区与编辑框之间各空一行。界面不设规则线与常驻键位行。
 
@@ -50,8 +50,8 @@ Status: 已实现
 |:---|:---|:---|
 | 用户 | `❯ 正文`，`❯` 用强调色，正文默认色；带图时正文下逐行 `  ▸ 名称 · 大小`，暗色 | 每回合以它开头，前空一行 |
 | agent 回复 | 正文缩进两列，无字形，Markdown 渲染 | 无字形即是 agent 的声音；代码块按终端默认高亮；流式期间实时渲染 Markdown，完成时定稿 |
-| 思考块 | 暗色纯文本，流式时以 `thinking` 为标题 | 不按 Markdown 渲染；正文第一片到达或本次调用结束时折叠为 `thinking · N chars`（千位以上缩写，如 `thinking · 1.2k chars`），`ctrl+t` 展开/收回；行模式只输出正文，不显示思考 |
-| 思考状态 | `  ⠋ thinking` + 右对齐耗时 | 就地刷新，不入记录；行挂在记录区末尾，始终是最后一行；回合结束后消失 |
+| 思考块 | 暗色纯文本，流式时以 `thinking` 为标题 | 不按 Markdown 渲染；正文第一片到达或本次调用结束时折叠为 `thinking · N chars · 耗时`（如 `thinking · 1.2k chars · 0:12`），`ctrl+t` 展开/收回；行模式只输出正文，不显示思考 |
+| 思考状态 | `  ⠋ thinking` + 右对齐耗时与会话 token 计数 | 就地刷新，不入记录；行挂在记录区末尾，始终是最后一行；思考过程与等待正文期间显示，正文开始输出即收起；回合结束后消失 |
 | 工具运行 | `  ▸ 名称  参数摘要` | 并发批次中每个调用一行 |
 | 工具完成 | `  ● 名称  参数摘要` + 右对齐元信息 | 与运行行就地替换；单行结果整条落在右侧元信息上（`created n.txt (3 lines, 13 bytes)`、`exit 0`），多行结果只留首行（`exit 1`） |
 | 工具失败 | `  ✕ 名称  参数摘要` + 失败原因 | 失败原因取结果首行 |
@@ -159,7 +159,7 @@ paste_image: alt+v
 
 可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
 
-状态栏布局可在 `<config>/status.yaml` 覆盖：`left` / `right` 各为一个段名列表（段名 `model`、`review`、`ctx`、`state`），缺省左侧 `model`、`review`，右侧 `ctx`、`state`；未知段名以 stderr 报告并忽略，文件缺失或损坏用默认布局。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
+状态栏布局可在 `<config>/status.yaml` 覆盖：`left` / `right` 各为一个段名列表（段名 `model`、`review`、`ctx`、`tok`、`state`），缺省左侧 `model`、`review`，右侧 `ctx`、`tok`、`state`；未知段名以 stderr 报告并忽略，文件缺失或损坏用默认布局。文件与 `state.yaml` 同目录，随 `COCO_CONFIG_HOME` 搬迁。
 
 ## 令牌
 
