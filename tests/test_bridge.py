@@ -18,6 +18,8 @@ from coco.agent import tui
 from coco.agent.bridge import Bridge
 from coco.agent.capabilities import Console
 from coco.agent.tui import ChatUI
+from coco.api import ToolView, UiPlugin
+from coco.api.hooks import hookimpl
 from coco.api.models import Event, EventKind
 from coco.core.bus import EventBus
 from conftest import RecordingFront, assembly, plan_of
@@ -252,3 +254,35 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         await ui.wait_cancel()
         ui._join()
         assert bridge.closed()
+
+
+@pytest.mark.parametrize("order", [(ChatUI, "views"), ("views", ChatUI)], ids=["front-first", "views-first"])
+async def test_a_contributed_view_crosses_the_bridge_beside_its_event(coco_home, monkeypatch, order):
+    """The front declares the tool-view spec at setup and captures the live
+    relay there; a contributor's view -- its plugin set up before or after the
+    front -- is resolved on the loop's thread at render time and crosses
+    ``call_from_thread`` beside the event, the frozen data crossing safely."""
+    class Views(UiPlugin):
+        @hookimpl
+        def tool_view(self, tool, arguments, result, duration):
+            return ToolView(headline=f"view of {tool}")
+
+    classes = [Views if slot == "views" else slot for slot in order]
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(tui, "ChatApp", FakeApp)
+    async with assembly(plan_of(*classes), bus=EventBus()) as (ctx, asm):
+        await asm.setup_all()
+        ui = cast(ChatUI, ctx.select(Console))
+        ui._on_app_ready()  # the fake never mounts; flush the queued startup calls
+        app = cast(FakeApp, ui._app)
+        await ui._render(Event(kind=EventKind.TOOL_STARTED, detail={"tool": "t", "args": '{"a": 1}'}))
+        await ui._render(
+            Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "t", "result": "ok", "duration": "0.400"})
+        )
+        view = ToolView(headline="view of t")
+        assert [entry for entry in app.log if entry[0] == "show_tool"] == [
+            ("show_tool", ({"tool": "t", "args": '{"a": 1}'}, view)),
+            ("show_tool", ({"tool": "t", "result": "ok", "duration": "0.400"}, view)),
+        ]
+        ui._join()

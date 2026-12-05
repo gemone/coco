@@ -148,7 +148,9 @@ class RecordingFront:
 
     def show_assistant(self, text: str) -> None: ...
 
-    def show_tool(self, detail: Mapping[str, str]) -> None: ...
+    def show_tool(self, detail: Mapping[str, str], view: object = None) -> None:
+        """The view rides the crossing beside its event: ``call_from_thread``
+        records the ``(detail, view)`` pair the front resolved."""
 
     def show_notice(self, text: str) -> None: ...
 

@@ -44,16 +44,19 @@ from coco.agent.tui import (
     _LIVE_TAIL_MARK,
     _args_summary,
     _char_count,
+    _duration,
+    _meta_text,
     _parse_params,
     session_list,
 )
-from coco.api import SessionInfo
+from coco.api import SessionInfo, ToolView, UiSpec
 from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
 from coco.core.paths import config_file, credentials_file, status_file
 from coco.core.yaml import read_yaml, write_yaml
 from conftest import RecordingFront
 from rich.console import Console, Group
 from rich.markdown import Markdown
+from rich.table import Table
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
@@ -869,13 +872,236 @@ async def test_render_drives_the_tui_sequence():
         ("show_delta", ("echo",)),
         ("finish_assistant", ("echo: hi",)),
         ("show_usage", ({"reply": "echo: hi"},)),
-        ("show_tool", ({"tool": "t", "args": '{"a": 1}'},)),
+        ("show_tool", ({"tool": "t", "args": '{"a": 1}'}, None)),
         ("tool_started", ("t",)),
-        ("show_tool", ({"tool": "t", "result": "ok"},)),
+        ("show_tool", ({"tool": "t", "result": "ok"}, None)),
         ("tool_finished", ()),
         ("show_review", ("(auto-review unavailable: boom)",)),
         ("turn_finished", ()),
     ]
+
+
+# --- contributed views --------------------------------------------------------
+
+
+def view_front() -> tuple[ChatUI, RecordingFront]:
+    """A ``ChatUI`` whose tool events cross to a recording front; the test
+    installs whatever view caller it needs on ``_tool_view``."""
+    ui = ChatUI()
+    app = RecordingFront()
+    ui._app = cast(ChatApp, app)
+    ui._ready.set()  # the test bypasses the mount; nothing may queue
+    return ui, app
+
+
+async def test_a_view_rides_the_tool_event_across_the_thread_seam():
+    """``_render`` resolves the view before the crossing: the caller sees the
+    parsed arguments, the result (None while running) and the duration out of
+    the event, and the first non-None view lands beside its event."""
+    ui, app = view_front()
+    seen: list[dict[str, Any]] = []
+
+    def relay(**call: Any) -> list[ToolView | None]:
+        seen.append(call)
+        return [None, ToolView(headline="pytest -q", meta="exit 0", duration=4.2)]
+
+    ui._tool_view = relay
+    await ui._render(
+        Event(kind=EventKind.TOOL_STARTED, detail={"tool": "run_command", "args": '{"command": "pytest -q"}'})
+    )
+    await ui._render(
+        Event(
+            kind=EventKind.TOOL_FINISHED,
+            detail={"tool": "run_command", "args": '{"command": "pytest -q"}', "result": "exit 0", "duration": "4.200"},
+        )
+    )
+
+    assert [name for name, _ in app.log] == ["show_tool", "tool_started", "show_tool", "tool_finished"]
+    args = '{"command": "pytest -q"}'
+    view = ToolView(headline="pytest -q", meta="exit 0", duration=4.2)
+    assert app.log[0] == ("show_tool", ({"tool": "run_command", "args": args}, view))
+    assert app.log[2] == (
+        "show_tool",
+        ({"tool": "run_command", "args": args, "result": "exit 0", "duration": "4.200"}, view),
+    )
+    assert seen[0] == {"tool": "run_command", "arguments": {"command": "pytest -q"}, "result": None, "duration": None}
+    assert seen[1] == {
+        "tool": "run_command",
+        "arguments": {"command": "pytest -q"},
+        "result": "exit 0",
+        "duration": 4.2,
+    }
+
+
+async def test_a_declining_relay_leaves_the_generic_rail():
+    """Every contributor declining -- or none being registered -- is no view:
+    the event crosses with None and the rail reads the result itself. Clipped
+    JSON reaches the caller as an empty mapping, and a duration that does not
+    parse as absent."""
+    ui, app = view_front()
+    seen: list[dict[str, Any]] = []
+
+    def declining(**call: Any) -> list[None]:
+        seen.append(call)
+        return [None, None]
+
+    ui._tool_view = declining
+    await ui._render(Event(kind=EventKind.TOOL_STARTED, detail={"tool": "write_file", "args": '{"path": "a.txt', }))
+    await ui._render(
+        Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "write_file", "result": "ok", "duration": "soon"})
+    )
+    assert app.log[0] == ("show_tool", ({"tool": "write_file", "args": '{"path": "a.txt'}, None))
+    assert app.log[2] == ("show_tool", ({"tool": "write_file", "result": "ok", "duration": "soon"}, None))
+    assert seen[0]["arguments"] == {} and seen[0]["duration"] is None
+    assert seen[1]["arguments"] == {} and seen[1]["duration"] is None
+
+    bare, app = view_front()
+    await bare._render(Event(kind=EventKind.TOOL_STARTED, detail={"tool": "t", "args": "{}"}))
+    assert app.log == [("show_tool", ({"tool": "t", "args": "{}"}, None)), ("tool_started", ("t",))]
+
+
+async def test_a_broken_view_is_reported_once_and_the_rail_survives():
+    """A contributor that raises fails open: the front reports it once, the
+    event still crosses -- with no view -- and the next call asks again."""
+
+    def broken(**call: Any) -> list[ToolView | None]:
+        raise RuntimeError("boom")
+
+    ui, app = view_front()
+    ui._tool_view = broken
+    await ui._render(Event(kind=EventKind.TOOL_STARTED, detail={"tool": "read_file", "args": "{}"}))
+    await ui._render(Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "read_file", "result": "gamma"}))
+
+    assert app.log == [
+        ("show_notice", ("(tool view for read_file failed: boom)",)),
+        ("show_tool", ({"tool": "read_file", "args": "{}"}, None)),
+        ("tool_started", ("read_file",)),
+        ("show_notice", ("(tool view for read_file failed: boom)",)),
+        ("show_tool", ({"tool": "read_file", "result": "gamma"}, None)),
+        ("tool_finished", ()),
+    ]
+
+
+def rail_styles(block: Static) -> list[tuple[str, str]]:
+    """One block's render as ``(text, style)`` segments, styles intact -- the
+    rail's metadata decides its colour there, where the plain-text rendering
+    drops it."""
+    console = Console(width=120, file=io.StringIO(), color_system=None, force_terminal=False)
+    content = cast(Text | Table | Group, block.content)  # what a ToolBlock renders
+    return [(segment.text, str(segment.style)) for segment in console.render(content, console.options)]
+
+
+def style_of(block: Static, text: str) -> str:
+    """The style of the segment carrying ``text``; empty when none does."""
+    return next((style for part, style in rail_styles(block) if text in part), "")
+
+
+async def test_a_view_shapes_the_rail_line_and_the_fold():
+    """With a view the row is the view's: its headline replaces the
+    first-argument summary, its meta and the duration join on the right, its
+    body is what the fold holds and its detail the line the fold shows."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.show_tool({"call": "t1", "tool": "run_command", "args": '{"command": "ls"}'})
+        app.show_tool(
+            {"call": "t1", "tool": "run_command", "args": '{"command": "ls"}', "result": "exit 0\na\nb\n"},
+            ToolView(headline="pytest -q", meta="exit 0", duration=4.2, body="stdout:\na\nb", detail="3 lines"),
+        )
+        (block,) = tool_blocks(app)
+        assert block.state == "done"
+        assert block.headline == "pytest -q"
+        text = block_text(block)
+        assert text.startswith("● run_command  pytest -q")
+        assert "ls" not in text, "the view's headline replaces the argument summary"
+        assert "exit 0 · 4.2s" in text
+        assert "  │ 3 lines" in text, "the view's detail is the fold's summary line"
+        assert "  │ a" not in text, "folded until asked"
+        assert style_of(block, "exit 0 · 4.2s") == app._token("text-muted", "dim")
+
+        block.toggle()
+        assert "  │ stdout:" in block_text(block)
+        assert "  │ a" in block_text(block)
+
+
+async def test_a_failed_view_marks_the_rail_and_colors_its_meta():
+    """``failed`` is the view's call, whatever the result text opens with: the
+    ✕ glyph and the error-styled meta follow it."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.show_tool(
+            {"call": "t1", "tool": "run_command", "args": '{"command": "ls"}', "result": "exit 1\nnope"},
+            ToolView(headline="ls", meta="exit 1", failed=True, duration=0.4),
+        )
+        (block,) = tool_blocks(app)
+        assert block.state == "failed"
+        assert block_text(block).startswith("✕ run_command  ls")
+        assert "exit 1 · 0.4s" in block_text(block)
+        assert style_of(block, "exit 1 · 0.4s").lower() == app._token("error", "red").lower()
+        assert block.fold_text == "exit 1\nnope", "no body: the raw result folds"
+
+
+async def test_a_view_headline_is_clipped_and_a_running_view_sketches_the_row():
+    """The headline clips to the rail width; a running call's view carries the
+    sketch and no duration yet."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.show_tool(
+            {"call": "t1", "tool": "grep", "args": '{"pattern": "x"}'},
+            ToolView(headline="p" * 80, meta="searching"),
+        )
+        (block,) = tool_blocks(app)
+        assert block.state == "running"
+        assert block.headline == "p" * 59 + "…"
+        assert block_text(block).startswith("▸ grep  " + "p" * 59 + "…")
+        assert "searching" in block_text(block)
+
+
+async def test_a_view_with_a_one_line_body_leaves_the_result_to_the_export():
+    """The view is display only: with a view mounted the export still carries
+    the raw result under the rail head, never the view's body."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.show_tool(
+            {"call": "t1", "tool": "run_command", "args": '{"command": "ls"}', "result": "exit 0\nraw-a\nraw-b"},
+            ToolView(headline="ls", meta="exit 0", body="stdout:\nshown-a\nshown-b"),
+        )
+        (block,) = tool_blocks(app)
+        assert "shown-a" in block.fold_text
+        assert block.export_text() == "run_command  ls\n    exit 0\n    raw-a\n    raw-b"
+
+
+def test_the_duration_reads_as_seconds_then_minutes():
+    """Nothing under 0.05s or while the call runs; tenths under a minute;
+    ``m:ss`` beyond."""
+    assert _duration(None) == ""
+    assert _duration(0.04) == ""
+    assert _duration(4.2) == "4.2s"
+    assert _duration(59.9) == "59.9s"
+    assert _duration(62) == "1:02"
+    assert _duration(600.4) == "10:00"
+
+
+def meta_text(view: ToolView | None, state: str, result: str) -> Text:
+    """``_meta_text`` under the expectation that it produced a status."""
+    text = _meta_text(view, state, result, "red")
+    assert text is not None
+    return text
+
+
+def test_the_meta_text_joins_the_view_and_falls_back_to_the_result():
+    """With a view the meta is its parts joined, error-styled when it failed;
+    without one the result speaks: a failure's first line in error, a
+    one-line result dim, a multi-line result only folds."""
+    view = ToolView(headline="ls", meta="exit 0", duration=4.2)
+    assert meta_text(view, "done", "ignored").plain == "exit 0 · 4.2s"
+    assert meta_text(view, "done", "ignored").style == "dim"
+    failed = ToolView(headline="ls", meta="exit 1", failed=True)
+    assert meta_text(failed, "failed", "ignored").style == "red"
+    assert _meta_text(ToolView(headline="ls"), "done", "ignored", "red") is None
+    assert meta_text(None, "failed", "(error: boom)\nmore").plain == "(error: boom)"
+    assert meta_text(None, "done", "created n.txt (3 lines, 13 bytes)").style == "dim"
+    assert _meta_text(None, "done", "exit 1\nstdout:", "red") is None, "the exit line is a view's job now"
+    assert _meta_text(None, "running", "", "red") is None
 
 
 async def test_a_streamed_reply_shows_in_one_live_block_before_the_finish():
@@ -1308,7 +1534,9 @@ async def test_the_block_grammar_and_the_in_place_tool_lifecycle():
         assert tool is running, "the completion paints the same widget"
         assert tool.state == "done"
         assert block_text(tool).startswith("● run_command  pytest -q")
-        assert "exit 1" in block_text(tool)
+        assert "  │ 2 lines" in block_text(tool), "no view: the exit line folds with the output"
+        tool.toggle()
+        assert "  │ exit 1" in block_text(tool)
         assert block_text(blocks(app)[3]) == "⚠ notice"
 
 
@@ -1324,10 +1552,10 @@ async def test_results_pair_with_their_call_id_inside_one_batch():
         first, second = tool_blocks(app)
         assert first.call_id == "t1"
         assert first.state == "running"
-        assert first.args_summary == "one"
+        assert first.headline == "one"
         assert second.call_id == "t2"
         assert second.state == "done"
-        assert second.args_summary == "two"
+        assert second.headline == "two"
         app.show_tool({"call": "t1", "tool": "read", "result": "ok"})
         assert first.state == "done"
 
@@ -1441,12 +1669,14 @@ async def test_ctrl_t_folds_the_latest_tool_result():
 
 
 async def test_args_summary_takes_the_first_value_and_clips():
-    """The rail's summary is the first key's value, clipped to the rail width;
-    unparsable arguments fall back to their raw text; no arguments is empty."""
+    """The rail's summary is the first key's value, clipped to the headline
+    width; unparsable arguments fall back to their raw text; no arguments is
+    empty."""
     assert _args_summary('{"x": 1, "y": 2}') == "1"
-    assert _args_summary('{"long": "' + "a" * 30 + '"}') == "a" * 23 + "…"
+    assert _args_summary('{"long": "' + "a" * 30 + '"}') == "a" * 30, "a path or command fits whole"
+    assert _args_summary('{"long": "' + "a" * 70 + '"}') == "a" * 59 + "…"
     assert _args_summary("not json") == "not json"
-    assert _args_summary("x" * 30) == "x" * 23 + "…"
+    assert _args_summary("x" * 70) == "x" * 59 + "…"
     assert _args_summary("{}") == ""
     assert _args_summary("") == ""
 
@@ -2023,16 +2253,22 @@ async def test_a_bare_model_line_opens_the_panel_and_tab_toggles_it():
 
 
 class _SetupContext:
-    """The minimal ``Context`` surface ``ChatUI.setup`` uses in line mode."""
+    """The minimal ``Context`` surface ``ChatUI.setup`` uses in line mode: the
+    relay carries no hooks, so the captured view caller is None."""
 
     def __init__(self) -> None:
         self.subscriptions: list[dict[str, Any]] = []
+        self.hook = SimpleNamespace()
+        self.specs: list[type] = []
 
     def provide(self, *args: object) -> None:
         pass
 
     def subscribe(self, handler: Callable[..., object], **options: Any) -> None:
         self.subscriptions.append({"handler": handler, **options})
+
+    def register_hookspecs(self, spec: type) -> None:
+        self.specs.append(spec)
 
 
 async def test_setup_subscribes_to_every_streamed_event_kind(coco_home, monkeypatch):
@@ -2042,7 +2278,8 @@ async def test_setup_subscribes_to_every_streamed_event_kind(coco_home, monkeypa
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: False))
     ctx = _SetupContext()
-    await ChatUI().setup(cast(Any, ctx))
+    ui = ChatUI()
+    await ui.setup(cast(Any, ctx))
     (subscription,) = ctx.subscriptions
     assert subscription["name"] == "render"
     assert tuple(subscription["kinds"]) == (
@@ -2056,6 +2293,10 @@ async def test_setup_subscribes_to_every_streamed_event_kind(coco_home, monkeypa
         EventKind.TURN_FINISHED,
     )
     assert subscription["capacity"] == 1024
+    # The tool-view extension point is the front's to declare, with or without
+    # a contributor; a relay that carries no implementations is no view.
+    assert ctx.specs == [UiSpec]
+    assert ui._tool_view is None
 
 
 def test_the_remembered_selection_opens_the_session_on_it(coco_home):
