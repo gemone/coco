@@ -662,6 +662,43 @@ async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home
     assert "unrelated" not in session["extra"], "only Model adapters are injected"
 
 
+async def test_the_agent_injects_its_panels_ahead_of_the_front(coco_home, monkeypatch):
+    """``_run`` injects ``agent-panels`` as a driver extra right before the
+    front -- the gate asks for the approval panel -- unless the profile
+    already lists the plugin, or the front is the line front, which has no
+    panel surface. The plan keeps insertion order, so the panels set up
+    before the front reads them."""
+    from coco.agent import cli as agent_cli
+    from coco.agent.panels import AgentPanels
+
+    class Adapter(Plugin):
+        provides = ((Model, "adapter"),)
+
+    installed = {"adapter": entry("adapter", Adapter)}
+    sessions: list[dict[str, Any]] = []
+    listed: list[str] = []
+
+    async def fake_run_session(config, *, profile=None, drive=None, extra=None):
+        sessions.append({"extra": dict(extra or {})})
+
+    monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: list(listed))
+    monkeypatch.setattr(agent_cli, "run_session", fake_run_session)
+
+    await agent_cli._run("agent")
+    extra = sessions[0]["extra"]
+    assert list(extra) == ["adapter", "agent-panels", "ui:ChatUI"]
+    assert extra["agent-panels"].cls is AgentPanels
+    assert extra["agent-panels"].dist == "coco-agent"
+
+    listed.append("agent-panels")  # the profile's own listing wins: no second key
+    await agent_cli._run("agent")
+    assert list(sessions[1]["extra"]) == ["adapter", "ui:ChatUI"]
+
+    await agent_cli._run("agent", ui=agent_cli.LineUI)  # no surface, no panels
+    assert list(sessions[2]["extra"]) == ["adapter", "ui:LineUI"]
+
+
 def test_provider_injection_falls_back_to_the_config_default_profile(coco_home, monkeypatch):
     """No ``-p`` flag: the profile is ``config.core.profile``, and the
     injection rule is the same."""

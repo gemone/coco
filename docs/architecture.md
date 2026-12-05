@@ -133,7 +133,8 @@ packages/
     src/coco/agent/
       capabilities.py       # Loop / Gate / Console——应用自己的能力
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
-      bridge.py             # trio 宿主与 TUI 线程的交接
+      bridge.py             # trio 宿主与 TUI 线程的交接（行、取消、审批答复、面板 intent、关闭）
+      panels.py             # agent-panels：审批面板（ApprovalPanel，PanelSpec.panels 贡献者；cli 注入，前端按名现查）
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
       tui.py                # ChatUI / AgentUI / LineUI：统一菜单、添加表单、Rail 布局 TUI（见 docs/tui-design.md）+ 行模式

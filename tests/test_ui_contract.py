@@ -3,8 +3,8 @@
 These pin the pluggy mechanics the contracts lean on: a contributor declares
 the spec it implements, the relay keeps registration order, ``None`` declines,
 the sync/async guard refuses a wrong-shaped view hook, and the views are
-frozen data. The plugins here are invented by the tests; the tree ships none
-of these yet.
+frozen data. The plugins here are invented by the tests; the shipped
+contributors -- the tool views, the agent's panels -- have their own tests.
 """
 
 import inspect

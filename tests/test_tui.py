@@ -2,7 +2,7 @@
 
 textual's pilot runs the app on the test's own asyncio loop, and
 ``call_from_thread`` refuses a same-thread call -- so these tests drive the
-plain-method half of the seam directly (``show_*``, ``ask_approval``, key
+plain-method half of the seam directly (``show_*``, ``show_panel``, key
 handlers). The thread crossing itself lives in ``ChatUI`` and ``Bridge``,
 covered by their own tests.
 """
@@ -25,11 +25,12 @@ PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 4
 import pytest
 from msgspec.structs import replace
 from coco.agent import attachments, statusbar
-from coco.agent.bridge import Bridge
+from coco.agent.bridge import Bridge, Intent
 from coco.agent.catalogue import choices, providers
 from coco.agent.tui import (
     AddModelScreen,
     AgentBlock,
+    BarSurface,
     ChatApp,
     ChatUI,
     CommandPanel,
@@ -49,7 +50,7 @@ from coco.agent.tui import (
     _parse_params,
     session_list,
 )
-from coco.api import SessionInfo, ToolView, UiSpec
+from coco.api import PanelAction, PanelSpec, PanelView, SessionInfo, ToolView, UiSpec
 from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
 from coco.core.paths import config_file, credentials_file, status_file
 from coco.core.yaml import read_yaml, write_yaml
@@ -118,6 +119,29 @@ def seed_config(coco_home) -> None:
 def queued(bridge: Bridge) -> list[tuple[str, object]]:
     """A snapshot of the bridge's queue -- the trio side sees it via receive."""
     return list(bridge._pending)
+
+
+def intents(bridge: Bridge) -> list[Intent]:
+    """The panel intents queued on the bridge, oldest first."""
+    return [cast(Intent, value) for kind, value in queued(bridge) if kind == "intent"]
+
+
+def bar(question: str) -> PanelView:
+    """A bar view shaped like the approval panel's: allow bound to ``y``,
+    deny to ``n``."""
+    return PanelView(
+        kind="bar",
+        title="approval",
+        question=question,
+        actions=(PanelAction("allow", "allow (y)", "approve"), PanelAction("deny", "deny (n)", "refuse")),
+    )
+
+
+def bar_button(app: ChatApp, value: str) -> Button:
+    """The bar's button that submits ``value``; the bar must be up."""
+    button = app.query_one("#approval-bar", BarSurface).button(value)
+    assert button is not None, f"no button for {value!r} on the bar"
+    return button
 
 
 def transcript(app: ChatApp) -> VerticalScroll:
@@ -688,71 +712,161 @@ async def test_ctrl_d_edits_in_the_editor_and_never_exits():
     assert not bridge.closed()
 
 
-async def test_the_approval_bar_answers_through_the_bridge():
-    """An ask raises the bar above the prompt; y answers True, n answers
-    False, and the buttons answer on click. While the bar is up the editor
-    cannot take focus, so a stray y lands on the approval, never in the
-    draft; the answer puts the editor back on the floor and returns the
-    thinking row to the transcript."""
+async def test_the_bar_answers_through_the_bridge():
+    """A bar view raises the bar above the prompt; y queues the allow
+    submission, n the deny one, and the buttons do the same on click. While
+    the bar is up the editor cannot take focus, so a stray y lands on the
+    bar, never in the draft; the answer puts the editor back on the floor
+    and returns the thinking row to the transcript. The bar comes down the
+    moment the answer is given, before the panel has resolved anything."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        app.ask_approval('t {"x": 1}')
+        app.show_panel("approval", bar('t {"x": 1}'))
         await pilot.pause()
         assert "waiting for approval" in status_text(app)
         assert app.query_one("#approval-bar").display
         assert app.query_one("#prompt-editor", TextArea).can_focus is False
         await pilot.press("y")
-        assert ("answer", True) in queued(bridge)
+        assert intents(bridge) == [Intent("submit", "approval", "allow")]
+        assert not app.query_one("#approval-bar").display, "down at the press, not at the resolution"
         await pilot.pause()
         assert not app.query_one("#approval-bar").display
         assert app.query_one("#prompt-editor", TextArea).can_focus is True
         assert app.query(".thinking-row")
         assert "thinking" not in status_text(app)
-        app.ask_approval('t {"x": 1}')
+        app.show_panel("approval", bar('t {"x": 1}'))
         await pilot.pause()
         await pilot.press("n")
-        assert ("answer", False) in queued(bridge)
-        app.ask_approval('t {"x": 1}')
+        assert intents(bridge)[-1] == Intent("submit", "approval", "deny")
+        app.show_panel("approval", bar('t {"x": 1}'))
         await pilot.pause()
-        await pilot.click("#allow")
-        assert ("answer", True) in queued(bridge)
-        app.ask_approval('t {"x": 1}')
+        await pilot.click(bar_button(app, "allow"))
+        assert intents(bridge)[-1] == Intent("submit", "approval", "allow")
+        app.show_panel("approval", bar('t {"x": 1}'))
         await pilot.pause()
-        await pilot.click("#deny")
-        assert ("answer", False) in queued(bridge)
+        await pilot.click(bar_button(app, "deny"))
+        assert intents(bridge) == [
+            Intent("submit", "approval", "allow"),
+            Intent("submit", "approval", "deny"),
+            Intent("submit", "approval", "allow"),
+            Intent("submit", "approval", "deny"),
+        ]
+        assert not any(kind == "answer" for kind, _ in queued(bridge)), "the panel answers, not the app"
 
 
-async def test_the_approval_bar_renders_its_question_and_buttons():
-    """The question renders wrapped inside the bounded body; the allow
-    button holds the focus the bar raised, so the y/n keys have a place to
-    land."""
+async def test_the_bar_renders_its_question_and_buttons():
+    """The question renders wrapped inside the bounded body; the first
+    button holds the focus the bar raised, so the action keys have a place
+    to land."""
     bridge = Bridge()
     app = ChatApp(bridge)
     question = "run_command  " + "x" * 200
     async with app.run_test(size=(100, 30)) as pilot:
-        app.ask_approval(question)
+        app.show_panel("approval", bar(question))
         await pilot.pause()
         static = app.query_one("#approval-question", Static)
         assert str(static.content) == question
         assert static.size.height > 1, "the long question wraps"
-        assert app.query_one("#allow", Button).has_focus
+        assert bar_button(app, "allow").has_focus
         await pilot.press("y")
-        assert ("answer", True) in queued(bridge)
+        assert intents(bridge) == [Intent("submit", "approval", "allow")]
 
 
-async def test_a_long_approval_preview_stays_bounded():
-    """A long preview is bounded above the prompt: the body scrolls instead
+async def test_a_long_bar_question_stays_bounded():
+    """A long question is bounded above the prompt: the body scrolls instead
     of pushing the editor off screen."""
     app = ChatApp(Bridge())
     question = "edit_file\n" + "\n".join(f"+ line {number} " + "x" * 60 for number in range(20))
     async with app.run_test(size=(70, 12)) as pilot:
         await pilot.pause()
-        app.ask_approval(question)
+        app.show_panel("approval", bar(question))
         await pilot.pause()
         body = app.query_one("#approval-body", VerticalScroll)
         assert body.max_scroll_y > 0, "the overflowing preview is scrollable"
         assert app.query_one("#prompt-editor", TextArea).region.y > 0
+
+
+async def test_a_second_bar_replaces_the_first_and_holds_the_floor():
+    """A bar shown over a pending bar replaces it in place -- one question,
+    one button per action -- and the floor stays off the editor until the
+    bar closes: enter cannot submit, the menu and the picker do not open,
+    and the bound keys answer whichever bar is current. ``close_panel`` is
+    idempotent and leaves the editor focused."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_panel("approval", bar("run x?"))
+        app.show_panel("approval", bar("run y?"))
+        await pilot.pause()
+        assert app._bar == ("approval", bar("run y?"))
+        assert str(app.query_one("#approval-question", Static).content) == "run y?"
+        buttons = app.query_one("#approval-bar", BarSurface).query(Button)
+        assert [str(button.label) for button in buttons if button.display] == [
+            "allow (y)",
+            "deny (n)",
+        ]
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.can_focus is False
+        assert app.check_action("submit_prompt", ()) is False
+        assert app.check_action("prompt_newline", ()) is False
+        assert app.check_action("approve", ()) is True
+        assert app.check_action("refuse", ()) is True
+        app.toggle_menu()
+        assert menu_panel(app) is None, "the menu does not open under a bar"
+        app.open_sessions(())
+        assert not app.query(SessionsPanel), "nor does the picker"
+        await pilot.press("n")
+        assert intents(bridge) == [Intent("submit", "approval", "deny")]
+
+        await pilot.pause()
+        assert app._bar is None
+        assert not app.query_one("#approval-bar").display
+        assert editor.can_focus is True and editor.has_focus
+        assert app.check_action("submit_prompt", ()) is True
+        assert app.check_action("approve", ()) is False
+        app.close_panel()  # nothing pending: nothing happens
+        assert app._bar is None and editor.has_focus
+        await pilot.press("y")
+        assert "y" in editor.text, "with no bar, y is the editor's again"
+
+
+async def test_a_bar_key_without_a_bound_action_submits_nothing():
+    """The bound keys answer the bar's actions by their own key: a bar whose
+    actions bind no ``approve`` ignores y, and the refusal binds to n."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    view = PanelView(kind="bar", title="confirm", question="rm -rf?", actions=(PanelAction("no", "no", "refuse"),))
+    async with app.run_test() as pilot:
+        app.show_panel("confirm", view)
+        await pilot.pause()
+        await pilot.press("y")
+        assert intents(bridge) == []
+        await pilot.press("n")
+        assert intents(bridge) == [Intent("submit", "confirm", "no")]
+        assert app._bar is None
+
+
+async def test_an_unsupported_panel_kind_is_reported_and_mounts_nothing():
+    """Only the bar has a surface: another kind is reported and the front
+    goes on with no panel up."""
+    app = ChatApp(Bridge())
+    async with app.run_test():
+        app.show_panel("model", PanelView(kind="options", title="model", options=()))
+        (notice,) = [block for block in blocks(app) if isinstance(block, NoticeBlock)]
+        assert "panel kind 'options' is not supported yet" in block_text(notice)
+        assert app._bar is None
+        assert not app.query_one("#approval-bar").display
+        assert app.query_one("#prompt-editor", TextArea).can_focus is True
+
+
+async def test_open_panel_queues_an_open_intent():
+    """The bare entry asks the panel server for a panel's first view."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test():
+        app.open_panel("model")
+    assert intents(bridge) == [Intent("open", "model")]
 
 
 
@@ -2386,10 +2500,12 @@ async def test_setup_subscribes_to_every_streamed_event_kind(coco_home, monkeypa
         EventKind.TURN_FINISHED,
     )
     assert subscription["capacity"] == 1024
-    # The tool-view extension point is the front's to declare, with or without
-    # a contributor; a relay that carries no implementations is no view.
-    assert ctx.specs == [UiSpec]
+    # Both display extension points are the front's to declare, with or
+    # without a contributor; a relay that carries no implementations is no
+    # view, and no panel registry answers.
+    assert ctx.specs == [UiSpec, PanelSpec]
     assert ui._tool_view is None
+    assert ui._ctx is ctx
 
 
 def test_the_remembered_selection_opens_the_session_on_it(coco_home):

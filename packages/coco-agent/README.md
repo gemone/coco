@@ -65,6 +65,15 @@ the core never imports.
   finishes, and reasoning stays off stdout. The driver injects it through
   `run_session`'s `extra` parameter, which registers it under the driver's own
   key and distribution name.
+- `agent-panels` contributes the front's panels through the panel extension
+  point (`coco.api.ui.PanelSpec`): the approval panel so far -- the gate's
+  question as a bar view with allow and deny actions, whose `submit` answers
+  the pending ask through the bridge. `coco agent` injects it ahead of the
+  front unless the profile lists it; the front reads the registry per request,
+  so setup order is free, and a profile without the panel has its approvals
+  refused with a notice instead of parking the gate. The front's own panel
+  requests cross the bridge as intents, and a panel server on the loop's
+  thread runs each panel's `open` and `submit` there.
 - Selection is explicit. `coco agent` and `coco chat` inject every installed `Model` adapter
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing

@@ -1,4 +1,5 @@
-"""The thread handoff: lines, cancels, answers and close across the boundary.
+"""The thread handoff: lines, cancels, answers, panel intents and close across
+the boundary.
 
 A real ``threading.Thread`` plays the TUI side, because the whole point of the
 bridge is what crosses a thread safely -- a same-thread call would prove
@@ -15,10 +16,12 @@ import anyio
 import pytest
 from coco.agent import bridge as bridge_module
 from coco.agent import tui
-from coco.agent.bridge import Bridge
+from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console
+from coco.agent.panels import AgentPanels, ApprovalPanel
 from coco.agent.tui import ChatUI
-from coco.api import ToolView, UiPlugin
+from coco.api import PanelPlugin, ToolView, UiPlugin
+from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.api.models import Event, EventKind
 from coco.core.bus import EventBus
@@ -173,14 +176,15 @@ async def test_close_resolves_a_parked_ask_as_refusal(monkeypatch):
 
 
 class FakeApp(RecordingFront):
-    """The ChatApp stand-in the tty-branch test runs on a real thread: the
-    shared recording front plus the poll loop and the question list the bridge
-    wiring needs."""
+    """The ChatApp stand-in the tty-branch tests run on a real thread: the
+    shared recording front plus the poll loop and the panel log the bridge
+    wiring needs. ``show_panel`` and ``close_panel`` keep the bar's state the
+    way the real surface would: what is up, and nothing after a close."""
 
     def __init__(self, bridge: Bridge, **kwargs: object) -> None:
         super().__init__(**kwargs)
         self.bridge = bridge
-        self.questions: list[str] = []
+        self.panels: list[tuple[str, object]] = []
 
     @classmethod
     def configured(cls, _bindings: object) -> type[FakeApp]:
@@ -192,21 +196,35 @@ class FakeApp(RecordingFront):
         while not self.bridge.closed():
             time.sleep(0.01)
 
-    def ask_approval(self, question: str) -> None:
-        self.questions.append(question)
+    def show_panel(self, name: str, view: object) -> None:
+        self.panels.append((name, view))
+
+    def close_panel(self) -> None:
+        self.panels.clear()
 
 
-async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monkeypatch):
+def approval_view(question: str) -> object:
+    """The view the approval panel renders for ``question``; the panel reads
+    nothing off the context."""
+    return ApprovalPanel().open(cast(Context, None), question)
+
+
+@pytest.mark.parametrize("order", [(ChatUI, AgentPanels), (AgentPanels, ChatUI)], ids=["front-first", "panels-first"])
+async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monkeypatch, order):
     """With ttys on both ends, the UI plugin builds a bridge and a (faked)
-    app on a thread; renders cross onto the app, an approval round-trips, and
-    the console surface routes to the bridge -- the drive stays mode-agnostic.
-    ``coco_home`` keeps the setup-time config read hermetic."""
+    app on a thread; renders cross onto the app, an approval round-trips
+    through the panel server -- the gate's question opens the approval
+    panel's bar, the pressed action crosses back as a submit intent, and the
+    panel's ``submit`` answers the ask through the bridge -- and the console
+    surface routes to the bridge: the drive stays mode-agnostic. The panels
+    register before or after the front alike, since the registry is read per
+    request. ``coco_home`` keeps the setup-time config read hermetic."""
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(tui, "ChatApp", FakeApp)
 
     bus = EventBus()
-    async with assembly(plan_of(ChatUI), bus=bus) as (ctx, asm):
+    async with assembly(plan_of(*order), bus=bus) as (ctx, asm):
         await asm.setup_all()
         ui = cast(ChatUI, ctx.select(Console))
         ui._on_app_ready()  # the fake never mounts; flush the queued startup calls
@@ -235,18 +253,30 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         ]
 
         answers: list[bool] = []
+        question = 't {"a": 1}'
 
         async def asker() -> None:
-            answers.append(await ui.ask("t", 't {"a": 1}'))
+            answers.append(await ui.ask("t", question))
+
+        view = approval_view(question)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(asker)
+            await anyio.wait_all_tasks_blocked()
+            assert app.panels == [("approval", view)], "the gate's question opens the approval panel's bar"
+            bridge.intent(Intent("submit", "approval", "allow"))
+            while not answers:
+                await anyio.sleep(0.01)
+        assert answers == [True]
+        assert app.log[-1] == ("close_panel", ()), "the panel answered silently: the server closes"
+        assert app.panels == []
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(asker)
             await anyio.wait_all_tasks_blocked()
-            assert app.questions == ['t {"a": 1}']
-            bridge.answer(True)
-            while not answers:
+            bridge.intent(Intent("submit", "approval", "deny"))
+            while len(answers) < 2:
                 await anyio.sleep(0.01)
-        assert answers == [True]
+        assert answers == [True, False]
 
         bridge.send("a line")
         assert await ui.receive() == "a line"
@@ -254,6 +284,129 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         await ui.wait_cancel()
         ui._join()
         assert bridge.closed()
+
+
+async def test_an_ask_without_an_approval_panel_is_refused_and_reported(coco_home, monkeypatch):
+    """A profile that contributes no approval panel must not park the gate:
+    the ask resolves as refused at once, the notice says why, and no bar is
+    shown."""
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(tui, "ChatApp", FakeApp)
+
+    async with assembly(plan_of(ChatUI), bus=EventBus()) as (ctx, asm):
+        await asm.setup_all()
+        ui = cast(ChatUI, ctx.select(Console))
+        ui._on_app_ready()
+        app = cast(FakeApp, ui._app)
+
+        with anyio.fail_after(1.0):
+            assert await ui.ask("t", 't {"a": 1}') is False
+        assert app.panels == []
+        assert app.log[-1] == ("show_notice", ("(no 'approval' panel in this profile: refusing)",))
+        ui._join()
+
+
+async def test_a_broken_approval_panel_is_reported_and_refuses(coco_home, monkeypatch):
+    """A panel whose ``open`` raises is reported by name and the ask resolves
+    as refused: a broken panel never parks the gate, and the front goes on."""
+
+    class Broken(PanelPlugin):
+        @hookimpl
+        def panels(self):
+            return (BrokenPanel(),)
+
+    class BrokenPanel:
+        name = "approval"
+
+        def open(self, ctx, payload=None):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(tui, "ChatApp", FakeApp)
+
+    async with assembly(plan_of(ChatUI, Broken), bus=EventBus()) as (ctx, asm):
+        await asm.setup_all()
+        ui = cast(ChatUI, ctx.select(Console))
+        ui._on_app_ready()
+        app = cast(FakeApp, ui._app)
+
+        with anyio.fail_after(1.0):
+            assert await ui.ask("t", "run?") is False
+        assert app.log[-2] == ("show_notice", ("(panel 'approval' failed to open: boom)",))
+        assert app.log[-1] == ("show_notice", ("(no 'approval' panel in this profile: refusing)",))
+        assert app.panels == []
+        ui._join()
+
+
+async def test_intents_queue_in_order_and_never_reach_the_drive():
+    """Intents queue under their own kind and come out in arrival order, each
+    pop skipping everything else: a line sent between them still reaches
+    ``receive``, and an intent never lands on the drive -- ``receive`` blocks
+    while only intents remain, and ``next_intent`` skips past a line."""
+    bridge = Bridge()
+    await bridge.start()
+    bridge.intent(Intent("open", "model"))
+    bridge.send("a line")
+    bridge.intent(Intent("submit", "approval", "allow"))
+    bridge.intent(Intent("submit", "approval", "deny"))
+
+    assert await bridge.next_intent() == Intent("open", "model"), "the line keeps its place"
+    assert await bridge.receive() == "a line"
+    with pytest.raises(TimeoutError):  # an intent is never the drive's to read
+        with anyio.fail_after(0.1):
+            await bridge.receive()
+    assert await bridge.next_intent() == Intent("submit", "approval", "allow")
+    assert await bridge.next_intent() == Intent("submit", "approval", "deny")
+    with pytest.raises(TimeoutError):
+        with anyio.fail_after(0.1):
+            await bridge.next_intent()
+
+
+async def test_an_intent_from_the_tui_thread_wakes_a_parked_server():
+    """The server parks on ``next_intent``; an intent pushed from the TUI
+    thread wakes it and hands the intent over."""
+    bridge = Bridge()
+    await bridge.start()
+    got: list[Intent | None] = []
+
+    async def server() -> None:
+        got.append(await bridge.next_intent())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(server)
+        await anyio.wait_all_tasks_blocked()
+        _tui_side(bridge.intent, Intent("submit", "approval", "allow"))
+        while not got:
+            await anyio.sleep(0.01)
+    assert got == [Intent("submit", "approval", "allow")]
+
+
+async def test_next_intent_drains_after_close_then_ends():
+    """An intent queued before the close still comes out, then ``None``; a
+    server parked when the close lands reads ``None`` too."""
+    bridge = Bridge()
+    await bridge.start()
+    bridge.intent(Intent("open", "model"))
+    bridge.close()
+    assert await bridge.next_intent() == Intent("open", "model")
+    assert await bridge.next_intent() is None
+
+    parked = Bridge()
+    await parked.start()
+    got: list[Intent | None] = []
+
+    async def server() -> None:
+        got.append(await parked.next_intent())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(server)
+        await anyio.wait_all_tasks_blocked()
+        _tui_side(parked.close)
+        while not got:
+            await anyio.sleep(0.01)
+    assert got == [None]
 
 
 @pytest.mark.parametrize("order", [(ChatUI, "views"), ("views", ChatUI)], ids=["front-first", "views-first"])

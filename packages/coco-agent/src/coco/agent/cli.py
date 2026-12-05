@@ -18,6 +18,7 @@ import typer
 from coco.agent import attachments, catalogue, state
 from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
+from coco.agent.panels import AgentPanels
 from coco.agent.tui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
 from coco.api import ReviewGuard, SessionInfo, Sessions
 from coco.api.config import AppConfig
@@ -183,7 +184,10 @@ async def _run(
     Config is loaded once and the session never restarts. Every installed
     ``Model`` adapter the profile does not already list joins the assembly as
     a driver-injected extra, so ``/model`` can reach any of them in place.
-    ``ui`` is injected the same way: ``run_session`` instantiates its plugins
+    The agent's panels are injected the same way -- before the front, whose
+    gate asks for the approval panel -- unless the profile lists the plugin
+    or the front is the line front, which has no panel surface. ``ui`` is
+    injected the same way too: ``run_session`` instantiates its plugins
     itself, and the front joins the plan under this caller's key and
     distribution name. ``new`` and ``resume`` ride the drive as keyword
     arguments: the CLI flag is the session choice, the drive is where it acts.
@@ -199,6 +203,10 @@ async def _run(
         except (SelectionError, CatalogueError) as exc:
             raise CocoError(str(exc)) from exc
     plugins = _provider_plugins(config, profile)
+    if ui.front != "line":
+        panels = _panels_plugin(config, profile)
+        if panels is not None:
+            plugins[panels.key] = panels
     key = f"ui:{ui.__name__}"
     plugins[key] = Discovered(key=key, cls=ui, dist="coco-agent")
     await run_session(
@@ -231,6 +239,14 @@ def _provider_plugins(config: AppConfig, profile: str | None) -> dict[str, Disco
         for key, found in discovery.plugins().items()
         if key not in listed and any(cap is Model for cap, _ in found.cls.provides)
     }
+
+
+def _panels_plugin(config: AppConfig, profile: str | None) -> Discovered | None:
+    """The ``agent-panels`` plugin, unless ``profile`` already lists it:
+    joining the same key twice fails the plan's duplicate-name check."""
+    if "agent-panels" in registry.plugin_names(profile or config.core.profile):
+        return None
+    return Discovered(key="agent-panels", cls=AgentPanels, dist="coco-agent")
 
 
 @runtime_checkable

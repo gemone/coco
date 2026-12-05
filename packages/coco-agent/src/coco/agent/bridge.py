@@ -1,9 +1,9 @@
 """The thread-safe handoff between the trio host and the TUI thread.
 
-TUI -> trio: ``send``/``answer``/``cancel``/``close`` append under a lock and
-wake the trio loop via ``run_sync_soon`` (fire-and-forget, the bus's own
-cross-thread rule). trio -> TUI: callables cross on ``app.call_from_thread``,
-the thread-safe entry textual documents.
+TUI -> trio: ``send``/``answer``/``cancel``/``intent``/``close`` append under
+a lock and wake the trio loop via ``run_sync_soon`` (fire-and-forget, the
+bus's own cross-thread rule). trio -> TUI: callables cross on
+``app.call_from_thread``, the thread-safe entry textual documents.
 
 The deque is the only shared state; the lock guards it and the closed flag,
 never a trio-side await. Waiting trio-side uses register-then-check: each
@@ -16,7 +16,8 @@ import contextlib
 import threading
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import anyio
 import trio
@@ -25,12 +26,30 @@ import trio
 ASK_TIMEOUT = 300.0
 
 
+@dataclass(frozen=True, slots=True)
+class Intent:
+    """One panel request from the front's thread: open a panel by name, or
+    submit a value to one. Frozen and plain, it crosses the thread boundary
+    the way a view does."""
+
+    #: ``"open"`` asks for the panel's first view; ``"submit"`` answers it.
+    action: Literal["open", "submit"]
+    #: The panel's address -- the name a plugin contributed it under.
+    name: str
+    #: The submitted value; ``None`` for an open.
+    value: object = None
+
+
 class Bridge:
-    """One direction of the UI in each world: lines, cancels, answers, close.
+    """One direction of the UI in each world: lines, cancels, answers,
+    intents, close.
 
     The TUI thread produces queue items; the trio side waits for the kind it
     wants and pops only that kind -- a waiting approval never eats the
-    drive's next line, and vice versa.
+    drive's next line, and vice versa. Panel intents are the front's panel
+    server's to pop: ``receive`` never hands one to the drive. A panel's
+    ``submit`` receives the bridge as its host -- ``send`` and ``answer``
+    are the facade -- so a panel never holds more of the front than that.
     """
 
     def __init__(self) -> None:
@@ -48,9 +67,10 @@ class Bridge:
 
     # -- TUI thread side ----------------------------------------------------
 
-    def send(self, text: str) -> None:
-        """Queue one input line for the drive."""
-        self._push("line", text)
+    def send(self, line: str) -> None:
+        """Queue one input line for the drive -- the same call a panel's
+        host makes, so the bridge stands in for one."""
+        self._push("line", line)
 
     def answer(self, ok: bool) -> None:
         """Resolve a pending approval question."""
@@ -59,6 +79,10 @@ class Bridge:
     def cancel(self) -> None:
         """Cancel the in-flight turn; harmless when none runs."""
         self._push("cancel", None)
+
+    def intent(self, intent: Intent) -> None:
+        """Queue one panel request for the front's panel server."""
+        self._push("intent", intent)
 
     def close(self) -> None:
         """End the session: parked receives drain, then return ``None``."""
@@ -145,6 +169,16 @@ class Bridge:
         """Block until a cancel arrives; consuming it re-arms the next wait."""
         await self._wait_until(lambda: self._peek("cancel"))
         self._pop("cancel")
+
+    async def next_intent(self) -> Intent | None:
+        """The next queued panel intent, or ``None`` once closed and drained.
+
+        Like ``receive``: intents queued before the close still come out, so
+        a submission the user made as the front left is not lost to the
+        order of the two.
+        """
+        await self._wait_until(lambda: self.closed() or self._peek("intent"))
+        return self._pop("intent")
 
     async def ask(self, question: str) -> bool:
         """One approval: post the question, await the TUI's answer.

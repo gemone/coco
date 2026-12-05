@@ -28,11 +28,12 @@ from typing import Any, ClassVar, Literal, Protocol
 import anyio
 import typer
 from coco.agent import attachments, keymap, state, statusbar
-from coco.agent.bridge import Bridge
+from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
+from coco.agent.panels import APPROVAL
 from coco.agent.provider import ECHO_IMPL
-from coco.api import PromptHistory, SessionInfo, ToolView, UiSpec
+from coco.api import Panel, PanelSpec, PanelView, PromptHistory, SessionInfo, ToolView, UiSpec
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
 from coco.api.models import Event, EventKind, ImagePart, Message
@@ -1147,14 +1148,88 @@ class AddModelScreen(ModalScreen[None]):
         return f"{provider}/{name}"
 
 
+class BarSurface(Horizontal):
+    """The docked bar a ``bar`` panel view mounts: the question on the left,
+    one button per action on the right; hidden until a panel shows it.
+
+    The surface knows no panel semantics: it renders the view it is handed
+    and reports a pressed button to the app as that panel's submission,
+    reading the value from its own table -- a button's id is its position,
+    since textual ids take no ``:`` and a value need not read as an
+    identifier. The buttons are pooled and updated in place, never rebuilt:
+    textual prunes a removed widget a turn later, so mounting under a removed
+    id clashes. The id stays ``#approval-bar`` from the hard-coded approval
+    row this surface replaces, and the styling with it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(id="approval-bar")
+        #: The panel whose view the bar shows while it is up; None while hidden.
+        self.panel: str | None = None
+        #: Each pooled button with the value it submits under the view shown.
+        self._actions: list[tuple[Button, str]] = []
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="approval-body"):
+            yield Static("", id="approval-question")
+
+    def show(self, name: str, view: PanelView) -> None:
+        """Fill the question, point the buttons at the view's actions and
+        take the floor: the first button takes the focus, so the keys have a
+        place to land and a stray y never reaches the draft."""
+        self.panel = name
+        self.query_one("#approval-question", Static).update(Text(view.question))
+        actions = list(view.actions)
+        while len(self._actions) < len(actions):
+            button = Button("", id=f"bar-{len(self._actions)}")
+            self._actions.append((button, ""))
+            self.mount(button)
+        for index, (button, _) in enumerate(self._actions):
+            if index < len(actions):
+                button.label = actions[index].label
+                button.variant = "success" if index == 0 else "error"
+                button.display = True
+                self._actions[index] = (button, actions[index].value)
+            else:
+                button.display = False
+        self.display = True
+        if actions:
+            self._actions[0][0].focus()
+
+    def hide(self) -> None:
+        """Take the bar down; the buttons stay pooled for the next view."""
+        self.display = False
+        self.panel = None
+
+    def button(self, value: str) -> Button | None:
+        """The button that submits ``value`` under the view shown, if any."""
+        return next((button for button, held in self._actions if held == value and button.display), None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """A press is the panel's submission; stopped here, it never reaches
+        the app's own handlers."""
+        event.stop()
+        if self.panel is None:
+            return
+        value = next((held for button, held in self._actions if button is event.button), None)
+        app = self.app
+        if value is not None and isinstance(app, ChatApp):
+            app.submit_panel(self.panel, value)
+
+
 class ChatApp(App[None]):
-    """The chat front: transcript, context line, prompt, approval bar.
+    """The chat front: transcript, context line, prompt, the panel bar.
 
     Runs on its own thread under textual's event loop. The trio side never
     touches widgets directly -- every entry point below is either called by
     the app's own loop (key handlers) or crossed onto it via
     ``call_from_thread``. Rendering is deliberately markup-free: model output
     is data, not markup to interpret.
+
+    The surfaces are the host's, not any panel's: a contributed view is what
+    they render (:meth:`show_panel`), a press or a bound key is a submission
+    back through the bridge (:meth:`submit_panel`), and the front's panel
+    server on the trio side resolves which panel that is.
     """
 
     #: The terminal window title; the app draws no header bar of its own.
@@ -1268,8 +1343,10 @@ class ChatApp(App[None]):
         self._review = False
         #: The ribbon's turn state: ready, thinking, running or waiting.
         self._state = "ready"
-        #: Whether the approval bar is up; y/n and its buttons answer it.
-        self._approval_open = False
+        #: The pending bar while one is up -- the panel's name and its view
+        #: -- and None with no bar; its buttons and bound keys answer it,
+        #: and while it is up the editor holds no floor.
+        self._bar: tuple[str, PanelView] | None = None
         self._tool = ""
         self._turn_started: float | None = None
         #: When the first ctrl+c armed the exit; cleared by the second press,
@@ -1315,13 +1392,10 @@ class ChatApp(App[None]):
         yield VerticalScroll(id="log")
         # The row is hidden until the line names a parseable image.
         yield Static("", id="attachment-hint")
-        # Hidden until an approval asks; the bar sits above the prompt row and
-        # its buttons answer with a click, its keys with y / n.
-        with Horizontal(id="approval-bar"):
-            with VerticalScroll(id="approval-body"):
-                yield Static("", id="approval-question")
-            yield Button("allow (y)", id="allow", variant="success")
-            yield Button("deny (n)", id="deny", variant="error")
+        # Hidden until a panel asks; the bar sits above the prompt row, and a
+        # bar view fills it: its buttons answer with a click, its actions'
+        # keys with a keypress.
+        yield BarSurface()
         with Horizontal(id="prompt-row"):
             yield Static(f"{_USER_GLYPH} ", id="prompt")
             yield TextArea(placeholder="message", id="prompt-editor")
@@ -1374,9 +1448,9 @@ class ChatApp(App[None]):
 
     def toggle_menu(self) -> None:
         """Open or close the floating menu above the editor -- the unified entry
-        is a bare ``/model`` line. A modal (the add form, an approval) owns the
-        floor while it is up, so the entry does nothing then."""
-        if isinstance(self.screen, ModalScreen) or self._approval_open:
+        is a bare ``/model`` line. A modal (the add form) or a pending panel
+        bar owns the floor while it is up, so the entry does nothing then."""
+        if isinstance(self.screen, ModalScreen) or self._bar is not None:
             return
         if self._menu is not None:
             self.close_menu()
@@ -1395,9 +1469,10 @@ class ChatApp(App[None]):
         self.query_one("#prompt-editor", TextArea).focus()
 
     def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
-        """Open the session picker above the editor. A modal (the add form, an
-        approval) owns the floor and keeps it from opening beneath it."""
-        if isinstance(self.screen, ModalScreen) or self._approval_open:
+        """Open the session picker above the editor. A modal (the add form)
+        or a pending panel bar owns the floor and keeps it from opening
+        beneath it."""
+        if isinstance(self.screen, ModalScreen) or self._bar is not None:
             return
         self.close_menu()
         self.close_commands()  # the panels never share the floor
@@ -1485,11 +1560,11 @@ class ChatApp(App[None]):
         """The completion keys exist only while the panel is up; with it down
         the key travels on to the focused widget (the menu's own list, or the
         editor's own handling). The prompt actions need the editor to own the
-        floor: while a modal (the add form), the approval bar, or the menu's
-        list holds it, enter and shift+enter stay theirs. The approval keys
-        exist only while the bar is up."""
+        floor: while a modal (the add form), a pending panel bar, or the
+        menu's list holds it, enter and shift+enter stay theirs. The approval
+        keys exist only while a bar is up to answer."""
         if action in ("approve", "refuse"):
-            return self._approval_open
+            return self._bar is not None
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
         if action in ("detail_up", "detail_down", "open_detail", "open_usage"):
@@ -1501,7 +1576,7 @@ class ChatApp(App[None]):
         if action in ("submit_prompt", "prompt_newline", "paste_image"):
             return (
                 not isinstance(self.screen, ModalScreen)
-                and not self._approval_open
+                and self._bar is None
                 and self._menu is None
                 and self._sessions is None
             )
@@ -1704,47 +1779,80 @@ class ChatApp(App[None]):
         self._bridge.close()
         self.exit()
 
-    def ask_approval(self, question: str) -> None:
-        """Raise the approval bar above the prompt; its buttons and the y/n
-        keys answer through the bridge.
+    def show_panel(self, name: str, view: PanelView) -> None:
+        """Mount one panel's view; the host knows no panel semantics.
 
-        The editor leaves the floor while the bar is up: it can take no focus
-        and submit nothing, so a stray y lands on the approval, never in the
-        draft.
+        A ``bar`` takes the floor: the floating panels close, the docked
+        surface fills with the view and shows, the editor can take no focus
+        and submit nothing, and the first button holds the focus so the
+        action keys land on the bar. The ribbon reads waiting while the bar
+        is the gate's own panel. The other kinds have no surface yet: the
+        front reports that and mounts nothing.
         """
-        self.approval_waiting()
-        editor = self.query_one("#prompt-editor", TextArea)
-        editor.can_focus = False
-        self.query_one("#approval-question", Static).update(Text(question))
-        self._approval_open = True
-        self.query_one("#approval-bar", Horizontal).display = True
-        self.query_one("#allow", Button).focus()
+        if view.kind != "bar":
+            self.show_notice(f"panel kind {view.kind!r} is not supported yet")
+            return
+        self.close_menu()
+        self.close_sessions()
+        self.close_commands()  # the floating panels never share a floor with a bar
+        self._bar = (name, view)
+        self.query_one("#approval-bar", BarSurface).show(name, view)
+        self._floor(False)
+        if name == APPROVAL:
+            self.approval_waiting()
 
-    def _answer(self, ok: bool) -> None:
-        """Take the bar down, hand the answer to the bridge, and put the
-        editor back on the floor."""
-        self._approval_open = False
-        self.query_one("#approval-bar", Horizontal).display = False
-        editor = self.query_one("#prompt-editor", TextArea)
-        editor.can_focus = True
-        editor.focus()
-        self.approval_answered()
-        self._bridge.answer(ok)
+    def close_panel(self) -> None:
+        """Take the bar down and put the editor back on the floor; with no
+        bar up there is nothing to do. The gate's own panel answers the
+        ribbon on its way down."""
+        bar, self._bar = self._bar, None
+        if bar is None:
+            return
+        self.query_one("#approval-bar", BarSurface).hide()
+        self._floor(True)
+        if bar[0] == APPROVAL:
+            self.approval_answered()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """The bar's buttons answer like their keys."""
-        if self._approval_open:
-            self._answer(event.button.id == "allow")
+    def _floor(self, on: bool) -> None:
+        """Hand the editor the floor or take it away: off the floor the
+        editor can take no focus, so a stray y lands on the bar, never in
+        the draft."""
+        editor = self.query_one("#prompt-editor", TextArea)
+        editor.can_focus = on
+        if on:
+            editor.focus()
+
+    def submit_panel(self, name: str, value: str) -> None:
+        """One action on the pending bar: the bar comes down at once -- the
+        answer reads snappy -- and the submission crosses to the panel
+        server, where the panel's ``submit`` resolves it."""
+        if self._bar is None:
+            return
+        self.close_panel()
+        self._bridge.intent(Intent("submit", name, value))
+
+    def open_panel(self, name: str) -> None:
+        """Ask the panel server for a panel's first view."""
+        self._bridge.intent(Intent("open", name))
+
+    def _press(self, key: str) -> None:
+        """A bound action key (``y`` is approve, ``n`` refuse): the pending
+        bar's action bound to that key submits; nothing pending, nothing."""
+        if self._bar is None:
+            return
+        name, view = self._bar
+        for action in view.actions:
+            if action.key == key:
+                self.submit_panel(name, action.value)
+                return
 
     def action_approve(self) -> None:
-        """y: the pending approval's allow answer; nothing pending, nothing."""
-        if self._approval_open:
-            self._answer(True)
+        """y: the pending bar's approve action; nothing pending, nothing."""
+        self._press("approve")
 
     def action_refuse(self) -> None:
-        """n: the pending approval's deny answer."""
-        if self._approval_open:
-            self._answer(False)
+        """n: the pending bar's refuse action."""
+        self._press("refuse")
 
     def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
         self._append(
@@ -2441,12 +2549,20 @@ class ChatUI(Plugin, Gate, Console):
         #: The ``tool_view`` relay, captured at setup once the spec is declared;
         #: None when the front never got a context that carries hooks.
         self._tool_view: Callable[..., Sequence[ToolView | None]] | None = None
+        #: The setup context the panel server and the gate's ask read the
+        #: panel registry through; loop-bound, touched on the trio thread only.
+        self._ctx: Context | None = None
+        #: The panel names a clash was already reported under.
+        self._clashes: set[str] = set()
 
     async def setup(self, ctx: Context) -> None:
-        # The spec comes first, so the extension point exists before any event
+        # The specs come first, so the extension points exist before any event
         # flows -- with or without a contributor -- and the relay captured
-        # here already sees every implementation registered later.
+        # here already sees every implementation registered later. The panel
+        # registry is read per request instead, never captured.
         ctx.register_hookspecs(UiSpec)
+        ctx.register_hookspecs(PanelSpec)
+        self._ctx = ctx
         self._tool_view = getattr(ctx.hook, "tool_view", None)
         self._bindings, problems = keymap.read()
         for problem in problems:
@@ -2511,7 +2627,8 @@ class ChatUI(Plugin, Gate, Console):
             )
 
     async def _start_tui(self, ctx: Context, front: Front) -> None:
-        """The tty branch: build the bridge, start the app on its own thread."""
+        """The tty branch: build the bridge, start the app on its own thread
+        and the panel server on the loop's."""
         bridge = Bridge()
         await bridge.start()
         plugin = ctx.try_select(PromptHistory)
@@ -2529,14 +2646,127 @@ class ChatUI(Plugin, Gate, Console):
             status=self._status,
             on_ready=self._on_app_ready,
         )
-        bridge.ask_ui = lambda question: app.call_from_thread(app.ask_approval, question)
+        bridge.ask_ui = self._ask_ui
         self._bridge = bridge
         self._app = app
+        ctx.task(self._serve(ctx, bridge, app))
         self._thread = threading.Thread(
             target=self._run_app, args=(app, bridge), daemon=True, name="coco-tui"
         )
         self._thread.start()
         ctx.on_shutdown(self._join)
+
+    def _ask_ui(self, question: str) -> None:
+        """The gate's question, posted from the loop's thread: the approval
+        panel's view for it, shown on the app thread.
+
+        With no view -- the profile contributes no approval panel, or its
+        ``open`` failed, which is reported -- the ask resolves as refused
+        here and now. A missing panel must not park the gate on a bar that
+        never came: the call is denied, the turn goes on, and the notice
+        says why.
+        """
+        view = self._open_panel(APPROVAL, question)
+        app = self._app
+        if view is None:
+            self.report(f"(no {APPROVAL!r} panel in this profile: refusing)")
+            if self._bridge is not None:
+                self._bridge.answer(False)
+            return
+        if app is not None:
+            self._to_app(app.show_panel, APPROVAL, view)
+
+    def _panel(self, name: str) -> Panel | None:
+        """The panel a contributor addressed ``name``, or None.
+
+        The registry is read fresh on every call -- the hook answers with
+        what is registered now, so setup order is nobody's problem -- and the
+        first panel under the name wins; a second is a clash, reported once
+        per name. A contributor whose ``panels`` raises is reported and goes
+        without: a broken plugin never costs the front its other panels.
+        """
+        ctx = self._ctx
+        if ctx is None:
+            return None
+        caller = getattr(ctx.hook, "panels", None)
+        if caller is None:
+            return None
+        try:
+            found = [panel for batch in caller() or () for panel in batch]
+            matching = [panel for panel in found if panel.name == name]
+        except Exception as exc:  # panels are display only; they fail open
+            self.report(f"(panels failed: {exc})")
+            return None
+        if not matching:
+            return None
+        if len(matching) > 1 and name not in self._clashes:
+            self._clashes.add(name)
+            self.report(f"(two panels named {name!r}: the first delivered wins)")
+        return matching[0]
+
+    def _open_panel(self, name: str, payload: str | None = None) -> PanelView | None:
+        """A panel's first view, or None when the front goes without one: no
+        plugin contributes a panel under the name, or the panel's ``open``
+        raised -- reported, as a broken view is, so a broken panel never
+        stops the front."""
+        panel = self._panel(name)
+        ctx = self._ctx
+        if panel is None or ctx is None:
+            return None
+        try:
+            return panel.open(ctx, payload)
+        except Exception as exc:
+            self.report(f"(panel {name!r} failed to open: {exc})")
+            return None
+
+    async def _serve(self, ctx: Context, bridge: Bridge, app: ChatApp) -> None:
+        """The panel server, on the loop's thread: every intent the front
+        queued -- an open, a submission -- is answered here, where the
+        context is live and a panel's ``submit`` may await, and the outcome
+        crosses back to the app as a view, a close or a notice. ``None`` from
+        the bridge ends the loop: the front closed. A failure inside one
+        intent closes the panel, is reported, and the server goes on -- an
+        unhandled one would reach the driver's task group, so nothing here
+        may raise."""
+        while True:
+            intent = await bridge.next_intent()
+            if intent is None:
+                return
+            try:
+                await self._handle(intent, ctx, bridge, app)
+            except Exception as exc:  # a panel is display only; it must not stop the front
+                self._to_app(app.close_panel)
+                self.report(f"(panel {intent.name!r} failed: {exc})")
+
+    async def _handle(self, intent: Intent, ctx: Context, bridge: Bridge, app: ChatApp) -> None:
+        """One intent. An open shows the panel's first view, or says the
+        profile has none. A submission hands the value to the panel with the
+        bridge as its host, and the panel's answer decides what follows: a
+        string closes the panel and reports, a view re-renders the panel in
+        place, ``None`` closes it silently."""
+        name = intent.name
+        if intent.action == "open":
+            view = self._open_panel(name)
+            if view is None:
+                self.report(f"(no panel {name!r} in this profile)")
+            else:
+                self._to_app(app.show_panel, name, view)
+            return
+        panel = self._panel(name)
+        value = intent.value
+        if panel is None:
+            self._to_app(app.close_panel)
+            self.report(f"(no panel {name!r} in this profile)")
+        elif not isinstance(value, (str, Mapping)):
+            self._to_app(app.close_panel)
+            self.report(f"(panel {name!r}: a submission is a string or a form, not {type(value).__name__})")
+        elif isinstance(result := await panel.submit(ctx, value, bridge), str):
+            self._to_app(app.close_panel)
+            self.report(result)
+        elif isinstance(result, PanelView):
+            self._to_app(app.show_panel, name, result)
+        else:
+            self._to_app(app.close_panel)
 
     @staticmethod
     def _commands(ctx: Context) -> list[tuple[str, str]]:
@@ -2853,9 +3083,9 @@ class ChatUI(Plugin, Gate, Console):
             typer.echo(session_list(infos), err=True)
 
     async def ask(self, tool: str, preview: str) -> bool:
-        """One approval. The tty front asks its modal; line mode has no prompt
-        surface, so nothing can be approved interactively -- the loop turns
-        the refusal into the call's result text."""
+        """One approval. The tty front asks its approval panel; line mode has
+        no prompt surface, so nothing can be approved interactively -- the
+        loop turns the refusal into the call's result text."""
         if self._bridge is not None:
             return await self._bridge.ask(preview)
         return False
