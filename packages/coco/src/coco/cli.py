@@ -31,9 +31,10 @@ app = typer.Typer(
 #: trafilatura's downloads module imports urllib3's socks contrib at import
 #: time, and urllib3 warns when PySocks is missing. Every installed plugin
 #: distribution's module loads at discovery regardless of the selected
-#: profile, so a workspace with coco-web-fetch installed would print the
+#: profile, so a workspace with coco-tools installed would print the
 #: warning on every command; coco never configures a SOCKS proxy, so the
-#: warning is noise on this surface.
+#: warning is noise on this surface. coco-tools ships trafilatura, so the
+#: warning accompanies the workspace's own install.
 warnings.filterwarnings("ignore", message="SOCKS support in urllib3.*")
 
 PROFILE = typer.Option(None, "--profile", "-p", help="Profile name; overrides config.")

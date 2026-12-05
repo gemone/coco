@@ -151,7 +151,7 @@ packages/
     # id 是线格式模型 id，params 作为请求参数透传，meta 是自由元数据、永不
     # 发给 API。选择 id 是 provider/model，由 chat 驱动选定；每次调用传一份
     # ModelSpec，适配器不读配置。
-  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list
+  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）与 web 工具（web_fetch：GET → trafilatura 主内容 Markdown，render=true 走可选 playwright 渲染（`coco-tools[render]` extra）；web_search：Brave key 或无键 DuckDuckGo，插件入口键 web-fetch）；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list
   coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）
   coco-history/             # 发行版：输入历史（插件 history，能力 PromptHistory 来自 coco.api；每个会话一个输入环，随 sessions 的生命周期事件切换）
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
@@ -161,7 +161,6 @@ packages/
   coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions、clock 与 context）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
   coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/实际耗时/轮数预算）
-  coco-web-fetch/           # 发行版：web_fetch（GET → trafilatura 主内容 Markdown；render=true 走可选 playwright 渲染，插件 web-fetch）
   coco-monitor/             # 发行版：监控角色（插件 monitor，提供 Model 适配器：包住真实适配器，对「工作未完成」的回复做一次独立审查，回传方向并重试；不改主循环）
 ```
 
@@ -374,4 +373,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-trace`、`coco-code-agent`、`coco-auto-review`、`coco-web-fetch` 与 `coco-work-guard` 只依赖 `coco-api` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-trace`、`coco-code-agent`、`coco-auto-review` 与 `coco-work-guard` 只依赖 `coco-api` |

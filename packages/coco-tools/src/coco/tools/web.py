@@ -1,6 +1,8 @@
 """The web fetch tool: one GET, the page as Markdown.
 
-The tool fetches a URL over HTTP(S) and hands the model the page as Markdown
+Depends on the contract (coco-api) and trafilatura -- never on the
+application or the core. The tool fetches a URL over HTTP(S) and hands the
+model the page as Markdown
 instead of raw HTML: trafilatura pulls the main content out and renders it in
 Markdown shape, so a 260k-character tag soup turns into a few thousand
 characters the model can actually read. Pages whose content only exists after
@@ -30,7 +32,7 @@ from coco.api.tools import Tool, ToolPlugin
 #: How much raw HTML the no-content fallback keeps: enough to see the shell's
 #: shape, never enough to bury the model.
 _FALLBACK_CHARS = 2000
-_USER_AGENT = "coco-web-fetch/0.1"
+_USER_AGENT = "coco-tools/0.1"
 
 
 def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
@@ -78,7 +80,7 @@ def _playwright_html(url: str) -> str:
     except ImportError as exc:
         raise ValueError(
             "web_fetch render=true needs the render extra: sync with "
-            "'coco-web-fetch[render]' and run 'playwright install chromium'"
+            "'coco-tools[render]' and run 'playwright install chromium'"
         ) from exc
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()

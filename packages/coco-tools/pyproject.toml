@@ -1,21 +1,27 @@
 # The built-in coding toolset: the tools a coding agent needs on the working
-# tree. Depends on the contract (coco-api) and anyio's worker thread -- never
-# on the application or the core. Third parties contribute their own tools
-# through the same extension point.
+# tree, plus the web tools (one GET, one search). Depends on the contract
+# (coco-api), anyio's worker thread, and trafilatura for the extraction --
+# never on the application or the core. The optional `render` extra drives a
+# headless Chromium for pages whose content only exists after JavaScript runs.
 
 [project]
 name = "coco-tools"
 version = "0.1.0"
-description = "The built-in coco coding tools: read, write, edit, run, glob, grep."
+description = "The built-in coco coding tools: read, write, edit, run, glob, grep, fetch, search."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "coco-api",
     "anyio>=4.15.1",
+    "trafilatura>=2.0",
 ]
+
+[project.optional-dependencies]
+render = ["playwright>=1.49"]
 
 [project.entry-points."coco.plugins"]
 tools = "coco.tools.builtin:CodingTools"
+web-fetch = "coco.tools.web:WebFetchPlugin"
 
 [tool.uv.sources]
 coco-api = { workspace = true }

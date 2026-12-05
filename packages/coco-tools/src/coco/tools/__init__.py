@@ -1,4 +1,4 @@
-"""The built-in coco coding tools."""
+"""The built-in coco coding tools and the web tools."""
 
 from coco.tools.builtin import (
     CodingTools,
@@ -9,3 +9,4 @@ from coco.tools.builtin import (
     RunCommand,
     WriteFile,
 )
+from coco.tools.web import WebFetchPlugin, WebFetchTool, WebSearchTool

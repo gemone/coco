@@ -6,8 +6,11 @@ The file tools are the way to read and change files; `run_command` runs
 programs and pipelines. Their schemas describe every parameter, because the
 wire schema is the only account of a parameter the model gets.
 Depends only on `coco-api` -- the tools extension point -- plus `anyio` for
-worker threads, and registers through the same `coco.plugins` entry point any
-third-party toolset would use.
+worker threads, `trafilatura` for the web tools' extraction, and registers
+through the same `coco.plugins` entry point any third-party toolset would use.
+The web tools ride the same entry-point mechanism under their own key,
+`web-fetch`, so existing profiles and `[web-fetch]` config sections keep
+working.
 
 `read_file` reads one text file, and also lists a directory (`glob`), searches
 the file line by line (`pattern`), and reads a line range (`offset`/`limit`);
@@ -44,3 +47,49 @@ session ends.
 A foreground command that returns while background children keep running names
 them in its result (`background: N process(es) still running`); teardown kills
 those groups too.
+
+## The web tools
+
+`web_fetch(url, render=false)` -- a read-only GET. trafilatura extracts the
+page's main content and renders it as Markdown, so what lands in the model's
+context is a few thousand readable characters instead of a 260k-character tag
+soup. When the page yields no main content -- a single-page application shell,
+an empty body, a non-HTML format -- the tool says so and keeps a 2000-character
+head of the raw HTML, with a pointer to `render=true` for JavaScript-rendered
+pages.
+
+`web_search(query, count=8)` -- a web search, the results as title-url lines.
+A Brave Search API key (`web-fetch.brave_key` in the plugin's config section,
+or the `BRAVE_API_KEY` environment variable) switches to the reliable backend;
+the keyless DuckDuckGo Lite backend is best-effort and loses to bot
+challenges, where the error says what to configure.
+
+## JavaScript rendering
+
+A plain GET sees the server's HTML; a single-page application renders its text
+in the browser. The optional `render` extra adds a headless Chromium through
+Playwright:
+
+```
+uv sync --all-packages --extra render   # or: uv add 'coco-tools[render]'
+playwright install chromium
+```
+
+With the extra installed, `render=true` loads the page, waits briefly past
+`domcontentloaded`, and feeds the rendered DOM through the same Markdown
+extraction. Without it, `render=true` fails with the two commands above --
+never a silent degraded fetch.
+
+## Why trafilatura
+
+Compared before settling: `markdownify` converts tags faithfully but has no
+main-content detection (a nav bar becomes markdown noise); `html2text` has the
+same shape problem; `readability-lxml` finds the content but its output is
+HTML, needing a second converter. trafilatura does extraction and Markdown
+rendering in one call, is actively maintained, and its failure mode (returns
+`None`) is a clean fallback trigger.
+
+## Assembly
+
+Add `web-fetch` to a profile's plugin list to assemble the web tools beside
+the coding tools.

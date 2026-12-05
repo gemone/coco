@@ -5,7 +5,7 @@ real on hand-written HTML.
 """
 
 import pytest
-from coco.web_fetch import WebFetchPlugin, WebFetchTool, WebSearchTool
+from coco.tools.web import WebFetchPlugin, WebFetchTool, WebSearchTool
 
 pytestmark = pytest.mark.anyio
 

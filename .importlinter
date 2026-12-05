@@ -59,7 +59,6 @@ source_modules =
     coco.sessions
     coco.tools
     coco.trace
-    coco.web_fetch
     coco.work_guard
 forbidden_modules =
     coco.core

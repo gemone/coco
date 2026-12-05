@@ -19,7 +19,6 @@ members = [
     "coco-sessions",
     "coco-tools",
     "coco-trace",
-    "coco-web-fetch",
     "coco-work-guard",
     "coco-workspace",
 ]
@@ -459,13 +458,22 @@ source = { editable = "packages/coco-tools" }
 dependencies = [
     { name = "anyio" },
     { name = "coco-api" },
+    { name = "trafilatura" },
+]
+
+[package.optional-dependencies]
+render = [
+    { name = "playwright" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.15.1" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "playwright", marker = "extra == 'render'", specifier = ">=1.49" },
+    { name = "trafilatura", specifier = ">=2.0" },
 ]
+provides-extras = ["render"]
 
 [[package]]
 name = "coco-trace"
@@ -477,28 +485,6 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
-
-[[package]]
-name = "coco-web-fetch"
-version = "0.1.0"
-source = { editable = "packages/coco-web-fetch" }
-dependencies = [
-    { name = "coco-api" },
-    { name = "trafilatura" },
-]
-
-[package.optional-dependencies]
-render = [
-    { name = "playwright" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "coco-api", editable = "packages/coco-api" },
-    { name = "playwright", marker = "extra == 'render'", specifier = ">=1.49" },
-    { name = "trafilatura", specifier = ">=2.0" },
-]
-provides-extras = ["render"]
 
 [[package]]
 name = "coco-work-guard"
@@ -531,7 +517,6 @@ dependencies = [
     { name = "coco-sessions" },
     { name = "coco-tools" },
     { name = "coco-trace" },
-    { name = "coco-web-fetch" },
     { name = "coco-work-guard" },
 ]
 
@@ -561,7 +546,6 @@ requires-dist = [
     { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "coco-trace", editable = "packages/coco-trace" },
-    { name = "coco-web-fetch", editable = "packages/coco-web-fetch" },
     { name = "coco-work-guard", editable = "packages/coco-work-guard" },
 ]
 

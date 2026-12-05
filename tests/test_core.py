@@ -648,6 +648,19 @@ def test_an_entry_point_loading_a_non_plugin_is_rejected(monkeypatch):
     assert "not a Plugin" in str(exc.value)
 
 
+def test_the_web_fetch_entry_point_resolves_from_coco_tools():
+    """The web toolset rides the merged distribution: the entry point keeps its
+    ``web-fetch`` key -- profiles and ``[web-fetch]`` config sections key on it
+    -- and the distribution behind it in the listing is coco-tools."""
+    from coco.tools.web import WebFetchPlugin
+
+    found = discovery.plugins()
+
+    assert found["web-fetch"].key == "web-fetch"
+    assert found["web-fetch"].dist == "coco-tools"
+    assert found["web-fetch"].cls is WebFetchPlugin
+
+
 # --- the error hierarchy -----------------------------------------------------
 
 
