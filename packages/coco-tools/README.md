@@ -25,7 +25,10 @@ globs, and redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is
 a `CommandSpec.command_policy` implementation (`coco.api.hooks`); the first
 verdict wins, so a deployment's own policy overrides the built-in rules.
 `intercept_commands: false` in the `tools` config section turns interception
-off.
+off. The policy is a bash tokenizer, so on
+another shell it declines everything: the platform's shell is the
+`coco.api.shells` contract's to name (bash, PowerShell on Windows), and the
+loop's command rules and the reviewer apply whatever the shell says.
 
 `run_command` runs a foreground command against a timeout (default 60 s) and
 returns its exit code and output; a timeout kills the command's process group

@@ -14,7 +14,8 @@ the core never imports.
   per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
   behaves as `allow`, the rest as `ask`) plus shell-command rules: `allow` and
   `deny` name a head (exact or `:*` prefix) with an optional `path` scope; the
-  compound command splits quote-aware on the shell's separator row, every
+  shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows) and
+  the compound command splits quote-aware on its separator row, every
   subcommand must match an allow rule in its own directory, any deny match
   refuses; a built-in read-only inspection set applies with no configuration,
   and `CommandRuleSpec` hooks answer between the rules and the review. `strict_final_answer` (default

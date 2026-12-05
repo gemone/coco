@@ -518,6 +518,14 @@ def test_the_command_policy_stays_out_of_everything_else(command):
     assert builtin._command_policy(command) is None
 
 
+def test_the_command_policy_declines_on_a_non_bash_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The steering policy is a bash tokenizer (shlex); with the platform
+    speaking PowerShell it declines everything -- the loop's rules and the
+    reviewer still apply there."""
+    monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "powershell")
+    assert builtin._command_policy("cat notes.txt") is None
+
+
 async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "notes.txt").write_text("alpha\nbeta\n")

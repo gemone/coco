@@ -30,6 +30,7 @@ import anyio
 from coco.api.context import Context
 from coco.api.hooks import CommandSpec, CommandVerdict, hookimpl
 from coco.api.tools import Tool, ToolPlugin
+from coco.api.shells import invocation, shell_name
 
 #: ``run_command`` head-clips each output stream to this many characters.
 _OUTPUT_LIMIT = 30_000
@@ -82,12 +83,16 @@ def _tokens(command: str) -> list[str] | None:
 def _command_policy(command: str) -> CommandVerdict | None:
     """The built-in verdict for one shell command.
 
-    A simple read -- ``cat``, ``head``, ``ls``, ``grep`` over one file -- is
+    The policy is a bash tokenizer (``shlex``), so on any other shell it
+    declines everything -- the loop's rules and the reviewer still apply. A
+    simple read -- ``cat``, ``head``, ``ls``, ``grep`` over one file -- is
     served by the file tools instead of a shell. A simple write -- ``sed -i``,
     ``tee``, a redirect from a plain writer -- is denied, and the reason
     names the replacement. Everything else returns ``None``: the command runs
     as written.
     """
+    if shell_name() != "bash":
+        return None
     tokens = _tokens(command)
     if not tokens:
         return None
@@ -701,7 +706,8 @@ def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
 
 
 class RunCommand:
-    """``run_command``: one bash command; a non-zero exit is data, not failure.
+    """``run_command``: one command in the platform's shell; a non-zero exit
+    is data, not failure.
 
     A foreground command runs against a timeout (``_DEFAULT_TIMEOUT``, or the
     call's ``timeout``, clamped to the cap with a notice; a milliseconds-shaped
@@ -728,7 +734,8 @@ class RunCommand:
         self._servants = dict(servants or {})
         self.name = "run_command"
         self.description = (
-            "Run a shell command with bash and return its exit code and "
+            "Run a shell command with the platform's shell (bash, "
+            "PowerShell on Windows) and return its exit code and "
             "output; foreground runs default to 60 s, cap at 180 s, and a "
             "timeout kills the process group, so use background=true for "
             "longer work. Change files with the file tools, not the shell."
@@ -738,7 +745,7 @@ class RunCommand:
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "the bash command line",
+                    "description": "the command line for the platform shell",
                 },
                 "timeout": {
                     "type": "number",
@@ -784,9 +791,7 @@ class RunCommand:
                 )
                 timeout = self._timeout_cap
 
-        command = ["bash", "-c", arguments["command"]]
-
-        command = ["bash", "-c", arguments["command"]]
+        command = invocation(shell_name(), arguments["command"])
         # The command runs in its own session so the timeout can kill the
         # whole tree: killing the direct child alone leaves a pipeline's
         # members (``... | grep ...``) orphaned and running.

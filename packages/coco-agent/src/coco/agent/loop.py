@@ -30,6 +30,7 @@ from coco.api.hooks import (
     TurnVerdict,
 )
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
+from coco.api.shells import SEPARATORS, shell_name
 from coco.api.plugin import Plugin
 from coco.api.provider import DeltaCoalescer, DeltaSink, Model, ModelSpec
 from coco.api.tools import Tool
@@ -209,16 +210,6 @@ def _ledger_result(text: str, limit: int) -> str:
     return f"{text[:head]}\n…(clipped {len(text) - head - tail} chars)\n{text[-tail:]}"
 
 
-#: The separator table, per shell family: what ends one command and starts
-#: another, longest form first so ``||`` is never read as two ``|``.
-#: ``run_command`` speaks bash today (``bash -c``); a second shell joins with
-#: a row here, not a rewrite of the splitter.
-_SHELLS: Mapping[str, tuple[str, ...]] = {
-    "bash": ("&&", "||", "|&", ";", "|", "&", "\n"),
-    "powershell": ("&&", "||", ";", "|", "\n"),
-}
-_SHELL = "bash"
-
 #: The quotes a scanner walks past: separators inside them are command text.
 _QUOTES = ("'", '"')
 
@@ -233,23 +224,36 @@ class _Rule:
 
 
 #: The commands the loop approves without a reviewer or the operator: the
-#: read-only inspection set, global (no path scope). An ``x:*`` rule admits
-#: the bare head and the head with arguments; a subcommand carrying a
-#: redirection or a substitution never matches an allow rule -- both can
-#: write or run what the rule never saw. ``find`` is absent on purpose:
-#: ``-delete``/``-exec`` write, and the loop does not parse flags.
-_BUILTIN_ALLOWS: tuple[_Rule, ...] = (
-    _Rule("ls:*"), _Rule("cat:*"), _Rule("head:*"), _Rule("tail:*"),
-    _Rule("grep:*"), _Rule("rg:*"), _Rule("wc:*"), _Rule("which:*"),
-    _Rule("diff:*"), _Rule("stat:*"), _Rule("du:*"), _Rule("pwd"),
-    _Rule("cd:*"), _Rule("echo:*"), _Rule("sed -n:*"),
-    _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
-    _Rule("git show:*"), _Rule("git blame:*"),
-    _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
-)
+#: read-only inspection set per shell, global (no path scope). An ``x:*``
+#: rule admits the bare head and the head with arguments; a subcommand
+#: carrying a redirection or a substitution never matches an allow rule --
+#: both can write or run what the rule never saw. ``find`` is absent on
+#: purpose: ``-delete``/``-exec`` write, and the loop does not parse flags.
+#: The PowerShell row names cmdlets, not aliases: alias tables are dynamic
+#: (``rm`` names ``Remove-Item``), so an alias allowance would approve what
+#: the rule never saw. PS aliases may still be configured by hand.
+_BUILTIN_ALLOWS: Mapping[str, tuple[_Rule, ...]] = {
+    "bash": (
+        _Rule("ls:*"), _Rule("cat:*"), _Rule("head:*"), _Rule("tail:*"),
+        _Rule("grep:*"), _Rule("rg:*"), _Rule("wc:*"), _Rule("which:*"),
+        _Rule("diff:*"), _Rule("stat:*"), _Rule("du:*"), _Rule("pwd"),
+        _Rule("cd:*"), _Rule("echo:*"), _Rule("sed -n:*"),
+        _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
+        _Rule("git show:*"), _Rule("git blame:*"),
+        _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
+    ),
+    "powershell": (
+        _Rule("Get-Content:*"), _Rule("Get-ChildItem:*"), _Rule("Select-String:*"),
+        _Rule("Get-Item:*"), _Rule("Get-Process:*"), _Rule("Get-Location"),
+        _Rule("Test-Path:*"), _Rule("Measure-Object:*"), _Rule("Get-Command:*"),
+        _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
+        _Rule("git show:*"), _Rule("git blame:*"),
+        _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
+    ),
+}
 
 
-def _subcommands(command: str, separators: tuple[str, ...] = _SHELLS[_SHELL]) -> list[str]:
+def _subcommands(command: str, separators: tuple[str, ...] | None = None) -> list[str]:
     """The compound command split on one shell's separator row, quote-aware.
 
     Separators inside single or double quotes are text; an escaped byte is
@@ -257,8 +261,11 @@ def _subcommands(command: str, separators: tuple[str, ...] = _SHELLS[_SHELL]) ->
     is opaque -- skipped whole, and it marks its subcommand as
     substitution-bearing; an unquoted ``#`` after whitespace begins a
     comment and the rest of the line drops, matching what the shell itself
-    would run. Empty parts drop, parts strip.
+    would run. Empty parts drop, parts strip. The separator row is the
+    platform shell's (``coco.api.shells``).
     """
+    if separators is None:
+        separators = SEPARATORS[shell_name()]
     subs: list[str] = []
     current: list[str] = []
     index, size = 0, len(command)
@@ -771,6 +778,7 @@ class AgentLoop(Plugin, Loop):
         section = ctx.config()
         self._max_rounds = section.get("max_rounds", self._max_rounds)
         self._permissions = dict(section.get("permissions", {}))
+        self._shell = shell_name()
         self._allows = _rules(section.get("allow"))
         self._denies = _rules(section.get("deny"))
         self._strict_final_answer = section.get("strict_final_answer") is True
@@ -1669,7 +1677,7 @@ class AgentLoop(Plugin, Loop):
                     return "deny", rule.command
             if ">" in sub or "$(" in sub or "`" in sub:
                 return None
-            for rule in (*self._allows, *_BUILTIN_ALLOWS):
+            for rule in (*self._allows, *_BUILTIN_ALLOWS[self._shell]):
                 if _rule_matches(rule.command, sub) and _in_scope(rule.path, cwd, home):
                     first = first or rule.command
                     break
