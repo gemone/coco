@@ -187,6 +187,16 @@ async def case_segments(
     return rows
 
 
+async def case_finish(app: ChatApp, pilot: Pilot, size: int) -> float:
+    """Paint one whole reply at the finish, the way a turn closes."""
+    app.show_delta(_body(size))
+    app._paint_live()
+    started = time.perf_counter()
+    app.finish_assistant("")
+    await pilot.pause()
+    return time.perf_counter() - started
+
+
 async def case_pause(pilot: Pilot, samples: int = 5) -> float:
     """The pilot's own settle cost on an empty front: the measurement floor."""
     times: list[float] = []
@@ -264,6 +274,14 @@ async def main() -> None:
                 f"p50={_ms(statistics.median(band))} max={_ms(max(band))}"
             )
         prev = target
+
+    print("\n-- finish (the one full render closing a reply)")
+    for size in SIZES:
+        app, runner = await _mounted()
+        async with runner as pilot:
+            await pilot.pause()
+            spent = await case_finish(app, pilot, size)
+        print(f"finish {size:>7,} chars update+settle={_ms(spent)}")
 
     print("\n-- idle tick")
     app, runner = await _mounted()

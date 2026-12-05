@@ -96,6 +96,7 @@ costs about 21ms and is the measurement floor.
 | `think paint` | the same for the plain-text thinking block |
 | `tail` | a standalone Markdown renderable of the trailing 8k characters |
 | `segments` | mounting one more 8k Markdown widget at each cumulative size |
+| `finish` | the one full render closing a reply, at each size |
 | `tick` | one `_tick()` with nothing pending, against the `pause` floor |
 
 Baseline recorded 2026-12-03, Linux x86_64 (16 threads), CPython 3.14.10,
@@ -135,3 +136,7 @@ Reading the table:
 - Transcript growth is linear and cheap per block (`append` ~2.2ms); a
   500-block relayout costs ~0.5s and happens only on resize.
 - `tick` matches the pause floor, so an idle front costs nothing measurable.
+- `finish` stays a one-time O(n) render: 0.1s at 10k characters, 1.0s at 50k,
+  3.9s at 250k (middle rows swing with machine load). Bounding it would trade
+  either complexity (progressive segment mounts cost the same total) or
+  fidelity (a clipped final render); left as is.
