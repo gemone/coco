@@ -15,6 +15,7 @@ dependencies = [
     "coco-auto-review",
     "coco-compaction",
     "coco-context",
+    "coco-history",
     "coco-sessions",
     "coco-tools",
     "coco-trace",
@@ -33,6 +34,7 @@ coco-clock = { workspace = true }
 coco-auto-review = { workspace = true }
 coco-compaction = { workspace = true }
 coco-context = { workspace = true }
+coco-history = { workspace = true }
 coco-sessions = { workspace = true }
 coco-tools = { workspace = true }
 coco-trace = { workspace = true }

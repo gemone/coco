@@ -12,6 +12,7 @@ members = [
     "coco-code-agent",
     "coco-compaction",
     "coco-context",
+    "coco-history",
     "coco-monitor",
     "coco-provider-anthropic",
     "coco-provider-openai",
@@ -318,6 +319,7 @@ dependencies = [
     { name = "coco-clock" },
     { name = "coco-compaction" },
     { name = "coco-context" },
+    { name = "coco-history" },
     { name = "coco-sessions" },
     { name = "coco-tools" },
     { name = "coco-trace" },
@@ -331,6 +333,7 @@ requires-dist = [
     { name = "coco-clock", editable = "packages/coco-clock" },
     { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-context", editable = "packages/coco-context" },
+    { name = "coco-history", editable = "packages/coco-history" },
     { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "coco-trace", editable = "packages/coco-trace" },
@@ -361,6 +364,23 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
+
+[[package]]
+name = "coco-history"
+version = "0.1.0"
+source = { editable = "packages/coco-history" }
+dependencies = [
+    { name = "coco-api" },
+    { name = "platformdirs" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "coco-api", editable = "packages/coco-api" },
+    { name = "platformdirs", specifier = ">=4.13" },
+    { name = "pyyaml", specifier = ">=6.0.3" },
+]
 
 [[package]]
 name = "coco-monitor"
@@ -504,6 +524,7 @@ dependencies = [
     { name = "coco-code-agent" },
     { name = "coco-compaction" },
     { name = "coco-context" },
+    { name = "coco-history" },
     { name = "coco-monitor" },
     { name = "coco-provider-anthropic" },
     { name = "coco-provider-openai" },
@@ -533,6 +554,7 @@ requires-dist = [
     { name = "coco-code-agent", editable = "packages/coco-code-agent" },
     { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-context", editable = "packages/coco-context" },
+    { name = "coco-history", editable = "packages/coco-history" },
     { name = "coco-monitor", editable = "packages/coco-monitor" },
     { name = "coco-provider-anthropic", editable = "packages/coco-provider-anthropic" },
     { name = "coco-provider-openai", editable = "packages/coco-provider-openai" },

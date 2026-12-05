@@ -1,0 +1,175 @@
+"""The history plugin: rings keyed on the sessions store's lifecycle events.
+
+Driven through the real bus and context, like the trace tests: what is
+checked is the wiring -- subscription, active-session tracking, keyed
+persistence -- against the plugin's own file, plus the end-to-end chain from
+the store's emissions to the plugin's rings.
+"""
+
+import pytest
+from coco.api.config import AppConfig
+from coco.api.history import PromptHistory
+from coco.api.models import Event, Message, Session
+from coco.api.sessions import Sessions
+from coco.core.bus import EventBus
+from coco.history import HISTORY_APPENDED, History
+from coco.sessions import SESSION_BEGUN, SESSION_LOADED, SessionStore
+
+from conftest import assembly, plan_of
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def state_home(tmp_path, monkeypatch):
+    """A relocated state home, so the plugin's store never reaches a real one."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    return tmp_path / "state" / "coco"
+
+
+@pytest.fixture
+def data_home(tmp_path, monkeypatch):
+    """A relocated data home for the sessions store's directory."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    return tmp_path / "data" / "coco" / "sessions"
+
+
+def _plugin(ctx) -> History:
+    return ctx.select(PromptHistory)
+
+
+async def test_the_ring_keys_on_the_session_lifecycle(state_home):
+    """A begun/loaded session names the ring: appends land under its id, a
+    switch to another session empties it, switching back restores the ring."""
+    events = [
+        Event(kind=SESSION_BEGUN, detail={"id": "s1"}),
+        Event(kind=SESSION_BEGUN, detail={"id": "s2"}),
+        Event(kind=SESSION_LOADED, detail={"id": "s1"}),
+    ]
+
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        plugin = _plugin(ctx)
+        ctx.emit(events[0])
+        await bus.drain()
+        plugin.append("a")
+        plugin.append("a")  # adjacent dupe collapses
+        plugin.append("b")
+        assert plugin.current() == ["a", "b"]
+
+        ctx.emit(events[1])
+        await bus.drain()
+        assert plugin.current() == []
+
+        ctx.emit(events[2])
+        await bus.drain()
+        assert plugin.current() == ["a", "b"]
+
+        ring_file = state_home / "history.yaml"
+        assert "s1" in ring_file.read_text(encoding="utf-8")
+        await asm.rollback()
+
+
+async def test_an_existing_history_file_carries_over(state_home):
+    """Rings written before the plugin existed are read as its own: the file,
+    the format, and the keying are unchanged."""
+    state_home.mkdir(parents=True)
+    (state_home / "history.yaml").write_text(
+        "s9:\n- older one\n- older two\n", encoding="utf-8"
+    )
+
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s9"}))
+        await bus.drain()
+        assert _plugin(ctx).current() == ["older one", "older two"]
+        await asm.rollback()
+
+
+async def test_the_caps_hold(state_home):
+    """The ring keeps its last hundred lines; a pasted document is dropped."""
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
+        await bus.drain()
+        plugin = _plugin(ctx)
+        plugin.append("x" * 3000)
+        for n in range(150):
+            plugin.append(f"line {n}")
+        assert plugin.current() == [f"line {n}" for n in range(50, 150)]
+        await asm.rollback()
+
+
+async def test_without_session_events_the_ring_stays_process_local(state_home):
+    """No lifecycle seen, no file: the ring lives and dies with the process."""
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        plugin = _plugin(ctx)
+        plugin.append("in memory")
+        assert plugin.current() == ["in memory"]
+        assert not (state_home / "history.yaml").exists()
+        await asm.rollback()
+
+
+async def test_the_append_lands_as_an_event(state_home):
+    """The write is recorded under the plugin's own kind for the journalers."""
+    seen: list[Event] = []
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
+        await bus.drain()
+
+        async def record(event: Event) -> None:
+            seen.append(event)
+
+        with ctx.installing("recorder"):
+            ctx.subscribe(record, name="recorder")
+        plugin = _plugin(ctx)
+        plugin.append("recorded")
+        await bus.drain()
+        appended = [e for e in seen if e.kind == HISTORY_APPENDED]
+        assert appended and appended[-1].detail == {"session": "s1", "lines": "1"}
+        await asm.rollback()
+
+
+async def test_the_store_lifecycle_reaches_the_plugin(state_home, data_home):
+    """The real chain: the store's begin/load emissions name the session, the
+    plugin tracks it, and the ring keys accordingly -- with both kinds
+    captured for the journalers."""
+    seen: list[Event] = []
+
+    async def record(event: Event) -> None:
+        seen.append(event)
+
+    bus = EventBus()
+    async with assembly(plan_of(History, SessionStore), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        with ctx.installing("recorder"):
+            ctx.subscribe(record, name="recorder")
+        store = ctx.select(Sessions)
+        plugin = _plugin(ctx)
+
+        session = Session(id="cli")
+        store.begin(session)
+        session.append(Message.human("hello"))
+        store.turn_done(session)
+        session.append(Message.human("second"))
+        store.turn_done(session)
+        await bus.drain()
+        plugin.append("ringed")
+
+        loaded = store.load(session.id[:6])
+        await bus.drain()
+        assert loaded.id == session.id
+        assert plugin.current() == ["ringed"]
+
+        kinds = [e.kind for e in seen]
+        assert SESSION_BEGUN in kinds and SESSION_LOADED in kinds
+        appended = [e for e in seen if e.kind == HISTORY_APPENDED]
+        assert appended[-1].detail == {"session": session.id, "lines": "1"}
+        await asm.rollback()
