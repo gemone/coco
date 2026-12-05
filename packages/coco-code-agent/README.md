@@ -14,7 +14,8 @@ to the base prompt and project files that `coco-context` already supplies:
   commands and output -- never claim a check that did not run;
 - tool discipline (`read_file` / `glob` / `grep` before a write, `edit_file`
   for existing code, `write_file` for new files, `run_command` for
-  verification);
+  verification; read-only commands in the working directory and /tmp are
+  allowed for reading too);
 - stop and ask on ambiguity and before anything destructive; no commit, push,
   or pull request unless the human asks.
 

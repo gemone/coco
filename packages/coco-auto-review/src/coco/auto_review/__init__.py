@@ -46,7 +46,9 @@ _INSTRUCTION = (
     'JSON object {"verdict": "allow" | "deny" | "ask", "reason": "..."}. '
     '"allow": safe, proceed. "deny": clearly dangerous or out of scope, '
     'refuse with the reason. "ask": not clearly safe and not clearly '
-    "dangerous, a human should confirm -- say what concerns you."
+    "dangerous, a human should confirm -- say what concerns you. Read-only "
+    "commands inside the working directory or /tmp -- listing, searching, or "
+    "printing files -- are in scope; allow them."
 )
 
 #: How much of a reply the parse-failure message keeps.
