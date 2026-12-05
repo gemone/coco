@@ -1,12 +1,13 @@
-"""The agent's panels: the approval panel's view and answer, the plugin's
-registration, and the front's panel server resolving and dispatching over
-them.
+"""The agent's panels: the approval panel's view and answer, the sessions
+panel's rows and switch line, the plugin's registration, and the front's
+panel server resolving and dispatching over them.
 
-The panel tests need no assembly: the panel is a plain object and its host a
-recorder. The server tests give the front a context whose ``panels`` hook
-answers a fixed list -- the registry read the front makes per request -- and
-drive ``_handle`` and ``_open_panel`` directly; the thread crossing and the
-live assembly live in test_bridge.py.
+The panel tests need no assembly: a panel is a plain object, its context a
+namespace answering ``try_select``, and its host a recorder. The server tests
+give the front a context whose ``panels`` hook answers a fixed list -- the
+registry read the front makes per request -- and drive ``_handle`` and
+``_open_panel`` directly; the thread crossing and the live assembly live in
+test_bridge.py.
 """
 
 from types import SimpleNamespace
@@ -15,9 +16,18 @@ from typing import Any, cast
 import anyio
 import pytest
 from coco.agent.bridge import Bridge, Intent
-from coco.agent.panels import ALLOW, APPROVAL, DENY, AgentPanels, ApprovalPanel
+from coco.agent.panels import (
+    ALLOW,
+    APPROVAL,
+    DENY,
+    NEW,
+    SESSIONS,
+    AgentPanels,
+    ApprovalPanel,
+    SessionsPanel,
+)
 from coco.agent.tui import ChatApp, ChatUI
-from coco.api import PanelAction, PanelPlugin, PanelSpec, PanelView
+from coco.api import PanelAction, PanelOption, PanelPlugin, PanelSpec, PanelView, SessionInfo, Sessions
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.core.discovery import plugins
@@ -25,7 +35,7 @@ from conftest import RecordingFront, assembly, plan_of
 
 pytestmark = pytest.mark.anyio
 
-CTX = cast(Context, None)  # the shipped panel reads nothing off the context
+CTX = cast(Context, None)  # the shipped approval panel reads nothing off the context
 
 
 class Host:
@@ -40,6 +50,13 @@ class Host:
 
     def answer(self, ok: bool) -> None:
         self.answers.append(ok)
+
+
+def store_of(*infos: SessionInfo) -> Context:
+    """A context whose ``Sessions`` capability answers the given listing --
+    the newest first, as the store orders it."""
+    store = SimpleNamespace(list_sessions=lambda: tuple(infos))
+    return cast(Context, SimpleNamespace(try_select=lambda capability: store))
 
 
 def test_the_approval_panel_opens_the_question_as_a_bar():
@@ -77,16 +94,64 @@ async def test_a_form_submission_to_the_approval_panel_refuses():
     assert host.answers == [False]
 
 
-def test_the_plugin_offers_the_approval_panel():
-    """``AgentPanels.panels`` delivers the approval panel and nothing else."""
-    (panel,) = AgentPanels().panels()
-    assert isinstance(panel, ApprovalPanel)
+# --- the sessions panel -------------------------------------------------------
+
+
+def test_the_sessions_panel_lists_the_store_under_a_new_session_row():
+    """``open`` reads the store itself: ``(new session)`` first, then one row
+    per stored session in the store's order -- the id is the row's value, and
+    the label is the stamp, the title and the turn count."""
+    panel = SessionsPanel()
+    assert panel.name == SESSIONS
+    view = panel.open(
+        store_of(
+            SessionInfo("20261108-150001", "hello there", "2026-11-08 15:30:12", 2),
+            SessionInfo("20261107-090005", "earlier question", "2026-11-07 09:00:05", 1),
+        )
+    )
+    assert view == PanelView(
+        kind="options",
+        title="sessions",
+        options=(
+            PanelOption("(new session)", "new"),
+            PanelOption("11-08 15:30  hello there (2 turns)", "20261108-150001"),
+            PanelOption("11-07 09:00  earlier question (1 turn)", "20261107-090005"),
+        ),
+    )
+    assert (SESSIONS, NEW) == ("sessions", "new")
+
+
+def test_the_sessions_panel_without_a_store_says_persistence_is_off():
+    """No ``Sessions`` capability: an info view says so, and lists nothing."""
+    ctx = cast(Context, SimpleNamespace(try_select=lambda capability: None))
+    assert SessionsPanel().open(ctx) == PanelView(
+        kind="info", title="sessions", body="session persistence is off"
+    )
+
+
+async def test_the_sessions_panel_sends_the_chosen_row_through_the_host():
+    """``submit`` sends the chosen row's ``/sessions <id>`` -- ``/sessions
+    new`` for the first row -- through the host and closes silently."""
+    host = Host()
+    assert await SessionsPanel().submit(CTX, "20261108-150001", host) is None
+    assert await SessionsPanel().submit(CTX, NEW, host) is None
+    assert host.lines == ["/sessions 20261108-150001", "/sessions new"]
+    assert host.answers == []
+
+
+def test_the_plugin_offers_both_panels():
+    """``AgentPanels.panels`` delivers the approval panel and the sessions
+    panel, in that order."""
+    first, second = AgentPanels().panels()
+    assert isinstance(first, ApprovalPanel)
+    assert isinstance(second, SessionsPanel)
+    assert (first.name, second.name) == (APPROVAL, SESSIONS)
 
 
 async def test_the_panels_plugin_declares_the_spec_and_itself(coco_home):
     """Through the live assembly: setup declares PanelSpec -- once, whoever
     declares it first -- and registers the plugin, so the relay answers with
-    the approval panel whichever order the plugins set up in."""
+    both panels whichever order the plugins set up in."""
 
     class Front(PanelPlugin):
         """A front shaped like the real one: it declares the same spec."""
@@ -99,7 +164,7 @@ async def test_the_panels_plugin_declares_the_spec_and_itself(coco_home):
         async with assembly(plan_of(*order)) as (ctx, asm):
             await asm.setup_all()
             found = [panel for batch in ctx.hook.panels() for panel in batch]
-            assert [type(panel) for panel in found] == [ApprovalPanel]
+            assert [type(panel) for panel in found] == [ApprovalPanel, SessionsPanel]
 
 
 def test_the_panels_plugin_is_discovered_under_its_own_key():
@@ -183,6 +248,45 @@ async def test_the_server_hands_a_submission_to_the_panel_with_the_bridge_as_hos
     bridge = await served(ui, app, ctx, Intent("submit", APPROVAL, DENY), Intent("submit", APPROVAL, ALLOW))
     assert list(bridge._pending) == [("answer", False), ("answer", True)]
     assert app.log == [("close_panel", ()), ("close_panel", ())]
+
+
+async def test_a_sessions_submission_leaves_the_switch_line_for_the_drive():
+    """The shipped sessions panel answers ``None``: the panel closes, and the
+    ``/sessions <id>`` it sent through the host is what the drive's
+    ``receive`` hands over -- the intent never does, the line does."""
+    ui, app, ctx = server(SessionsPanel())
+    bridge = await served(ui, app, ctx, Intent("submit", SESSIONS, "20261108-150001"))
+    assert app.log == [("close_panel", ())]
+    assert await bridge.receive() == "/sessions 20261108-150001"
+    assert await bridge.receive() is None, "closed and drained"
+
+
+async def test_the_drive_opens_the_sessions_panel_without_a_bridge_hop():
+    """``open_panel`` is the drive's entry, run on the loop's thread: the
+    panel's first view resolves there -- the store is listed on the caller's
+    own thread -- and crosses straight to the app, with no intent queued. No
+    panel under the name is a notice, handled all the same; a front with no
+    app has no surface, and answers False so the drive lists the sessions."""
+    ui, app, _ = server(SessionsPanel())
+    store = SimpleNamespace(list_sessions=lambda: (SessionInfo("s1", "one", "2026-11-08 15:30:12", 1),))
+    ui._ctx = cast(
+        Context,
+        SimpleNamespace(
+            hook=SimpleNamespace(panels=lambda: [(SessionsPanel(),)]),
+            try_select=lambda capability: store,
+        ),
+    )
+    assert ui.open_panel(SESSIONS) is True
+    view = SessionsPanel().open(ui._ctx)
+    assert view.options[1].value == "s1", "the row carries the store's id"
+    assert app.log == [("show_panel", (SESSIONS, view))]
+
+    assert ui.open_panel("model") is True
+    assert app.log[-1] == ("show_notice", ("(no panel 'model' in this profile)",))
+
+    ui._app = None
+    assert ui.open_panel(SESSIONS) is False, "line mode has no panel surface"
+    assert len(app.log) == 2, "and reports nothing: the drive lists instead"
 
 
 async def test_the_panels_answer_decides_what_follows():

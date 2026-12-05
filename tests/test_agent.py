@@ -776,8 +776,8 @@ class GreetCommands(CommandPlugin):
 class RecordingConsole(Plugin, Console):
     """Provides ``Console``: replays scripted lines and records what the drive
     reports, so the dispatch is observable without a front. It also implements
-    the sessions front extension the drive probes for, so the picker and the
-    history replay are observable the same way."""
+    the panel front extension the drive probes for, so the panels the drive
+    opens and the history replays are observable the same way."""
 
     provides = ((Console, "recording"),)
     lines: ClassVar[list[str]] = []
@@ -786,7 +786,7 @@ class RecordingConsole(Plugin, Console):
     reviews: ClassVar[list[bool]] = []
     refreshes: ClassVar[int] = 0
     history: ClassVar[list[list[Message]]] = []
-    pickers: ClassVar[list[tuple]] = []
+    panels: ClassVar[list[str]] = []
 
     async def setup(self, ctx):
         ctx.provide(Console, "recording", self)
@@ -813,8 +813,24 @@ class RecordingConsole(Plugin, Console):
     def load_history(self, messages):
         RecordingConsole.history.append(list(messages))
 
-    def open_sessions(self, infos):
-        RecordingConsole.pickers.append(tuple(infos))
+    def open_panel(self, name) -> bool:
+        RecordingConsole.panels.append(name)
+        return True
+
+
+class ListingConsole(RecordingConsole):
+    """Provides ``Console``: a front shaped like the line front -- it speaks
+    the panel protocol but has no surface to open one on, so the drive's
+    numbered list is what the user gets."""
+
+    provides = ((Console, "listing"),)
+
+    async def setup(self, ctx):
+        ctx.provide(Console, "listing", self)
+
+    def open_panel(self, name) -> bool:
+        RecordingConsole.panels.append(name)
+        return False
 
 
 class QuietLoop(Plugin, Loop):
@@ -993,6 +1009,7 @@ async def run_drive(
     store: bool = False,
     loop_plugin: type[Plugin] = RecordingLoop,
     extra: Mapping[str, Discovered] | None = None,
+    console: type[Plugin] = RecordingConsole,
 ) -> None:
     """One drive over a recording console and an echo adapter.
 
@@ -1003,8 +1020,10 @@ async def run_drive(
     and ``resume`` are the CLI flags the drive receives, ``store`` joins the
     real ``SessionStore`` -- its directory relocated by the caller through
     ``COCO_DATA_HOME`` -- ``loop_plugin`` swaps the loop for one that fails,
-    exercising the turn's interrupt path, and ``extra`` joins further plugins
-    (a fake ``session_context`` implementation, for the ``/compact`` tests).
+    exercising the turn's interrupt path, ``extra`` joins further plugins
+    (a fake ``session_context`` implementation, for the ``/compact`` tests),
+    and ``console`` swaps the recording console for a front shaped otherwise
+    (``ListingConsole``, the line front).
     """
     from coco.agent import cli as agent_cli
 
@@ -1022,12 +1041,12 @@ async def run_drive(
     RecordingConsole.reviews = []
     RecordingConsole.refreshes = 0
     RecordingConsole.history = []
-    RecordingConsole.pickers = []
+    RecordingConsole.panels = []
     RecordingLoop.turns = []
     RecordingLoop.messages = []
     monkeypatch.setattr(agent_cli, "load", scripted_load)
     found = {
-        "console": entry("console", RecordingConsole),
+        "console": entry("console", console),
         "recording-loop": entry("recording-loop", loop_plugin),
         "echo": entry("echo", EchoModel),
     }
@@ -1528,18 +1547,18 @@ async def test_an_unknown_resume_prefix_reports_and_starts_fresh(coco_home, monk
 
 
 async def test_a_valueless_resume_hands_the_choice_to_the_front(coco_home, monkeypatch, tmp_path):
-    """``--resume`` with no value opens the picker instead of loading: the
-    front decides how -- the panel on a tty, the numbered list in line mode --
-    and the session starts fresh until a row is chosen."""
+    """``--resume`` with no value opens the sessions panel instead of loading:
+    the front is asked for the panel by name and decides how -- the panel on
+    a tty, the numbered list where there is no panel surface -- and the
+    session starts fresh until a row is chosen. The panel reads the store
+    itself; the drive hands over no list."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
     seed_session(tmp_path, "seed01", "hello there")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
     await run_drive([], config=config, monkeypatch=monkeypatch, store=True, resume="")
 
-    assert len(RecordingConsole.pickers) == 1, "the picker opened once at startup"
-    [infos] = RecordingConsole.pickers
-    assert [info.id for info in infos] == ["seed01"]
+    assert RecordingConsole.panels == ["sessions"], "the panel was asked for once at startup"
     assert RecordingConsole.reports == [], "the front owns the rendering"
     assert RecordingLoop.turns == []
 
@@ -1554,12 +1573,13 @@ async def test_a_sessions_line_without_the_store_reports_the_plugin(coco_home, m
     )
 
     assert RecordingConsole.reports == ["sessions plugin is not in this profile"]
-    assert RecordingConsole.pickers == []
+    assert RecordingConsole.panels == []
 
 
-async def test_a_bare_sessions_line_opens_the_picker(coco_home, monkeypatch, tmp_path):
-    """``/sessions`` with no argument: the front gets every stored session,
-    newest first -- the tty docks the panel, line mode prints the same rows."""
+async def test_a_bare_sessions_line_opens_the_panel_by_name(coco_home, monkeypatch, tmp_path):
+    """``/sessions`` with no argument: the front is asked for the ``sessions``
+    panel by name -- the panel lists the store itself, so nothing crosses but
+    the name -- and the drive reports nothing of its own."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
     seed_session(tmp_path, "seed01", "first opener")
     seed_session(tmp_path, "seed02", "second opener")
@@ -1567,9 +1587,28 @@ async def test_a_bare_sessions_line_opens_the_picker(coco_home, monkeypatch, tmp
 
     await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True)
 
-    assert len(RecordingConsole.pickers) == 1
-    [infos] = RecordingConsole.pickers
-    assert [info.id for info in infos] == ["seed02", "seed01"], "newest first"
+    assert RecordingConsole.panels == ["sessions"]
+    assert RecordingConsole.reports == ["resumed seed02 — second opener"], "the panel owns the rows"
+
+
+async def test_a_bare_sessions_line_lists_the_rows_where_no_panel_can_open(
+    coco_home, monkeypatch, tmp_path
+):
+    """A front that speaks the panel protocol but has no surface to open one
+    on -- the line front -- answers False, and the drive lists the sessions
+    itself: every stored session, newest first, numbered with the ids the
+    ``/sessions <id>`` switch needs, as a report."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    seed_session(tmp_path, "seed01", "first opener")
+    seed_session(tmp_path, "seed02", "second opener", "and more")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+
+    await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True, console=ListingConsole)
+
+    assert RecordingConsole.panels == ["sessions"], "the front was asked first"
+    [resumed, report] = RecordingConsole.reports
+    assert resumed == "resumed seed02 — second opener", "the latest session resumes as usual"
+    assert report == "1. seed02  second opener (2 turns)\n2. seed01  first opener (1 turn)"
 
 
 async def test_a_sessions_switch_rebinds_the_session(coco_home, monkeypatch, tmp_path):

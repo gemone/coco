@@ -20,11 +20,12 @@ from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console
 from coco.agent.panels import AgentPanels, ApprovalPanel
 from coco.agent.tui import ChatUI
-from coco.api import PanelPlugin, ToolView, UiPlugin
+from coco.api import PanelPlugin, PanelView, ToolView, UiPlugin
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
-from coco.api.models import Event, EventKind
+from coco.api.models import Event, EventKind, Message, Session
 from coco.core.bus import EventBus
+from coco.sessions import SessionStore
 from conftest import RecordingFront, assembly, plan_of
 
 pytestmark = pytest.mark.anyio
@@ -284,6 +285,49 @@ async def test_the_tty_branch_wires_the_front_through_the_bridge(coco_home, monk
         await ui.wait_cancel()
         ui._join()
         assert bridge.closed()
+
+
+async def test_the_sessions_panel_round_trips_through_the_live_server(
+    coco_home, monkeypatch, tmp_path
+):
+    """With ttys on both ends and the store in the assembly, the drive's entry
+    opens the sessions panel with no bridge hop: ``open_panel`` runs on the
+    loop's thread, the panel lists the store there, and its view crosses to
+    the app -- no intent is queued. The chosen row crosses back as a submit
+    intent; the panel's ``submit`` sends the ``/sessions <id>`` line through
+    the bridge -- the drive's ``receive`` hands that over, never the intent --
+    and the server closes the panel. The line front answers False instead,
+    and the drive lists the sessions itself."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(tui, "ChatApp", FakeApp)
+    SessionStore().turn_done(Session(id="20261108-150001", messages=[Message.human("hello there")]))
+
+    async with assembly(plan_of(ChatUI, AgentPanels, SessionStore), bus=EventBus()) as (ctx, asm):
+        await asm.setup_all()
+        ui = cast(ChatUI, ctx.select(Console))
+        ui._on_app_ready()  # the fake never mounts; flush the queued startup calls
+        app, bridge = cast(FakeApp, ui._app), ui._bridge
+        assert app is not None and bridge is not None
+
+        assert ui.open_panel("sessions") is True
+        [(name, view)] = app.panels
+        assert name == "sessions" and isinstance(view, PanelView)
+        assert (view.kind, view.title) == ("options", "sessions")
+        assert [option.value for option in view.options] == ["new", "20261108-150001"]
+        assert not [kind for kind, _ in bridge._pending if kind == "intent"], "the drive's thread resolved the view"
+
+        bridge.intent(Intent("submit", "sessions", "20261108-150001"))
+        with anyio.fail_after(5.0):
+            while app.panels:
+                await anyio.sleep(0.01)
+        assert app.log[-1] == ("close_panel", ()), "the panel answered silently: the server closes"
+        assert await ui.receive() == "/sessions 20261108-150001"
+        ui._join()
+
+    line = tui.LineUI()
+    assert line.open_panel("sessions") is False, "the line front has no surface"
 
 
 async def test_an_ask_without_an_approval_panel_is_refused_and_reported(coco_home, monkeypatch):

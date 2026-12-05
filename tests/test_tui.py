@@ -1,4 +1,4 @@
-"""The textual front: widget wiring, the input seam, the approval bar.
+"""The textual front: widget wiring, the input seam, the panel surfaces.
 
 textual's pilot runs the app on the test's own asyncio loop, and
 ``call_from_thread`` refuses a same-thread call -- so these tests drive the
@@ -27,6 +27,7 @@ from msgspec.structs import replace
 from coco.agent import attachments, statusbar
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.catalogue import choices, providers
+from coco.agent.panels import SessionsPanel
 from coco.agent.tui import (
     AddModelScreen,
     AgentBlock,
@@ -34,10 +35,11 @@ from coco.agent.tui import (
     ChatApp,
     ChatUI,
     CommandPanel,
+    LineUI,
     MenuPanel,
     NoticeBlock,
+    OptionsPanel,
     ReasoningBlock,
-    SessionsPanel,
     ToolBlock,
     UserBlock,
     ViewerScreen,
@@ -50,7 +52,8 @@ from coco.agent.tui import (
     _parse_params,
     session_list,
 )
-from coco.api import PanelAction, PanelSpec, PanelView, SessionInfo, ToolView, UiSpec
+from coco.api import PanelAction, PanelOption, PanelSpec, PanelView, SessionInfo, ToolView, UiSpec
+from coco.api.context import Context
 from coco.api.models import Event, EventKind, ImagePart, Message, ToolCall
 from coco.core.paths import config_file, credentials_file, status_file
 from coco.core.yaml import read_yaml, write_yaml
@@ -814,8 +817,8 @@ async def test_a_second_bar_replaces_the_first_and_holds_the_floor():
         assert app.check_action("refuse", ()) is True
         app.toggle_menu()
         assert menu_panel(app) is None, "the menu does not open under a bar"
-        app.open_sessions(())
-        assert not app.query(SessionsPanel), "nor does the picker"
+        app.show_panel("sessions", sessions_view("s1"))
+        assert options_panel(app) is None, "nor does the picker"
         await pilot.press("n")
         assert intents(bridge) == [Intent("submit", "approval", "deny")]
 
@@ -848,16 +851,38 @@ async def test_a_bar_key_without_a_bound_action_submits_nothing():
 
 
 async def test_an_unsupported_panel_kind_is_reported_and_mounts_nothing():
-    """Only the bar has a surface: another kind is reported and the front
-    goes on with no panel up."""
+    """Only the bar and the options picker have surfaces: another kind is
+    reported and the front goes on with no panel up."""
     app = ChatApp(Bridge())
     async with app.run_test():
-        app.show_panel("model", PanelView(kind="options", title="model", options=()))
-        (notice,) = [block for block in blocks(app) if isinstance(block, NoticeBlock)]
-        assert "panel kind 'options' is not supported yet" in block_text(notice)
-        assert app._bar is None
+        for kind in ("form", "info"):
+            app.show_panel("model", PanelView(kind=kind, title="model"))
+            notice = [block for block in blocks(app) if isinstance(block, NoticeBlock)][-1]
+            assert f"panel kind {kind!r} is not supported yet" in block_text(notice)
+        assert app._bar is None and app._panel is None
         assert not app.query_one("#approval-bar").display
         assert app.query_one("#prompt-editor", TextArea).can_focus is True
+
+
+async def test_the_options_panel_waits_while_a_bar_is_up():
+    """A picker asked for while the gate's bar holds the floor is refused and
+    reported, and nothing mounts; once the bar is answered the same view
+    floats as usual."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        app.show_panel("approval", bar("run x?"))
+        app.show_panel("sessions", sessions_view("s1"))
+        await pilot.pause()
+        assert options_panel(app) is None
+        assert app._panel is None
+        (notice,) = [block for block in blocks(app) if isinstance(block, NoticeBlock)]
+        assert "answer the bar first" in block_text(notice)
+        await pilot.press("y")
+        await pilot.pause()
+        app.show_panel("sessions", sessions_view("s1"))
+        await pilot.pause()
+        assert options_panel(app) is not None
 
 
 async def test_open_panel_queues_an_open_intent():
@@ -2807,26 +2832,48 @@ async def test_the_status_fold_hint_appears_only_with_a_result_to_fold():
         assert "ctrl+t collapse" in status_text(app)
 
 
-# --- session history and the sessions picker -----------------------------------
+# --- session history and the options panel --------------------------------------
 
 
 def info(session_id: str, title: str, updated: str, turns: int) -> SessionInfo:
-    """One picker row's data."""
+    """One session listing's data."""
     return SessionInfo(id=session_id, title=title, updated=updated, turns=turns)
 
 
-def sessions_panel(app) -> SessionsPanel | None:
-    """The session picker while it is mounted; None when closed."""
-    found = list(app.query(SessionsPanel))
+def sessions_view(*ids: str) -> PanelView:
+    """An options view shaped like the sessions panel's: ``(new session)``
+    first, then one row per session id -- the id is the row's value, never
+    its text."""
+    return PanelView(
+        kind="options",
+        title="sessions",
+        options=(
+            PanelOption("(new session)", "new"),
+            *(PanelOption(f"row {session_id}", session_id) for session_id in ids),
+        ),
+    )
+
+
+def options_panel(app) -> OptionsPanel | None:
+    """The floating options panel while it is mounted; None when closed."""
+    found = list(app.query(OptionsPanel))
     return found[0] if found else None
 
 
-def picker_rows(app) -> list[str]:
-    """The picker rows' labels, in list order; the panel must be mounted."""
-    panel = sessions_panel(app)
+def panel_rows(app) -> list[str]:
+    """The options panel's row labels, in list order; the panel must be mounted."""
+    panel = options_panel(app)
     assert panel is not None
     options = panel.query_one(OptionList)
     return [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
+
+
+def panel_row_ids(app) -> list[str]:
+    """The options panel's row ids: positions, so no value rides an id."""
+    panel = options_panel(app)
+    assert panel is not None
+    options = panel.query_one(OptionList)
+    return [str(options.get_option_at_index(i).id) for i in range(options.option_count)]
 
 
 async def test_load_history_replays_the_stored_blocks_in_order():
@@ -2925,69 +2972,162 @@ async def test_load_history_clears_and_keeps_the_placeholder_rules():
         assert editor.placeholder == "", "a non-empty history retires it"
 
 
-async def test_the_sessions_picker_docks_rows_and_sends_the_switch():
-    """The picker docks above the editor: ``(new session)`` first, then one
-    ``MM-dd HH:mm  title (n turns)`` row per session; choosing a row sends the
-    drive's ``/sessions <id>`` line and closes."""
+async def test_the_options_panel_docks_rows_and_submits_the_choice():
+    """An options view floats its rows above the editor, the view's title on
+    the border, the list holding the focus and the editor off the floor.
+    Choosing a row takes the panel down at once and queues the panel's
+    submission with the row's value -- read from the widget's table, since a
+    row's id is only its position. Through the panel server the submission
+    becomes the sessions panel's ``/sessions <id>``, the line the drive's
+    ``receive`` hands over."""
     bridge = Bridge()
     app = ChatApp(bridge)
+    view = PanelView(
+        kind="options",
+        title="sessions",
+        options=(
+            PanelOption("(new session)", "new"),
+            PanelOption("11-08 15:30  hello there (2 turns)", "20261108-150001"),
+            PanelOption("11-07 09:00  earlier question (1 turn)", "20261107-090005"),
+        ),
+    )
     async with app.run_test() as pilot:
-        app.open_sessions(
-            (
-                info("20261108-150001", "hello there", "2026-11-08 15:30:12", 2),
-                info("20261107-090005", "earlier question", "2026-11-07 09:00:05", 1),
-            )
-        )
+        app.show_panel("sessions", view)
         await pilot.pause()
-        assert sessions_panel(app) is not None
-        assert picker_rows(app) == [
+        panel = options_panel(app)
+        assert panel is not None
+        assert panel.border_title == "sessions"
+        assert panel_rows(app) == [
             "(new session)",
             "11-08 15:30  hello there (2 turns)",
             "11-07 09:00  earlier question (1 turn)",
         ]
+        assert panel_row_ids(app) == ["opt-0", "opt-1", "opt-2"]
+        assert panel.query_one(OptionList).has_focus, "the list takes the focus"
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.can_focus is False, "the editor is off the floor"
+        assert app.check_action("submit_prompt", ()) is False
+        assert app.check_action("detail_up", ()) is False
 
         await pilot.press("down")
         await pilot.press("enter")
         await pilot.pause()
-        assert queued(bridge) == [("line", "/sessions 20261108-150001")]
-        assert sessions_panel(app) is None
+        assert intents(bridge) == [Intent("submit", "sessions", "20261108-150001")]
+        assert queued(bridge) == [("intent", Intent("submit", "sessions", "20261108-150001"))]
+        assert options_panel(app) is None, "down at the choice, not at the resolution"
+        assert editor.can_focus is True and editor.has_focus
+        assert app.check_action("submit_prompt", ()) is True
+
+        ui = ChatUI()
+        ui._ctx = cast(Context, SimpleNamespace(hook=SimpleNamespace(panels=lambda: [(SessionsPanel(),)])))
+        await ui._handle(intents(bridge)[0], ui._ctx, bridge, app)
+        assert await bridge.receive() == "/sessions 20261108-150001", "the panel sends the switch line"
 
 
-async def test_the_pickers_first_row_starts_a_new_session():
-    """The ``(new session)`` row sends ``/sessions new``; escape takes the
-    picker down without sending anything."""
+async def test_the_options_panels_first_row_submits_and_escape_closes():
+    """The first row is highlighted by default and submits its value -- the
+    sessions panel's ``/sessions new``; escape takes the panel down without
+    submitting anything and puts the editor back on the floor. A second view
+    refills the standing panel's rows in place, before or after its mount."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
-        app.open_sessions((info("s1", "t", "2026-11-08 15:30:12", 1),))
+        app.show_panel("sessions", sessions_view("s1"))
+        app.show_panel("sessions", sessions_view("s2"))
         await pilot.pause()
-        await pilot.press("enter")  # the first row is highlighted by default
+        assert panel_rows(app) == ["(new session)", "row s2"], "the view at mount is the latest"
+        await pilot.press("enter")
         await pilot.pause()
-        assert queued(bridge) == [("line", "/sessions new")]
-        assert sessions_panel(app) is None
+        assert intents(bridge) == [Intent("submit", "sessions", "new")]
+        assert options_panel(app) is None
 
-        app.open_sessions(())
+        app.show_panel("sessions", sessions_view("s1"))
         await pilot.pause()
-        assert sessions_panel(app) is not None
+        panel = options_panel(app)
+        assert panel is not None
+        app.show_panel("sessions", sessions_view("s2", "s3"))
+        await pilot.pause()
+        assert options_panel(app) is panel, "the standing panel takes the new rows"
+        assert panel_rows(app) == ["(new session)", "row s2", "row s3"]
+        assert panel.query_one(OptionList).has_focus
         await pilot.press("escape")
         await pilot.pause()
-        assert sessions_panel(app) is None
-        assert queued(bridge) == [("line", "/sessions new")], "escape sent nothing"
+        assert options_panel(app) is None
+        assert app.query_one("#prompt-editor", TextArea).has_focus
+        assert intents(bridge) == [Intent("submit", "sessions", "new")], "escape submitted nothing"
 
 
-def test_the_line_mode_sessions_reports_the_numbered_list(capsys):
-    """Line mode has no panel: ``open_sessions`` prints the same rows on stderr
-    -- stdout stays reply-only -- with the ids the ``/sessions <id>`` switch
-    needs to name."""
-    ChatUI().open_sessions(
-        (
-            info("20261108-150001", "hello there", "2026-11-08 15:30:12", 2),
-            info("20261107-090005", "earlier", "2026-11-07 09:00:05", 1),
+async def test_an_options_row_marks_the_current_selection_and_shows_its_hint():
+    """A row reads its label, then ``← current`` while it is the active
+    selection, then its hint; an empty title leaves the border untitled."""
+    app = ChatApp(Bridge())
+    async with app.run_test() as pilot:
+        app.show_panel(
+            "model",
+            PanelView(
+                kind="options",
+                title="",
+                options=(
+                    PanelOption("glm-5.3", "glm/glm-5.3", current=True),
+                    PanelOption("add provider", "add", "type + secret"),
+                ),
+            ),
         )
-    )
-    err = capsys.readouterr().err
-    assert "1. 20261108-150001  hello there (2 turns)" in err
-    assert "2. 20261107-090005  earlier (1 turn)" in err
+        await pilot.pause()
+        panel = options_panel(app)
+        assert panel is not None
+        assert panel_rows(app) == ["glm-5.3  ← current", "add provider  type + secret"]
+        assert panel.border_title == ""
+        assert panel_row_ids(app) == ["opt-0", "opt-1"], "a slash in a value never reaches an id"
+
+
+async def test_the_menu_and_the_options_panel_never_coexist():
+    """The panels never share the floor: a picker over the open menu takes
+    it, the menu over the picker takes it back, and the list that stands
+    holds the focus either way."""
+    bridge = Bridge()
+    app = ChatApp(bridge)
+    async with app.run_test() as pilot:
+        app.toggle_menu()
+        await pilot.pause()
+        assert menu_panel(app) is not None
+        app.show_panel("sessions", sessions_view("s1"))
+        await pilot.pause()
+        assert menu_panel(app) is None
+        panel = options_panel(app)
+        assert panel is not None and panel.query_one(OptionList).has_focus
+        app.toggle_menu()
+        await pilot.pause()
+        assert options_panel(app) is None
+        assert menu_panel(app) is not None
+        assert menu_options(app).has_focus
+        assert app.query_one("#prompt-editor", TextArea).can_focus is True
+
+
+async def test_a_startup_panel_takes_the_floor_from_the_first_surface_menu():
+    """A valueless ``--resume`` opens the sessions panel while the app is still
+    mounting -- the view queues until the app is ready -- and the menu, the
+    session's first surface when nothing is selected, gives way to it: the
+    picker stands and its list holds the focus."""
+    bridge = Bridge()
+    view = sessions_view("s1")
+    app = ChatApp(bridge, open_menu=True, on_ready=lambda: app.show_panel("sessions", view))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert menu_panel(app) is None, "the picker replaces the first-surface menu"
+        panel = options_panel(app)
+        assert panel is not None and panel.query_one(OptionList).has_focus
+        assert "no model selected" in status_text(app), "the ribbon still says why the menu opened"
+
+
+def test_line_mode_has_no_panel_surface(capsys):
+    """Line mode has no panel surface: ``open_panel`` answers False and
+    prints nothing, so the drive lists the sessions itself -- the numbered
+    rows are its report, on stderr, with the ids the ``/sessions <id>``
+    switch needs to name."""
+    assert LineUI().open_panel("sessions") is False
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "")
 
 
 def test_session_list_names_an_empty_store():

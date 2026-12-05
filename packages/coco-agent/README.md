@@ -66,14 +66,20 @@ the core never imports.
   `run_session`'s `extra` parameter, which registers it under the driver's own
   key and distribution name.
 - `agent-panels` contributes the front's panels through the panel extension
-  point (`coco.api.ui.PanelSpec`): the approval panel so far -- the gate's
+  point (`coco.api.ui.PanelSpec`): the approval panel -- the gate's
   question as a bar view with allow and deny actions, whose `submit` answers
-  the pending ask through the bridge. `coco agent` injects it ahead of the
+  the pending ask through the bridge -- and the sessions panel, whose `open`
+  lists the store as a picker view and whose `submit` sends the chosen row's
+  `/sessions <id>` line through the bridge. `coco agent` injects it ahead of the
   front unless the profile lists it; the front reads the registry per request,
   so setup order is free, and a profile without the panel has its approvals
   refused with a notice instead of parking the gate. The front's own panel
   requests cross the bridge as intents, and a panel server on the loop's
-  thread runs each panel's `open` and `submit` there.
+  thread runs each panel's `open` and `submit` there. The drive's own
+  request -- a bare `/sessions` -- opens the panel by name on the loop's
+  thread with no bridge hop, since the panel reads the store there; a front
+  with no panel surface (line mode) answers so, and the drive lists the
+  sessions itself.
 - Selection is explicit. `coco agent` and `coco chat` inject every installed `Model` adapter
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing
@@ -124,9 +130,10 @@ the core never imports.
   default; the terminal entry starts fresh unless `--resume` names one
   (`--new` forces fresh for both), `--resume <id-prefix>` loads one by unique id
   prefix, and `/sessions` is the hot switch: with no argument the terminal
-  front docks the session panel -- `(new session)` first, then
-  `MM-dd HH:mm  title (n turns)`, newest first -- line mode prints the
-  numbered list; `/sessions <prefix>` loads, replays the transcript and
+  front opens the sessions panel above the editor -- `(new session)` first,
+  then `MM-dd HH:mm  title (n turns)`, newest first -- line mode, which has
+  no panel surface, prints the numbered list; `/sessions <prefix>` loads,
+  replays the transcript and
   reports `switched to <id>`; `/new` starts a fresh conversation mid-chat --
   a new id on the store, the transcript cleared, the old one already on disk
   -- and `/sessions new` is the picker's row for the same thing. A

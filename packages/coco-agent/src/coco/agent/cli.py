@@ -20,7 +20,7 @@ from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
 from coco.agent.panels import AgentPanels
 from coco.agent.tui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
-from coco.api import ReviewGuard, SessionInfo, Sessions
+from coco.api import ReviewGuard, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import (
     AUTH,
@@ -185,8 +185,9 @@ async def _run(
     ``Model`` adapter the profile does not already list joins the assembly as
     a driver-injected extra, so ``/model`` can reach any of them in place.
     The agent's panels are injected the same way -- before the front, whose
-    gate asks for the approval panel -- unless the profile lists the plugin
-    or the front is the line front, which has no panel surface. ``ui`` is
+    gate asks for the approval panel and whose drive asks for the sessions
+    panel -- unless the profile lists the plugin or the front is the line
+    front, which has no panel surface. ``ui`` is
     injected the same way too: ``run_session`` instantiates its plugins
     itself, and the front joins the plan under this caller's key and
     distribution name. ``new`` and ``resume`` ride the drive as keyword
@@ -250,25 +251,27 @@ def _panels_plugin(config: AppConfig, profile: str | None) -> Discovered | None:
 
 
 @runtime_checkable
-class SessionsFront(Protocol):
+class PanelFront(Protocol):
     """The front extension the sessions drive uses, when the front has it.
 
     A tty front replays a loaded session into the transcript and opens the
-    session picker; a console without these methods keeps the drive's
+    sessions panel by name -- the panel reads the store itself, on the
+    front's thread; a front without these methods keeps the drive's
     numbered-list fallback. Probed structurally, so the drive never learns
     which frontend it got -- it only asks whether this one can render a
-    session.
+    panel. ``open_panel`` answers whether it did have a surface to open one
+    on: line mode has none, and the drive lists the sessions itself.
     """
 
     def load_history(self, messages: Sequence[Message]) -> None: ...
 
-    def open_sessions(self, infos: Sequence[SessionInfo]) -> None: ...
+    def open_panel(self, name: str) -> bool: ...
 
 
 def _open_session(
     store: Sessions | None,
     console: Console,
-    front: SessionsFront | None,
+    front: PanelFront | None,
     *,
     new: bool,
     resume: str | None,
@@ -277,8 +280,8 @@ def _open_session(
     """The session the drive starts on, and the store's say in it.
 
     ``--new`` starts fresh; ``--resume <prefix>`` loads by prefix; ``--resume``
-    with no value hands the choice to the front -- the picker on a tty, the
-    numbered list in line mode -- and starts fresh either way. With
+    with no value hands the choice to the front -- the sessions panel on a
+    tty, the numbered list otherwise -- and starts fresh either way. With
     ``resume_latest`` the default resumes the latest saved session; without it
     (``coco agent``) the default is a fresh session, and only an explicit
     ``--resume`` reaches the store. The default starts fresh when the store is
@@ -299,10 +302,8 @@ def _open_session(
                 console.report(str(exc))
             else:
                 resumed = True
-        elif front is None:
+        elif front is None or not front.open_panel("sessions"):
             console.report(session_list(store.list_sessions()))
-        else:
-            front.open_sessions(store.list_sessions())
     if session is None:
         session = Session(id="cli")
     if store is not None:
@@ -317,9 +318,7 @@ def _open_session(
     return session
 
 
-def _fresh_session(
-    store: Sessions | None, console: Console, front: SessionsFront | None
-) -> Session:
+def _fresh_session(store: Sessions | None, console: Console, front: PanelFront | None) -> Session:
     """A new conversation, mid-drive: a fresh session, a fresh id from the
     store when one is attached, and a cleared transcript.
 
@@ -387,7 +386,9 @@ async def _drive(
     selection through ``Console.set_model``; remembering it is ``state``'s job.
     When the ``sessions`` plugin is in the assembly, the drive also selects the
     ``Sessions`` store: the session begins on it, ``/sessions`` lists, opens
-    the picker or switches in place, ``/new`` begins a fresh conversation --
+    the sessions panel -- a contributed panel the front opens by name, or the
+    numbered list where no front has a panel surface -- or switches in place,
+    ``/new`` begins a fresh conversation --
     a new id on the store and a cleared transcript, the old one already on
     disk -- ``/compact`` folds the conversation
     through the ``session_context`` hook -- one await under the same cancel
@@ -415,7 +416,7 @@ async def _drive(
         # alone. The assembly constructs the plugin bare, so the drive carries
         # the CLI flag the last step.
         console.final_only = True
-    front = console if store is not None and isinstance(console, SessionsFront) else None
+    front = console if store is not None and isinstance(console, PanelFront) else None
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
 
@@ -497,10 +498,8 @@ async def _drive(
                     )
                     continue
                 if not args:
-                    if front is None:
+                    if front is None or not front.open_panel("sessions"):
                         console.report(session_list(store.list_sessions()))
-                    else:
-                        front.open_sessions(store.list_sessions())
                     continue
                 if args == "new":
                     # The picker's first row; same fresh conversation as /new.

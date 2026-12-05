@@ -20,7 +20,6 @@ import time
 import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
@@ -31,9 +30,9 @@ from coco.agent import attachments, keymap, state, statusbar
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, ModelChoice, ProviderInfo, choices, providers
-from coco.agent.panels import APPROVAL
+from coco.agent.panels import APPROVAL, _turn_count
 from coco.agent.provider import ECHO_IMPL
-from coco.api import Panel, PanelSpec, PanelView, PromptHistory, SessionInfo, ToolView, UiSpec
+from coco.api import Panel, PanelOption, PanelSpec, PanelView, PromptHistory, SessionInfo, ToolView, UiSpec
 from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
 from coco.api.models import Event, EventKind, ImagePart, Message
@@ -178,21 +177,6 @@ def _live_tail(text: str) -> str:
 def _char_count(count: int) -> str:
     """A compact character count: plain below 1000, one decimal above."""
     return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
-
-
-def _turn_count(turns: int) -> str:
-    """`n turns`, singular without the s."""
-    return "1 turn" if turns == 1 else f"{turns} turns"
-
-
-def _session_stamp(updated: str) -> str:
-    """The picker row's stamp: MM-dd HH:mm out of the stored timestamp; the
-    raw text when it does not parse."""
-    try:
-        moment = datetime.fromisoformat(updated)
-    except ValueError:
-        return updated
-    return moment.strftime("%m-%d %H:%M")
 
 
 def session_list(infos: Sequence[SessionInfo]) -> str:
@@ -852,55 +836,81 @@ class MenuPanel(Container):
             self._chat.switch_model(option_id.removeprefix("model:"))
 
 
-class SessionsPanel(Container):
-    """The session picker: a floating panel above the editor, opened by
-    the drive's ``/sessions`` line or a valueless ``--resume`` startup.
+class OptionsPanel(Container):
+    """The floating surface an ``options`` panel view mounts: the view's rows
+    in a list above the editor, titled with the view's title.
 
-    Rows: ``(new session)``, then one row per saved session --
-    ``MM-dd HH:mm  title (n turns)`` -- newest first. Choosing a row sends
-    ``/sessions <id>`` (``/sessions new`` for the first) over the bridge, the
-    same move the model menu makes for ``/model``; ``escape`` closes and
-    changes nothing. The ids stay off the rows: an id is data, the row is a
-    key, so the panel keeps the id each row stands for.
+    The surface knows no panel semantics: a row is the option's label, then
+    ``← current`` while the option is the active selection, then its hint;
+    choosing one reports the option's value to the app as that panel's
+    submission, and escape closes choosing nothing. A row's id is its
+    position -- textual ids take no ``:`` and a value need not read as an
+    identifier -- and the values sit in a table on the widget, read by the row
+    chosen. A new view refills the list in place rather than remounting:
+    textual prunes a removed widget a turn later, so a rebuild under an id
+    still in use clashes.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
 
-    def __init__(self, chat: ChatApp, infos: Sequence[SessionInfo]) -> None:
+    def __init__(self, chat: ChatApp, name: str, view: PanelView) -> None:
+        # The app is passed in, not taken from ``self.app``: that property is
+        # typed ``App``, and the screens need the concrete front.
         super().__init__()
         self._chat = chat
-        self._infos = tuple(infos)
-        self._ids = [info.id for info in infos]
-        _size_panel(self, len(infos) + 1, 12)
+        self._list: OptionList | None = None
+        self.show(name, view)
+
+    def show(self, name: str, view: PanelView) -> None:
+        """Point the surface at one panel's view: the rows become the view's
+        options, the title its title, and the height the row count, capped --
+        explicit before the first layout, since as an overlay in the prompt
+        row an auto height cannot measure the list. Before the mount the rows
+        wait for ``compose``; afterwards the list is refilled where it stands
+        and the highlight returns to the first row."""
+        self.panel = name
+        self.border_title = view.title
+        self._values = [option.value for option in view.options]
+        self._rows = [
+            Option(
+                option.label
+                + ("  ← current" if option.current else "")
+                + (f"  {option.hint}" if option.hint else ""),
+                id=f"opt-{index}",
+            )
+            for index, option in enumerate(view.options)
+        ]
+        _size_panel(self, len(view.options), 12)
+        options = self._list
+        if options is None:
+            return
+        options.clear_options()
+        options.add_options(self._rows)
+        options.highlighted = 0
+        self.refresh(layout=True)
 
     def compose(self) -> ComposeResult:
-        options = [Option("(new session)", id="new")]
-        options.extend(
-            Option(
-                f"{_session_stamp(info.updated)}  {info.title} ({_turn_count(info.turns)})",
-                id=f"row{index}",
-            )
-            for index, info in enumerate(self._infos)
-        )
-        yield OptionList(*options, id="menu", markup=False)
+        options = OptionList(*self._rows, id="menu", markup=False)
+        self._list = options
+        yield options
 
     def on_mount(self) -> None:
-        self.query_one(OptionList).focus()
+        """The list takes the focus: the editor is off the floor while the
+        panel is up, so the keys land on the rows. A panel pruned before its
+        compose mounted no list, and has nothing to focus."""
+        if self._list is not None:
+            self._list.focus()
 
     def action_close(self) -> None:
-        """escape: leave the picker, changing nothing."""
-        self._chat.close_sessions()
+        """escape: leave the panel, choosing nothing."""
+        self._chat.close_panel()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Dispatch one row: ``/sessions new`` or ``/sessions <id>``; the
-        picker closes either way."""
-        option_id = event.option.id or ""
-        self._chat.close_sessions()
-        if option_id == "new":
-            self._chat.switch_session("new")
-        elif option_id.startswith("row"):
-            index = int(option_id.removeprefix("row"))
-            self._chat.switch_session(self._ids[index])
+        """A chosen row is the panel's submission: stopped here -- the app's
+        own handlers never see it -- and reported with the value the row
+        stands for; the panel closes either way."""
+        event.stop()
+        self._chat.submit_panel(self.panel, self._values[event.option_index])
 
 
 class CommandPanel(Container):
@@ -1218,7 +1228,7 @@ class BarSurface(Horizontal):
 
 
 class ChatApp(App[None]):
-    """The chat front: transcript, context line, prompt, the panel bar.
+    """The chat front: transcript, context line, prompt, the panel surfaces.
 
     Runs on its own thread under textual's event loop. The trio side never
     touches widgets directly -- every entry point below is either called by
@@ -1242,9 +1252,9 @@ class ChatApp(App[None]):
     MenuPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     MenuPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     MenuPanel #menu:focus { border: none; }
-    SessionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
-    SessionsPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
-    SessionsPanel #menu:focus { border: none; }
+    OptionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
+    OptionsPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
+    OptionsPanel #menu:focus { border: none; }
     CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     CommandPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
@@ -1360,8 +1370,9 @@ class ChatApp(App[None]):
         self._detail_index = -1
         #: The floating menu while it is open; None when closed.
         self._menu: MenuPanel | None = None
-        #: The session picker while it is open; None when closed.
-        self._sessions: SessionsPanel | None = None
+        #: The floating options panel while one is up -- the panel's rows --
+        #: and None with none; while it is up the editor holds no floor.
+        self._panel: OptionsPanel | None = None
         #: The slash completion panel while it is up; None when closed.
         self._command_panel: CommandPanel | None = None
         #: Called on the app thread once mounted; ChatUI holds its early
@@ -1407,12 +1418,15 @@ class ChatApp(App[None]):
         self._paint_ribbon()
         if self._notice:
             self.show_notice(self._notice)
-        if self._open_menu:
+        # What queued while the app was starting lands before the menu: a
+        # valueless --resume asks for the sessions panel, and a menu mounted
+        # first would be pruned before its own compose, its list never built.
+        if self._on_ready is not None:
+            self._on_ready()
+        if self._open_menu and self._bar is None and self._panel is None:
             self.show_notice("no model selected — choose one from the menu")
             self.toggle_menu()
         self.query_one("#prompt-editor", TextArea).focus()
-        if self._on_ready is not None:
-            self._on_ready()
 
     @property
     def selection(self) -> str | None:
@@ -1422,10 +1436,6 @@ class ChatApp(App[None]):
     def switch_model(self, selection: str) -> None:
         """Select one model: the drive's ``/model provider/model`` line."""
         self._bridge.send(f"/model {selection}")
-
-    def switch_session(self, target: str) -> None:
-        """Select one session: the drive's ``/sessions <id|new>`` line."""
-        self._bridge.send(f"/sessions {target}")
 
     def refresh_catalogue(self) -> None:
         """Re-read the provider configuration after the form wrote it; a broken
@@ -1455,8 +1465,8 @@ class ChatApp(App[None]):
         if self._menu is not None:
             self.close_menu()
             return
-        self.close_sessions()
-        self.close_commands()  # the panels never share the floor
+        self.close_panel()  # the panels never share the floor
+        self.close_commands()
         panel = MenuPanel(self)
         self._menu = panel
         self._float_above_prompt(panel)
@@ -1464,25 +1474,6 @@ class ChatApp(App[None]):
     def close_menu(self) -> None:
         """Take the menu down and put the cursor back in the editor."""
         panel, self._menu = self._menu, None
-        if panel is not None:
-            panel.remove()
-        self.query_one("#prompt-editor", TextArea).focus()
-
-    def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
-        """Open the session picker above the editor. A modal (the add form)
-        or a pending panel bar owns the floor and keeps it from opening
-        beneath it."""
-        if isinstance(self.screen, ModalScreen) or self._bar is not None:
-            return
-        self.close_menu()
-        self.close_commands()  # the panels never share the floor
-        panel = SessionsPanel(self, infos)
-        self._sessions = panel
-        self._float_above_prompt(panel)
-
-    def close_sessions(self) -> None:
-        """Take the picker down and put the cursor back in the editor."""
-        panel, self._sessions = self._sessions, None
         if panel is not None:
             panel.remove()
         self.query_one("#prompt-editor", TextArea).focus()
@@ -1500,7 +1491,7 @@ class ChatApp(App[None]):
             return
         prefix = value[1:]
         candidates = [(name, summary) for name, summary in self.commands if name.startswith(prefix)]
-        if not candidates or self._menu is not None or self._sessions is not None:
+        if not candidates or self._menu is not None or self._panel is not None:
             self.close_commands()
             return
         panel = self._command_panel
@@ -1561,8 +1552,8 @@ class ChatApp(App[None]):
         the key travels on to the focused widget (the menu's own list, or the
         editor's own handling). The prompt actions need the editor to own the
         floor: while a modal (the add form), a pending panel bar, or the
-        menu's list holds it, enter and shift+enter stay theirs. The approval
-        keys exist only while a bar is up to answer."""
+        menu's or the picker's list holds it, enter and shift+enter stay
+        theirs. The approval keys exist only while a bar is up to answer."""
         if action in ("approve", "refuse"):
             return self._bar is not None
         if action in ("command_down", "command_up", "close_commands"):
@@ -1571,14 +1562,14 @@ class ChatApp(App[None]):
             return (
                 not isinstance(self.screen, ModalScreen)
                 and self._menu is None
-                and self._sessions is None
+                and self._panel is None
             )
         if action in ("submit_prompt", "prompt_newline", "paste_image"):
             return (
                 not isinstance(self.screen, ModalScreen)
                 and self._bar is None
                 and self._menu is None
-                and self._sessions is None
+                and self._panel is None
             )
         return True
 
@@ -1786,14 +1777,24 @@ class ChatApp(App[None]):
         surface fills with the view and shows, the editor can take no focus
         and submit nothing, and the first button holds the focus so the
         action keys land on the bar. The ribbon reads waiting while the bar
-        is the gate's own panel. The other kinds have no surface yet: the
-        front reports that and mounts nothing.
+        is the gate's own panel. An ``options`` view floats the picker above
+        the editor -- the menu and the completion close first, since the
+        panels never share the floor -- with the editor off the floor and the
+        rows holding the focus; a second view refills the standing picker in
+        place. A picker asked for while a bar is up is refused and reported:
+        the gate's question owns the floor until it is answered. The other
+        kinds have no surface yet: the front reports that and mounts nothing.
         """
+        if view.kind == "options":
+            self._show_options(name, view)
+            return
         if view.kind != "bar":
             self.show_notice(f"panel kind {view.kind!r} is not supported yet")
             return
         self.close_menu()
-        self.close_sessions()
+        panel, self._panel = self._panel, None
+        if panel is not None:
+            panel.remove()
         self.close_commands()  # the floating panels never share a floor with a bar
         self._bar = (name, view)
         self.query_one("#approval-bar", BarSurface).show(name, view)
@@ -1801,17 +1802,40 @@ class ChatApp(App[None]):
         if name == APPROVAL:
             self.approval_waiting()
 
-    def close_panel(self) -> None:
-        """Take the bar down and put the editor back on the floor; with no
-        bar up there is nothing to do. The gate's own panel answers the
-        ribbon on its way down."""
-        bar, self._bar = self._bar, None
-        if bar is None:
+    def _show_options(self, name: str, view: PanelView) -> None:
+        """Float an ``options`` view above the editor: the menu and the
+        completion give way, the editor leaves the floor, and the standing
+        picker takes the new rows or a fresh one mounts with the focus."""
+        if self._bar is not None:
+            self.show_notice(f"(panel {name!r} waits: answer the bar first)")
             return
-        self.query_one("#approval-bar", BarSurface).hide()
+        self.close_menu()
+        self.close_commands()  # the floating panels never share the floor
+        self._floor(False)
+        panel = self._panel
+        if panel is None:
+            panel = OptionsPanel(self, name, view)
+            self._panel = panel
+            self._float_above_prompt(panel)
+        else:
+            panel.show(name, view)
+
+    def close_panel(self) -> None:
+        """Take the pending panel down -- the bar, the floating picker, or
+        both -- and put the editor back on the floor; with nothing pending
+        there is nothing to do. The gate's own panel answers the ribbon on
+        its way down."""
+        bar, self._bar = self._bar, None
+        panel, self._panel = self._panel, None
+        if bar is None and panel is None:
+            return
+        if bar is not None:
+            self.query_one("#approval-bar", BarSurface).hide()
+            if bar[0] == APPROVAL:
+                self.approval_answered()
+        if panel is not None:
+            panel.remove()
         self._floor(True)
-        if bar[0] == APPROVAL:
-            self.approval_answered()
 
     def _floor(self, on: bool) -> None:
         """Hand the editor the floor or take it away: off the floor the
@@ -1823,10 +1847,11 @@ class ChatApp(App[None]):
             editor.focus()
 
     def submit_panel(self, name: str, value: str) -> None:
-        """One action on the pending bar: the bar comes down at once -- the
-        answer reads snappy -- and the submission crosses to the panel
-        server, where the panel's ``submit`` resolves it."""
-        if self._bar is None:
+        """One action on the pending panel -- the bar's button or bound key,
+        the picker's row: the surface comes down at once -- the answer reads
+        snappy -- and the submission crosses to the panel server, where the
+        panel's ``submit`` resolves it."""
+        if self._bar is None and self._panel is None:
             return
         self.close_panel()
         self._bridge.intent(Intent("submit", name, value))
@@ -3074,13 +3099,27 @@ class ChatUI(Plugin, Gate, Console):
         if self._app is not None:
             self._to_app(self._app.load_history, list(messages))
 
-    def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
-        """The session picker: the tty front docks the panel above the editor;
-        line mode reports the numbered list instead."""
-        if self._app is not None:
-            self._to_app(self._app.open_sessions, list(infos))
+    def open_panel(self, name: str) -> bool:
+        """Open a contributed panel by name -- the drive's entry, called on
+        the loop's thread: a bare ``/sessions`` asks for the sessions panel.
+
+        The panel's first view resolves here, where the context is live and
+        the store the panel lists is touched on its own thread, and crosses
+        straight to the app: no bridge hop, the hop the app's own requests
+        take through the panel server. No panel under the name is a notice
+        and nothing mounted. The answer is whether this front has a panel
+        surface at all: line mode has none, and the drive falls back to its
+        numbered list.
+        """
+        app = self._app
+        if app is None:
+            return False
+        view = self._open_panel(name)
+        if view is None:
+            self.report(f"(no panel {name!r} in this profile)")
         else:
-            typer.echo(session_list(infos), err=True)
+            self._to_app(app.show_panel, name, view)
+        return True
 
     async def ask(self, tool: str, preview: str) -> bool:
         """One approval. The tty front asks its approval panel; line mode has
