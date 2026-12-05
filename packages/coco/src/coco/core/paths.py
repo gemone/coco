@@ -58,8 +58,8 @@ def config_home() -> Path:
 def state_home() -> Path:
     """The user's state root: ``~/.local/state/coco`` on Unix.
 
-    The front's memory -- the remembered selection and the prompt history --
-    is state, not configuration, so it lives in the state root. An explicit
+    The front's memory -- the remembered model selection -- is state, not
+    configuration, so it lives in the state root. An explicit
     ``COCO_CONFIG_HOME`` keeps it beside the configuration instead: relocating
     the configuration relocates the memory with it, which is what keeps a
     hermetic run from reaching the real user's state. ``COCO_STATE_HOME``
@@ -95,9 +95,9 @@ def state_file() -> Path:
     return state_home() / "state.yaml"
 
 
-def history_file() -> Path:
-    """The front's per-session prompt history, keyed by session id."""
-    return state_home() / "history.yaml"
+def events_file() -> Path:
+    """The core journal's events.jsonl: the machine-global debug source."""
+    return state_home() / "events.jsonl"
 
 
 def keymap_file() -> Path:

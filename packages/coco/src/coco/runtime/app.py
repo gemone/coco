@@ -19,6 +19,7 @@ from coco.core.context import RealContext
 from coco.core.discovery import Discovered
 from coco.core.plan import plan_for
 from coco.runtime.assembly import Assembler
+from coco.runtime.journal import Journal
 
 
 async def run_session(
@@ -60,6 +61,13 @@ async def run_session(
             async with bus:
                 # Drain may raise; the cleanup report must not be lost when it
                 # does, so it is printed from the finally rather than after it.
+                journal = Journal(config.core.journal.enabled, config.core.journal.path)
+                if journal.on:
+                    # The journal is the runtime's own subscriber: owned like a
+                    # plugin's, so dispose() unwinds it, and wired before the
+                    # plugins so the record starts at the first event.
+                    with ctx.installing("journal"):
+                        journal.subscribe(ctx)
                 try:
                     await assembler.setup_all()
                     if drive is not None:
@@ -68,6 +76,7 @@ async def run_session(
                 finally:
                     for problem in await assembler.rollback():
                         print(f"coco: {problem}")
+                    await ctx.dispose("journal")
                     # Backstop, not bookkeeping: rollback already cancels every
                     # plugin's task scope, and nothing else may start tasks here --
                     # this guarantees the group still unwinds if that invariant is
