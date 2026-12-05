@@ -17,8 +17,21 @@ import msgspec
 _STRUCT: dict[str, bool] = {"forbid_unknown_fields": True, "kw_only": True, "frozen": True}
 
 
+class JournalConfig(msgspec.Struct, **_STRUCT):
+    """The core events journal: machine-global, off by default.
+
+    ``enabled`` turns the journal on; ``path`` names the file, empty meaning
+    the state home's ``events.jsonl``. A workspace config can still set the
+    section, but the default path keeps the record machine-global.
+    """
+
+    enabled: bool = False
+    path: str = ""
+
+
 class CoreConfig(msgspec.Struct, **_STRUCT):
     profile: str = "default"
+    journal: JournalConfig = JournalConfig()
 
 
 class AppConfig(msgspec.Struct, **_STRUCT):

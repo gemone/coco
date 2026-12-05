@@ -117,7 +117,7 @@ class Context(Protocol):
         self,
         handler: EventHandler,
         *,
-        kinds: Iterable[EventKind] | None = None,
+        kinds: Iterable[str] | None = None,
         capacity: int | None = None,
         name: str = "",
     ) -> Subscription:

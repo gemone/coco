@@ -177,7 +177,14 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
 
 
 class EventKind(StrEnum):
-    """Closed set of events. Members arrive with their first producer.
+    """The core event vocabulary; a plugin's events are its own strings.
+
+    The members below are the events the application itself produces -- the
+    turn, its model calls, its tools, its guards. A plugin's own events are
+    not members: the producer owns them, namespaced by its entry-point key
+    (``"sessions.begun"`` from the ``sessions`` plugin, say), and ``kind``
+    is a plain string, so the bus, the journalers and the fronts treat them
+    like any other event.
 
     ``Event.detail`` conventions: ``ASSISTANT_REASONING`` carries ``{text}``,
     one streamed fragment of the model's thinking; ``ASSISTANT_DELTA``
@@ -221,6 +228,12 @@ class EventKind(StrEnum):
     guard nudges or stops a turn: ``action`` is the applied verdict
     (``"nudge"`` or ``"stop"``), ``reason`` the rule that produced it, and the
     remaining fields are the snapshot's counts at that instant.
+
+    This enum is the core vocabulary only. A plugin's own events are not
+    members: the producer owns them, namespaced by its entry-point key
+    (``"sessions.begun"`` from the ``sessions`` plugin, say), and ``kind``
+    is a plain string, so the bus, the journalers and the fronts treat them
+    like any other event.
     """
 
     TURN_STARTED = "turn.started"
@@ -269,7 +282,7 @@ class Event(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     conventions sit with the members in :class:`EventKind`.
     """
 
-    kind: EventKind
+    kind: str
     priority: Priority = Priority.NORMAL
     seq: int = 0
     trace_id: str = ""

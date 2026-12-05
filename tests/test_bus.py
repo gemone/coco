@@ -20,7 +20,7 @@ A, B = EventKind.TURN_STARTED, EventKind.TURN_FINISHED
 
 
 def ev(
-    kind: EventKind = A, *, trace_id: str = "", priority: Priority = Priority.NORMAL
+    kind: str = A, *, trace_id: str = "", priority: Priority = Priority.NORMAL
 ) -> Event:
     return Event(kind=kind, trace_id=trace_id, priority=priority)
 
