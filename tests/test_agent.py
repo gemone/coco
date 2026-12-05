@@ -34,6 +34,7 @@ from coco.api.config import AppConfig
 from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderError
 from coco.api.hooks import (
     PLUGGY_PROJECT,
+    CommandRuleSpec,
     SessionSpec,
     SystemSpec,
     ToolReviewSpec,
@@ -2120,6 +2121,31 @@ class ThingTools(ToolPlugin):
         return [ThingTools.read_thing, ThingTools.write_thing]
 
 
+class CommandTool:
+    """A shell-command stub in ``run_command``'s shape -- the loop's command
+    rules key on the command argument; its run is recorded."""
+
+    name = "run_command"
+    description = "runs one bash command"
+    parameters: Mapping[str, Any] = MappingProxyType({})
+    read_only = False
+    ran_with: ClassVar[list[dict[str, Any]]] = []
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        CommandTool.ran_with.append(dict(arguments))
+        return "ran"
+
+
+class CommandTools(ToolPlugin):
+    """Contributes the command stub through the tools extension point."""
+
+    command_tool = CommandTool()
+
+    @hookimpl
+    def tools(self) -> list[Tool]:
+        return [CommandTools.command_tool]
+
+
 class StubGate(FacadePlugin, Gate):
     """Provides ``Gate``: records every ask; ``answer`` decides, and ``raises``
     lets a test interrupt the turn mid-approval."""
@@ -2274,6 +2300,7 @@ async def scripted_turn(
     ScriptedModel.messages_seen = []
     ThingTool.ran_with = []
     WriteTool.ran_with = []
+    CommandTool.ran_with = []
     ThingTool.raises = tool_raises
     StubGate.asked = []
     StubGate.answer = gate_answer
@@ -2532,6 +2559,248 @@ async def test_an_ask_policy_reports_a_refusal_from_the_gate():
         {"call": "t1", "text": 'approval required: read_thing {"x": 1}'},
         {"call": "t1", "text": "(denied by operator)"},
     ], "the gate path leaves a consultation line and a denial line"
+
+
+async def test_a_builtin_allow_rule_runs_the_command_without_review_or_gate():
+    """``ls -la`` sits in the built-in inspection set: it executes with no
+    reviewer round-trip and no gate ask -- the rule is the approval, and one
+    REVIEW line names it."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "ls -la"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+    )
+
+    assert CommandTool.ran_with == [{"command": "ls -la"}]
+    assert StubGate.asked == []
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": "allowed by rule ls:*"}]
+
+
+async def test_a_deny_rule_refuses_even_under_an_allow_policy():
+    """Deny first: a deny rule refuses a command its head sits in the built-in
+    set for, and it wins over an explicit ``allow`` policy on the tool."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "echo hi"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": [], "deny": ["echo:*"], "permissions": {"run_command": "allow"}},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied: run_command by rule echo:*)"
+
+
+async def test_a_compound_command_needs_every_subcommand_allowed():
+    """``ls && rm x``: every subcommand must match an allow rule; ``rm``
+    matches none, so the rules stay silent and the call walks the normal
+    path -- no reviewer here, so the gate decides, and the operator's no is
+    the result."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "ls && rm x"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert StubGate.asked == [("run_command", 'run_command {"command": "ls && rm x"}')]
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_a_redirection_never_matches_an_allow_rule():
+    """``cat foo > bar`` writes; the redirection disqualifies the allow match
+    and the call walks the normal path."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat foo > bar"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_an_exact_rule_matches_only_itself():
+    """An exact rule is exact: ``make`` runs, ``make test`` does not -- the
+    bare command matches, the head with arguments walks the normal path."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "make test"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": ["make"]},
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "make"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": ["make"]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "make"}]
+
+
+async def test_a_configured_allow_rule_extends_the_built_ins():
+    """The configured ``allow`` list joins the built-in inspection set: a head
+    outside both walks the normal path, a head inside the configured list is
+    the approval."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "uv run lint ."}'),)),
+        Message.agent("done"),
+        loop_config={"allow": ["uv run mypy:*"]},
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "uv run mypy ."}'),)),
+        Message.agent("done"),
+        loop_config={"allow": ["uv run mypy:*"]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "uv run mypy ."}]
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": "allowed by rule uv run mypy:*"}]
+
+
+class RuleHook(FacadePlugin):
+    """A ``command_rule`` double: the scripted verdict answers every consult;
+    ``None`` declines; ``failure`` raises like a broken plugin. Records the
+    commands it saw."""
+
+    provides = ()
+
+    calls: ClassVar[list[str]] = []
+    verdict: ClassVar[ToolVerdict | None] = None
+    failure: ClassVar[Exception | None] = None
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(CommandRuleSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    async def command_rule(self, command: str) -> ToolVerdict | None:
+        RuleHook.calls.append(command)
+        if RuleHook.failure is not None:
+            raise RuleHook.failure
+        return RuleHook.verdict
+
+
+async def test_a_path_scoped_allow_rule_needs_its_directory():
+    """``{command: "rm:*", path: "/tmp"}`` admits ``rm`` only inside /tmp:
+    ``cd /tmp && rm x`` walks the cd and lands in scope -- the rule is the
+    approval; ``rm x`` at the project root is out of scope and walks the
+    normal path."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cd /tmp && rm x"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": [{"command": "rm:*", "path": "/tmp"}]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "cd /tmp && rm x"}]
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "rm x"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": [{"command": "rm:*", "path": "/tmp"}]},
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_a_relative_scope_walks_from_the_project():
+    """A relative ``path`` scope walks from the project directory: ``.`` is
+    the project subtree, so a ``cd`` into a subdirectory stays in scope and
+    ``cd ..`` out of it does not."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cd src && rm x"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": [{"command": "rm:*", "path": "."}]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "cd src && rm x"}]
+
+
+async def test_a_rule_hook_answers_between_the_rules_and_the_review():
+    """A ``command_rule`` hook is the deterministic plugin layer: its allow
+    approves with one REVIEW line naming it, no reviewer round-trip, no gate
+    ask; its deny refuses with the reason as the result text."""
+    RuleHook.calls = []
+    RuleHook.verdict = ToolVerdict("allow", "project policy says so")
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "make world"}'),)),
+        Message.agent("done"),
+        system_plugins=(RuleHook,),
+        tool_plugin=CommandTools,
+    )
+
+    assert RuleHook.calls == ["make world"]
+    assert CommandTool.ran_with == [{"command": "make world"}]
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": "allowed by hook: project policy says so"}]
+
+    RuleHook.verdict = ToolVerdict("deny", "never in this repo")
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "make world"}'),)),
+        Message.agent("done"),
+        system_plugins=(RuleHook,),
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied: run_command by hook: never in this repo)"
+
+
+async def test_a_failing_rule_hook_reports_and_steps_aside():
+    """A hook that raises is fail-open like review: one REVIEW report, then
+    the call walks the normal path -- no verdict, so the gate decides."""
+    RuleHook.failure = ProviderError("hook exploded")
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "make world"}'),)),
+        Message.agent("done"),
+        system_plugins=(RuleHook,),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert CommandTool.ran_with == []
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews[0] == {"call": "t1", "text": "command rule hook failed: hook exploded"}
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_the_splitter_keeps_quoted_escaped_and_opaque_parts():
+    """The splitter is quote-aware: a separator inside quotes is text, an
+    escaped ``;`` is text (``find -exec``), a comment drops, and a ``$()``
+    body is opaque -- its subcommand never matches an allow rule."""
+    from coco.agent.loop import _subcommands
+
+    assert _subcommands('echo "a && b" && cat x') == ['echo "a && b"', "cat x"]
+    assert _subcommands(r"find . -exec ls {} \; ; rm y") == [r"find . -exec ls {} \;", "rm y"]
+    assert _subcommands("grep foo # && rm -rf /") == ["grep foo"]
+    assert _subcommands("echo $(rm x) | head") == ["echo $(rm x)", "head"]
 
 
 class Reviewer(Plugin):

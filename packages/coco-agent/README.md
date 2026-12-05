@@ -12,7 +12,12 @@ the core never imports.
   approved calls together; results land in the session in call order. The
   `agent-loop` section of `config.yaml` sets `max_rounds` (default 40) and
   per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
-  behaves as `allow`, the rest as `ask`). `strict_final_answer` (default
+  behaves as `allow`, the rest as `ask`) plus shell-command rules: `allow` and
+  `deny` name a head (exact or `:*` prefix) with an optional `path` scope; the
+  compound command splits quote-aware on the shell's separator row, every
+  subcommand must match an allow rule in its own directory, any deny match
+  refuses; a built-in read-only inspection set applies with no configuration,
+  and `CommandRuleSpec` hooks answer between the rules and the review. `strict_final_answer` (default
   false) makes the loop judge the final reply by its shape: several lines, a
   long explanation, markdown emphasis or code, or a list opening each earn one
   corrective call asking for the bare value. The wrapped reply never lands; a

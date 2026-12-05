@@ -4,6 +4,7 @@ import contextlib
 import difflib
 import hashlib
 import json
+import os
 import re
 import time
 from collections import Counter
@@ -21,6 +22,7 @@ from coco.api import tracing
 from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.hooks import (
+    CommandRuleSpec,
     ToolObservation,
     ToolVerdict,
     TurnSnapshot,
@@ -205,6 +207,199 @@ def _ledger_result(text: str, limit: int) -> str:
     head = limit // 2
     tail = limit - head
     return f"{text[:head]}\n…(clipped {len(text) - head - tail} chars)\n{text[-tail:]}"
+
+
+#: The separator table, per shell family: what ends one command and starts
+#: another, longest form first so ``||`` is never read as two ``|``.
+#: ``run_command`` speaks bash today (``bash -c``); a second shell joins with
+#: a row here, not a rewrite of the splitter.
+_SHELLS: Mapping[str, tuple[str, ...]] = {
+    "bash": ("&&", "||", "|&", ";", "|", "&", "\n"),
+    "powershell": ("&&", "||", ";", "|", "\n"),
+}
+_SHELL = "bash"
+
+#: The quotes a scanner walks past: separators inside them are command text.
+_QUOTES = ("'", '"')
+
+
+@dataclass(frozen=True)
+class _Rule:
+    """One command rule: the head it speaks for, the optional path scope --
+    ``None`` is every directory."""
+
+    command: str
+    path: str | None = None
+
+
+#: The commands the loop approves without a reviewer or the operator: the
+#: read-only inspection set, global (no path scope). An ``x:*`` rule admits
+#: the bare head and the head with arguments; a subcommand carrying a
+#: redirection or a substitution never matches an allow rule -- both can
+#: write or run what the rule never saw. ``find`` is absent on purpose:
+#: ``-delete``/``-exec`` write, and the loop does not parse flags.
+_BUILTIN_ALLOWS: tuple[_Rule, ...] = (
+    _Rule("ls:*"), _Rule("cat:*"), _Rule("head:*"), _Rule("tail:*"),
+    _Rule("grep:*"), _Rule("rg:*"), _Rule("wc:*"), _Rule("which:*"),
+    _Rule("diff:*"), _Rule("stat:*"), _Rule("du:*"), _Rule("pwd"),
+    _Rule("cd:*"), _Rule("echo:*"), _Rule("sed -n:*"),
+    _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
+    _Rule("git show:*"), _Rule("git blame:*"),
+    _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
+)
+
+
+def _subcommands(command: str, separators: tuple[str, ...] = _SHELLS[_SHELL]) -> list[str]:
+    """The compound command split on one shell's separator row, quote-aware.
+
+    Separators inside single or double quotes are text; an escaped byte is
+    text (``find -exec x \\;`` stays one command); a ``$()`` or backtick body
+    is opaque -- skipped whole, and it marks its subcommand as
+    substitution-bearing; an unquoted ``#`` after whitespace begins a
+    comment and the rest of the line drops, matching what the shell itself
+    would run. Empty parts drop, parts strip.
+    """
+    subs: list[str] = []
+    current: list[str] = []
+    index, size = 0, len(command)
+
+    def flush() -> None:
+        part = "".join(current).strip()
+        if part:
+            subs.append(part)
+        current.clear()
+
+    while index < size:
+        char = command[index]
+        if char == "\\" and index + 1 < size:
+            current.append(command[index : index + 2])
+            index += 2
+            continue
+        if char in _QUOTES:
+            current.append(char)
+            index += 1
+            while index < size:
+                if char == '"' and command[index] == "\\" and index + 1 < size:
+                    current.append(command[index : index + 2])
+                    index += 2
+                    continue
+                here = command[index]
+                current.append(here)
+                index += 1
+                if here == char:
+                    break
+            continue
+        if command.startswith("$(", index):
+            depth, end = 1, index + 2
+            while end < size and depth:
+                if command[end] == "(":
+                    depth += 1
+                elif command[end] == ")":
+                    depth -= 1
+                end += 1
+            current.append(command[index:end])
+            index = end
+            continue
+        if char == "`":
+            end = command.find("`", index + 1)
+            end = size if end == -1 else end + 1
+            current.append(command[index:end])
+            index = end
+            continue
+        if char == "#" and (not current or current[-1].isspace()):
+            break
+        separator = next((s for s in separators if command.startswith(s, index)), None)
+        if separator is not None:
+            flush()
+            index += len(separator)
+            continue
+        current.append(char)
+        index += 1
+    flush()
+    return subs
+
+
+def _rule_matches(rule: str, sub: str) -> bool:
+    """One rule head against one subcommand: ``x:*`` admits the bare ``x``
+    and the head with arguments; a rule without it is exact. These rules are
+    convenience, not a security boundary -- quoting, expansions and anything
+    the splitter cannot see walk straight past them."""
+    if rule.endswith(":*"):
+        base = rule[:-2]
+        return sub == base or sub.startswith(f"{base} ")
+    return sub == rule
+
+
+def _rules(raw: Any) -> tuple[_Rule, ...]:
+    """The configured rule list: a bare string is a global rule, a table is
+    ``command`` plus an optional ``path``; a junk entry drops -- a rule the
+    loop cannot read must not silently widen what runs."""
+    if not isinstance(raw, list):
+        return ()
+    rules: list[_Rule] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            if entry.strip():
+                rules.append(_Rule(entry.strip()))
+        elif isinstance(entry, Mapping):
+            command = entry.get("command")
+            if isinstance(command, str) and command.strip():
+                path = entry.get("path")
+                scoped = path if isinstance(path, str) and path.strip() else None
+                rules.append(_Rule(command.strip(), scoped))
+    return tuple(rules)
+
+
+def _resolve(target: str, cwd: Path | None) -> Path | None:
+    """One ``cd`` target as an absolute path: ``~`` and ``$VAR`` expand, a
+    relative target walks from the current directory -- or answers ``None``
+    when that is unknown. A target still naming a variable stays unknown."""
+    expanded = os.path.expandvars(target)
+    if "$" in expanded:
+        return None
+    path = Path(expanded).expanduser()
+    if not path.is_absolute():
+        if cwd is None:
+            return None
+        path = cwd / path
+    return Path(os.path.normpath(path))
+
+
+def _walk_dirs(sub: str, cwd: Path | None) -> Path | None:
+    """The directory one subcommand leaves the walk in: ``cd x`` moves,
+    anything else keeps it. Bare ``cd`` goes home; ``cd -`` and an
+    unresolvable target answer ``None`` -- the walk continues, but no
+    path-scoped rule can match until the next resolvable ``cd``."""
+    if not sub.startswith("cd ") and sub != "cd":
+        return cwd
+    target = sub[3:].strip()
+    if not target:
+        return Path.home()
+    if target == "-":
+        return None
+    return _resolve(target, cwd)
+
+
+def _in_scope(path: str | None, cwd: Path | None, home: Path) -> bool:
+    """Whether the walk's current directory satisfies a rule's path scope: no
+    scope is every directory; ``.`` is the project subtree; ``~`` and
+    ``$VAR`` expand; a relative scope walks from the project directory. An
+    unknown current directory matches nothing scoped."""
+    if path is None:
+        return True
+    if cwd is None:
+        return False
+    if path == ".":
+        base = home
+    else:
+        expanded = os.path.expandvars(path)
+        if "$" in expanded:
+            return False
+        base = Path(expanded).expanduser()
+        if not base.is_absolute():
+            base = home / base
+        base = Path(os.path.normpath(base))
+    return cwd == base or base in cwd.parents
 
 
 def _approval_preview(name: str, arguments: Mapping[str, Any], raw: str) -> str:
@@ -524,7 +719,17 @@ class AgentLoop(Plugin, Loop):
     Its ``agent-loop`` config section: ``max_rounds`` bounds the tool rounds
     of one turn (default 40), ``permissions`` maps a tool name to
     ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
-    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise -- and
+    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise. ``allow`` and
+    ``deny`` hold shell-command rules for tools that run one: a rule names a
+    head -- exact or ``:*``-prefixed -- and an optional ``path`` scope; the
+    compound command splits on the shell's separator row (quote-aware, per
+    the table in this module), every subcommand must match an allow rule in
+    its own directory, and any deny match refuses -- deny first, even under
+    an ``allow`` policy. Rule hooks (``CommandRuleSpec``) answer between the
+    static rules and the review, for the commands a plugin knows. Rules sit
+    before review: an allow rule or hook is the approval (a REVIEW line
+    names it), a deny refuses without a reviewer round-trip; these rules are
+    convenience, not a security boundary. And
     ``strict_final_answer`` (default false) makes the loop ask once for a
     bare one-line answer when the final reply arrives wrapped in prose or
     markdown. ``tool_result_chars`` (default 16000) clips one tool result
@@ -549,6 +754,8 @@ class AgentLoop(Plugin, Loop):
     def __init__(self) -> None:
         self._max_rounds = 40
         self._permissions: dict[str, str] = {}
+        self._allows: tuple[_Rule, ...] = ()
+        self._denies: tuple[_Rule, ...] = ()
         self._strict_final_answer = False
         self._tool_result_chars = _TOOL_RESULT_CHARS
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
@@ -560,9 +767,12 @@ class AgentLoop(Plugin, Loop):
         # re-entrant, so a guard plugin declaring it too is harmless, and a
         # turn with no guard calls a hook with zero implementations.
         ctx.register_hookspecs(TurnSpec)
+        ctx.register_hookspecs(CommandRuleSpec)
         section = ctx.config()
         self._max_rounds = section.get("max_rounds", self._max_rounds)
         self._permissions = dict(section.get("permissions", {}))
+        self._allows = _rules(section.get("allow"))
+        self._denies = _rules(section.get("deny"))
         self._strict_final_answer = section.get("strict_final_answer") is True
         raw = section.get("tool_result_chars")
         if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
@@ -1404,6 +1614,18 @@ class AgentLoop(Plugin, Loop):
             policy = "allow" if tool.read_only else "ask"
         if policy == "deny":
             return f"(denied: {call.name})"
+        command = arguments.get("command")
+        if isinstance(command, str):
+            verdict = self._command_verdict(command)
+            if verdict is not None:
+                action, rule = verdict
+                if action == "deny":
+                    return f"(denied: {call.name} by rule {rule})"
+                self._report_review(ctx, call, f"allowed by rule {rule}")
+                return _Plan(call=call, tool=tool, arguments=arguments)
+            hooked = await self._command_hook(ctx, call, tool, arguments, command)
+            if hooked is not None:
+                return hooked
         # Review comes before the gate: a reviewer that clears the call is the
         # approval, so no operator prompt follows. Anything short of a clear
         # -- no verdict, an unavailable reviewer -- falls back to the normal
@@ -1426,6 +1648,63 @@ class AgentLoop(Plugin, Loop):
             if not await gate.ask(call.name, question):
                 self._report_review(ctx, call, "(denied by operator)")
                 return "(denied by operator)"
+        return _Plan(call=call, tool=tool, arguments=arguments)
+
+    def _command_verdict(self, command: str) -> tuple[str, str] | None:
+        """The command rules' verdict on one command string, or ``None`` when
+        no rule speaks: deny when any subcommand matches a deny rule in its
+        directory, allow when every subcommand matches an allow rule in its
+        own. The walk tracks ``cd`` -- ``cd /tmp && rm x`` evaluates ``rm``
+        under /tmp -- and an unresolvable directory matches nothing scoped. A
+        subcommand carrying a redirection or a substitution can match deny
+        rules but never an allow rule. ``None`` falls through to the rule
+        hooks, review and the gate."""
+        subs = _subcommands(command)
+        home = Path.cwd()
+        cwd: Path | None = home
+        first = ""
+        for sub in subs:
+            for rule in self._denies:
+                if _rule_matches(rule.command, sub) and _in_scope(rule.path, cwd, home):
+                    return "deny", rule.command
+            if ">" in sub or "$(" in sub or "`" in sub:
+                return None
+            for rule in (*self._allows, *_BUILTIN_ALLOWS):
+                if _rule_matches(rule.command, sub) and _in_scope(rule.path, cwd, home):
+                    first = first or rule.command
+                    break
+            else:
+                return None
+            cwd = _walk_dirs(sub, cwd)
+        return ("allow", first) if first else None
+
+    async def _command_hook(self, ctx: Context, call: ToolCall, tool: Tool, arguments: dict[str, Any], command: str) -> str | _Plan | None:
+        """One command through the rule-hook extension point, between the
+        static rules and the review -- plugins' deterministic answers for the
+        commands they know. Delivery order, first ``allow``/``deny`` wins:
+        ``deny`` refuses with its reason, ``allow`` approves; an ``ask`` or
+        any other verdict is a decline and the walk goes on; ``None``
+        declines; a failure reports in-band and steps past -- a broken hook
+        must not stop the agent and never approves in its place."""
+        caller = getattr(ctx.hook, "command_rule", None)
+        if caller is None:
+            return None
+        answers = list(caller(command=command))
+        try:
+            while answers:
+                verdict = await answers.pop(0)
+                if verdict is not None and verdict.verdict in ("allow", "deny"):
+                    break
+            else:
+                return None
+        except Exception as exc:
+            self._report_review(ctx, call, f"command rule hook failed: {exc}")
+            return None
+        if verdict.verdict == "deny":
+            reason = f": {verdict.reason}" if verdict.reason else ""
+            return f"(denied: {call.name} by hook{reason})"
+        note = f": {verdict.reason}" if verdict.reason else ""
+        self._report_review(ctx, call, f"allowed by hook{note}")
         return _Plan(call=call, tool=tool, arguments=arguments)
 
     def _report_review(self, ctx: Context, call: ToolCall, text: str) -> None:
