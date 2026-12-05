@@ -7,6 +7,8 @@ the store's emissions to the plugin's rings.
 """
 
 import pytest
+from typing import Any, cast
+
 from coco.api.config import AppConfig
 from coco.api.history import PromptHistory
 from coco.api.models import Event, Message, Session
@@ -168,8 +170,45 @@ async def test_the_store_lifecycle_reaches_the_plugin(state_home, data_home):
         assert loaded.id == session.id
         assert plugin.current() == ["ringed"]
 
-        kinds = [e.kind for e in seen]
-        assert SESSION_BEGUN in kinds and SESSION_LOADED in kinds
+        begun = [e for e in seen if e.kind == SESSION_BEGUN]
+        loaded = [e for e in seen if e.kind == SESSION_LOADED]
+        assert begun and begun[-1].detail == {"id": session.id}
+        assert loaded and loaded[-1].detail == {"id": session.id}
         appended = [e for e in seen if e.kind == HISTORY_APPENDED]
         assert appended[-1].detail == {"session": session.id, "lines": "1"}
+        await asm.rollback()
+
+
+async def test_a_refusing_bus_never_blocks_the_store(state_home, data_home):
+    """The store's emissions are best-effort: a context whose bus raises
+    cannot make begin fail, and the file still lands."""
+    bus = EventBus()
+    async with assembly(plan_of(SessionStore), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        store = ctx.select(Sessions)
+
+        class Refuser:
+            def emit(self, event):
+                raise RuntimeError("bus is gone")
+
+        cast(SessionStore, store)._ctx = cast(Any, Refuser())
+        session = Session(id="cli")
+        store.begin(session)
+        assert (data_home / f"{session.id}.jsonl").exists()
+        await asm.rollback()
+
+
+async def test_the_relocation_levers_move_the_file(state_home, tmp_path, monkeypatch):
+    """COCO_STATE_HOME relocates the store; an explicit COCO_CONFIG_HOME
+    keeps it beside the configuration -- the same levers the core names."""
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("COCO_CONFIG_HOME", str(config_home))
+
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
+        await bus.drain()
+        _plugin(ctx).append("beside the config")
+        assert (config_home / "history.yaml").exists()
         await asm.rollback()

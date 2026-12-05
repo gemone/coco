@@ -9,6 +9,7 @@ persists.
 """
 
 import contextlib
+import os
 import threading
 from pathlib import Path
 from platformdirs import PlatformDirs
@@ -42,10 +43,24 @@ _MAX_SESSIONS = 16
 _CAPACITY = 256
 
 
-def _history_file() -> Path:
+def _history_file(override: str = "") -> Path:
     """The ring store: the state home's ``history.yaml`` -- the same file, in
     the same shape, the front's own state module kept before the plugin
-    existed, so existing rings carry over untouched."""
+    existed, so existing rings carry over untouched.
+
+    The state-home levers are the core's: ``COCO_STATE_HOME`` relocates it,
+    an explicit ``COCO_CONFIG_HOME`` keeps the file beside the configuration
+    (which is what keeps a hermetic run off the real user's state), and bare
+    ``platformdirs`` is the last resort. The section's ``path`` wins over
+    all three."""
+    if override:
+        return Path(override).expanduser()
+    env_state = os.environ.get("COCO_STATE_HOME")
+    if env_state:
+        return Path(env_state).expanduser() / "history.yaml"
+    env_config = os.environ.get("COCO_CONFIG_HOME")
+    if env_config:
+        return Path(env_config).expanduser() / "history.yaml"
     return Path(PlatformDirs(appname="coco", appauthor=False).user_state_dir) / "history.yaml"
 
 
@@ -76,6 +91,7 @@ class History(Plugin):
     async def setup(self, ctx: Context) -> None:
         self._ctx = ctx
         ctx.provide(PromptHistory, "history", self)
+        self._file = _history_file(str(ctx.config().get("path", "")))
         ctx.subscribe(
             self._on_session,
             kinds=(SESSION_BEGUN, SESSION_LOADED),
@@ -109,7 +125,7 @@ class History(Plugin):
             if self._active is None:
                 self._local = ring
                 return
-        session_id = self._active
+            session_id = self._active
         self._write(session_id, ring)
         self._emit_appended(session_id, len(ring))
 
