@@ -38,9 +38,15 @@ from coco.api.tools import Tool
 #: Subscriber payloads -- event details and gate previews -- are clipped to
 #: this many characters; the model always sees the full text. A tool result
 #: keeps more: the transcript is where a human checks what the tool actually
-#: returned, while arguments and previews only need enough to identify the call.
+#: returned. REVIEW and guard texts stay here; tool arguments keep more
+#: (``_ARGS_CLIP``), enough that a front parses the event's JSON back into
+#: the call it names.
 _CLIP = 200
 _RESULT_CLIP = 4000
+
+#: Arguments on a TOOL_STARTED event: a front re-parses this JSON to name
+#: the call, so it keeps what survives that parse.
+_ARGS_CLIP = 2000
 
 #: An approval preview may run longer than an event detail: the operator is
 #: deciding on the call itself, so a file edit shows its hunks and a long
@@ -1538,7 +1544,11 @@ class AgentLoop(Plugin, Loop):
                 ctx.emit(
                     Event(
                         kind=EventKind.TOOL_STARTED,
-                        detail={"call": call.id, "tool": call.name, "args": _clip(call.arguments)},
+                        detail={
+                            "call": call.id,
+                            "tool": call.name,
+                            "args": _clip(call.arguments, _ARGS_CLIP),
+                        },
                     )
                 )
                 ctx.emit(
@@ -1576,10 +1586,11 @@ class AgentLoop(Plugin, Loop):
         result in ``results``. Single-threaded trio tasks make the shared dict
         safe without locks."""
         call = plan.call
+        started = time.monotonic()
         ctx.emit(
             Event(
                 kind=EventKind.TOOL_STARTED,
-                detail={"call": call.id, "tool": call.name, "args": _clip(call.arguments)},
+                detail={"call": call.id, "tool": call.name, "args": _clip(call.arguments, _ARGS_CLIP)},
             )
         )
         try:
@@ -1590,7 +1601,12 @@ class AgentLoop(Plugin, Loop):
         ctx.emit(
             Event(
                 kind=EventKind.TOOL_FINISHED,
-                detail={"call": call.id, "tool": call.name, "result": _clip(result, _RESULT_CLIP)},
+                detail={
+                    "call": call.id,
+                    "tool": call.name,
+                    "result": _clip(result, _RESULT_CLIP),
+                    "duration": f"{time.monotonic() - started:.3f}",
+                },
             )
         )
         results[call.id] = _ledger_result(result, self._tool_result_chars)

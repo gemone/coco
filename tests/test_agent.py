@@ -579,6 +579,35 @@ async def test_a_tool_result_reaches_the_front_whole(coco_home):
     assert len(finished[0].detail["result"]) == 1000
 
 
+async def test_tool_arguments_reach_the_front_whole_below_the_clip():
+    """TOOL_STARTED keeps arguments whole to ``_ARGS_CLIP``: a front parses
+    the event's JSON back into the call it names, so the clip sits wide
+    enough that only a multi-KB payload misses it."""
+    arguments = json.dumps({"note": "x" * 1500})
+    scripted = Message.agent(
+        "", tool_calls=(ToolCall(id="t1", name="read_thing", arguments=arguments),)
+    )
+    outcome = await scripted_turn(scripted, Message.agent("done"))
+
+    [started] = [e for e in outcome.events if e.kind is EventKind.TOOL_STARTED]
+    assert started.detail is not None
+    assert started.detail["args"] == arguments
+
+
+async def test_tool_arguments_clip_at_two_thousand_with_the_usual_marker():
+    """Past ``_ARGS_CLIP`` the arguments clip head-only with the loop's usual
+    marker: the front parses nothing and falls back to the bare tool name."""
+    arguments = json.dumps({"note": "x" * 2500})
+    scripted = Message.agent(
+        "", tool_calls=(ToolCall(id="t1", name="read_thing", arguments=arguments),)
+    )
+    outcome = await scripted_turn(scripted, Message.agent("done"))
+
+    [started] = [e for e in outcome.events if e.kind is EventKind.TOOL_STARTED]
+    assert started.detail is not None
+    assert started.detail["args"] == arguments[:2000] + "…(clipped)"
+
+
 def test_chat_exits_cleanly_on_both_quit_spellings(coco_home, monkeypatch):
     """``quit`` and ``/quit`` both end the session: the drive breaks out of the
     read loop and the session tears down with exit 0."""
@@ -2354,6 +2383,14 @@ async def scripted_turn(
     return outcome
 
 
+def settled(detail: Mapping[str, str] | None) -> dict[str, str] | None:
+    """``detail`` without ``duration``: the loop times executed calls, so a
+    finish detail stays shape-stable for exact comparison."""
+    if detail is None:
+        return None
+    return {key: value for key, value in detail.items() if key != "duration"}
+
+
 class BaseSystem(Plugin):
     """A ``system_context`` contributor: one fixed fragment."""
 
@@ -2463,7 +2500,7 @@ async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
         "the driver's spec reaches every model call unchanged"
     )
     assert ThingTool.ran_with == [{"x": 1}]
-    assert [(e.kind, e.detail) for e in outcome.events] == [
+    assert [(e.kind, settled(e.detail)) for e in outcome.events] == [
         (EventKind.TURN_STARTED, None),
         # The tool-only round finishes before the call it belongs to starts.
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
@@ -2472,6 +2509,9 @@ async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
         (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
+    [finish] = [e for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert finish.detail is not None
+    assert float(finish.detail["duration"]) >= 0.0, "the executed call is timed"
     assert ScriptedModel.on_delta_seen == [True, True], "every model call gets a sink"
     assert len({e.trace_id for e in outcome.events}) == 1, "the turn is one causal chain"
 
@@ -2497,6 +2537,7 @@ async def test_a_deny_policy_answers_the_call_without_running_the_tool():
         "t1",
         "(denied: read_thing)",
     )
+    assert "duration" not in finished[0].detail, "a refusal never ran, so there is nothing to time"
     assert [e.kind for e in outcome.events] == [
         EventKind.TURN_STARTED,
         EventKind.ASSISTANT_FINISHED,
@@ -2576,6 +2617,24 @@ async def test_a_builtin_allow_rule_runs_the_command_without_review_or_gate():
     assert StubGate.asked == []
     reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
     assert reviews == [{"call": "t1", "text": "allowed by rule ls:*"}]
+
+
+async def test_a_review_line_still_clips_at_the_identification_width():
+    """REVIEW texts keep the subscriber clip while tool arguments keep more:
+    the REVIEW line names the call, it does not carry its payload."""
+    long_reason = "the project policy says so: " + "r" * 220
+    RuleHook.calls = []
+    RuleHook.verdict = ToolVerdict("allow", long_reason)
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "make world"}'),)),
+        Message.agent("done"),
+        system_plugins=(RuleHook,),
+        tool_plugin=CommandTools,
+    )
+
+    [review] = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert review is not None
+    assert review["text"] == f"allowed by hook: {long_reason}"[:200] + "…(clipped)"
 
 
 async def test_a_deny_rule_refuses_even_under_an_allow_policy():
@@ -3239,10 +3298,13 @@ async def test_a_raising_tool_reports_the_error_and_the_loop_continues():
     )
 
     assert outcome.session.messages[2].content == "(error: boom)"
-    assert [(e.kind, e.detail) for e in outcome.events][2:4] == [
+    assert [(e.kind, settled(e.detail)) for e in outcome.events][2:4] == [
         (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": "{}"}),
         (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "read_thing", "result": "(error: boom)"}),
     ]
+    [finish] = [e for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert finish.detail is not None
+    assert float(finish.detail["duration"]) >= 0.0, "a raising tool still ran, and is timed"
     assert outcome.session.messages[-1].content == "done"
     assert outcome.failure is None
 
@@ -3605,7 +3667,7 @@ async def test_a_streamed_tool_round_keeps_its_explanatory_text(monkeypatch):
         Streamed(Message.agent("done"), body("do", "ne")),
     )
 
-    assert [(e.kind, e.detail) for e in outcome.events] == [
+    assert [(e.kind, settled(e.detail)) for e in outcome.events] == [
         (EventKind.TURN_STARTED, None),
         (EventKind.ASSISTANT_DELTA, {"text": "Let me look"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": "Let me look"}),
@@ -3616,6 +3678,9 @@ async def test_a_streamed_tool_round_keeps_its_explanatory_text(monkeypatch):
         (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
+    [finish] = [e for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert finish.detail is not None
+    assert float(finish.detail["duration"]) >= 0.0, "the executed call is timed"
     assert [m.content for m in outcome.session.messages] == [
         "hi",
         "Let me look",

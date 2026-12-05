@@ -207,7 +207,9 @@ class EventKind(StrEnum):
     provider failure itself with its full, untruncated message, kept beside the
     turn's close so analytics need not recover it from a clipped console line.
     Tool events: ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED``
-    ``{tool, result}``; ``REVIEW`` ``{call, text}``, one report about call
+    ``{tool, result[, duration]}`` -- ``duration`` is the executed call's
+    wall time in seconds, absent when the call was refused;
+    ``REVIEW`` ``{call, text}``, one report about call
     ``call`` from the tool-review extension point or the approval gate -- an
     unavailable reviewer, a gate consultation carrying the reviewer's reason,
     and an operator denial all land here; an implementation's denial lands as
