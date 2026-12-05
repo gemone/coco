@@ -12,10 +12,11 @@ to the base prompt and project files that `coco-context` already supplies:
 - make the smallest coherent change and match the surrounding code;
 - verify with the project's own test and lint commands, and report the exact
   commands and output -- never claim a check that did not run;
-- tool discipline (`read_file` / `glob` / `grep` before a write, `edit_file`
-  for existing code, `write_file` for new files, `run_command` for
-  verification; read-only commands in the working directory and /tmp are
-  allowed for reading too);
+- tool discipline (the dedicated tools are the default: `read_file` instead
+  of `cat`/`head`/`tail`, `glob` / `grep` instead of `find`/`grep(1)`;
+  `run_command` is the fallback for what no tool does -- tests, linters,
+  builds, git; read-only commands in the working directory and /tmp pass the
+  command rules);
 - stop and ask on ambiguity and before anything destructive; no commit, push,
   or pull request unless the human asks.
 
