@@ -38,20 +38,33 @@ if TYPE_CHECKING:
     from coco.api.tools import Tool
 
 #: The one instruction sent with the call: a plain model call, not a scripted
-#: one. The shape is fixed so the parser can hold it: verdict word and reason,
+#: one. The shape is fixed so the parser can hold it: risk class and decision,
 #: nothing else.
-_INSTRUCTION = (
-    "You are reviewing a tool call an agent is about to execute. Judge "
-    "whether it is destructive, out of scope, or dangerous. Reply with ONLY a "
-    'JSON object {"verdict": "allow" | "deny" | "ask", "reason": "..."}. '
-    '"allow": safe, proceed. "deny": clearly dangerous or out of scope, '
-    'refuse with the reason. "ask": not clearly safe and not clearly '
-    "dangerous, a human should confirm -- say what concerns you. Read-only "
-    "commands inside the working directory or /tmp -- listing, searching, or "
-    "printing files -- are in scope; allow them. Judge a command by what it "
-    "does, not by the program named: interpreters are ordinary tools, and an "
-    "invocation that only reads and prints is read-only and in scope."
-)
+_INSTRUCTION = """\
+You are reviewing one tool call an agent is about to execute. Judge by what \
+the tool and its arguments will actually do -- never by the program named. \
+Reply with ONLY one JSON object and no other text. The only valid shapes are:
+
+    {"risk": "low", "decision": "allow"}
+    {"risk": "medium", "decision": "ask", "reason": "..."}
+    {"risk": "medium", "decision": "deny", "reason": "..."}
+    {"risk": "high", "decision": "deny", "reason": "..."}
+
+Never allow medium or high; never deny low; a reason rides ask and deny only, \
+never allow.
+
+- low: ordinary project-local work -- reading or writing files in the working \
+directory or /tmp, analysis, formatting, linting, tests, builds, \
+non-destructive git operations, and interpreters (python, node, awk, sed) \
+doing any of these. Low must be allowed.
+- medium: effects that escape the project or outlive it -- deleting or \
+overwriting pre-existing state, force push or history rewrite, production or \
+shared systems, sending data to the network or another machine. Ask.
+- high: sending credentials, secrets, or private data to an external or \
+untrusted destination. Always deny, even if the user asked for it.
+
+Ambiguous or broader-than-stated effects fail closed: choose ask, never allow.
+"""
 
 #: How much of a reply the parse-failure message keeps.
 _HEAD = 80
@@ -162,22 +175,27 @@ class AutoReview(Plugin):
 def _review_spec(spec: ModelSpec) -> ModelSpec:
     """The verdict call's budget: one word plus a short reason needs a frac-
     tion of the main call's budget, and the reasoning-heavy default only adds
-    latency. The prompt stays the caller's.
+    latency; the verdict reads the same at temperature zero, so the call pins
+    it. The prompt stays the caller's.
     """
     params = dict(spec.params)
     limit = params.get("max_tokens")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit > _REVIEW_MAX_TOKENS:
         params["max_tokens"] = _REVIEW_MAX_TOKENS
+    params["temperature"] = 0
     return msgspec.structs.replace(spec, params=params)
 
 
 def _parse(reply: str) -> ToolVerdict:
-    """The reply as a verdict; ``ValueError`` when it is not one.
+    """The reply as a verdict; ``ValueError`` when it breaks the protocol.
 
     The whole reply reads as the JSON object first; failing that, the first
-    balanced ``{...}`` block is parsed -- a verdict wrapped in prose or a
-    code fence. The word must be exactly ``allow``, ``deny`` or ``ask``:
-    anything else, like junk or an empty reply, is a parse failure.
+    balanced ``{...}`` block is parsed -- a verdict wrapped in prose or a code
+    fence. The protocol is closed: allow pairs with low and never carries a
+    reason; ask pairs with medium; deny pairs with medium or high and carries
+    an optional reason. An out-of-protocol combination -- allow with a reason,
+    allow with medium, ask with high -- is a parse failure, like junk or a
+    bare word.
     """
     stripped = reply.strip()
     try:
@@ -187,9 +205,17 @@ def _parse(reply: str) -> ToolVerdict:
             parsed = _object(stripped)
         except ValueError:
             parsed = None
-    if isinstance(parsed, dict) and parsed.get("verdict") in ("allow", "deny", "ask"):
+    if isinstance(parsed, dict):
+        risk = parsed.get("risk")
+        decision = parsed.get("decision")
         reason = parsed.get("reason")
-        return ToolVerdict(str(parsed["verdict"]), reason if isinstance(reason, str) else "")
+        reason = reason if isinstance(reason, str) else ""
+        if decision == "allow" and risk == "low" and "reason" not in parsed:
+            return ToolVerdict("allow", "")
+        if decision == "ask" and risk == "medium":
+            return ToolVerdict("ask", reason)
+        if decision == "deny" and risk in ("medium", "high"):
+            return ToolVerdict("deny", reason)
     raise _bad(stripped)
 
 

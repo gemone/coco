@@ -8,15 +8,18 @@ plugin's strategy is a model judge. Review runs before the gate: every
 non-read-only call that passed the policy's deny check goes to the reviewer
 as one user-role prompt -- the fixed instruction, optional configured
 instructions, and the call rendered as tool name plus arguments JSON -- and
-the answer is `allow`, `deny` or `ask` with a reason. Reviews run inside the
+the answer is a closed JSON protocol: `{"risk": "low", "decision": "allow"}`
+-- allow pairs with low and never carries a reason -- `{"risk": "medium",
+"decision": "ask", "reason": "..."}`, or `{"risk": "medium" | "high",
+"decision": "deny"[, "reason"]}`; an out-of-protocol reply is a parse
+failure and fails open to the gate. Reviews run inside the
 loop's strictly serial phase: each non-read-only call adds one model
 round-trip, and N write calls in one round pay N sequential round-trips
 before any of them executes.
 
 An `allow` verdict is the approval: the call runs with no operator prompt,
 which is what makes review automatic. It leaves one `REVIEW` line before
-execution -- `auto-review allowed <tool>`, the reason appended when there is
-one. Without that line a judged call and an unreviewed one would look alike
+execution -- `auto-review allowed <tool>`. Without that line a judged call and an unreviewed one would look alike
 on screen.
 
 Deny semantics follow the loop's existing refusal path: the denial lands as
