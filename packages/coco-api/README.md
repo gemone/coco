@@ -13,6 +13,14 @@ It defines the capability protocols plugins adapt to (`Model`, `Tool`,
 name under `select`; any class of `@hookspec` methods is an extension point,
 registered with `ctx.register_hookspecs`.
 
+The display contracts are data, not widgets. `ToolView` describes one tool
+call for a front's rail and `UiSpec.tool_view` contributes such views -- first
+non-`None` wins, `None` declines, no implementations leaves the front its
+generic rail. `PanelView`, the `Panel` protocol and `PanelSpec.panels` do the
+same for front panels. Views and panels are display-only: the host renders,
+`None` declines, and a display failure fails open -- the result text stays
+what the model reads and the ledger keeps.
+
 `Model` is one wire interface: `complete(messages, *, spec, tools=None,
 on_delta=None)` returns one authoritative `Message`. `on_delta` opts into
 streaming -- the adapter calls the sink once per non-empty `Delta`, in the

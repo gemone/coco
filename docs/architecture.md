@@ -100,6 +100,7 @@ packages/
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
       history.py            # PromptHistory 协议（输入环契约：current / append）
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin；ToolsSpec.background_jobs 报告仍在运行的后台任务数）
+      ui.py                 # ToolView / PanelView 显示契约（UiSpec.tool_view / PanelSpec.panels 两个扩展点；仅显示层，宿主渲染）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/

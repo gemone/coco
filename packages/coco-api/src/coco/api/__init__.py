@@ -55,6 +55,19 @@ from coco.api.models import (
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaCoalescer, DeltaKind, DeltaSink, Model, ModelSpec
 from coco.api.tools import Tool, ToolPlugin, ToolsSpec
+from coco.api.ui import (
+    Panel,
+    PanelAction,
+    PanelField,
+    PanelHost,
+    PanelOption,
+    PanelPlugin,
+    PanelSpec,
+    PanelView,
+    ToolView,
+    UiPlugin,
+    UiSpec,
+)
 
 __all__ = [
     "AUTH",
@@ -89,6 +102,14 @@ __all__ = [
     "Message",
     "Model",
     "ModelSpec",
+    "Panel",
+    "PanelAction",
+    "PanelField",
+    "PanelHost",
+    "PanelOption",
+    "PanelPlugin",
+    "PanelSpec",
+    "PanelView",
     "Plugin",
     "PluginSetupError",
     "Priority",
@@ -109,7 +130,10 @@ __all__ = [
     "ToolPlugin",
     "ToolReviewSpec",
     "ToolVerdict",
+    "ToolView",
     "ToolsSpec",
+    "UiPlugin",
+    "UiSpec",
     "hookimpl",
     "hookspec",
 ]
