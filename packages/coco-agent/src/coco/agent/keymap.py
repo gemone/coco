@@ -50,6 +50,8 @@ DEFAULTS: tuple[Action, ...] = (
     Action("submit_prompt", ("enter",), "send", priority=True, show=True),
     Action("prompt_newline", ("shift+enter", "ctrl+j", "alt+enter")),
     Action("cancel_turn", ("ctrl+c",), "cancel", priority=True, show=True),
+    Action("approve", ("y",), "allow", show=False),
+    Action("refuse", ("n",), "deny", show=False),
     Action("quit", (), "quit", priority=True, show=True),
     Action("history_prev", ("ctrl+p",), "prev", priority=True, show=True),
     Action("history_next", ("ctrl+n",), "next", priority=True, show=True),

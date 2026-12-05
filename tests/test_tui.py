@@ -1,4 +1,4 @@
-"""The textual front: widget wiring, the input seam, the approval modal.
+"""The textual front: widget wiring, the input seam, the approval bar.
 
 textual's pilot runs the app on the test's own asyncio loop, and
 ``call_from_thread`` refuses a same-thread call -- so these tests drive the
@@ -30,7 +30,6 @@ from coco.agent.catalogue import choices, providers
 from coco.agent.tui import (
     AddModelScreen,
     AgentBlock,
-    ApprovalScreen,
     ChatApp,
     ChatUI,
     CommandPanel,
@@ -58,7 +57,7 @@ from rich.markdown import Markdown
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, Static, TextArea
+from textual.widgets import Button, Input, OptionList, Static, TextArea
 
 pytestmark = pytest.mark.anyio
 
@@ -225,8 +224,9 @@ async def test_compose_mounts_the_transcript_and_prompt():
 
 async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar():
     """Top to bottom: the conversation owns the head, then the attachment hint
-    row (hidden until an image is attached), the framed editor, then the
-    status bar -- distinct zones, no rule furniture."""
+    row (hidden until an image is attached), the approval bar (hidden until a
+    call asks), the framed editor, then the status bar -- distinct zones, no
+    rule furniture."""
     app = ChatApp(Bridge())
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
@@ -234,6 +234,7 @@ async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar()
         assert [child.id for child in children] == [
             "log",
             "attachment-hint",
+            "approval-bar",
             "prompt-row",
             "status",
         ]
@@ -683,78 +684,72 @@ async def test_ctrl_d_edits_in_the_editor_and_never_exits():
     assert not bridge.closed()
 
 
-async def test_the_approval_modal_answers_through_the_bridge():
-    """An ask pushes the modal; y answers True, escape answers False. While the
-    modal holds the floor the ribbon waits; the answer returns the thinking row
-    to the transcript."""
+async def test_the_approval_bar_answers_through_the_bridge():
+    """An ask raises the bar above the prompt; y answers True, n answers
+    False, and the buttons answer on click. While the bar is up the editor
+    cannot take focus, so a stray y lands on the approval, never in the
+    draft; the answer puts the editor back on the floor and returns the
+    thinking row to the transcript."""
     bridge = Bridge()
     app = ChatApp(bridge)
     async with app.run_test() as pilot:
         app.ask_approval('t {"x": 1}')
         await pilot.pause()
-        assert "⚠ waiting for approval" in status_text(app)
+        assert "waiting for approval" in status_text(app)
+        assert app.query_one("#approval-bar").display
+        assert app.query_one("#prompt-editor", TextArea).can_focus is False
         await pilot.press("y")
         assert ("answer", True) in queued(bridge)
         await pilot.pause()
+        assert not app.query_one("#approval-bar").display
+        assert app.query_one("#prompt-editor", TextArea).can_focus is True
         assert app.query(".thinking-row")
         assert "thinking" not in status_text(app)
-
-        app.ask_approval('t {"x": 1}')
-        await pilot.pause()
-        await pilot.press("escape")
-        assert ("answer", False) in queued(bridge)
-
         app.ask_approval('t {"x": 1}')
         await pilot.pause()
         await pilot.press("n")
         assert ("answer", False) in queued(bridge)
+        app.ask_approval('t {"x": 1}')
+        await pilot.pause()
+        await pilot.click("#allow")
+        assert ("answer", True) in queued(bridge)
+        app.ask_approval('t {"x": 1}')
+        await pilot.pause()
+        await pilot.click("#deny")
+        assert ("answer", False) in queued(bridge)
 
 
-async def test_the_approval_modal_renders_its_question_and_hint():
-    """A long preview must not collapse the modal: the container takes a real
-    width and height, titles the tool, wraps the full question and ends with
-    the muted key hint."""
+async def test_the_approval_bar_renders_its_question_and_buttons():
+    """The question renders wrapped inside the bounded body; the allow
+    button holds the focus the bar raised, so the y/n keys have a place to
+    land."""
     bridge = Bridge()
     app = ChatApp(bridge)
     question = "run_command  " + "x" * 200
     async with app.run_test(size=(100, 30)) as pilot:
         app.ask_approval(question)
         await pilot.pause()
-        assert isinstance(app.screen, ApprovalScreen)
-        box = app.screen.query_one("#approval")
-        assert box.size.height >= 4
-        assert 0 < box.size.width <= 80
-        assert box.border_title == "approve run_command"
-        rendered = app.screen.query_one("#approval-question", Static)
-        assert str(rendered.content) == question
-        assert rendered.size.height > 1, "the long question wraps"
-        hint = app.screen.query_one("#approval-hint", Static)
-        assert str(hint.content) == "y allow    n deny    esc deny"
+        static = app.query_one("#approval-question", Static)
+        assert str(static.content) == question
+        assert static.size.height > 1, "the long question wraps"
+        assert app.query_one("#allow", Button).has_focus
         await pilot.press("y")
         assert ("answer", True) in queued(bridge)
 
 
-async def test_a_long_approval_preview_scrolls_instead_of_overflowing():
-    """On a short terminal a long preview is bounded: the modal and its key
-    hints stay on screen, and the body scrolls with the arrows."""
+async def test_a_long_approval_preview_stays_bounded():
+    """A long preview is bounded above the prompt: the body scrolls instead
+    of pushing the editor off screen."""
     app = ChatApp(Bridge())
     question = "edit_file\n" + "\n".join(f"+ line {number} " + "x" * 60 for number in range(20))
     async with app.run_test(size=(70, 12)) as pilot:
         await pilot.pause()
         app.ask_approval(question)
         await pilot.pause()
-        box = app.screen.query_one("#approval")
-        hint = app.screen.query_one("#approval-hint")
-        body = app.screen.query_one("#approval-body", VerticalScroll)
-
-        assert box.region.y + box.size.height <= 12
-        assert hint.region.y + hint.size.height <= 12, "the keys stay visible"
+        body = app.query_one("#approval-body", VerticalScroll)
         assert body.max_scroll_y > 0, "the overflowing preview is scrollable"
+        assert app.query_one("#prompt-editor", TextArea).region.y > 0
 
-        await pilot.press("down")
-        await pilot.pause()
-
-        assert body.scroll_offset.y > 0
 
 
 async def test_the_session_opens_empty_with_a_ready_ribbon():

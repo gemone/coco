@@ -42,7 +42,7 @@ Status: 已实现
 | 附件提示 | 编辑框上方一行暗色文本 `images: 名称 · 大小`；输入里没有可解析图片时不存在 |
 | 状态带 | 编辑框下方两行：第一行为段式状态栏，段名 `model` / `review` / `ctx` / `tok` / `state`；左右两侧的段与顺序由 `<config>/status.yaml` 指定（缺省左 `model`+`review`、右 `ctx`+`tok`+`state`）；未知段名启动时以 stderr 报告并忽略，文件缺失或损坏时用默认布局；`ctx` 段显示最后一次已提交调用的 input tokens（`ctx 45.2k`），provider 未上报时不显示；`tok` 段显示整段会话累计 tokens（`tok 6.3k`），尚无记账时不显示；`state` 段在 thinking 时为空——thinking 状态行显示在对话区末尾（`⠋ thinking` + 右对齐耗时与会话 token 计数，如 `0:12 · 6.3k tok`；思考过程与等待正文期间显示，正文开始输出即收起，回合结束消失；窄屏省略右侧）。第二行只在有可折叠内容时出现 `ctrl+t expand · 名称`（展开后变为 `ctrl+t collapse · 名称`；名称是选中折叠块的工具名或 `thinking`），没有可提示内容时第二行不存在——已经完整显示在铁轨行上的单行工具结果不算可折叠内容。无底色 |
 
-菜单、会话面板与补全面板是输入框上方的浮动层（`overlay: screen`），不参与布局：打开或关闭它们不会改变对话区尺寸，也不会触发对话文本重排；它们同样左右留两列。审批与添加模型表单为浮层。块与块之间、记录区与编辑框之间各空一行。界面不设规则线与常驻键位行。
+菜单、会话面板与补全面板是输入框上方的浮动层（`overlay: screen`），不参与布局：打开或关闭它们不会改变对话区尺寸，也不会触发对话文本重排；它们同样左右留两列。添加模型表单为浮层；审批不是浮层，是编辑框上方的常驻区（详见「审批」）。块与块之间、记录区与编辑框之间各空一行。界面不常驻键位行。
 
 ## 块语言
 
@@ -104,17 +104,15 @@ Status: 已实现
 
 ## 审批
 
-审批以模态浮层出现，覆盖会话记录下三分之一，内含：
+审批不是浮层，是编辑框上方的一栏：提问在左，两个按钮在右，挂起时出现、回答后收起；出现时把编辑框往下推（对话区高度收缩，块不重排）。按钮标注键位，`allow (y)` / `deny (n)`，鼠标单击与按 `y` / `n` 等价。
 
-```
-╭─ approve run_command ──────────────────────╮
-│ pytest -q tests/test_core.py               │
-│ runs in the project directory              │
-│ y allow    n deny    esc deny              │
-╰────────────────────────────────────────────╯
+```text
+╭────────────────────────────────────────────────────────────────────╮
+│ run_command  pytest -q tests/test_core.py   [allow (y)] [deny (n)] │
+╰────────────────────────────────────────────────────────────────────╯
 ```
 
-正文显示工具名与参数：短调用保持一行 `名称 {json}`；较长的调用把参数展开——带 `old_string` / `new_string` 的编辑调用渲染为统一 diff，其余为缩进 JSON——超过上限时头尾保留、中间标注省略量。屏幕高度不足时正文在浮层内滚动（上下键），键提示行始终可见。事实行由工具只读属性与运行目录组成；键提示一行。审批挂起期间上下文行右端为 `⚠ waiting for approval`，会话其余部分不再接受输入。
+正文显示工具名与参数：短调用保持一行 `名称 {json}`；较长的调用把参数展开——带 `old_string` / `new_string` 的编辑调用渲染为统一 diff，其余为缩进 JSON——超过上限时头尾保留、中间标注省略量。屏幕高度不足时正文在栏内滚动（滚轮），按钮行可见；编辑框不被推离屏幕。事实行由工具只读属性与运行目录组成。审批挂起期间编辑器不可聚焦、不能提交——零散的 `y` 落在审批上，不会落进草稿；上下文行右端为 `⚠ waiting for approval`。
 
 ## 查看与记账
 
@@ -138,7 +136,8 @@ Status: 已实现
 | `alt+enter` | 插入换行；不需要 kitty 协议，在把 `ctrl+j` 并成 `enter` 的终端里仍可区分 |
 | `tab` | 接受补全；补全面板关闭时无动作，只吞掉焦点切换 |
 | `up` / `down` | 补全面板或会话面板打开时移动高亮；面板关闭时无动作 |
-| `escape` | 补全面板打开时关闭面板；否则交给当前模态（审批、菜单、表单、会话面板） |
+| `escape` | 补全面板打开时关闭面板；否则交给当前模态（菜单、表单、会话面板） |
+| `y` / `n` | 审批栏挂起时允许 / 拒绝；未挂起时无动作——编辑器聚焦时 `y` / `n` 是正文 |
 | `ctrl+t` | 展开/收回选中的折叠块（工具结果或思考；`alt+up`/`alt+down` 移动选择，默认最近一个） |
 | `ctrl+o` | 在可滚动的浮层里打开选中折叠块（工具结果或思考）的全量文本；未选中折叠块时查看当前流式回复的完整缓冲（含被尾部窗口隐去的头部） |
 | `ctrl+u` | 打开 token 记账浮层：每次已提交调用的 input/output tokens 与整段会话合计；无记录时无动作 |
@@ -157,7 +156,7 @@ prompt_newline: [alt+enter, f3]
 paste_image: alt+v
 ```
 
-可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
+可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`approve`、`refuse`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
 
 状态栏布局可在 `<config>/status.yaml` 覆盖：`left` / `right` 各为一个段名列表（段名 `model`、`review`、`ctx`、`tok`、`state`），缺省左侧 `model`、`review`，右侧 `ctx`、`tok`、`state`；未知段名以 stderr 报告并忽略，文件缺失或损坏用默认布局。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
 

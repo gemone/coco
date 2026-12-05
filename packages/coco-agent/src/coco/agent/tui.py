@@ -53,61 +53,8 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, Static, TextArea
+from textual.widgets import Button, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
-
-
-class ApprovalScreen(ModalScreen[bool]):
-    """The y/n modal over the transcript; dismissing hands the answer over.
-
-    The question is the drive's preview line -- tool name plus arguments --
-    so the title repeats only its leading tool name. The body is one wrapped
-    fact line: the preview already carries everything the modal knows. A long
-    preview on a short terminal scrolls inside the body rather than pushing
-    the key hints off screen.
-    """
-
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("y", "approve", "approve"),
-        Binding("n", "refuse", "refuse"),
-        Binding("escape", "refuse", "refuse"),
-        Binding("up", "scroll(-1)", "scroll up", show=False),
-        Binding("down", "scroll(1)", "scroll down", show=False),
-    ]
-
-    def __init__(self, question: str) -> None:
-        super().__init__()
-        self._question = question
-
-    def compose(self) -> ComposeResult:
-        tool = self._question.split(maxsplit=1)[0] if self._question.strip() else ""
-        with Container(id="approval") as box:
-            box.border_title = f"approve {tool}" if tool else "approve"
-            with VerticalScroll(id="approval-body"):
-                yield Static(Text(self._question), id="approval-question")
-            yield Static("y allow    n deny    esc deny", id="approval-hint")
-
-    def on_mount(self) -> None:
-        """Bound the body to the rows a screen leaves around the modal.
-
-        Border, padding, the hint line and the bottom margin take the rest;
-        below the bound the body scrolls (arrows), so the hints stay visible
-        however long the preview is.
-        """
-        body = self.query_one("#approval-body", VerticalScroll)
-        body.styles.max_height = max(3, self.app.size.height - 10)
-
-    def action_scroll(self, direction: int) -> None:
-        """Move the body by a few rows when the preview overflows."""
-        self.query_one("#approval-body", VerticalScroll).scroll_relative(
-            y=direction * 3, animate=False
-        )
-
-    def action_approve(self) -> None:
-        self.dismiss(True)
-
-    def action_refuse(self) -> None:
-        self.dismiss(False)
 
 
 class ViewerScreen(ModalScreen[None]):
@@ -1133,7 +1080,7 @@ class AddModelScreen(ModalScreen[None]):
 
 
 class ChatApp(App[None]):
-    """The chat front: transcript, context line, prompt, approval modal.
+    """The chat front: transcript, context line, prompt, approval bar.
 
     Runs on its own thread under textual's event loop. The trio side never
     touches widgets directly -- every entry point below is either called by
@@ -1170,11 +1117,10 @@ class ChatApp(App[None]):
     #prompt-editor { border: none; height: auto; max-height: 8; padding: 0; width: 1fr; background: transparent; }
     Input { border: round $panel; }
     Input:focus { border: round $primary; }
-    ApprovalScreen { align: center bottom; }
-    #approval { width: 70; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
-    #approval-body { height: auto; }
+    #approval-bar { display: none; height: auto; margin-top: 1; border: round $warning; background: $panel; padding: 0 1; align: left middle; }
+    #approval-body { width: 1fr; height: auto; max-height: 6; }
     #approval-question { width: 1fr; }
-    #approval-hint { height: 1; color: $text-muted; }
+    #approval-bar Button { margin-left: 1; }
     ViewerScreen { align: center bottom; }
     #viewer { width: 90; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
     #viewer-body { height: auto; }
@@ -1254,6 +1200,8 @@ class ChatApp(App[None]):
         self._review = False
         #: The ribbon's turn state: ready, thinking, running or waiting.
         self._state = "ready"
+        #: Whether the approval bar is up; y/n and its buttons answer it.
+        self._approval_open = False
         self._tool = ""
         self._turn_started: float | None = None
         #: When the first ctrl+c armed the exit; cleared by the second press,
@@ -1299,6 +1247,13 @@ class ChatApp(App[None]):
         yield VerticalScroll(id="log")
         # The row is hidden until the line names a parseable image.
         yield Static("", id="attachment-hint")
+        # Hidden until an approval asks; the bar sits above the prompt row and
+        # its buttons answer with a click, its keys with y / n.
+        with Horizontal(id="approval-bar"):
+            with VerticalScroll(id="approval-body"):
+                yield Static("", id="approval-question")
+            yield Button("allow (y)", id="allow", variant="success")
+            yield Button("deny (n)", id="deny", variant="error")
         with Horizontal(id="prompt-row"):
             yield Static(f"{_USER_GLYPH} ", id="prompt")
             yield TextArea(placeholder="message", id="prompt-editor")
@@ -1353,7 +1308,7 @@ class ChatApp(App[None]):
         """Open or close the floating menu above the editor -- the unified entry
         is a bare ``/model`` line. A modal (the add form, an approval) owns the
         floor while it is up, so the entry does nothing then."""
-        if isinstance(self.screen, ModalScreen):
+        if isinstance(self.screen, ModalScreen) or self._approval_open:
             return
         if self._menu is not None:
             self.close_menu()
@@ -1374,7 +1329,7 @@ class ChatApp(App[None]):
     def open_sessions(self, infos: Sequence[SessionInfo]) -> None:
         """Open the session picker above the editor. A modal (the add form, an
         approval) owns the floor and keeps it from opening beneath it."""
-        if isinstance(self.screen, ModalScreen):
+        if isinstance(self.screen, ModalScreen) or self._approval_open:
             return
         self.close_menu()
         self.close_commands()  # the panels never share the floor
@@ -1462,8 +1417,11 @@ class ChatApp(App[None]):
         """The completion keys exist only while the panel is up; with it down
         the key travels on to the focused widget (the menu's own list, or the
         editor's own handling). The prompt actions need the editor to own the
-        floor: while a modal (the add form, an approval) or the menu's list
-        holds it, enter and shift+enter stay theirs."""
+        floor: while a modal (the add form), the approval bar, or the menu's
+        list holds it, enter and shift+enter stay theirs. The approval keys
+        exist only while the bar is up."""
+        if action in ("approve", "refuse"):
+            return self._approval_open
         if action in ("command_down", "command_up", "close_commands"):
             return self._command_panel is not None
         if action in ("detail_up", "detail_down", "open_detail", "open_usage"):
@@ -1473,7 +1431,12 @@ class ChatApp(App[None]):
                 and self._sessions is None
             )
         if action in ("submit_prompt", "prompt_newline", "paste_image"):
-            return not isinstance(self.screen, ModalScreen) and self._menu is None and self._sessions is None
+            return (
+                not isinstance(self.screen, ModalScreen)
+                and not self._approval_open
+                and self._menu is None
+                and self._sessions is None
+            )
         return True
 
     def action_submit_prompt(self) -> None:
@@ -1674,13 +1637,46 @@ class ChatApp(App[None]):
         self.exit()
 
     def ask_approval(self, question: str) -> None:
-        """Show the approval modal; its dismissal answers through the bridge."""
-        self.approval_waiting()
-        self.push_screen(ApprovalScreen(question), callback=self._answer)
+        """Raise the approval bar above the prompt; its buttons and the y/n
+        keys answer through the bridge.
 
-    def _answer(self, ok: bool | None) -> None:
+        The editor leaves the floor while the bar is up: it can take no focus
+        and submit nothing, so a stray y lands on the approval, never in the
+        draft.
+        """
+        self.approval_waiting()
+        editor = self.query_one("#prompt-editor", TextArea)
+        editor.can_focus = False
+        self.query_one("#approval-question", Static).update(Text(question))
+        self._approval_open = True
+        self.query_one("#approval-bar", Horizontal).display = True
+        self.query_one("#allow", Button).focus()
+
+    def _answer(self, ok: bool) -> None:
+        """Take the bar down, hand the answer to the bridge, and put the
+        editor back on the floor."""
+        self._approval_open = False
+        self.query_one("#approval-bar", Horizontal).display = False
+        editor = self.query_one("#prompt-editor", TextArea)
+        editor.can_focus = True
+        editor.focus()
         self.approval_answered()
-        self._bridge.answer(bool(ok))
+        self._bridge.answer(ok)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """The bar's buttons answer like their keys."""
+        if self._approval_open:
+            self._answer(event.button.id == "allow")
+
+    def action_approve(self) -> None:
+        """y: the pending approval's allow answer; nothing pending, nothing."""
+        if self._approval_open:
+            self._answer(True)
+
+    def action_refuse(self) -> None:
+        """n: the pending approval's deny answer."""
+        if self._approval_open:
+            self._answer(False)
 
     def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
         self._append(
@@ -2018,7 +2014,7 @@ class ChatApp(App[None]):
         self._paint_ribbon()
 
     def approval_waiting(self) -> None:
-        """The approval modal holds the floor."""
+        """The approval bar holds the floor."""
         self._state = "waiting"
         self._thinking_hide()
         self._paint_ribbon()
