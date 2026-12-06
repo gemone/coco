@@ -1,15 +1,28 @@
 """The storage contract: a plugin declares its slots, the core grants the directory.
 
 The declarations are data on the class, read by the plan before any setup, and
-everything here runs without a runtime.
+the grant is resolved per call from the environment and the config. Everything
+here runs without a runtime.
 """
 
 import pytest
+from coco.api.config import AppConfig, CoreConfig, PathsConfig
 from coco.api.context import Context
 from coco.api.errors import ContractViolation
 from coco.api.plugin import Plugin, StoreSlot
+from coco.core.yaml import write_yaml
 
-from conftest import Transport, real_ctx
+from conftest import real_ctx
+
+#: The levers that move the state home; a test that declares one through the
+#: config must start with none of them set.
+LEVERS = ("COCO_STATE_HOME", "COCO_DATA_HOME", "COCO_CONFIG_HOME")
+
+
+class Storing(Plugin):
+    """One state slot and one data slot: enough to tell the two homes apart."""
+
+    stores = (StoreSlot("history"), StoreSlot("attachments", "data"))
 
 
 def test_a_slot_defaults_to_the_state_home():
@@ -54,19 +67,89 @@ def test_store_outside_setup_raises():
 def test_an_undeclared_store_name_is_refused():
     """The core stores nothing a plugin did not register, so an ask for a name
     the plugin never declared names both sides of the mismatch."""
-    ctx = real_ctx(Transport)
+    ctx = real_ctx(Storing)
 
-    with ctx.installing("Transport"), pytest.raises(ContractViolation, match="declares none"):
+    with ctx.installing("Storing"), pytest.raises(ContractViolation, match="declares none"):
         ctx.store("ghost")
 
 
-def test_a_declared_slot_is_refused_until_the_homes_exist():
-    """The grant is the core's, and the homes it grants into are not declared
-    yet: the core serves no storage, so even a declared ask is refused."""
-    class Storing(Plugin):
-        stores = (StoreSlot("history"),)
+# --- the grant ----------------------------------------------------------------
+
+
+def test_a_declared_slot_is_granted_under_the_state_home(tmp_path, monkeypatch):
+    """The grant is ``<state home>/<plugin key>/<slot>/`` and the core creates
+    it: a plugin never computes an address of its own."""
+    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path))
 
     ctx = real_ctx(Storing)
+    with ctx.installing("Storing"):
+        granted = ctx.store("history")
 
-    with ctx.installing("Storing"), pytest.raises(ContractViolation, match="no storage yet"):
-        ctx.store("history")
+    assert granted == tmp_path / "Storing" / "history"
+    assert granted.is_dir()
+
+
+def test_a_data_slot_lands_under_the_data_home(tmp_path, monkeypatch):
+    """``kind`` picks the home: state slots under the state home, a ``data``
+    slot under the data home, each under the plugin's own namespace."""
+    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path / "data"))
+
+    ctx = real_ctx(Storing)
+    with ctx.installing("Storing"):
+        assert ctx.store("history") == tmp_path / "state" / "Storing" / "history"
+        assert ctx.store("attachments") == tmp_path / "data" / "Storing" / "attachments"
+    assert (tmp_path / "data" / "Storing" / "attachments").is_dir()
+
+
+def test_the_granting_homes_are_the_configured_ones(tmp_path, monkeypatch):
+    """``core.paths`` declares the homes the grants build on, and
+    ``ctx.state_home()`` answers the same resolution."""
+    for var in LEVERS:
+        monkeypatch.delenv(var, raising=False)
+    declared = PathsConfig(state=str(tmp_path / "s"), data=str(tmp_path / "d"))
+
+    ctx = real_ctx(Storing, config=AppConfig(core=CoreConfig(paths=declared)))
+    with ctx.installing("Storing"):
+        assert ctx.store("history") == tmp_path / "s" / "Storing" / "history"
+        assert ctx.store("attachments") == tmp_path / "d" / "Storing" / "attachments"
+    assert ctx.state_home() == tmp_path / "s"
+
+
+def test_the_environment_outranks_a_configured_home(tmp_path, monkeypatch):
+    """``COCO_STATE_HOME`` is the outermost lever: a container pins the tree
+    even when the config it reads names another home."""
+    monkeypatch.delenv("COCO_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path / "env"))
+    declared = PathsConfig(state=str(tmp_path / "configured"))
+
+    ctx = real_ctx(Storing, config=AppConfig(core=CoreConfig(paths=declared)))
+    with ctx.installing("Storing"):
+        assert ctx.store("history") == tmp_path / "env" / "Storing" / "history"
+
+
+def test_a_tilde_in_a_configured_home_expands(tmp_path, monkeypatch):
+    for var in LEVERS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    ctx = real_ctx(Storing, config=AppConfig(core=CoreConfig(paths=PathsConfig(state="~/state"))))
+    with ctx.installing("Storing"):
+        assert ctx.store("history") == tmp_path / "state" / "Storing" / "history"
+
+
+def test_a_reload_that_moves_the_home_moves_the_next_grant(coco_home, monkeypatch):
+    """The homes are resolved per call from the current config: a reload that
+    rewrites ``core.paths`` redirects the next grant, with nothing cached.
+    Under the fixture's ``COCO_CONFIG_HOME`` the state first colocates beside
+    the configuration; once the config names a home, that is where it goes."""
+    monkeypatch.delenv("COCO_STATE_HOME", raising=False)
+    ctx = real_ctx(Storing)
+    with ctx.installing("Storing"):
+        assert ctx.store("history") == coco_home / "Storing" / "history", "colocated first"
+
+    for name in ("first", "second"):
+        write_yaml(coco_home / "config.yaml", {"core": {"paths": {"state": str(coco_home / name)}}})
+        ctx.reload()
+        with ctx.installing("Storing"):
+            assert ctx.store("history") == coco_home / name / "Storing" / "history"

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import platformdirs.windows
 import pytest
+from coco.api.config import PathsConfig
 from coco.core import paths
 from platformdirs.macos import MacOS
 from platformdirs.unix import Unix
@@ -32,7 +33,11 @@ def clean_env(monkeypatch):
     """
     for var in (
         "COCO_CONFIG_HOME",
+        "COCO_STATE_HOME",
+        "COCO_DATA_HOME",
         "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -165,3 +170,78 @@ def test_the_state_home_sits_beside_an_explicit_config_home(monkeypatch):
 
     assert paths.state_home() == Path("/somewhere/config")
     assert paths.state_file() == Path("/somewhere/config/state.yaml")
+
+
+# --- the declared homes: environment, then config, then the default ------------
+
+
+def test_the_state_home_ranks_environment_config_then_default(monkeypatch):
+    """Three tiers, first match wins: ``COCO_STATE_HOME``, the config's
+    ``core.paths.state``, the default. The no-arg call skips the config tier,
+    which is what the core's own files read before any configuration exists."""
+    use_platform(monkeypatch, Unix)
+    monkeypatch.setenv("XDG_STATE_HOME", "/x/state")
+    declared = PathsConfig(state="/configured/state")
+
+    assert paths.state_home() == Path("/x/state/coco"), "no config handed in"
+    assert paths.state_home(PathsConfig()) == Path("/x/state/coco"), "empty means default"
+    assert paths.state_home(declared) == Path("/configured/state")
+
+    monkeypatch.setenv("COCO_STATE_HOME", "/env/state")
+    assert paths.state_home(declared) == Path("/env/state"), "the environment wins over the config"
+
+
+def test_the_data_home_ranks_environment_config_then_default(monkeypatch):
+    use_platform(monkeypatch, Unix)
+    monkeypatch.setenv("XDG_DATA_HOME", "/x/data")
+    declared = PathsConfig(data="/configured/data")
+
+    assert paths.data_home() == Path("/x/data/coco")
+    assert paths.data_home(PathsConfig()) == Path("/x/data/coco")
+    assert paths.data_home(declared) == Path("/configured/data")
+
+    monkeypatch.setenv("COCO_DATA_HOME", "/env/data")
+    assert paths.data_home(declared) == Path("/env/data")
+
+
+def test_the_declared_homes_default_to_the_platform_directories(monkeypatch):
+    """Nothing set anywhere: platformdirs names both homes, and a declared but
+    empty section changes nothing about that."""
+    use_platform(monkeypatch, Unix)
+    monkeypatch.setenv("HOME", "/home/someone")
+
+    assert paths.state_home(PathsConfig()) == Path("/home/someone/.local/state/coco")
+    assert paths.data_home(PathsConfig()) == Path("/home/someone/.local/share/coco")
+
+
+def test_a_tilde_in_a_declared_home_expands(monkeypatch):
+    """A configured home is written the way a user writes it in a config file:
+    ``~/...`` resolves against the home directory."""
+    use_platform(monkeypatch, Unix)
+    monkeypatch.setenv("HOME", "/home/someone")
+
+    assert paths.state_home(PathsConfig(state="~/mystate")) == Path("/home/someone/mystate")
+    assert paths.data_home(PathsConfig(data="~/mydata")) == Path("/home/someone/mydata")
+
+
+def test_a_declared_state_home_outranks_the_config_home_colocation(monkeypatch):
+    """The colocation is a default, not a lever of its own: a config that
+    names a state home is the more specific ask, and is honored even under a
+    relocated ``COCO_CONFIG_HOME``. The dedicated variable still wins."""
+    monkeypatch.setenv("COCO_CONFIG_HOME", "/somewhere/config")
+
+    assert paths.state_home() == Path("/somewhere/config"), "no declaration: colocated"
+    assert paths.state_home(PathsConfig(state="/declared")) == Path("/declared")
+
+    monkeypatch.setenv("COCO_STATE_HOME", "/env/state")
+    assert paths.state_home(PathsConfig(state="/declared")) == Path("/env/state")
+
+
+def test_the_data_home_never_colocates_with_the_config_home(monkeypatch):
+    """Only state follows the configuration: the data home has no colocation,
+    the same rule coco-sessions reads on its own."""
+    use_platform(monkeypatch, Unix)
+    monkeypatch.setenv("XDG_DATA_HOME", "/x/data")
+    monkeypatch.setenv("COCO_CONFIG_HOME", "/somewhere/config")
+
+    assert paths.data_home() == Path("/x/data/coco")

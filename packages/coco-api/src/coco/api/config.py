@@ -45,9 +45,25 @@ class JournalConfig(Section, frozen=True):
     path: str = ""
 
 
+class PathsConfig(Section, frozen=True):
+    """Where plugins' local state and bulk data live.
+
+    ``state`` and ``data`` are the two homes the core grants storage slots
+    into (``<home>/<plugin key>/<slot>/``, see ``Context.store``). Empty --
+    the default -- means the platform's own directory; ``~`` expands. The
+    environment variables ``COCO_STATE_HOME`` and ``COCO_DATA_HOME`` win over
+    both, so a test or a container can relocate the tree without touching
+    the configuration it reads.
+    """
+
+    state: str = ""
+    data: str = ""
+
+
 class CoreConfig(Section, frozen=True):
     profile: str = "default"
     journal: JournalConfig = JournalConfig()
+    paths: PathsConfig = PathsConfig()
 
 
 class AppConfig(Section, frozen=True):

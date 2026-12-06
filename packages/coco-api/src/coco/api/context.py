@@ -211,9 +211,10 @@ class Context(Protocol):
 
     def state_home(self) -> Path:
         """The user's state root, with the relocation levers honored
-        (``COCO_STATE_HOME``, then a colocating ``COCO_CONFIG_HOME``, then
-        the platform's). The one resolution a plugin's own state file should
-        build on, so it lands where the core's state files do.
+        (``COCO_STATE_HOME``, then the config's ``core.paths.state``, then a
+        colocating ``COCO_CONFIG_HOME``, then the platform's). The one resolution
+        a plugin's own state file should build on, so it lands where the
+        core's state files do.
         """
         ...
 

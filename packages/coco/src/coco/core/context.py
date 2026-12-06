@@ -26,6 +26,7 @@ from coco.api.context import Context, EventHandler, ShutdownCallback, Subscripti
 from coco.api.errors import CapabilityNotFound, ContractViolation
 from coco.api.hooks import PLUGGY_PROJECT
 from coco.api.models import Event
+from coco.api.plugin import StoreSlot
 from coco.core import paths, sections
 from coco.core.constants import SHUTDOWN_TIMEOUT
 from coco.core.credentials import load as load_credentials
@@ -72,8 +73,9 @@ class RealContext(Context):
         self._caps: dict[tuple[type, str], tuple[str, object]] = {}
         self._caps_of: dict[str, list[tuple[type, str]]] = defaultdict(list)
         self._declared = {e.key: set(e.cls.provides) for e in plan.order}
-        self._stores: dict[str, set[str]] = {
-            e.key: {s.name for s in e.cls.stores} for e in plan.order
+        #: Each plugin's slots by name, the declaration `store` grants against.
+        self._stores: dict[str, dict[str, StoreSlot]] = {
+            e.key: {s.name: s for s in e.cls.stores} for e in plan.order
         }
         self._hooks: dict[str, list[object]] = defaultdict(list)
         self._shutdown: dict[str, list[ShutdownCallback]] = defaultdict(list)
@@ -143,21 +145,25 @@ class RealContext(Context):
         return cast(Section, self._configs[self._current])
 
     def store(self, name: str) -> Path:
-        """The plugin's declared storage slot.
+        """The plugin's declared storage slot: ``<home>/<plugin key>/<name>/``, created.
 
         Setup-time, like ``config``: outside setup there is no plugin the slot
-        could belong to, so asking is a violation. The core serves no storage
-        yet -- a declared name is refused until the homes exist to grant it
-        into.
+        could belong to, so asking is a violation, as is a name the plugin did
+        not declare -- the core stores nothing a plugin did not register. The
+        slot's kind picks the home, resolved on every call from the current
+        config, so a reload that moves ``core.paths`` moves the next grant.
         """
         owner = self._owner_required()
-        if name not in self._stores.get(owner, ()):
+        slot = self._stores.get(owner, {}).get(name)
+        if slot is None:
             raise ContractViolation(
                 f"plugin {owner!r} asked for store {name!r} but declares none"
             )
-        raise ContractViolation(
-            f"plugin {owner!r} asked for store {name!r}; the core serves no storage yet"
-        )
+        declared = self._app_config.core.paths
+        home = paths.data_home(declared) if slot.kind == "data" else paths.state_home(declared)
+        granted = home / owner / name
+        granted.mkdir(parents=True, exist_ok=True)
+        return granted
 
     def _owner_required(self) -> str:
         if self._current is None:
@@ -335,10 +341,13 @@ class RealContext(Context):
             self.emit(event)
 
     def state_home(self) -> Path:
-        """The user's state root, with the relocation levers honored. The one
-        resolution a plugin's own state file should build on, so it lands
-        where the core's state files do."""
-        return paths.state_home()
+        """The user's state root, with every relocation lever honored:
+        ``COCO_STATE_HOME``, the config's ``core.paths.state``, a colocating
+        ``COCO_CONFIG_HOME``, then the platform's. The one resolution a
+        plugin's own state file should build on, so it lands where the core's
+        state files do -- read per call, so a reload that moves it moves the
+        next caller's answer too."""
+        return paths.state_home(self._app_config.core.paths)
 
     def reload(self) -> None:
         """Re-read the data the assembly reads, without re-solving it.

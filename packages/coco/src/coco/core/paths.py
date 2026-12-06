@@ -14,9 +14,17 @@ can relocate them without touching ``$HOME``:
 
     COCO_CONFIG_HOME   config.yaml, profiles/, credentials.yaml, keymap.yaml, status.yaml
     COCO_STATE_HOME    state.yaml -- kept beside an explicit COCO_CONFIG_HOME
+    COCO_DATA_HOME     the plugins' bulk data
 
-The project config does *not*: it is relative to the working tree and travels
-with the repository, so relocating the user's directories must not move it.
+The state and data homes take a second lever, the configuration's
+``core.paths`` section: ``COCO_STATE_HOME`` and ``COCO_DATA_HOME`` win over
+it, and it wins over the defaults (``state_home`` and ``data_home`` say
+which). The config home stays environment-only -- the file that would
+declare it is the file found through it.
+
+The project config does *not* move with any of these: it is relative to the
+working tree and travels with the repository, so relocating the user's
+directories must not move it.
 
 Nothing is cached here on purpose: every call re-reads the environment, so a
 value set after import is honoured, and a cached default would go stale the
@@ -26,6 +34,7 @@ moment something set one.
 import os
 from pathlib import Path
 
+from coco.api.config import PathsConfig
 from platformdirs import PlatformDirs
 
 #: The application name, and the reason `appauthor=False` is passed below: on
@@ -55,23 +64,46 @@ def config_home() -> Path:
     return _home("COCO_CONFIG_HOME", Path(_dirs().user_config_dir))
 
 
-def state_home() -> Path:
+def state_home(paths: PathsConfig | None = None) -> Path:
     """The user's state root: ``~/.local/state/coco`` on Unix.
 
     The front's memory -- the remembered model selection -- is state, not
-    configuration, so it lives in the state root. An explicit
-    ``COCO_CONFIG_HOME`` keeps it beside the configuration instead: relocating
-    the configuration relocates the memory with it, which is what keeps a
-    hermetic run from reaching the real user's state. ``COCO_STATE_HOME``
-    overrides both readings.
+    configuration, so it lives in the state root, and so do the state slots
+    the core grants plugins. First match wins: ``COCO_STATE_HOME``; the
+    configuration's ``core.paths.state``; an explicit ``COCO_CONFIG_HOME``,
+    which keeps the state beside the configuration so a hermetic run never
+    reaches the real user's state; the platform's directory. The colocation
+    is a default rather than a lever of its own: a config that names a state
+    home is the more specific ask. Without ``paths`` the config tier is
+    skipped, which is what the core's own files read before any
+    configuration exists.
     """
     override = os.environ.get("COCO_STATE_HOME")
     if override:
         return Path(override).expanduser()
+    if paths is not None and paths.state:
+        return Path(paths.state).expanduser()
     explicit = os.environ.get("COCO_CONFIG_HOME")
     if explicit:
         return Path(explicit).expanduser()
     return Path(_dirs().user_state_dir)
+
+
+def data_home(paths: PathsConfig | None = None) -> Path:
+    """The user's data root: ``~/.local/share/coco`` on Unix.
+
+    Bulk data lives apart from state: a slot the core grants as ``data`` lands
+    here. ``COCO_DATA_HOME`` wins, then the configuration's ``core.paths.data``,
+    then the platform's directory -- the first and last being what coco-sessions
+    reads for its own store, so the two agree wherever the config names no
+    data home.
+    """
+    override = os.environ.get("COCO_DATA_HOME")
+    if override:
+        return Path(override).expanduser()
+    if paths is not None and paths.data:
+        return Path(paths.data).expanduser()
+    return Path(_dirs().user_data_dir)
 
 
 # --- the files themselves ----------------------------------------------------

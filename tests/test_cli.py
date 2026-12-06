@@ -100,6 +100,20 @@ def test_explain_without_p_flag_uses_the_default_profile():
     assert "profile: default" in result.output
 
 
+def test_a_configured_paths_section_leaves_the_plan_commands_alone(coco_home):
+    """`core.paths` is a core section like any other: declared homes change
+    where storage lands, not what the plan commands answer."""
+    (coco_home / "config.yaml").write_text("core:\n  paths:\n    state: ~/state\n    data: ~/data\n")
+
+    explained = runner.invoke(app, ["explain"])
+    assert explained.exit_code == 0, explained.output
+    assert "profile: default" in explained.output
+
+    doctored = runner.invoke(app, ["doctor"])
+    assert doctored.exit_code == 0, doctored.output
+    assert "default: ok" in doctored.output
+
+
 def test_explain_prints_the_selected_capabilities(monkeypatch, coco_home):
     """`explain` answers "which implementation was picked": with two providers
     of one capability and a `select`, the chosen one is in the output."""
