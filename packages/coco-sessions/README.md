@@ -9,6 +9,17 @@ keeps only `reasoning_chars`, so the ledger carries the conversation body.
 capability -- and registers through the same `coco.plugins` entry point any
 third-party store would use.
 
+## Configuration
+
+The `sessions` section is declared as `SessionsConfig` -- the definition
+`coco explain sessions` prints; a value that does not match the declared type
+fails with the field named:
+
+| field | default | constraint | notes |
+|:---|:---|:---|:---|
+| `location` | `"user"` | `"user"` \| `"project"` | the user scope rides the core's grant (`<data home>/sessions/sessions/`); `project` drops the store into `.coco/sessions`, beside the project config |
+| `keep` | 20 | at least 0 | rolling retention of the newest sessions; `0` keeps everything; the current session is never pruned |
+
 ## Storage
 
 The store writes only where the core granted it a slot (`StoreSlot("sessions",

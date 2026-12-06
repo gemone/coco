@@ -5,7 +5,7 @@ Status: 已实现
 
 本文描述**当前代码**。
 
-配置分层、入口点发现、Profile 解析、能力求解、Context 所有权、事件总线全部就位；runtime 的装配序列与生命周期也在。
+配置分层与声明式配置、存储授权、入口点发现、Profile 解析、能力求解、Context 所有权、事件总线全部就位；runtime 的装配序列与生命周期也在。
 核心不含任何内容：没有 Agent Loop，没有 provider，没有工具，没有 UI。`coco run` 装配后托管事件循环；`coco ls / explain / doctor` 只做发现与求解，不执行任何 `setup`（发现阶段会 import 插件模块）。
 
 权威始终是代码，本文是它的影子。
@@ -26,7 +26,7 @@ Status: 已实现
 flowchart TD
     caller([调用者]) -->|coco explain / doctor / ls| cli[coco CLI<br/><i>cli.py</i>]
 
-    cli --> config[分层配置<br/><i>core/config.py</i><br/>浅合并 → frozen 快照]
+    cli --> config[分层配置<br/><i>core/config.py</i><br/>浅合并与 import 拆解 → frozen 快照]
     config --> discover[入口点发现<br/><i>core/discovery.py</i><br/>读 coco.plugins 组]
     discover --> registry[Profile 注册表<br/><i>core/registry.py</i><br/>数据，不是代码]
     registry --> resolve[能力求解<br/><i>core/resolve.py</i><br/>排序 + 校验]
@@ -90,9 +90,9 @@ packages/
   coco-api/                 # 发行版 coco-api
     src/coco/api/
       models.py             # Message / TextPart / ImagePart / ToolCall / Session / Event / Provenance
-      plugin.py             # Plugin 基类（provides / requires / wants）
+      plugin.py             # Plugin 基类（provides / config_spec / stores / requires / wants）
       context.py            # Context 协议
-      config.py             # 配置模型（msgspec，frozen）
+      config.py             # 配置模型（msgspec，frozen；Section 基类与 core 节）
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
       hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约，SystemSpec 声明系统提示词契约，TurnSpec 声明回合守卫契约（TurnSnapshot → TurnVerdict | None），ToolReviewSpec 声明工具审查契约，CommandSpec 声明 run_command 的命令策略契约（command → serve/deny/None）
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
@@ -104,9 +104,10 @@ packages/
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
-      cli.py                # ls / explain / doctor / run / secret + 入口点发现的应用命令
+      cli.py                # ls / explain [plugin] / doctor / run / secret + 入口点发现的应用命令
       core/
-        config.py           # 分层配置与合并
+        config.py           # 分层配置与合并（含 import 拆解）
+        sections.py         # 插件节按声明校验与定义渲染（coco explain 的定义面）
         constants.py        # 可调常量（容量、预算、宽限）集中地
         discovery.py        # 入口点发现
         registry.py         # Profile 注册表
@@ -123,7 +124,7 @@ packages/
           __init__.py       # re-export EventBus
         plan.py             # 发现 + 求解，无副作用
         yaml.py             # 一处 YAML 读写
-        paths.py            # 一处目录解析（XDG / 平台目录）
+        paths.py            # 一处目录解析（XDG / 平台目录；state/data home 走 env > config > 默认）
       runtime/              # 生命周期，核心之外（驱动注入接缝：extra 由调用方带 key）
         app.py              # 启动与关闭序列（drive 是驱动者的协作点）
         assembly.py         # setup / 回滚 / 关闭
@@ -246,11 +247,37 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 `<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`keymap.yaml` 与 `profiles/*.yaml`，随 `COCO_CONFIG_HOME` 搬迁；`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖，`COCO_CONFIG_HOME` 显式设置时与之同目录）。
 
-每个节对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完。结构一律 `frozen=True`，配置因此天然是只读快照。
+核心的节各自对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完；声明过的插件节在求解末步过各自的声明，见「声明式配置」。结构一律 `frozen=True`，配置因此天然是只读快照。
 
 核心自己的节是 `core`：`profile` 指定装配的 profile，`journal` 控制机器级事件日志——`enabled` 默认关，`path` 缺省为状态主目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖）的 `events.jsonl`。启用时由运行时在自己的装配作用域内持有这个通配订阅，先于所有插件，从第一个事件起全量入账。
 
-**已知节里的未知键报错，未知的顶层节放行。** 前者是拼写错误（`core: {profle: fast}` 当场失败），后者是插件自己的命名空间，原样收进 `plugin_config`——核心不认识插件的字段。插件通过 `ctx.config()` 只读到自己那一节（按插件 key 命名空间），`ctx.plugin` 就是它在 profile 里的名字。
+**已知节里的未知键报错，未知的顶层节放行。** 前者是拼写错误（`core: {profle: fast}` 当场失败），后者是插件自己的命名空间，原样收进 `plugin_config`——核心不认识插件的字段。插件经 `ctx.config()` 只读到自己那一节（按插件 key 命名空间）：声明过的插件拿到按声明转换的冻结实例，未声明的拿到原样表，见「声明式配置」。`ctx.plugin` 就是它在 profile 里的名字。
+
+## 声明式配置
+
+配置与数据各只有一条收束路径，插件永不自读配置、永不自寻址存储。配置一条路：插件在类上声明 `config_spec`（`Section` struct，与 `provides` 同列）→ core 读取分层文件（含 import 拆解）→ `solve` 末步按声明逐节校验（一个 `ConfigError` 点名所有坏插件与 `$.field` 路径）→ `config(Spec)` 分发已转换的 frozen 实例；未声明 `config_spec` 的插件保持节原样透传（裸 `ctx.config()` 返回裸表），第三方渐进采纳。声明不合法（spec 非 Struct 子类）是 plan 期 `ContractViolation`，点名插件——声明坏了，操作者配置救不了。数据一条路：插件在类上声明 `stores`（`StoreSlot(name, kind)`，`kind` 选 home）→ core 在 setup 期授予 `<state|data home>/<插件键>/<name>/` 并创建目录 → 插件只写 core 给的目录（`ctx.store(name)`）。未声明的名字是 `ContractViolation`（"plugin 'x' asked for store 'y' but declares none"）——core 不为未注册的数据提供存储。两个门都在 setup 门外拒绝。core 自己的数据同一律：journal 落 state home，受 `core.journal` 开关。
+
+**一门一插件。** 声明过的插件只能经 `ctx.config(Spec)` 读冻结实例：裸 `ctx.config()` 对它抛 `ContractViolation`（裸读会绕过声明的类型），指名一个它未声明的 struct 同样拒绝。转换跑两处：solve 末步一次，`RealContext` 构造与 reload 各一次（reload 先算后换），`ctx.config(Spec)` 分发的实例是已经算好的。
+
+**字段注册规约。** 每个字段陈述四件事：键名（=字段名）、类型与约束（注解）、默认值（=生效值；没有「缺席即另一语义」的字段）、说明（struct docstring）。字段八类：布尔（精确 `bool`，永不冒充数字）；整数浮点（`Annotated` + `Meta` 值域）；枚举（`Literal`）；文本；路径（文本：`~` expanduser，相对基准在字段说明写明，空 = 默认位置）；凭据名（`credentials.yaml` 条目名，经 `ctx.secret` 读，本体不进配置）；列表与自由映射；嵌套 `Section`。禁则：字段不读环境变量（装运的 legacy 例外在字段说明注明，如 `BRAVE_API_KEY`）；未知键拒绝；`strict=False` 保留数字字符串转换（`"3"` → `3`）。
+
+**静默半工作改为具名报错。** 值不合声明类型是 `ConfigError`，点名插件与 `$.field`，求解一次报完。实锤：trace 的 `enabled: "false"` 曾因「非 `False` 即视为开」让带引号的值表示开启；sessions 的 `location: mars` 曾静默回落 `user`。数字字符串的宽松转换保留。
+
+**目录内容。** `core.paths.state` / `core.paths.data` 声明化（`PathsConfig`）。优先级 env > config > 默认：`COCO_STATE_HOME` / `COCO_DATA_HOME` 压过配置，配置压过平台目录（Unix 为 `~/.local/state/coco` 与 `~/.local/share/coco`）；显式 `COCO_CONFIG_HOME` 让 state home 随配置同目录，这是默认而非杠杆。config home 本身是鸡蛋边界——声明它的文件要经它才找得到——所以 `COCO_CONFIG_HOME` 保持 env-only；项目配置不随任何杠杆移动，始终相对工作树。
+
+**import 拆解。** 顶层 `import:` 列表把一份配置拆成多份：条目相对当前文件；glob 条目按文件名排序展开，无匹配即空；普通条目必须存在；绝对路径拒绝。递归读取，环 = `ConfigError` 点名链路；主文件自身的键压过全部 import，import 列表后者覆盖前者；拆出的片与主文件走同一条校验路。`import` 键是读取指令，不进合并结果：
+
+```yaml
+# ~/.config/coco/config.yaml
+import:
+  - config.d/*.yaml
+core:
+  profile: agent
+```
+
+**存储授权。** `StoreSlot` 是请求而非地址：`name` 是插件命名空间下的一个裸目录名（空、`.`、`..`、带分隔符的名字在构造时拒绝——它能寻址到别人名下），`kind` 选 home。`ctx.store(name)` 返回 `<home>/<插件键>/<name>/`，目录由 core 在授予时创建；home 每次调用按当前配置解析，reload 搬走 `core.paths` 即搬走下一次授予。装运的迁移是一次性的：history 与 sessions 授权前的旧落点在首个 setup 迁入授予目录，从不覆盖已存在的文件，迁移后列表与恢复照常。重定位是声明内的例外：`sessions.location: project`（`.coco/sessions`，随仓库走）与插件自己节的路径字段（`history.path`、`trace.path`）；trace 的操作者指定路径是具名例外——它是操作者点的文件，不走 store。
+
+**呈现。** `coco explain <plugin>` 打印一个插件的声明定义：docstring、FIELDS 表（名字 / 类型 / 默认 / 约束）与 SET 当前值；坏节先打印定义再红字报错，退出码 2；未声明节打印一行透传说明。`explain core` 渲染 core 自己的节，SET 只列偏离默认的字段。`coco doctor` 逐 profile 求解，坏节以 `<profile>: FAIL —` 红字点名，退出码 1。
 
 ## Profile
 
@@ -272,6 +299,7 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 | `select` 指名的能力没有任何提供者 | `select NoSuchProtocol = 'x' names no capability` |
 | 同一实现名被两个插件提供 | `implementation 'l' is claimed by both …` |
 | `requires` 成环 | `dependency cycle among: …` |
+| 声明的配置节校验失败 | ``plugin 'x' configuration failed validation: Expected `int`, got `str` - at `$.keep` `` |
 
 空插件列表不属于任何一类——`Plan(order=())` **是成功的结果**。校验器是用来拦写错的，不是用来拦空集的。
 
@@ -318,15 +346,15 @@ provider:
 
 一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 带本回合的 `{"reply"}`，回合被 provider 错误中止时另带 `{"error"}` 类别，并同时发一条 `ERROR` 事件携带错误全文。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。工具轨迹同样上屏：铁轨行的标题、状态与折叠体由 `UiSpec.tool_view` 扩展点贡献的 ToolView 绘出（`coco-tools` 逐内置与 web 工具装运视图实现），宿主渲染视图并把 TOOL_FINISHED 的 `duration`（执行的墙钟秒数，字符串）格式化后接在状态之后（`exit 0 · 4.2s`）；无视图的工具回退到参数摘要与原始结果，台账与导出永远携带原始结果文本。
 
-会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——比盘上已折叠数长的列表落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)），不比它长的列表是折叠结果、落 `compact` 行（payload 重置累计）。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`；模型的思考单独落盘：全文追加进 `{id}.reasoning.jsonl`（按调用一行 `{seq, ts, call, text}`），消息行只留 `reasoning_chars`，读侧经 `SessionStore.reasoning()` 取全文，账本不携带思考正文；旧格式会话的内联 `reasoning` 仍照原样读取。带图回合在消息内写入内容部件：文本部件原样，图片部件只存 `media_type`、`name` 与 `ref`；图片字节落在 `assets/{id}/{sha256}.{ext}`，同会话按内容去重，临时文件加原子改名落盘，且先于行追加。读侧只在恢复会话时把 `ref` 回读成 base64 `data`，列表、标题与计数器只做结构折叠、不碰资源目录；资源缺失、`ref` 非法或文件改名导致目录对不上时，该部件降级为 `[image missing: name]` 文本，会话照常打开。`keep` 裁剪会话时一并删除其资源目录。目录可配：顶层 `sessions` 节，`location` 是 `user`（数据主目录，`COCO_DATA_HOME` 可搬迁，默认 `~/.local/share/coco/sessions`）或 `project`（`.coco/sessions`）；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
+会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——比盘上已折叠数长的列表落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)），不比它长的列表是折叠结果、落 `compact` 行（payload 重置累计）。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`；模型的思考单独落盘：全文追加进 `{id}.reasoning.jsonl`（按调用一行 `{seq, ts, call, text}`），消息行只留 `reasoning_chars`，读侧经 `SessionStore.reasoning()` 取全文，账本不携带思考正文；旧格式会话的内联 `reasoning` 仍照原样读取。带图回合在消息内写入内容部件：文本部件原样，图片部件只存 `media_type`、`name` 与 `ref`；图片字节落在 `assets/{id}/{sha256}.{ext}`，同会话按内容去重，临时文件加原子改名落盘，且先于行追加。读侧只在恢复会话时把 `ref` 回读成 base64 `data`，列表、标题与计数器只做结构折叠、不碰资源目录；资源缺失、`ref` 非法或文件改名导致目录对不上时，该部件降级为 `[image missing: name]` 文本，会话照常打开。`keep` 裁剪会话时一并删除其资源目录。目录可配：顶层 `sessions` 节（声明的 `SessionsConfig`，`coco explain sessions` 渲染）。`location` 是 `user`——默认，落 core 授予的存储槽 `<data home>/sessions/sessions/`（插件键，再槽名；`COCO_DATA_HOME` 可搬迁）——或 `project`（`.coco/sessions`，随仓库走）；授权前旧落点（`<data home>/sessions/` 一级）的转录、思考侧车与 `assets/` 树在首个 setup 迁入授予目录，从不覆盖已存在的文件；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
 
 三个恢复入口：`coco chat` 默认续上次的会话；`coco agent` 默认新建，只有 `--resume` 才载入存储（`--new` 对两者都强制开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/new` 开新会话（等同于面板首行的 `/sessions new`：存储预留新 id、记录区清空、报告 `new session <id>`），`/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端按名打开 `agent-panels` 贡献的 sessions 面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
 
 `/compact` 把当前会话交给 `session_context` 扩展点修改。契约在 `coco.api.hooks.SessionSpec`：驱动以会话的完整消息列表加当前选择的适配器与已解析 spec 调用 `session_context(messages, model, spec)`；实现是 async 的，pluggy 把各实现的协程一次性交给驱动，驱动按 pluggy 的交付顺序逐个 await，第一个非 None 的回答就是替换列表；`None` 婉拒（上下文不变），实现抛错则向上传播——驱动只上报 `ProviderError`，其余异常与回合失败同路径展开，失败与婉拒是两种结局；没有实现时钩子不存在。装运实现是 `coco-compaction` 发行版（插件 `compaction`，在其 `setup` 里注册 hookspec 与实现）：把最近 `keep_turns`（配置 `compaction: {keep_turns: 2}`）个用户回合之外的旧回合经当前模型摘要。钩子直接 await 模型调用，摘要以 delta 事件流式过总线，折叠收尾发一条空回复的 `ASSISTANT_FINISHED` 关闭前端活动块；provider 失败向上抛出，由驱动上报。压缩是契约的一种装运实现，契约允许任何修改上下文的实现。驱动的流程：无钩子 → 报告 `no compaction plugin in this profile`；全部婉拒 → `nothing folded`；实现抛错 → 以 `(...)` 上报异常；被取消 → `(fold cancelled)`；拿到列表则就地替换会话消息、`turn_done` 落 `compact` 行、前端重放折叠后的记录、报告 `folded N -> M messages`。
 
-命令规则在审查之前跑一步确定性判定。`agent-loop.allow` / `agent-loop.deny` 各是一组命令规则：一条规则点名一个头部（精确或 `:*` 前缀）加可选的 `path` 作用域（`.` 是项目子树，`~` 与 `$VAR` 展开，相对作用域从项目目录走）；复合命令按所在 shell 家族的分隔符表拆开——表与选择都在 `coco.api.shells`（平台决定：POSIX 说 bash，Windows 说 PowerShell），工具的进程调用与规则层的拆分器读同一个名字，永不互相说谎；拆分器引号感知、转义感知、`$()` 与反引号体整体跳过、行内注释舍弃——逐子命令沿 `cd` 跟踪目录（`cd /tmp && rm x` 的 `rm` 在 /tmp 下评估，裸 `cd` 回家，`cd -` 与解不开的目录不命中任何作用域），allow 需要每个子命令在自己的目录里命中，任一 deny 命中即拒：deny 优先，`allow` 策略下也拒；带重定向或命令替换的子命令永不命中 allow（它们能写规则看不见的东西），`find` 因 `-delete`/`-exec` 有意缺席内置集；内置只读集零配置生效（检查类头部、git 只读形态、`uv run pytest`/`ruff`；PowerShell 行点名 cmdlet 而非别名——别名表是动态的，`rm` 在 PS 里指 `Remove-Item`），配置的 allow 追加在内置之后。工具的文件引导策略（cat/head/ls 改走文件工具）是 bash 分词器，其他 shell 上一律婉拒，规则与审查照常。规则判定之后、模型审查之前，`CommandRuleSpec` 钩子按交付顺序应答自己认识的命令——`allow` 即批准（一条 REVIEW 点名），`deny` 即拒签，`ask` 不是钩子的答案，钩子不能决就婉拒；钩子失败同审查一样 fail-open，报告一条 REVIEW 后照常走。这些规则与钩子是便利层，不是安全边界——引号、展开与拆分器看不见的东西照旧穿过，硬保证要靠人。
+命令规则在审查之前跑一步确定性判定。`agent-loop.allow` / `agent-loop.deny` 各是一组命令规则：一条规则点名一个头部（精确或 `:*` 前缀）加可选的 `path` 作用域（`.` 是项目子树，`~` 与 `$VAR` 展开，相对作用域从项目目录走）；复合命令按所在 shell 家族的分隔符表拆开——表与选择都在 `coco.api.shells`（平台决定：POSIX 说 bash，Windows 说 PowerShell），工具的进程调用与规则层的拆分器读同一个名字，永不互相说谎；拆分器引号感知、转义感知、`$()` 与反引号体整体跳过、行内注释舍弃——逐子命令沿 `cd` 跟踪目录（`cd /tmp && rm x` 的 `rm` 在 /tmp 下评估，裸 `cd` 回家，`cd -` 与解不开的目录不命中任何作用域），allow 需要每个子命令在自己的目录里命中，任一 deny 命中即拒：deny 优先，`allow` 策略下也拒；`python -m X` 与 `uv run python -m X` 以工具形匹配规则——规则看到 `X` 与 `uv run X`，deny 与 allow 双向同看原形与模块形，实际执行与钩子收到的仍是原文；带写文件重定向、输入重定向（`<`）或命令替换的子命令永不命中 allow——它们能写或运行规则看不见的东西（进程替换 `<(...)` 执行命令），无害的流搬移（`2>&1`、`>/dev/null` 及同类）在拆分前剥除——拆分器会在 `&` 处切开 `2>&1`——剥除只改匹配视图，不再取消命中；`find` 因 `-delete`/`-exec` 有意缺席内置集；内置只读集零配置生效（检查类头部、git 只读形态、`uv run pytest`/`ruff`、pyright/mypy/pylint/flake8 的裸形与 `uv run` 形；PowerShell 行点名 cmdlet 而非别名——别名表是动态的，`rm` 在 PS 里指 `Remove-Item`），`builtin_rules`（默认 true）把内置集加进 allow 侧、false 只留配置的规则，配置的 allow 追加在内置之后。工具的文件引导策略（cat/head/ls 改走文件工具）是 bash 分词器，其他 shell 上一律婉拒，规则与审查照常。规则判定之后、模型审查之前，`CommandRuleSpec` 钩子按交付顺序应答自己认识的命令——`allow` 即批准（一条 REVIEW 点名），`deny` 即拒签，`ask` 不是钩子的答案，钩子不能决就婉拒；钩子失败同审查一样 fail-open，报告一条 REVIEW 后照常走。这些规则与钩子是便利层，不是安全边界——引号、展开与拆分器看不见的东西照旧穿过，硬保证要靠人。
 
-自动审查挂在工具调用的执行前，位于门槛之前。契约在 `coco.api.hooks.ToolReviewSpec`，覆盖每一个非只读调用——permissions 配置放行的、默认策略放行的，都在策略 deny 判定之后、门槛询问之前接受审查；只读工具整段跳过。实现的规格与 `session_context` 同构：async hookspec，pluggy 按交付顺序逐个 await，第一个非 None 的裁决生效，`None` 婉拒（轮到下一实现，全部婉拒则回落到正常审批路径）；实现抛错则由循环兜住，发一条 `REVIEW` 事件携带 `(auto-review unavailable: ...)`，同样回落正常审批路径；门槛的 `ask` 升级与操作者拒绝同样发 `REVIEW` 事件，拒绝理由不再只留在工具结果里——审查是安全网，fail-open 是契约的一部分，坏掉的审查器只报告、不挡路，也绝不在没把握时替人放行。`allow` 就是批准：调用直接执行，不再弹人工审批，执行前发一条 `REVIEW` 事件（`auto-review allowed <工具名>`，有理由时附理由）——放行本身不留别的痕迹，没有这一行，被审查的调用与未审查的调用在屏幕上无从分辨。`deny` 走循环既有的拒签路径：`(auto-review denied: <理由>)` 成为该调用的结果文本，TOOL_STARTED / TOOL_FINISHED 照发，模型读到理由并调整，回合继续。`ask` 升级：循环带着审查器的理由弹门槛重问操作者，无论该调用原本走哪条放行路径——审查前置，所以这就是它唯一的一次询问；操作者的否落在 `(denied by operator)`，接不到 UI 的升级拒绝调用——无法送达人类的升级不能默默放行。装运实现是 `coco-auto-review` 发行版（插件 `auto-review`）：一次非流式模型调用当裁判，prompt 是一条 user 消息（固定审查指令 + 配置的 `auto-review.instructions` + 工具名与参数 JSON），回复按封闭协议解析——只认 `{"risk", "decision"[, "reason"]}` 的组合：allow 只配 low 且禁 reason，ask 只配 medium，deny 配 medium/high 且 reason 可选——越出组合即解析失败，与 provider 失败同归 fail-open 路径；裁决调用钉死 temperature 0。没有审查插件时钩子不存在，循环静默跳过。局限要说清：参数是模型生成的文本，直接进入裁判的 prompt，裁判可被其诱导，严格的解析只约束回复的形状，约束不了判断本身；裁判与发起调用的回合共用同一个模型与 spec，且只看见这一次调用，不见会话上下文；审查器补充权限与门槛，从不取代它们。审查也不免费：审查严格串行在阶段一里，一轮里 N 个非只读调用要付 N 次串行的模型往返，全部裁决落地之后才轮到任何调用执行。`auto-review.enabled`（默认 true）在插件 setup 时读取，与 `instructions` 一样容忍垃圾值：禁用时 `review_tool` 立即婉拒（返回 `None`，零模型调用），改动在进程启动时生效，重载不重建插件。驱动装配后探测 `ReviewGuard` 能力并把状态交给前端；TUI 在审查生效（插件在场且启用）时于状态行模型与回合状态之间显示 `🛡 auto-review` 徽标，缺席或禁用时不显示，行模式没有状态行。
+自动审查挂在工具调用的执行前，位于门槛之前。契约在 `coco.api.hooks.ToolReviewSpec`，覆盖每一个非只读调用——permissions 配置放行的、默认策略放行的，都在策略 deny 判定之后、门槛询问之前接受审查；只读工具整段跳过。实现的规格与 `session_context` 同构：async hookspec，pluggy 按交付顺序逐个 await，第一个非 None 的裁决生效，`None` 婉拒（轮到下一实现，全部婉拒则回落到正常审批路径）；实现抛错则由循环兜住，发一条 `REVIEW` 事件携带 `(auto-review unavailable: ...)`，同样回落正常审批路径；门槛的 `ask` 升级与操作者拒绝同样发 `REVIEW` 事件，拒绝理由不再只留在工具结果里——审查是安全网，fail-open 是契约的一部分，坏掉的审查器只报告、不挡路，也绝不在没把握时替人放行。`allow` 就是批准：调用直接执行，不再弹人工审批，执行前发一条 `REVIEW` 事件（`auto-review allowed <工具名>`，有理由时附理由）——放行本身不留别的痕迹，没有这一行，被审查的调用与未审查的调用在屏幕上无从分辨。`deny` 走循环既有的拒签路径：`(auto-review denied: <理由>)` 成为该调用的结果文本，TOOL_STARTED / TOOL_FINISHED 照发，模型读到理由并调整，回合继续。`ask` 升级：循环带着审查器的理由弹门槛重问操作者，无论该调用原本走哪条放行路径——审查前置，所以这就是它唯一的一次询问；操作者的否落在 `(denied by operator)`，接不到 UI 的升级拒绝调用——无法送达人类的升级不能默默放行。装运实现是 `coco-auto-review` 发行版（插件 `auto-review`）：一次非流式模型调用当裁判，prompt 是一条 user 消息（固定审查指令 + 配置的 `auto-review.instructions` + 工具名与参数 JSON），固定审查指令把经 heredoc 或管道（`<<`、`<<<`、`| python`、`| bash`）喂内容给解释器或写文件命令的调用视为专用工具的活：medium 起评、倾向 deny、理由点名工具（文件内容给 write_file，代码落成文件再运行），回复按封闭协议解析——只认 `{"risk", "decision"[, "reason"]}` 的组合：allow 只配 low 且禁 reason，ask 只配 medium，deny 配 medium/high 且 reason 可选——越出组合即解析失败，与 provider 失败同归 fail-open 路径；裁决调用钉死 temperature 0。没有审查插件时钩子不存在，循环静默跳过。局限要说清：参数是模型生成的文本，直接进入裁判的 prompt，裁判可被其诱导，严格的解析只约束回复的形状，约束不了判断本身；裁判与发起调用的回合共用同一个模型与 spec，且只看见这一次调用，不见会话上下文；审查器补充权限与门槛，从不取代它们。审查也不免费：审查严格串行在阶段一里，一轮里 N 个非只读调用要付 N 次串行的模型往返，全部裁决落地之后才轮到任何调用执行。`auto-review.enabled`（默认 true）在插件 setup 时读取，与 `instructions` 同走声明的节：值不合声明类型是配置错误点名字段。禁用时 `review_tool` 立即婉拒（返回 `None`，零模型调用），改动在进程启动时生效，重载不重建插件。驱动装配后探测 `ReviewGuard` 能力并把状态交给前端；TUI 在审查生效（插件在场且启用）时于状态行模型与回合状态之间显示 `🛡 auto-review` 徽标，缺席或禁用时不显示，行模式没有状态行。
 命令拦截挂在 `run_command` 的 shell 启动之前。契约在 `coco.api.hooks.CommandSpec`：`command_policy(command) -> CommandVerdict | None`，同步 hookspec，pluggy 交付各实现的裁决，工具取第一个非 `None`——后注册者覆盖内置策略。裁决三态：`serve` 不启动 shell，直接以 `tool` + `arguments` 调用文件工具，结果加 `[served by <tool>]` 前缀返回；`deny` 以理由作为该调用的错误文本（`(error: ...)`，拦截不会推高无进展计数）；`None` 照原样执行。内置实现随 `coco-tools` 发行（`CodingTools.command_policy`）：只读单命令（`cat`、`head`、`ls`、单文件 `grep`）改道 `read_file`/`glob`，写类（`sed -i`、`tee`、来自普通写入命令的重定向，目标不在 `/dev`、`/tmp`、`/proc` 下）拒绝并指名 `edit_file`/`write_file`；heredoc / here-string 输入（`cat << EOF > f`、`python3 << 'PY'`、`xargs <<< "$t"`；算术左移与引号内的 `<<` 不算）先于一切拒绝并指名 `write_file`——内容先落文件再运行，经输入喂给解释器或写入命令正是专用工具要堵的口子；管道、链、命令替换、通配符一律不介入。`tools.intercept_commands: false` 关闭拦截。eval 沙箱孪生携带同一策略，parity 测试用同一命令表钉住两边裁决一致。`read_file` 的 `pattern`（文件内逐行正则）、`glob`（列目录）、`offset`/`limit`（分段读）是 `serve` 改道的落点，模型也可以直接使用。
 
 系统提示词由 `system_context` 扩展点组装，契约在 `coco.api.hooks.SystemSpec`：每回合开始前，循环以 `root`（进程工作目录）和当前会话调用 `system_context(root, session)`，pluggy 把各实现的片段一次性交付，循环用空行连接所有非 None 片段，放进当回合的 `ModelSpec.system`（frozen，贡献了内容就复制一份；无贡献则原样交还驱动）。失败向上传播，与 `session_context` 同一条路径：失败与婉拒是两种结局。系统提示词不进入会话消息、不落盘：它是每次调用的状态，压缩摘要等一切历史机制都不感知它。提示词是组合式的：任何插件都可以贡献一个片段，例如 `coco-code-agent` 发行版的 `code-prompt` 就这样给默认 assembly 加上编码工作方式——profile 把 `context` 排在片段之后，pluggy 后注册先交付，因此基础提示词在前、人格片段续写在后。适配器按各自线格式安放：Anthropic 的顶层 `system`、Chat Completions 的首条 system 消息、Responses API 的 `instructions`；空串表示请求不带。装运实现是 `coco-context` 发行版（插件 `context`）：固定的一段基础指令（说明 coco 是编码 agent、工作目录、工作方式）+ 可配置的 `instructions` 追加文本 + 从工作目录逐级向上找到的 `AGENTS.md` 与 `CLAUDE.md`（外层先、近层后，同一路径只读一次，读不了的跳过；字符预算 `max_chars` 从前往后花，越界的文件截断并标注）。文件每回合重读，回合之间改动立即生效；配置节 `context: {files, max_chars, instructions}`。另一个装运实现是 `coco-clock` 发行版（插件 `clock`）：每回合读取本机本地时间，返回一行 ISO 8601 加英文星期，例如 `Current local time: 2026-11-11T14:23:05+08:00 (Wednesday).`；无配置、无状态，profile 把它排在 `context` 之前，基础提示词先交付、时间片段随后。

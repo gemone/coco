@@ -63,7 +63,11 @@ handed-back instance is frozen, defaults applied, constraints enforced, and
 unknown keys refused. For a plugin that declares no `config_spec`, the raw
 `ctx.config()` call still returns the verbatim `[<plugin>]` table; a declared
 plugin's raw call is a `ContractViolation` -- one door per plugin keeps a
-declared section from being read past its declared types.
+declared section from being read past its declared types. Naming a struct the
+plugin did not declare is refused too, and a broken declaration -- a
+`config_spec` that is not a struct subclass -- is a plan-time
+`ContractViolation` naming the plugin: the plugin's declaration is broken, and
+no operator configuration can fix it.
 
 Fields follow the registration spec. Every field states four things: the key
 (the field name), the type and constraints (the annotation), the default (the
@@ -96,7 +100,9 @@ class MyPlugin(Plugin):
     stores = (StoreSlot("sessions"), StoreSlot("attachments", "data"))
 ```
 
-`name` is the directory name under the plugin's namespace: the core grants
+`name` is the directory name under the plugin's namespace -- one bare
+directory name: empty, `.`, `..`, or anything carrying a separator is refused
+when the slot is built -- the core grants
 `<state or data home>/<plugin key>/<name>/`, the slot's `kind` picks the home,
 and the core creates the directory. Declaring a slot is asking the core for
 storage -- a plugin that declares nothing gets none, and `ctx.store` for an

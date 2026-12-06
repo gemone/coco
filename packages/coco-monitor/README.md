@@ -55,5 +55,10 @@ monitor:
   enabled: true
 ```
 
+The section is declared as a struct (`MonitorConfig`, what `coco explain
+monitor` prints): `lookback` and `max_tokens` are at least 1, `max_retries`
+at least 0, and a value that does not match the declared type fails with the
+field named.
+
 The plugin depends on `coco-api` alone: it is a wire adapter and a role
 prompt, not a fork of the loop.

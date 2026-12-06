@@ -40,8 +40,11 @@ loop's command rules and the reviewer apply whatever the shell says.
 returns its exit code and output; a timeout kills the command's process group
 and keeps the partial output. A call may set `timeout`, up to the foreground
 cap: 180 s by default, configurable through the `tools` config section key
-`timeout_cap`. `background=true` starts the command as a task instead, returns
-its task id, and ignores `timeout` -- longer work outlives the turn. The `task`
+`timeout_cap` (greater than 0). The section is the declared `ToolsConfig` --
+what `coco explain tools` prints -- and a value that does not match the
+declared type fails with the field named. `background=true` starts the
+command as a task instead, returns its task id, and ignores `timeout` --
+longer work outlives the turn. The `task`
 tool inspects it with `status`, `logs`, `stop` and `list`; logs live in a
 per-process temporary directory, one file per job. The toolset's `teardown`
 kills every remaining job process group and removes that directory when the
@@ -88,7 +91,8 @@ pages.
 `web_search(query, count=8)` -- a web search, the results as title-url lines.
 A Brave Search API key switches to the reliable backend, found by precedence:
 `web-fetch.brave_key` (the key inline), `web-fetch.brave_secret` (a
-`credentials.yaml` name, read through `ctx.secret`), or the `BRAVE_API_KEY`
+`credentials.yaml` name, written with `coco secret set`, read through
+`ctx.secret`), or the `BRAVE_API_KEY`
 environment variable (a legacy lever); the keyless DuckDuckGo Lite backend is
 best-effort and loses to bot
 challenges, where the error says what to configure.

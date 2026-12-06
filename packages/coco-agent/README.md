@@ -10,23 +10,44 @@ the core never imports.
   until a plain reply. Each round resolves every tool call in order -- permission policy,
   argument parsing, the approval gate, one call at a time -- then runs the
   approved calls together; results land in the session in call order. The
-  `agent-loop` section of `config.yaml` sets `max_rounds` (default 40) and
-  per-tool `permissions` (`allow` / `ask` / `deny`; an unlisted read-only tool
-  behaves as `allow`, the rest as `ask`) plus shell-command rules: `allow` and
-  `deny` name a head (exact or `:*` prefix) with an optional `path` scope; the
-  shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows) and
-  the compound command splits quote-aware on its separator row, every
+  `agent-loop` section is declared as `LoopConfig` -- the definition
+  `coco explain agent-loop` prints; a value that does not match the declared
+  type fails with the field named:
+
+  | field | default | constraint | notes |
+  |:---|:---|:---|:---|
+  | `max_rounds` | 40 | at least 1 | tool rounds per turn; a reply still wanting tools at the limit gets one closing round without them |
+  | `permissions` | `{}` | tool -> `allow` / `ask` / `deny` | an unlisted read-only tool behaves as `allow`, the rest as `ask` |
+  | `allow`, `deny` | `[]` | a bare string or a `{command, path}` table | shell-command rules; `command` names a head (exact or `:*` prefix), `path` scopes the rule to one directory |
+  | `builtin_rules` | true | bool | adds the built-in read-only inspection set to the allow side; false leaves only the configured rules |
+  | `strict_final_answer` | false | bool | the loop judges the final reply by its shape (below) |
+  | `tool_result_chars` | 16000 | at least 0 | clips one tool result into the ledger head-and-tail around a `…(clipped N chars)` marker; 0 disables |
+  | `rate_limit_retries` | 4 | at least 0 | waits one model call makes after a rate limit; 0 disables the waits |
+  | `rate_limit_base_seconds` | 2.0 | at least 0 | the first wait; each retry doubles it, capped at 60 s |
+
+  The shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows)
+  and the compound command splits quote-aware on its separator row; `python -m
+  x` and `uv run python -m x` match the rules by their tool form -- the rules
+  see `x` and `uv run x`, deny and allow alike see the raw and the module
+  form, and the command that runs and the rule hooks keep what the model
+  wrote. The harmless stream moves (`2>&1`, `>/dev/null` and friends) are
+  stripped from the line before the split and no longer disqualify an allow
+  match; a redirect that writes a file, an input redirection (`<`) or a
+  substitution still does -- process substitution runs a command. Every
   subcommand must match an allow rule in its own directory, any deny match
-  refuses; a built-in read-only inspection set applies with no configuration,
-  and `CommandRuleSpec` hooks answer between the rules and the review. `strict_final_answer` (default
-  false) makes the loop judge the final reply by its shape: several lines, a
-  long explanation, markdown emphasis or code, or a list opening each earn one
-  corrective call asking for the bare value. The wrapped reply never lands; a
-  correction that comes back unusable keeps it, since the wrapped answer still
-  beats a marker. `tool_result_chars` (default 16000, `0` disables) clips one
-  tool result into the ledger, keeping its head and tail around a
-  `…(clipped N chars)` marker, so a
-  260k-character HTML dump cannot compound through every later round. The turn emits `TURN_STARTED`,
+  refuses -- deny first, even under an `allow` policy. The built-in set spans
+  the read-only inspection heads, git's read-only forms, `uv run
+  pytest`/`ruff`, and the type checkers and linters (`pyright`, `mypy`,
+  `pylint`, `flake8`, bare and `uv run`); it is convenience, not a security
+  boundary. `CommandRuleSpec` hooks answer between the rules and the review.
+  `strict_final_answer` makes the loop judge the final reply by its shape:
+  several lines, a long explanation, markdown emphasis or code, or a list
+  opening each earn one corrective call asking for the bare value. The wrapped
+  reply never lands; a correction that comes back unusable keeps it, since the
+  wrapped answer still beats a marker. `tool_result_chars` clips one tool
+  result into the ledger, keeping its head and tail around a `…(clipped N
+  chars)` marker, so a 260k-character HTML dump cannot compound through every
+  later round. The turn emits `TURN_STARTED`,
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
   `TOOL_STARTED`, `TOOL_FINISHED`, `GUARD` and `TURN_FINISHED` on one causal
   chain. `GUARD` reports a turn guard's applied `action` (`nudge` or `stop`),
@@ -206,7 +227,10 @@ the core never imports.
   Responses) and `coco-provider-anthropic` (Messages).
 - Tools come from the `coco-tools` distribution. The loop aggregates the
   `tools` extension point (`coco.api.tools`) fresh each round, so a
-  third-party toolset joins the same way.
+  third-party toolset joins the same way. `run_command` refuses heredoc-fed
+  content before anything else runs (`shell heredoc input is intercepted:
+  write the content with write_file, then run the file`) -- content goes into
+  a file first; arithmetic shifts and a quoted `<<` are not heredocs.
 
 `coco agent` opens the terminal front and `coco chat` runs the print front --
 one `coco.commands` entry point the core CLI discovers at startup registers

@@ -20,8 +20,9 @@ trace:
 Without a `trace` section, without a `path`, or with `enabled: false`,
 the plugin is inert: it subscribes to nothing and writes nothing. The section
 is declared as a struct (`TraceConfig`, what `coco explain trace` prints):
-`path` is text, `enabled` a boolean, and a value of another kind is a
-configuration error naming the field. The knob
+`path` is text, `enabled` a boolean -- a string that reads as one converts
+(`"true"` is accepted), other text (`off`) is a configuration error naming
+the field. The knob
 defaults to true; it exists so a config layer can turn
 recording off without deleting the path. The parent directories are created on
 setup. A path is fixed for the life of the process: the recorder has no session

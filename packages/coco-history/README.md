@@ -19,8 +19,11 @@ existed. The file that predates the grant -- the state home's own
 `history.yaml` -- moves into the granted directory on the first setup after
 the move. The state-home levers are the core's: `COCO_STATE_HOME` relocates
 the grant, an explicit `COCO_CONFIG_HOME` keeps the state home beside the
-configuration, and the section's own `path` wins over both. Each ring keeps its last
-hundred lines (a line longer than 2000 characters is dropped -- pasted
+configuration, and the section's own `path` wins over both. The section is
+declared as a struct (`HistoryConfig`, what `coco explain history` prints):
+`path` is text, and a value of another kind is a configuration error naming
+the field. Each ring keeps its last hundred lines (a line longer than 2000
+characters is dropped -- pasted
 documents stay in the session, not the file); the file keeps the rings of the
 last sixteen sessions written, oldest first. Persistence is best-effort: an
 unwritable file costs the persistence, never the submission.
