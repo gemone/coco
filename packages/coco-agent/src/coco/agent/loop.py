@@ -513,6 +513,39 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _missing_arguments(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
+    """Why the loop refuses a call that omits a schema-required argument, or
+    ``None`` when nothing required is missing.
+
+    Left to the tool, the missing key surfaces as ``(error: 'new_string')`` --
+    the KeyError's repr, naming nothing. The loop reads the schema instead:
+    every ``required`` property absent from the call is named with its schema
+    description, and the arguments the call did carry are listed, so one
+    refusal says what to add. Only ``required`` properties are enforced -- an
+    optional argument stays optional, and a schema without ``required`` checks
+    nothing.
+    """
+    required = tool.parameters.get("required")
+    if not isinstance(required, (list, tuple)):
+        return None
+    properties = tool.parameters.get("properties")
+    properties = properties if isinstance(properties, Mapping) else {}
+    missing = [name for name in required if isinstance(name, str) and name not in arguments]
+    if not missing:
+        return None
+    named = []
+    for name in missing:
+        prop = properties.get(name)
+        described = prop.get("description") if isinstance(prop, Mapping) else None
+        named.append(f"{name} ({described})" if described else name)
+    given = ", ".join(str(key) for key in arguments) or "none"
+    noun = "argument" if len(missing) == 1 else "arguments"
+    return (
+        f"(error: {tool.name} is missing required {noun} {', '.join(named)}; "
+        f"arguments given: {given})"
+    )
+
+
 #: Result prefixes that carry no information for a turn guard: a refusal, a
 #: malformed call, a tool failure, or an empty output.
 _NO_INFO_PREFIXES = (
@@ -1688,9 +1721,9 @@ class AgentLoop(Plugin, Loop):
         self, ctx: Context, call: ToolCall, tools: Sequence[Tool], model: Model, spec: ModelSpec
     ) -> str | _Plan:
         """One call through policy, review and gate, without running anything
-        -- the serial phase of a batch. Every refusal -- unknown name, bad
-        arguments, policy deny, ``ask`` with no gate, the operator's no, a
-        ``deny`` review, an ``ask`` review refused or escalated with no gate
+        -- the serial phase of a batch. Every refusal -- unknown name, bad or
+        missing arguments, policy deny, ``ask`` with no gate, the operator's
+        no, a ``deny`` review, an ``ask`` review refused or escalated with no gate
         -- comes back as the final result text. A reviewer's pass is the
         approval: it short-circuits the gate, so an ``ask``-policy call runs
         with no operator prompt. Anything short of a pass -- no reviewer, a
@@ -1706,6 +1739,9 @@ class AgentLoop(Plugin, Loop):
             return f"(invalid arguments: {exc})"
         if not isinstance(arguments, dict):
             return "(invalid arguments: the arguments must be a JSON object)"
+        refusal = _missing_arguments(tool, arguments)
+        if refusal is not None:
+            return refusal
         policy = self._permissions.get(call.name)
         if policy is None:
             policy = "allow" if tool.read_only else "ask"

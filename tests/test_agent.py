@@ -2230,6 +2230,35 @@ class ThingTools(ToolPlugin):
         return [ThingTools.read_thing, ThingTools.write_thing]
 
 
+class StrictTool(ThingTool):
+    """A stub with a real schema: the loop's missing-argument refusal reads
+    its ``required`` list and its properties' descriptions."""
+
+    name = "strict_thing"
+    description = "demands its arguments"
+    parameters: Mapping[str, Any] = MappingProxyType(
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "relative path"},
+                "new_string": {"type": "string", "description": "the replacement text"},
+            },
+            "required": ["path", "new_string"],
+        }
+    )
+    ran_with: ClassVar[list[dict[str, Any]]] = []
+
+
+class StrictTools(ToolPlugin):
+    """Contributes the strict stub through the tools extension point."""
+
+    strict_thing = StrictTool()
+
+    @hookimpl
+    def tools(self) -> list[Tool]:
+        return [StrictTools.strict_thing]
+
+
 class CommandTool:
     """A shell-command stub in ``run_command``'s shape -- the loop's command
     rules key on the command argument; its run is recorded."""
@@ -2409,6 +2438,7 @@ async def scripted_turn(
     ScriptedModel.messages_seen = []
     ThingTool.ran_with = []
     WriteTool.ran_with = []
+    StrictTool.ran_with = []
     CommandTool.ran_with = []
     ThingTool.raises = tool_raises
     StubGate.asked = []
@@ -3668,6 +3698,83 @@ async def test_an_unknown_tool_name_becomes_the_result_and_the_loop_continues():
     assert outcome.session.messages[2].content == "(unknown tool: nope)"
     assert len(ScriptedModel.tools_seen) == 2, "the loop carried on"
     assert outcome.session.messages[-1].content == "done"
+    assert outcome.failure is None
+
+
+async def test_a_missing_required_argument_refuses_with_a_readable_error():
+    """A call omitting a schema-required argument used to surface as the
+    KeyError's repr -- ``(error: 'new_string')`` -- which names nothing. The
+    loop reads the tool's schema before invoking: the refusal names the
+    argument with its description, lists what the call did carry, and still
+    fires the started/finished pair, so the next call can be correct."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(ToolCall(id="t1", name="strict_thing", arguments='{"path": "f.txt"}'),),
+        ),
+        Message.agent("done"),
+        tool_plugin=StrictTools,
+    )
+
+    assert outcome.session.messages[2].content == (
+        "(error: strict_thing is missing required argument new_string "
+        "(the replacement text); arguments given: path)"
+    )
+    assert StrictTool.ran_with == [], "the refused call never reached the tool"
+    assert [(e.kind, settled(e.detail)) for e in outcome.events][2:4] == [
+        (
+            EventKind.TOOL_STARTED,
+            {"call": "t1", "tool": "strict_thing", "args": '{"path": "f.txt"}'},
+        ),
+        (
+            EventKind.TOOL_FINISHED,
+            {
+                "call": "t1",
+                "tool": "strict_thing",
+                "result": (
+                    "(error: strict_thing is missing required argument new_string "
+                    "(the replacement text); arguments given: path)"
+                ),
+            },
+        ),
+    ]
+    assert len(ScriptedModel.tools_seen) == 2, "the loop carried on"
+    assert outcome.session.messages[-1].content == "done"
+    assert outcome.failure is None
+
+
+async def test_a_call_carrying_every_required_argument_runs_as_before():
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(
+                    id="t1",
+                    name="strict_thing",
+                    arguments='{"path": "f.txt", "new_string": "x"}',
+                ),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=StrictTools,
+    )
+
+    assert StrictTool.ran_with == [{"path": "f.txt", "new_string": "x"}]
+    assert outcome.session.messages[2].content == "the content"
+    assert outcome.failure is None
+
+
+async def test_a_schema_without_a_required_list_checks_nothing():
+    """``parameters`` without ``required`` imposes nothing: an argument the
+    schema never demands is the model's choice, and a call missing it still
+    reaches the tool -- today's behavior, kept."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("done"),
+    )
+
+    assert ThingTool.ran_with == [{}]
+    assert outcome.session.messages[2].content == "the content"
     assert outcome.failure is None
 
 
