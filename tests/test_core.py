@@ -5,7 +5,7 @@ that these answers are computable and checkable on their own.
 """
 
 import inspect
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import anyio
 import anyio.lowlevel
@@ -23,7 +23,7 @@ from coco.api.errors import (
     DiscoveryError,
 )
 from coco.api.plugin import Plugin
-from coco.core import discovery
+from coco.core import discovery, sections
 from coco.core.config import load
 from coco.core.context import RealContext
 from coco.core.registry import plugin_names
@@ -805,6 +805,53 @@ def test_reload_converts_the_new_sections_before_swapping_them_in(coco_home):
         ctx.reload()
     with ctx.installing("Declared"):
         assert ctx.config(Nudge) == Nudge(label="first"), "a failed reload keeps the old snapshot"
+
+
+# --- the definition surface ---------------------------------------------------
+
+
+def test_definition_renders_one_row_per_field():
+    """``definition`` reads the spec through ``msgspec.inspect.type_info`` --
+    annotations are never re-evaluated -- and renders one row per field: type,
+    default and constraints as operator-readable text."""
+    class Rule(msgspec.Struct, frozen=True):
+        command: str
+        path: str = ""
+
+    class Spec(Section, frozen=True):
+        must: str
+        enabled: bool = True
+        nudge: Annotated[int, msgspec.Meta(ge=1, le=3)] = 2
+        ratio: Annotated[float, msgspec.Meta(gt=0)] = 0.8
+        mode: Literal["a", "b"] = "a"
+        rule: str | Rule = ""
+        tags: list[str] = msgspec.field(default_factory=list)
+        labels: dict[str, int] = msgspec.field(default_factory=dict)
+        free: dict[str, Any] = msgspec.field(default_factory=dict)
+        label: str = "x"
+
+    rows = {row.name: row for row in sections.definition(Spec)}
+
+    assert rows["enabled"].type == "<bool>" and rows["enabled"].default == "true"
+    assert rows["enabled"].constraints == ""
+    assert rows["nudge"].type == "<int>"
+    assert rows["nudge"].constraints == ">= 1, <= 3"
+    assert rows["nudge"].default == "2"
+    assert rows["ratio"].type == "<float>"
+    assert rows["ratio"].constraints == "> 0"
+    assert rows["ratio"].default == "0.8"
+    assert rows["mode"].type == '"a" | "b"'
+    assert rows["mode"].default == "a"
+    assert rows["rule"].type == "str | Rule", "a struct union member keeps its class name"
+    assert rows["rule"].constraints == ""
+    assert rows["tags"].type == "list<str>" and rows["tags"].default == "[]"
+    assert rows["labels"].type == "dict<str, int>"
+    assert rows["free"].type == "dict<str, any>"
+    assert rows["free"].default == "{}"
+    assert rows["must"].default == "<required>"
+    assert rows["label"].type == "<str>" and rows["label"].default == "x", (
+        "a string default renders verbatim"
+    )
 
 
 # --- the plugin contract -----------------------------------------------------

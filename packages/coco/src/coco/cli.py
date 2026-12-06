@@ -7,16 +7,22 @@ from distributions via the `coco.commands` entry-point group and are attached
 at startup -- the core neither knows nor imports them.
 """
 
+import inspect
+import json
 import sys
+import textwrap
 import warnings
+from collections.abc import Mapping
 from functools import partial
-from importlib.metadata import entry_points
+from importlib.metadata import PackageNotFoundError, entry_points, version
 from typing import NoReturn
 
 import anyio
+import msgspec
 import typer
+from coco.api.config import AppConfig, CoreConfig
 from coco.api.errors import RATE_LIMITED, ConfigError, CocoError, DiscoveryError, ProviderError
-from coco.core import discovery, registry
+from coco.core import discovery, registry, sections
 from coco.core.config import load
 from coco.core.plan import plan_for
 from coco.core.resolve import names
@@ -92,8 +98,16 @@ def ls() -> None:
 
 
 @app.command()
-def explain(profile: str | None = PROFILE) -> None:
+def explain(
+    profile: str | None = PROFILE,
+    plugin: str | None = typer.Argument(
+        None, help="Print this plugin's configuration definition instead of the plan."
+    ),
+) -> None:
     """Print the resolved plan without setting anything up."""
+    if plugin is not None:
+        _explain_plugin(plugin)
+        return
     try:
         plan = plan_for(load(), profile=profile)
     except CocoError as exc:
@@ -108,6 +122,129 @@ def explain(profile: str | None = PROFILE) -> None:
         typer.echo("  (none)")
     for cap, impl in plan.selected.items():
         typer.echo(f"  {cap.__name__} -> {impl}")
+
+
+def _explain_plugin(key: str) -> None:
+    """``coco explain <key>``: one plugin's declared definition -- or the core's
+    own, for ``core`` -- with the values the operator's files set on top of the
+    defaults. The definition prints first: an operator diagnosing a bad section
+    wants the shape and the current values, then the error from the one
+    conversion path, styled like every other startup failure."""
+    try:
+        found = discovery.plugins()
+        config = load()
+    except CocoError as exc:
+        _fail(exc)
+
+    if key == "core":
+        _explain_core(config)
+        return
+
+    if key not in found:
+        available = ", ".join(sorted(found)) or "(none)"
+        _fail(ConfigError(f"plugin {key!r} was not discovered; available: {available}"))
+
+    entry = found[key]
+    spec = getattr(entry.cls, "config_spec", None)
+    raw = config.plugin_config.get(key, {})
+    if spec is None:
+        typer.echo(
+            f"plugin {key!r} declares no configuration; its [{key}] section passes through verbatim"
+        )
+        return
+
+    if not (isinstance(spec, type) and issubclass(spec, msgspec.Struct)):
+        # A broken declaration is a plugin bug: the one conversion path names
+        # the plugin and always raises for a non-struct spec, so the trailing
+        # exit is unreachable -- it keeps the function total for pyright.
+        try:
+            sections.configs((entry,), {key: raw})
+        except CocoError as exc:
+            _fail(exc)
+        raise typer.Exit(code=2)
+
+    _print_definition(key, spec, f"{key}  ({entry.dist} {entry.version})", _table(raw))
+    try:
+        sections.configs((entry,), {key: raw})
+    except CocoError as exc:
+        _fail(exc)
+
+
+def _explain_core(config: AppConfig) -> None:
+    """``coco explain core``: the core's own definition. ``load`` consumes the
+    merged raw table into the ``CoreConfig`` instance, so SET lists the fields
+    whose value differs from the struct's defaults."""
+    defaults = CoreConfig()
+    fields = [doc.name for doc in sections.definition(CoreConfig)]
+    section = {
+        name: getattr(config.core, name)
+        for name in fields
+        if getattr(config.core, name) != getattr(defaults, name)
+    }
+    _print_definition("core", CoreConfig, _core_header(), section)
+
+
+def _core_header() -> str:
+    """The core's header line: the coco distribution itself."""
+    try:
+        release = version("coco")
+    except PackageNotFoundError:
+        release = "?"
+    return f"core  (coco {release})"
+
+
+def _print_definition(
+    key: str,
+    spec: type[msgspec.Struct],
+    header: str,
+    section: Mapping[str, object],
+) -> None:
+    """The definition: header line, section name, the struct's docstring
+    re-indented to two spaces, the FIELDS table, then SET for the keys
+    ``section`` actually carries, in the struct's field order."""
+    docs = sections.definition(spec)
+    typer.echo(header)
+    typer.echo(f"section: {key}")
+    text = textwrap.indent(inspect.cleandoc(spec.__doc__ or "").strip(), "  ")
+    if text:
+        typer.echo()
+        typer.echo(text)
+    typer.echo()
+    typer.echo("FIELDS:")
+    name_w = max(len(doc.name) for doc in docs) + 2
+    type_w = max(len(doc.type) for doc in docs) + 2
+    default_w = max(len(f"default {doc.default}") for doc in docs) + 2
+    for doc in docs:
+        row = (
+            f"  {doc.name:<{name_w}}"
+            f"{doc.type:<{type_w}}"
+            f"{'default ' + doc.default:<{default_w}}"
+            f"{doc.constraints}"
+        )
+        typer.echo(row.rstrip())
+    typer.echo()
+    typer.echo("SET:")
+    rows = [(doc.name, section[doc.name]) for doc in docs if doc.name in section]
+    if not rows:
+        typer.echo("  (none -- defaults apply)")
+        return
+    for name, value in rows:
+        typer.echo(f"  {name}: {_value_text(value)}")
+
+
+def _value_text(value: object) -> str:
+    """A SET value: strings verbatim, everything else JSON -- struct instances
+    included, via the same builtins pass the encoders take."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(msgspec.to_builtins(value))
+
+
+def _table(raw: object) -> Mapping[str, object]:
+    """The section as a mapping for SET: a scalar section (``x: yes``) has no
+    keys to list, and the one conversion path still reports it after the
+    definition prints."""
+    return raw if isinstance(raw, dict) else {}
 
 
 @app.command()

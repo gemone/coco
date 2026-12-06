@@ -5,7 +5,7 @@ the commands a user types, because the acceptance claim -- "an empty profile
 starts and exits 0" -- is only true if the command does that.
 """
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 import msgspec
 import pytest
@@ -237,6 +237,150 @@ def test_run_reports_a_failing_section_and_exits_two(failing_section):
 
     assert result.exit_code == 2
     assert "plugin 'x' configuration failed validation" in result.output
+
+
+# --- `coco explain <plugin>`: the definition surface ---------------------------
+
+class CommandRule(msgspec.Struct, forbid_unknown_fields=True, kw_only=True, frozen=True):
+    command: str
+    path: str = ""
+
+
+class Guard(Section, frozen=True):
+    """Keep a turn moving: nudge a stalled turn once, then stop it if the
+    stall persists.
+
+    ``enabled`` turns the guard off; the nudge thresholds bound the consecutive
+    rounds that count as stalled.
+    """
+
+    enabled: bool = True
+    no_progress_nudge: Annotated[int, msgspec.Meta(ge=1)] = 2
+    mode: Literal["guard", "off"] = "guard"
+    no_progress_stop: Annotated[int, msgspec.Meta(ge=1)] = 3
+    rule: str | CommandRule = ""
+    notes: list[str] = msgspec.field(default_factory=list)
+    labels: dict[str, int] = msgspec.field(default_factory=dict)
+
+
+class Guarded(Plugin):
+    config_spec = Guard
+
+
+@pytest.fixture
+def guard_plugin(monkeypatch):
+    """The declared plugin discovered under the work-guard key with its
+    distribution named like the shipped one: the definition surface is driven
+    through discovery exactly like the real command."""
+    monkeypatch.setattr(
+        discovery,
+        "plugins",
+        lambda: {"work-guard": entry("work-guard", Guarded, "coco-work-guard", "0.1.0")},
+    )
+
+
+def test_explain_plugin_prints_the_definition(guard_plugin):
+    """The definition surface answers "what does this section accept": header,
+    section name, docstring re-indented, one FIELDS row per field with type,
+    default and constraint text, and SET empty."""
+    result = runner.invoke(app, ["explain", "work-guard"])
+
+    assert result.exit_code == 0, result.output
+    assert "work-guard  (coco-work-guard 0.1.0)" in result.output
+    assert "section: work-guard" in result.output
+    assert "  Keep a turn moving" in result.output, "the docstring prints re-indented"
+    assert "\n\n  ``enabled`` turns" in result.output, "internal paragraph breaks survive"
+    assert "FIELDS:" in result.output
+    assert "<bool>" in result.output
+    assert "default true" in result.output
+    assert ">= 1" in result.output
+    assert '"guard" | "off"' in result.output
+    assert "str | CommandRule" in result.output, "a struct union member keeps its class name"
+    assert "list<str>" in result.output
+    assert "dict<str, int>" in result.output
+    assert "SET:" in result.output
+    assert "(none -- defaults apply)" in result.output
+
+
+def test_explain_plugin_lists_the_set_values(guard_plugin, coco_home):
+    """SET lists exactly the keys the operator's files set, in the struct's
+    field order, strings verbatim and everything else as JSON."""
+    (coco_home / "config.yaml").write_text("work-guard:\n  no_progress_nudge: 4\n  mode: off\n")
+
+    result = runner.invoke(app, ["explain", "work-guard"])
+
+    assert result.exit_code == 0, result.output
+    assert "  no_progress_nudge: 4" in result.output
+    assert "  mode: off" in result.output
+    assert "(none -- defaults apply)" not in result.output
+    assert "  enabled:" not in result.output, "keys nobody set stay out of SET"
+
+
+def test_explain_plugin_ignores_the_profile_flag(guard_plugin):
+    """`-p` answers the plan branch; the definition branch has no profile."""
+    result = runner.invoke(app, ["explain", "-p", "default", "work-guard"])
+
+    assert result.exit_code == 0, result.output
+    assert "section: work-guard" in result.output
+
+
+def test_explain_plugin_without_a_spec_says_passthrough(monkeypatch):
+    """A plugin without a config_spec is the adoption path: explain says so and
+    exits clean."""
+    monkeypatch.setattr(discovery, "plugins", lambda: {"plain": entry("plain", Plugin)})
+
+    result = runner.invoke(app, ["explain", "plain"])
+
+    assert result.exit_code == 0
+    assert (
+        "plugin 'plain' declares no configuration; its [plain] section passes through verbatim"
+        in result.output
+    )
+
+
+def test_explain_plugin_unknown_key_exits_two_naming_the_available_ones(guard_plugin):
+    result = runner.invoke(app, ["explain", "ghost"])
+
+    assert result.exit_code == 2
+    assert "plugin 'ghost' was not discovered; available: work-guard" in result.output
+
+
+def test_explain_plugin_prints_the_definition_before_the_error(coco_home, monkeypatch):
+    """A bad section answers with the shape *and* the error: the definition
+    prints first, then the validation failure styled like every other startup
+    failure (red, stderr, exit 2)."""
+    monkeypatch.setattr(discovery, "plugins", lambda: {"x": entry("x", Declared)})
+    (coco_home / "config.yaml").write_text("x:\n  no_progress_nudge: 0\n")
+
+    result = runner.invoke(app, ["explain", "x"])
+
+    assert result.exit_code == 2
+    assert "section: x" in result.output
+    assert "plugin 'x' configuration failed validation" in result.output
+    assert result.output.index("section: x") < result.output.index("configuration failed validation")
+
+
+def test_explain_core_prints_the_core_definition(coco_home):
+    result = runner.invoke(app, ["explain", "core"])
+
+    assert result.exit_code == 0, result.output
+    assert "section: core" in result.output
+    assert "<str>" in result.output
+    assert "PathsConfig" in result.output, "a nested section renders its class name"
+    assert "(none -- defaults apply)" in result.output
+
+
+def test_explain_core_lists_the_set_core_values(coco_home):
+    """SET comes from the merged core section: the profile the layers merged
+    in, and the paths fields the operator set."""
+    (coco_home / "config.yaml").write_text("core:\n  profile: mine\n")
+
+    result = runner.invoke(app, ["explain", "core"])
+
+    assert result.exit_code == 0, result.output
+    assert "  profile: mine" in result.output
+    assert "  paths:" not in result.output, "fields left at their default stay out of SET"
+    assert "(none -- defaults apply)" not in result.output
 
 
 # --- the secret facade: values never sit on disk in plaintext -----------------
