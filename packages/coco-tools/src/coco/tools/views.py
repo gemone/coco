@@ -92,7 +92,8 @@ def _read_file(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
 ) -> ToolView:
     """The rail row for ``read_file``: the path, decorated with the mode the
-    arguments name -- ``/{glob}``, `` ~pattern``, ``:offset[-end]``."""
+    arguments name -- ``/{glob}``, `` ~pattern``, ``:offset[-end]`` -- with
+    the full read's digest footer as the status and the text as the body."""
     path = str(arguments.get("path", ""))
     headline = path
     if "glob" in arguments:
@@ -116,9 +117,13 @@ def _read_file(
     elif (digest := _UNCHANGED.search(result)) is not None:
         meta = f"unchanged · {digest[1]} lines · {digest[2]} bytes"
     else:
-        body = result
-        if "… (clipped at" in result:
-            detail = f"{len(result.splitlines())} lines · clipped"
+        lines, footer = _peel(result)
+        text = "\n".join(lines)
+        if footer is not None:
+            meta = f"{footer[2]} lines · {footer[3]} bytes · sha256:{footer[1]}"
+        body = text
+        if "… (clipped at" in text:
+            detail = f"{len(text.splitlines())} lines · clipped"
     return ToolView(
         headline=_clip(headline, _HEADLINE_CHARS), meta=meta, body=body, detail=detail
     )
@@ -128,6 +133,21 @@ def _read_file(
 _UNCHANGED = re.compile(
     r"\(unchanged since your earlier read of .+: (\d+) lines, (\d+) bytes"
 )
+
+#: The digest footer a full ``read_file`` ends with and every write result
+#: carries: the file's sha256 prefix, line count and byte count.
+_FOOTER = re.compile(r"^\(sha256:([0-9a-f]{16}), (\d+) lines, (\d+) bytes\)$")
+
+
+def _peel(result: str) -> tuple[list[str], re.Match[str] | None]:
+    """The result's lines without their digest footer, and the footer's match
+    (``None`` when the result carries none). The last line of the footer's
+    shape is the footer, so a note a write hook appended after it stays."""
+    lines = result.split("\n")
+    for index in range(len(lines) - 1, -1, -1):
+        if (footer := _FOOTER.fullmatch(lines[index])) is not None:
+            return [*lines[:index], *lines[index + 1 :]], footer
+    return lines, None
 
 
 def _write_file(

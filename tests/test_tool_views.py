@@ -80,11 +80,36 @@ def test_read_file_digest_lands_on_the_status():
     assert v.body is None
 
 
+def test_read_file_footer_lands_on_the_status_and_leaves_the_body():
+    """A full read ends with the digest footer: the fold keeps the text, the
+    status carries the footer's facts in its own words."""
+    v = view(
+        "read_file",
+        {"path": "notes.txt"},
+        "alpha\nbeta\n(sha256:e49c81e2d2f84e25, 2 lines, 11 bytes)",
+    )
+    assert (v.meta, v.body, v.detail) == (
+        "2 lines · 11 bytes · sha256:e49c81e2d2f84e25",
+        "alpha\nbeta",
+        "",
+    )
+    empty = view("read_file", {"path": "e.txt"}, "(sha256:e3b0c44298fc1c14, 0 lines, 0 bytes)")
+    assert (empty.meta, empty.body) == ("0 lines · 0 bytes · sha256:e3b0c44298fc1c14", "")
+
+
 def test_read_file_clip_note_lands_on_the_detail():
     clipped = "1\n2\n3\n… (clipped at 3 lines / 262144 bytes)"
     v = view("read_file", {"path": "big.txt"}, clipped)
     assert v.body == clipped
     assert v.detail == "4 lines · clipped"
+    with_footer = view(
+        "read_file", {"path": "big.txt"}, f"{clipped}\n(sha256:0123456789abcdef, 5 lines, 10 bytes)"
+    )
+    assert (with_footer.meta, with_footer.body, with_footer.detail) == (
+        "5 lines · 10 bytes · sha256:0123456789abcdef",
+        clipped,
+        "4 lines · clipped",
+    )
 
 
 def test_read_file_no_matches_and_refusals():

@@ -276,6 +276,78 @@ def _lines(text: str) -> int:
     return len(text.splitlines())
 
 
+def _digest(text: str) -> str:
+    """The first 16 hex digits of the text's sha256: what a read names and an
+    overwrite checks. The text is what ``read_text(errors="replace")``
+    decoded; both sides decode alike, so the two digests compare."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _digest_line(text: str) -> str:
+    """The footer a full read ends with: the digest, the line count and the
+    byte count of the whole file, as the model's ``expected_digest``."""
+    return (
+        f"(sha256:{_digest(text)}, {_lines(text)} lines, "
+        f"{len(text.encode('utf-8'))} bytes)"
+    )
+
+
+def _digest_arg(raw: Any) -> str:
+    """The expected digest a caller handed in, as 16 lowercase hex digits,
+    or why it is unusable: the ``sha256:…`` value a read printed, with or
+    without its prefix, at either length."""
+    cleaned = (
+        raw.strip().lower().removeprefix("sha256:").strip(" `()'\"")
+        if isinstance(raw, str)
+        else ""
+    )
+    if len(cleaned) not in (16, 64) or any(ch not in "0123456789abcdef" for ch in cleaned):
+        raise ValueError(
+            f"expected_digest {raw!r} is not a sha256 digest; copy the sha256:… "
+            "value from the last line of read_file's output"
+        )
+    return cleaned[:16]
+
+
+#: One lock per resolved path. The loop runs a round's calls as task-group
+#: children, and two writes to one file each read before either writes: the
+#: last write wins and the other's change is lost while both results report
+#: success. Every write tool holds its path's lock across the whole
+#: read-modify-write. The dict grows with the paths this process wrote.
+_path_locks: dict[str, threading.Lock] = {}
+_path_locks_guard = threading.Lock()
+
+
+def _path_lock(path: Path) -> threading.Lock:
+    """The lock for ``path``, made on first use; a symlink shares its
+    target's lock."""
+    key = str(path.resolve())
+    with _path_locks_guard:
+        return _path_locks.setdefault(key, threading.Lock())
+
+
+def _require_fresh(path: Path, shown: str, raw: Any) -> None:
+    """Refuse to overwrite ``path`` unless ``raw`` names its current digest.
+
+    A whole-file write composed from a read the model never made, or a stale
+    one, silently reverts what changed since. The refusal names the digest
+    the file actually has, so the next read can be checked against it.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raise ValueError(
+            f"overwriting {shown} needs expected_digest, the sha256:… value on "
+            "the last line of your latest read_file of it; read_file it first"
+        )
+    expected = _digest_arg(raw)
+    actual = _digest(path.read_text(encoding="utf-8", errors="replace"))
+    if actual != expected:
+        raise ValueError(
+            f"{shown} changed since your read (expected sha256:{expected}, "
+            f"actual sha256:{actual}); read_file it again and retry with the "
+            "current digest"
+        )
+
+
 #: What this process last handed back per file: the content digest and size.
 #: A repeat read of an unchanged file answers with a one-line digest instead
 #: of the whole text -- the model already has it -- and ``force=true``
@@ -292,7 +364,7 @@ def _repeat_read(path: Path, text: str) -> str | None:
     The cache is the process's, which is the session's scope in every drive
     that runs one conversation per process.
     """
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    digest = _digest(text)
     entry = (digest, len(text.splitlines()), len(text.encode("utf-8")))
     key = str(path)
     with _reads_lock:
@@ -310,7 +382,13 @@ def _repeat_read(path: Path, text: str) -> str | None:
 
 
 class ReadFile:
-    """``read_file``: one text file, head-clipped at the module caps."""
+    """``read_file``: one text file, head-clipped at the module caps.
+
+    A full read ends with the file's digest line -- sha256 prefix, line count,
+    byte count -- the value ``write_file`` demands as ``expected_digest``
+    before it overwrites the file. A pattern, glob or line-range read is a
+    partial view and carries none.
+    """
 
     def __init__(self) -> None:
         self.name = "read_file"
@@ -318,8 +396,11 @@ class ReadFile:
             "Read a text file from the working directory, search it for a "
             "pattern, list a directory, or read a line range. Output is "
             "clipped past 2000 lines or 256 KB; pattern and glob return at "
-            "most 200 matches. A repeat read of an unchanged file returns a "
-            "one-line digest instead of the text."
+            "most 200 matches. Every full read ends with a line carrying the "
+            "file's sha256 digest, line count and byte count -- pass that "
+            "digest as write_file's expected_digest to overwrite it. A repeat "
+            "read of an unchanged file returns a one-line digest instead of "
+            "the text."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -375,7 +456,8 @@ class ReadFile:
             return path.read_text(encoding="utf-8", errors="replace")
 
         text = await anyio.to_thread.run_sync(read)
-        if not arguments.get("force") and not {"pattern", "glob", "offset", "limit"} & arguments.keys():
+        full = not {"offset", "limit"} & arguments.keys()
+        if full and not arguments.get("force"):
             repeat = await anyio.to_thread.run_sync(_repeat_read, path, text)
             if repeat is not None:
                 return repeat
@@ -390,6 +472,10 @@ class ReadFile:
             clipped = True
         if clipped:
             out += f"\n… (clipped at {_READ_LINES} lines / {_READ_BYTES} bytes)"
+        if full:
+            # The digest describes the whole file, clipped or not: it is what
+            # an overwrite is checked against.
+            out += ("\n" if out else "") + _digest_line(text)
         return out
 
     @staticmethod
@@ -443,13 +529,26 @@ class ReadFile:
 
 
 class WriteFile:
-    """``write_file``: create or overwrite one text file, parents included."""
+    """``write_file``: create or overwrite one text file, parents included.
+
+    Overwriting an existing file needs ``expected_digest`` -- the digest
+    ``read_file`` printed on the last line of its latest full read -- so a
+    write composed from a stale read is refused with the file's actual digest
+    instead of silently reverting what changed since. Creating a file needs
+    none. Same-path writes in one round are serialized: the read-check-write
+    runs under the path's lock, so two calls on one file apply one after the
+    other and both land.
+    """
 
     def __init__(self) -> None:
         self.name = "write_file"
         self.description = (
-            "Create or overwrite a text file, creating parent directories. To "
-            "change part of an existing file, use edit_file."
+            "Create or overwrite a text file, creating parent directories. An "
+            "existing file is overwritten only with expected_digest, the "
+            "sha256:… value on the last line of your latest read_file of it: "
+            "a file that changed since that read is refused with its current "
+            "digest -- read_file it again and retry. To change part of an "
+            "existing file, use edit_file."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -462,6 +561,13 @@ class WriteFile:
                     "type": "string",
                     "description": "the file's complete new text",
                 },
+                "expected_digest": {
+                    "type": "string",
+                    "description": (
+                        "sha256:… digest from the last line of read_file; "
+                        "required when the file exists"
+                    ),
+                },
             },
             "required": ["path", "content"],
         }
@@ -470,21 +576,25 @@ class WriteFile:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
         path = root / arguments["path"]
+        shown = _display(path, root)
         content = arguments["content"]
 
         def write() -> bool:
-            """Write the file; answer whether it existed before."""
-            existed = path.exists()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-            return existed
+            """Write the file under its path lock; answer whether it existed."""
+            with _path_lock(path):
+                existed = path.exists()
+                if existed:
+                    _require_fresh(path, shown, arguments.get("expected_digest"))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+                return existed
 
         existed = await anyio.to_thread.run_sync(write)
         # One line, sized the way the transcript reads it: created or
         # overwritten, how many lines, how many bytes.
         action = "overwrote" if existed else "created"
         return (
-            f"{action} {_display(path, root)} "
+            f"{action} {shown} "
             f"({_lines(content)} lines, {len(content.encode('utf-8'))} bytes)"
         )
 
@@ -533,7 +643,12 @@ def _edit_miss(text: str, old: str, path: Path) -> str:
 
 
 class EditFile:
-    """``edit_file``: one exact occurrence replaced, uniqueness required."""
+    """``edit_file``: one exact occurrence replaced, uniqueness required.
+
+    Same-path writes in one round are serialized: the read, the match check
+    and the write run under the path's lock, so two edits to one file apply
+    one after the other and both land.
+    """
 
     def __init__(self) -> None:
         self.name = "edit_file"
@@ -565,23 +680,21 @@ class EditFile:
         old = arguments["old_string"]
         new = arguments["new_string"]
 
-        def read() -> str:
-            return path.read_text(encoding="utf-8", errors="replace")
+        def apply() -> None:
+            """Read, check and write under the path lock."""
+            with _path_lock(path):
+                text = path.read_text(encoding="utf-8", errors="replace")
+                count = text.count(old)
+                if count == 0:
+                    raise ValueError(_edit_miss(text, old, path))
+                if count > 1:
+                    raise ValueError(
+                        f"old_string matches {count} times in {path} (lines "
+                        f"{_match_lines(text, old)}); edit needs a unique match"
+                    )
+                path.write_text(text.replace(old, new), encoding="utf-8")
 
-        text = await anyio.to_thread.run_sync(read)
-        count = text.count(old)
-        if count == 0:
-            raise ValueError(_edit_miss(text, old, path))
-        if count > 1:
-            raise ValueError(
-                f"old_string matches {count} times in {path} (lines "
-                f"{_match_lines(text, old)}); edit needs a unique match"
-            )
-
-        def write() -> None:
-            path.write_text(text.replace(old, new), encoding="utf-8")
-
-        await anyio.to_thread.run_sync(write)
+        await anyio.to_thread.run_sync(apply)
         return f"edited {_display(path, root)} ({_lines(old)} -> {_lines(new)} lines)"
 
 

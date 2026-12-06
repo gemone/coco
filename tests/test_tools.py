@@ -4,11 +4,22 @@ Caps are module constants, so each cap test monkeypatches the constant and
 pins the behavior it produces. The closing test pins the whole chain -- the
 ``tools`` entry point lands in the agent profile, sets up through the
 extension point, and the aggregation yields the wire names.
+
+The write semantics -- the per-path lock, the digest an overwrite is checked
+against, the diff every result carries -- run as scripted scenarios on the
+tools alone: a seed file, a round of calls, the content and the result texts
+checked against what was asked for. No model, no loop.
 """
 
+import hashlib
+import time
+from pathlib import Path
+
+import anyio
 import pytest
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
+from coco.api.tools import Tool
 from coco.core.config import load
 from coco.core.plan import plan_for
 from coco.tools import builtin
@@ -18,10 +29,42 @@ from conftest import assembly, plan_of, real_ctx
 pytestmark = pytest.mark.anyio
 
 
-async def test_read_file_returns_the_file_text(tmp_path, monkeypatch):
+def footer(text: str) -> str:
+    """The digest footer a full read of ``text`` ends with."""
+    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    return f"(sha256:{digest}, {len(text.splitlines())} lines, {len(text.encode())} bytes)"
+
+
+def digest_of(result: str) -> str:
+    """The ``sha256:…`` value on a read result's footer line."""
+    line = next(line for line in result.splitlines() if line.startswith("(sha256:"))
+    return line[1:].split(",", 1)[0]
+
+
+async def one_round(*calls: tuple[Tool, dict]) -> list[str]:
+    """Run the calls as one tool round -- task-group children, the way the
+    loop's execution phase runs them -- and answer the results in landing
+    order."""
+    results: list[str] = []
+
+    async def land(tool: Tool, arguments: dict) -> None:
+        results.append(await tool.run(arguments))
+
+    async with anyio.create_task_group() as tg:
+        for tool, arguments in calls:
+            tg.start_soon(land, tool, arguments)
+    return results
+
+
+async def test_read_file_returns_the_file_text_with_its_digest(tmp_path, monkeypatch):
+    """A full read ends with the digest footer -- sha256 prefix, line count,
+    byte count of the whole file -- the value write_file demands before an
+    overwrite. The digest is sha256 over the UTF-8 text, at 16 hex digits."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "notes.txt").write_text("alpha\nbeta\n")
-    assert await builtin.ReadFile().run({"path": "notes.txt"}) == "alpha\nbeta"
+    assert await builtin.ReadFile().run({"path": "notes.txt"}) == (
+        f"alpha\nbeta\n(sha256:e49c81e2d2f84e25, 2 lines, 11 bytes)"
+    )
 
 
 async def test_read_file_clips_at_the_line_cap_and_appends_the_note(tmp_path, monkeypatch):
@@ -30,13 +73,21 @@ async def test_read_file_clips_at_the_line_cap_and_appends_the_note(tmp_path, mo
     (tmp_path / "big.txt").write_text("1\n2\n3\n4\n5\n")
     out = await builtin.ReadFile().run({"path": "big.txt"})
     assert out.startswith("1\n2\n3\n")
-    assert out.endswith("… (clipped at 3 lines / 262144 bytes)")
+    assert out.endswith(
+        "… (clipped at 3 lines / 262144 bytes)\n" + footer("1\n2\n3\n4\n5\n")
+    ), "the footer describes the whole file, not the clipped view"
 
 
 async def test_a_missing_read_raises_oserror(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(OSError):
         await builtin.ReadFile().run({"path": "nope.txt"})
+
+
+async def test_an_empty_read_is_the_footer_alone(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "empty.txt").write_text("")
+    assert await builtin.ReadFile().run({"path": "empty.txt"}) == footer("")
 
 
 async def test_write_file_creates_parents_and_reports_lines_and_bytes(tmp_path, monkeypatch):
@@ -48,12 +99,86 @@ async def test_write_file_creates_parents_and_reports_lines_and_bytes(tmp_path, 
 
 async def test_write_file_says_when_it_overwrote_an_existing_file(tmp_path, monkeypatch):
     """The rail's one line tells created from overwritten: a write that
-    replaces a file is the case a reader most wants named."""
+    replaces a file is the case a reader most wants named. The overwrite
+    carries the digest of the read it was composed from."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "f.txt").write_text("old\n")
-    out = await builtin.WriteFile().run({"path": "f.txt", "content": "new\n"})
+    read = await builtin.ReadFile().run({"path": "f.txt"})
+    out = await builtin.WriteFile().run(
+        {"path": "f.txt", "content": "new\n", "expected_digest": digest_of(read)}
+    )
     assert out == "overwrote f.txt (1 lines, 4 bytes)"
     assert (tmp_path / "f.txt").read_text() == "new\n"
+
+
+async def test_overwriting_an_existing_file_without_a_digest_is_refused(tmp_path, monkeypatch):
+    """A whole-file write the model never read before would revert whatever
+    the file holds: the refusal names the digest it needs and where to find
+    it, and the file stands. A new file needs no digest."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("old\n")
+    with pytest.raises(ValueError, match=r"overwriting f.txt needs expected_digest.*read_file it first"):
+        await builtin.WriteFile().run({"path": "f.txt", "content": "new\n"})
+    assert (tmp_path / "f.txt").read_text() == "old\n"
+    assert await builtin.WriteFile().run({"path": "new.txt", "content": "x"}) == "created new.txt (1 lines, 1 bytes)"
+
+
+async def test_a_stale_overwrite_is_refused_with_the_actual_digest(tmp_path, monkeypatch):
+    """The conflict scenario from the write-semantics evaluation: the model
+    reads config.py, another writer changes it, the model writes the whole
+    file from its stale read. The refusal names both digests; the re-read
+    hands back the current one and the retry lands."""
+    monkeypatch.chdir(tmp_path)
+    seed = '"""Runtime configuration."""\n\nDEBUG = True\n'
+    foreign = seed + "LOG_LEVEL = \"warning\"\n"
+    fresh = foreign.replace("DEBUG = True", "DEBUG = False")
+    (tmp_path / "config.py").write_text(seed)
+    stale = digest_of(await builtin.ReadFile().run({"path": "config.py"}))
+    (tmp_path / "config.py").write_text(foreign)
+
+    with pytest.raises(ValueError) as raised:
+        await builtin.WriteFile().run(
+            {"path": "config.py", "content": fresh, "expected_digest": stale}
+        )
+
+    assert str(raised.value) == (
+        f"config.py changed since your read (expected sha256:{stale.removeprefix('sha256:')}, "
+        f"actual sha256:{hashlib.sha256(foreign.encode()).hexdigest()[:16]}); "
+        "read_file it again and retry with the current digest"
+    )
+    assert (tmp_path / "config.py").read_text() == foreign
+
+    current = digest_of(await builtin.ReadFile().run({"path": "config.py"}))
+    out = await builtin.WriteFile().run(
+        {"path": "config.py", "content": fresh, "expected_digest": current}
+    )
+    assert out == f"overwrote config.py (4 lines, {len(fresh.encode())} bytes)"
+    assert (tmp_path / "config.py").read_text() == fresh
+
+
+@pytest.mark.parametrize("form", ["bare", "upper", "full"])
+async def test_the_expected_digest_is_accepted_in_its_printed_and_bare_forms(
+    tmp_path, monkeypatch, form
+):
+    """The read prints ``sha256:…``; a model that drops the prefix, uppercases
+    it or hands back the full hash is still naming the same digest."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("old\n")
+    full = hashlib.sha256(b"old\n").hexdigest()
+    handed = {"bare": full[:16], "upper": full[:16].upper(), "full": f"sha256:{full}"}[form]
+    out = await builtin.WriteFile().run(
+        {"path": "f.txt", "content": "new\n", "expected_digest": handed}
+    )
+    assert out == "overwrote f.txt (1 lines, 4 bytes)"
+
+
+@pytest.mark.parametrize("bad", ["abc", "sha256:", "zzzzzzzzzzzzzzzz", 7, True])
+async def test_a_malformed_expected_digest_is_named(tmp_path, monkeypatch, bad):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("old\n")
+    with pytest.raises(ValueError, match="is not a sha256 digest"):
+        await builtin.WriteFile().run({"path": "f.txt", "content": "new\n", "expected_digest": bad})
+    assert (tmp_path / "f.txt").read_text() == "old\n"
 
 
 async def test_write_file_counts_an_empty_file_as_no_lines(tmp_path, monkeypatch):
@@ -577,7 +702,9 @@ async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
 
     out = await tool.run({"command": "cat notes.txt"})
 
-    assert out == "[served by read_file]\nalpha\nbeta", "the shell never ran"
+    assert out == f"[served by read_file]\nalpha\nbeta\n{footer('alpha\nbeta\n')}", (
+        "the shell never ran"
+    )
 
 
 async def test_run_command_refuses_an_intercepted_write(tmp_path, monkeypatch):
@@ -611,7 +738,7 @@ async def test_the_assembled_run_command_serves_a_simple_read(tmp_path, monkeypa
         command = next(tool for tool in tools if tool.name == "run_command")
         out = await command.run({"command": "cat notes.txt"})
 
-    assert out == "[served by read_file]\nalpha"
+    assert out == f"[served by read_file]\nalpha\n{footer('alpha\n')}"
 
 
 async def test_intercept_commands_false_turns_the_policy_off(tmp_path, monkeypatch):
@@ -763,6 +890,134 @@ async def test_edit_file_names_the_lines_of_each_ambiguous_match(tmp_path, monke
         )
 
 
+#: The multi-hunk task from the write-semantics evaluation: three edits to one
+#: file, emitted in one round.
+CALC = '''"""Small calculator with tax helpers."""
+
+TAX_RATE = 0.10
+
+__all__ = ["add", "subtotal", "total"]
+
+
+def add(a, b):
+    return a + b
+
+
+def sub(a, b):
+    return a - b
+
+
+def subtotal(items):
+    return sum(items)
+
+
+def avg(items):
+    if not items:
+        return 0
+    return sum(items) / len(items)
+
+
+def total(items):
+    return round(subtotal(items) * (1 + TAX_RATE), 2)
+'''
+
+CALC_EDITS = (
+    ("TAX_RATE = 0.10", "TAX_RATE = 0.12"),
+    (
+        '__all__ = ["add", "subtotal", "total"]',
+        '__all__ = ["add", "subtotal", "total", "multiply"]',
+    ),
+    (
+        "def add(a, b):\n    return a + b\n\n\ndef sub",
+        "def add(a, b):\n    return a + b\n\n\ndef multiply(a, b):\n    return a * b\n\n\ndef sub",
+    ),
+)
+
+
+async def test_three_edits_to_one_file_in_one_round_all_land(tmp_path, monkeypatch):
+    """The loop runs a round's calls as task-group children. Three edits to one
+    file each read before any of them writes, so without the per-path lock
+    each writes its own copy of the file and the last one wins: a lost update
+    every result calls a success (30 of 30 runs in the evaluation). A slowed
+    write keeps that window open, so the loss is deterministic when unguarded;
+    under the lock the calls apply one at a time, and every edit is in the
+    file."""
+    monkeypatch.chdir(tmp_path)
+    real_write = Path.write_text
+
+    def slow_write(self: Path, data: str, **kwargs) -> int:
+        time.sleep(0.05)
+        return real_write(self, data, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", slow_write)
+    (tmp_path / "calc.py").write_text(CALC)
+    edits = [
+        (builtin.EditFile(), {"path": "calc.py", "old_string": old, "new_string": new})
+        for old, new in CALC_EDITS
+    ]
+
+    results = await one_round(*edits)
+
+    assert sorted(results) == [
+        "edited calc.py (1 -> 1 lines)",
+        "edited calc.py (1 -> 1 lines)",
+        "edited calc.py (5 -> 9 lines)",
+    ]
+    landed = (tmp_path / "calc.py").read_text()
+    for old, new in CALC_EDITS:
+        assert new in landed and old not in landed, "every edit landed and none was lost"
+    namespace: dict = {}
+    exec(compile(landed, "calc.py", "exec"), namespace)
+    assert namespace["total"]([100]) == 112.0 and namespace["multiply"](3, 4) == 12
+
+
+async def test_a_round_of_writes_to_two_files_does_not_wait_on_each_other(tmp_path, monkeypatch):
+    """The lock is per path: calls on different files in one round are as
+    concurrent as before, and both land."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_text("a\n")
+    (tmp_path / "b.txt").write_text("b\n")
+    read_a = await builtin.ReadFile().run({"path": "a.txt"})
+    read_b = await builtin.ReadFile().run({"path": "b.txt"})
+
+    results = await one_round(
+        (builtin.WriteFile(), {"path": "a.txt", "content": "A\n", "expected_digest": digest_of(read_a)}),
+        (builtin.WriteFile(), {"path": "b.txt", "content": "B\n", "expected_digest": digest_of(read_b)}),
+        (builtin.WriteFile(), {"path": "c.txt", "content": "C\n"}),
+    )
+
+    assert sorted(results) == [
+        "created c.txt (1 lines, 2 bytes)",
+        "overwrote a.txt (1 lines, 2 bytes)",
+        "overwrote b.txt (1 lines, 2 bytes)",
+    ]
+    assert (tmp_path / "a.txt").read_text() == "A\n"
+    assert (tmp_path / "b.txt").read_text() == "B\n"
+
+
+async def test_a_symlink_shares_its_targets_lock(tmp_path, monkeypatch):
+    """The lock is keyed by the resolved path, so two names for one file
+    serialize like one: three edits through three names all land."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "real.txt").write_text("a\nb\nc\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "link.txt").symlink_to(tmp_path / "real.txt")
+    (tmp_path / "sub" / "again.txt").symlink_to(tmp_path / "real.txt")
+    edits = [
+        (builtin.EditFile(), {"path": name, "old_string": old, "new_string": new})
+        for name, old, new in (
+            ("real.txt", "a", "A"),
+            ("link.txt", "b", "B"),
+            ("sub/again.txt", "c", "C"),
+        )
+    ]
+
+    results = await one_round(*edits)
+
+    assert len(results) == 3, "every call landed"
+    assert (tmp_path / "real.txt").read_text() == "A\nB\nC\n"
+
+
 async def test_a_repeat_read_of_an_unchanged_file_returns_a_digest(tmp_path, monkeypatch):
     """The model already holds the text: a repeat read answers with the digest
     line, and force=true is the way back to the bytes."""
@@ -770,7 +1025,7 @@ async def test_a_repeat_read_of_an_unchanged_file_returns_a_digest(tmp_path, mon
     (tmp_path / "f.txt").write_text("alpha\nbeta\n")
     tool = builtin.ReadFile()
 
-    assert await tool.run({"path": "f.txt"}) == "alpha\nbeta"
+    assert await tool.run({"path": "f.txt"}) == f"alpha\nbeta\n{footer('alpha\nbeta\n')}"
     repeat = await tool.run({"path": "f.txt"})
 
     assert repeat.startswith(
@@ -785,10 +1040,10 @@ async def test_a_forced_or_changed_repeat_read_returns_the_text(tmp_path, monkey
     tool = builtin.ReadFile()
     await tool.run({"path": "f.txt"})
 
-    assert await tool.run({"path": "f.txt", "force": True}) == "alpha"
+    assert await tool.run({"path": "f.txt", "force": True}) == f"alpha\n{footer('alpha\n')}"
 
     (tmp_path / "f.txt").write_text("gamma\n")
-    assert await tool.run({"path": "f.txt"}) == "gamma"
+    assert await tool.run({"path": "f.txt"}) == f"gamma\n{footer('gamma\n')}"
 
 
 async def test_a_paged_read_is_never_short_circuited(tmp_path, monkeypatch):
