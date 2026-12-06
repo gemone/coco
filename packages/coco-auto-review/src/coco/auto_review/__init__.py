@@ -12,10 +12,10 @@ back to a human: the loop re-asks the operator through the gate, with the
 reason riding the question.
 
 Before the judge sits a deterministic rule table: the configured ``allow`` and
-``deny`` command rules plus a shipped destructive-family deny set. A hit
-settles the verdict with zero model round-trips -- deny wins over allow,
-mirroring the loop's command rules -- and a miss falls through to the judge
-unchanged. The table is convenience, not a security boundary.
+``deny`` command rules plus a shipped destructive-family deny set, one row per
+platform shell. A hit settles the verdict with zero model round-trips -- deny
+wins over allow, mirroring the loop's command rules -- and a miss falls through
+to the judge unchanged. The table is convenience, not a security boundary.
 
 The hook is ``async``: it awaits the reviewing call itself. ``None`` is the
 answer only for a read-only tool (the loop already skips those; the plugin
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any
 
 import msgspec
@@ -98,18 +99,37 @@ def _cache_key(name: str, arguments: dict) -> str:
     return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
 
 
-#: The shipped deny table, active while ``default_rules`` is true: the
-#: destructive families the table settles without a judge round-trip. Each
-#: ships with the standard reason below; configured rules extend the set.
-_DEFAULT_DENY = (
-    "git push --force*",  # history rewrite on the remote
-    "git push -f*",  # history rewrite on the remote
-    "git filter-branch*",  # local history rewrite
-    "rm -rf /*",  # root wipe
-    "rm -fr /*",  # root wipe
-    "mkfs*",  # raw device writes
-    "dd *",  # raw device writes
-)
+#: The shipped deny table, active while ``default_rules`` is true: one row
+#: per platform shell, the destructive families the table settles without a
+#: judge round-trip. The git rows are shell-neutral and ride both rows; the
+#: rest is native to the row's shell. Each ships with the standard reason
+#: below; configured rules extend the set. A trailing ``*`` is a plain
+#: prefix, so the PowerShell row's ``Remove-Item -Recurse*`` catches the
+#: literal ``-Recurse`` directly after the head -- the common destructive
+#: spelling -- while a reordered flag list or a different casing walks past
+#: (PowerShell reads case-insensitively, the prefix match does not) and the
+#: judge answers as always. The rules are convenience, not a security
+#: boundary -- the review and the gate remain the security story.
+_DEFAULT_DENIES: Mapping[str, tuple[str, ...]] = {
+    "bash": (
+        "git push --force*",  # history rewrite on the remote
+        "git push -f*",  # history rewrite on the remote
+        "git filter-branch*",  # local history rewrite
+        "rm -rf /*",  # root wipe
+        "rm -fr /*",  # root wipe
+        "mkfs*",  # raw device writes
+        "dd *",  # raw device writes
+    ),
+    "powershell": (
+        "git push --force*",  # history rewrite on the remote
+        "git push -f*",  # history rewrite on the remote
+        "git filter-branch*",  # local history rewrite
+        "Format-Volume*",  # raw volume format
+        "Clear-Disk*",  # partition-table wipe
+        "Initialize-Disk*",  # partition-table rewrite
+        "Remove-Item -Recurse*",  # recursive delete, literal ordering only
+    ),
+}
 
 #: The reason a deny rule without its own rides the verdict: the shipped
 #: defaults and a bare-string configured entry alike.
@@ -216,11 +236,15 @@ class AutoReviewConfig(Section, frozen=True):
     verdict with no model round-trip; a miss gets exactly the judge the
     section's other fields configure. Only tools carrying a ``command``
     argument meet the table: any other tool goes to the judge untouched.
-    ``default_rules`` (default true) ships the destructive-family deny set --
-    ``git push --force*``, ``git push -f*``, ``git filter-branch*``,
-    ``rm -rf /*``, ``rm -fr /*``, ``mkfs*``, ``dd *`` -- each denied as
-    "destructive beyond the working tree; ask the human"; configured rules
-    extend the defaults, false leaves only the configured rules, and the
+    ``default_rules`` (default true) ships the destructive-family deny set
+    per platform shell: bash gets ``git push --force*``, ``git push -f*``,
+    ``git filter-branch*``, ``rm -rf /*``, ``rm -fr /*``, ``mkfs*``,
+    ``dd *``; PowerShell gets the same git rows plus ``Format-Volume*``,
+    ``Clear-Disk*``, ``Initialize-Disk*`` and ``Remove-Item -Recurse*``
+    (that one the literal ``-Recurse`` ordering only -- a reordered flag
+    list or a different casing walks past) -- each denied as "destructive
+    beyond the working tree; ask the human"; configured rules extend the
+    defaults, false leaves only the configured rules, and the
     shipped allow set is empty on purpose: widening what runs without the
     judge is the operator's decision, never a default. The table is
     convenience, not a security boundary: its splitter is lighter than the
@@ -252,6 +276,7 @@ class AutoReview(Plugin):
     config_spec = AutoReviewConfig
 
     def __init__(self) -> None:
+        self._shell = shell_name()
         self._cfg = AutoReviewConfig()
         self._cache: dict[str, ToolVerdict] = {}
         self._bind(self._cfg)
@@ -260,17 +285,18 @@ class AutoReview(Plugin):
         """The rule table the hook matches against, resolved from the section.
 
         Entries normalize to ``(pattern, reason)`` pairs -- a bare string is a
-        pattern with no reason -- and the shipped deny set comes first,
-        configured entries appended after: a configured duplicate of a default
-        then matches the default's standard reason, and later duplicates are
-        harmless. The allow side carries no shipped entries.
+        pattern with no reason -- and the platform shell's row of the shipped
+        deny set comes first, configured entries appended after: a configured
+        duplicate of a default then matches the default's standard reason, and
+        later duplicates are harmless. The allow side carries no shipped
+        entries.
         """
         denies = [
             (entry, "") if isinstance(entry, str) else (entry.pattern, entry.reason)
             for entry in cfg.rules.deny
         ]
         if cfg.default_rules:
-            denies = [(pattern, "") for pattern in _DEFAULT_DENY] + denies
+            denies = [(pattern, "") for pattern in _DEFAULT_DENIES[self._shell]] + denies
         self._denies: tuple[tuple[str, str], ...] = tuple(
             (pattern, reason or _DENY_REASON) for pattern, reason in denies
         )

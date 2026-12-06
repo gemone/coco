@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+import coco.auto_review as auto_review
 from coco.api import ReviewGuard
 from coco.auto_review import AutoReview
 from coco.api.config import AppConfig
@@ -487,6 +488,48 @@ async def test_a_default_deny_rule_settles_the_verdict_without_a_model_call():
 
     assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
     assert model.calls == []
+
+
+async def test_the_powershell_row_denies_the_ps_native_destructive_families(monkeypatch):
+    """On PowerShell the shipped row names the PS-native destructive families:
+    ``Format-Volume`` denies with the standard reason and no model round-trip;
+    ``Remove-Item -Recurse -Force`` matches the literal ``-Recurse`` ordering;
+    the bash row is absent, so ``rm -rf /`` falls to the judge."""
+    monkeypatch.setattr(auto_review, "shell_name", lambda: "powershell")
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    plugin = AutoReview()
+
+    verdict = await review(
+        model, tool=WriteTool(), arguments={"command": "Format-Volume -DriveLetter C"}, plugin=plugin
+    )
+
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+
+    verdict = await review(
+        model,
+        tool=WriteTool(),
+        arguments={"command": "Remove-Item -Recurse -Force C:\\tmp"},
+        plugin=plugin,
+    )
+
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+
+    verdict = await review(model, tool=WriteTool(), arguments={"command": "rm -rf /"}, plugin=plugin)
+
+    assert verdict == ToolVerdict("allow", "")
+    assert len(model.calls) == 1
+
+
+async def test_default_rules_false_on_powershell_leaves_only_the_judge(monkeypatch):
+    """``default_rules: false`` on PowerShell takes the shipped row out: even
+    ``Format-Volume`` falls to the model judge."""
+    monkeypatch.setattr(auto_review, "shell_name", lambda: "powershell")
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
+
+    verdict = await judged({"default_rules": False}, model, {"command": "Format-Volume -DriveLetter C"})
+
+    assert verdict == ToolVerdict("deny", "judge")
+    assert len(model.calls) == 1
 
 
 async def test_a_compound_line_denies_on_one_matching_segment():

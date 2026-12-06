@@ -56,7 +56,8 @@ implementation of the same hook.
 
 Before the judge sits a deterministic rule table: `rules.allow` and
 `rules.deny` hold command rules, and a shipped destructive-family deny set
-rides along by default (`default_rules`). A hit settles the verdict with
+rides along by default (`default_rules`), one row per platform shell. A hit
+settles the verdict with
 zero model round-trips -- deny wins over allow, mirroring the loop's
 command rules -- and a miss falls through to the model judge unchanged.
 The table is convenience, not a security boundary: its splitter is lighter
@@ -95,10 +96,16 @@ fraction of the main call's generation budget (256 tokens), because a verdict
 is one word plus a short reason -- the reasoning-heavy default only added
 latency.
 
-`default_rules` (default true) ships the destructive-family deny set:
-`git push --force*`, `git push -f*` (history rewrite on the remote),
-`git filter-branch*` (local history rewrite), `rm -rf /*`, `rm -fr /*`
-(root wipe), `mkfs*`, `dd *` (raw device writes) -- each denied as
+`default_rules` (default true) ships the destructive-family deny set per
+platform shell: bash gets `git push --force*`, `git push -f*` (history
+rewrite on the remote), `git filter-branch*` (local history rewrite),
+`rm -rf /*`, `rm -fr /*` (root wipe), `mkfs*`, `dd *` (raw device writes);
+PowerShell gets the same git rows plus `Format-Volume*`, `Clear-Disk*`,
+`Initialize-Disk*` (whole destructive cmdlet families) and
+`Remove-Item -Recurse*` -- the literal `-Recurse` directly after the head,
+the common destructive spelling; a reordered flag list or a different
+casing walks past (PowerShell reads case-insensitively, the prefix match
+does not) and the judge answers as always. Each denied as
 "destructive beyond the working tree; ask the human". Configured deny rules
 extend the defaults; false leaves only the configured rules. No allow rules
 ship: the loop's built-in inspection set already allows reads, and widening
