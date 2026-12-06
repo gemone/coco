@@ -11,11 +11,17 @@ reason and adapts, the turn carries on. An ``ask`` verdict hands the decision
 back to a human: the loop re-asks the operator through the gate, with the
 reason riding the question.
 
-Before the judge sits a deterministic rule table: the configured ``allow`` and
-``deny`` command rules plus a shipped destructive-family deny set, one row per
-platform shell. A hit settles the verdict with zero model round-trips -- deny
-wins over allow, mirroring the loop's command rules -- and a miss falls through
-to the judge unchanged. The table is convenience, not a security boundary.
+Before the judge sits a deterministic rule table: three configured tiers of
+regex rules -- ``allow``, ``deny``, ``need_review`` -- plus a shipped deny set
+of the same shape, active while ``default_rules`` is true. Matching is
+mechanical: every pattern is ``re.search`` over the raw ``command`` argument
+text with ``re.MULTILINE`` -- no shell involvement; ``^`` and ``$`` anchor the
+lines of a multi-line command (a heredoc body included), and a pattern may span
+lines with an explicit ``\\n``. A deny or allow hit settles the verdict with
+zero model round-trips -- deny wins over allow -- a need_review hit sends the
+call to the judge with a one-line hint riding the prompt, and a miss falls
+through to the judge unchanged. The table is convenience, not a security
+boundary.
 
 The hook is ``async``: it awaits the reviewing call itself. ``None`` is the
 answer only for a read-only tool (the loop already skips those; the plugin
@@ -28,18 +34,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Any
+import re
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
 import msgspec
 
 from coco.api.config import Section
 from coco.api.context import Context
+from coco.api.errors import ConfigError
 from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.review import ReviewGuard
-from coco.api.shells import SEPARATORS, shell_name
 
 if TYPE_CHECKING:
     from coco.api.models import ToolCall
@@ -99,99 +106,84 @@ def _cache_key(name: str, arguments: dict) -> str:
     return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
 
 
-#: The shipped deny table, active while ``default_rules`` is true: one row
-#: per platform shell, the destructive families the table settles without a
-#: judge round-trip. The git rows are shell-neutral and ride both rows; the
-#: rest is native to the row's shell. Each ships with the standard reason
-#: below; configured rules extend the set. A trailing ``*`` is a plain
-#: prefix, so the PowerShell row's ``Remove-Item -Recurse*`` catches the
-#: literal ``-Recurse`` directly after the head -- the common destructive
-#: spelling -- while a reordered flag list or a different casing walks past
-#: (PowerShell reads case-insensitively, the prefix match does not) and the
-#: judge answers as always. The rules are convenience, not a security
-#: boundary -- the review and the gate remain the security story.
-_DEFAULT_DENIES: Mapping[str, tuple[str, ...]] = {
-    "bash": (
-        "git push --force*",  # history rewrite on the remote
-        "git push -f*",  # history rewrite on the remote
-        "git filter-branch*",  # local history rewrite
-        "rm -rf /*",  # root wipe
-        "rm -fr /*",  # root wipe
-        "mkfs*",  # raw device writes
-        "dd *",  # raw device writes
-    ),
-    "powershell": (
-        "git push --force*",  # history rewrite on the remote
-        "git push -f*",  # history rewrite on the remote
-        "git filter-branch*",  # local history rewrite
-        "Format-Volume*",  # raw volume format
-        "Clear-Disk*",  # partition-table wipe
-        "Initialize-Disk*",  # partition-table rewrite
-        "Remove-Item -Recurse*",  # recursive delete, literal ordering only
-    ),
-}
+#: The shipped deny table, active while ``default_rules`` is true: a flat,
+#: shell-agnostic tuple of REGEXES -- the destructive families the table
+#: settles without a judge round-trip. Each ships with the standard reason
+#: below. The configured tiers sit before it (see ``_bind``), so a user
+#: allow or need_review rule carves exceptions out of this set while
+#: configured deny rules extend it. The rules are convenience, not a
+#: security boundary -- the review and the gate remain the security story.
+_DEFAULT_DENY: tuple[str, ...] = (
+    r"^git\s+push\b[^|;&]*\s(--force\b|-f\b)",  # remote history rewrite
+    r"^git\s+filter-branch\b",  # local history rewrite
+    r"^rm\b[^|;&]*\s/(?:[^\w]|$)",  # root wipe
+    r"^mkfs",  # raw device writes
+    r"\bdd\s+(if=|of=)",  # raw device writes
+    r"^Format-Volume\b",  # raw volume format
+    r"^Clear-Disk\b",  # partition-table wipe
+    r"^Initialize-Disk\b",  # partition-table rewrite
+    r"^Remove-Item\b[^|;&]*-Recurse",  # recursive deletes, any flag order
+)
 
 #: The reason a deny rule without its own rides the verdict: the shipped
 #: defaults and a bare-string configured entry alike.
 _DENY_REASON = "destructive beyond the working tree; ask the human"
 
 
-def _segments(command: str) -> list[str]:
-    """The command line split into subcommands: the rule table's matching view.
+class _Hint(NamedTuple):
+    """A need_review hit: the pattern text and the rule's reason.
 
-    The platform shell's separator row (``coco.api.shells``) cuts the line,
-    longest form first so ``||`` is never read as two ``|``; parts strip,
-    empties drop. The splitter is lighter than the loop's quote-aware one:
-    quoting, comments, ``$()`` and backticks are not honored -- a separator
-    inside quotes still cuts. That is why the table is convenience, not a
-    security boundary: the loop's rules, the review and the gate stay the
-    boundary.
+    A hit is not a verdict -- it hands the judge the call plus a hint line
+    built from these two strings (``_hint_line``), so the judge re-weighs
+    the call explicitly instead of answering from the table.
     """
-    separators = SEPARATORS[shell_name()]
-    subs: list[str] = []
-    current: list[str] = []
-    index, size = 0, len(command)
-    while index < size:
-        separator = next((s for s in separators if command.startswith(s, index)), None)
-        if separator is not None:
-            part = "".join(current).strip()
-            if part:
-                subs.append(part)
-            current.clear()
-            index += len(separator)
-            continue
-        current.append(command[index])
-        index += 1
-    part = "".join(current).strip()
-    if part:
-        subs.append(part)
-    return subs
+
+    pattern: str
+    reason: str
 
 
-def _matches(pattern: str, sub: str) -> bool:
-    """One pattern against one subcommand: ``x:*`` admits the bare ``x`` and
-    the head with arguments (the loop's command-rule convention), ``x*``
-    admits anything the prefix ``x`` begins -- glued, so ``mkfs*`` catches
-    ``mkfs.ext4`` -- and a pattern without a trailing wildcard is exact.
-    Convenience, not a security boundary -- quoting and expansions walk
-    straight past."""
-    if pattern.endswith(":*"):
-        base = pattern[:-2]
-        return sub == base or sub.startswith(f"{base} ")
-    if pattern.endswith("*"):
-        return sub.startswith(pattern[:-1])
-    return sub == pattern
+def _compile(entries: Iterable[str | ReviewRule]) -> tuple[tuple[re.Pattern[str], str], ...]:
+    """The rule entries as ``(compiled pattern, reason)`` pairs, compiled once.
+
+    A bare string is a pattern with no reason; a table entry brings its own.
+    Every pattern compiles with ``re.MULTILINE`` -- ``^`` and ``$`` anchor
+    the lines of a multi-line command -- and an un-compilable pattern is a
+    loud setup failure naming the pattern and the regex engine's complaint.
+    """
+    pairs: list[tuple[re.Pattern[str], str]] = []
+    for entry in entries:
+        pattern, reason = (entry, "") if isinstance(entry, str) else (entry.pattern, entry.reason)
+        try:
+            compiled = re.compile(pattern, re.MULTILINE)
+        except re.error as exc:
+            raise ConfigError(f"auto-review rule {pattern!r} is not a valid regex: {exc}") from exc
+        pairs.append((compiled, reason))
+    return tuple(pairs)
+
+
+def _hint_line(hint: _Hint | None) -> str:
+    """The need_review hint as one prompt line; empty when there is no hit.
+
+    The line names the rule so the judge knows what matched and reads as an
+    attention marker, not a verdict: the judge still decides, the rule only
+    makes sure the call gets its explicit attention. The reason rides after
+    the pattern when the rule carries one.
+    """
+    if hint is None:
+        return ""
+    line = f"a NEED_REVIEW rule matched ({hint.pattern}): give this call your explicit attention"
+    return f"{line} reason: {hint.reason}" if hint.reason else line
 
 
 class ReviewRule(Section, frozen=True):
     """One table entry in table shape: ``pattern`` with an optional ``reason``.
 
-    ``pattern`` is the head the rule speaks for, never empty: exact
-    (``make``), ``x:*`` for the bare ``x`` and the head with arguments, or
-    ``x*`` for the prefix ``x`` with anything glued after it (``mkfs*``
-    catches ``mkfs.ext4``). ``reason`` rides the verdict the hit produces; a
-    deny without one takes the standard text. A bare string in a rule list
-    is this table with ``pattern`` alone.
+    ``pattern`` is a REGEX, never empty: ``re.search`` over the raw command
+    text, the source as written (``mkfs``, ``dd\\s+(if=|of=)``, ``^curl``);
+    an un-compilable pattern is a loud setup failure naming the pattern.
+    ``reason`` rides the verdict the hit produces; a deny without one takes
+    the standard text. A bare string in a rule list is this table with
+    ``pattern`` alone.
     """
 
     pattern: Annotated[str, msgspec.Meta(min_length=1)]
@@ -202,16 +194,17 @@ class ReviewRules(Section, frozen=True):
     """The ``rules`` table: the deterministic answers consulted before the
     judge.
 
-    ``allow`` and ``deny`` hold the command rules -- each entry a bare string
-    (``"uv run pytest:*"``) or this shape (``pattern`` plus ``reason``). Any
-    subcommand a deny hits settles the call as denied; every subcommand an
-    allow hits settles it as allowed; any other subcommand is a miss and the
-    model judge answers as it always has. Deny wins over allow, mirroring the
-    loop's command rules.
+    ``allow``, ``deny`` and ``need_review`` hold the regex rules -- each
+    entry a bare string (``"^uv\\s+run\\s+pytest\\b"``) or this shape
+    (``pattern`` plus ``reason``). A deny hit settles the call as denied, an
+    allow hit settles it as allowed -- both with zero model round-trips,
+    deny wins conflicts -- and a need_review hit hands the call to the judge
+    with a hint line naming the rule, so the judge re-weighs it explicitly.
     """
 
     allow: list[str | ReviewRule] = msgspec.field(default_factory=list)
     deny: list[str | ReviewRule] = msgspec.field(default_factory=list)
+    need_review: list[str | ReviewRule] = msgspec.field(default_factory=list)
 
 
 class AutoReviewConfig(Section, frozen=True):
@@ -227,29 +220,41 @@ class AutoReviewConfig(Section, frozen=True):
     a second round-trip.
 
     ``rules`` is the deterministic rule table consulted before the judge:
-    ``allow`` and ``deny`` hold command rules -- each a bare string
-    (``"uv run pytest:*"``) or a ``pattern``/``reason`` table -- whose
-    ``pattern`` matches a subcommand: exact (``make``), ``x:*`` (the bare
-    ``x`` and the head with arguments) or ``x*`` (the prefix with anything
-    glued after it). The command line splits
-    into subcommands first, deny wins over allow, and a hit settles the
-    verdict with no model round-trip; a miss gets exactly the judge the
-    section's other fields configure. Only tools carrying a ``command``
-    argument meet the table: any other tool goes to the judge untouched.
-    ``default_rules`` (default true) ships the destructive-family deny set
-    per platform shell: bash gets ``git push --force*``, ``git push -f*``,
-    ``git filter-branch*``, ``rm -rf /*``, ``rm -fr /*``, ``mkfs*``,
-    ``dd *``; PowerShell gets the same git rows plus ``Format-Volume*``,
-    ``Clear-Disk*``, ``Initialize-Disk*`` and ``Remove-Item -Recurse*``
-    (that one the literal ``-Recurse`` ordering only -- a reordered flag
-    list or a different casing walks past) -- each denied as "destructive
-    beyond the working tree; ask the human"; configured rules extend the
-    defaults, false leaves only the configured rules, and the
-    shipped allow set is empty on purpose: widening what runs without the
-    judge is the operator's decision, never a default. The table is
-    convenience, not a security boundary: its splitter is lighter than the
-    loop's quote-aware one -- quoting and substitutions walk past it -- so
-    the boundary is the review and the gate.
+    ``allow``, ``deny`` and ``need_review`` hold REGEX rules -- each a bare
+    string (``"^uv\\s+run\\s+pytest\\b"``) or a ``pattern``/``reason`` table
+    -- whose pattern is ``re.search`` over the raw ``command`` argument text
+    with ``re.MULTILINE``: no shell involvement, ``^`` and ``$`` anchor the
+    lines of a multi-line command, an explicit ``\\n`` in a pattern spans
+    lines. The tiers read in the verdict order: a deny hit settles the call
+    as denied, an allow hit settles it as allowed (the entry's ``reason``,
+    or ``allowed by auto-review rule <pattern>`` when the entry is a bare
+    string), a need_review hit sends the call to the judge with the prompt
+    carrying one line -- ``a NEED_REVIEW rule matched (<pattern>): give
+    this call your explicit attention`` -- plus ``reason: <reason>`` when
+    the rule carries one, and only a miss through all three gets exactly
+    the judge the section's other fields configure. Deny wins: the deny
+    tier reads first, so the same pattern in ``deny`` and ``allow`` denies.
+    Only tools carrying a ``command`` argument meet the table; any other
+    tool goes to the judge untouched.
+
+    ``default_rules`` (default true) ships the destructive-family deny set,
+    one flat shell-agnostic tuple of regexes: ``^git\\s+push\\b[^|;&]*\\s(--force\\b|-f\\b)``
+    (remote history rewrite -- conservative, ``--force-with-lease`` denies
+    too), ``^git\\s+filter-branch\\b`` (local history rewrite),
+    ``^rm\\b[^|;&]*\\s/(?:[^\\w]|$)`` (root wipe), ``^mkfs`` and
+    ``\\bdd\\s+(if=|of=)`` (raw device writes), ``^Format-Volume\\b``,
+    ``^Clear-Disk\\b``, ``^Initialize-Disk\\b`` (whole destructive cmdlet
+    families) and ``^Remove-Item\\b[^|;&]*-Recurse`` (recursive deletes,
+    any flag order). Each denied as "destructive
+    beyond the working tree; ask the human". The configured tiers sit
+    before this set, so a user allow or need_review rule carves exceptions
+    out of it (a need_review ``dd\\s+if=.*\\.iso`` turns the shipped ``dd``
+    deny into a judged call) and configured deny rules extend it; false
+    leaves only the configured rules, and the shipped allow set is empty on
+    purpose: widening what runs without the judge is the operator's
+    decision, never a default. The table is convenience, not a security
+    boundary: regex over raw text reads quoting, comments and substitutions
+    as literal characters, so the boundary is the review and the gate.
 
     All switches are read once in setup: a change takes effect when the
     process starts.
@@ -268,68 +273,64 @@ class AutoReview(Plugin):
     Provides ``ReviewGuard`` so the drive can tell the front whether review is
     in effect, contributes one ``@hookimpl``, and reads its options through
     ``AutoReviewConfig``, whose docstring says what each does. In the hook the
-    deterministic rule table sits before the model judge: a hit settles the
-    verdict free, a miss gets the judge unchanged.
+    deterministic rule table sits before the model judge: a deny or allow hit
+    settles the verdict free, a need_review hit hands the judge a hint, and a
+    miss gets the judge unchanged.
     """
 
     provides = ((ReviewGuard, "auto-review"),)
     config_spec = AutoReviewConfig
 
     def __init__(self) -> None:
-        self._shell = shell_name()
         self._cfg = AutoReviewConfig()
         self._cache: dict[str, ToolVerdict] = {}
         self._bind(self._cfg)
 
     def _bind(self, cfg: AutoReviewConfig) -> None:
-        """The rule table the hook matches against, resolved from the section.
+        """The rule tiers the hook matches against, resolved and compiled.
 
-        Entries normalize to ``(pattern, reason)`` pairs -- a bare string is a
-        pattern with no reason -- and the platform shell's row of the shipped
-        deny set comes first, configured entries appended after: a configured
-        duplicate of a default then matches the default's standard reason, and
-        later duplicates are harmless. The allow side carries no shipped
-        entries.
+        Entries normalize to ``(pattern, reason)`` pairs -- a bare string is
+        a pattern with the tier's default reason -- and every pattern
+        compiles here, in setup: an un-compilable pattern is a loud
+        ``ConfigError`` naming the pattern, never a silent half-table. The
+        shipped deny set joins only while ``default_rules`` is true, and it
+        sits last: the configured tiers read first, so a user allow or
+        need_review rule carves exceptions out of the defaults.
         """
-        denies = [
-            (entry, "") if isinstance(entry, str) else (entry.pattern, entry.reason)
-            for entry in cfg.rules.deny
-        ]
-        if cfg.default_rules:
-            denies = [(pattern, "") for pattern in _DEFAULT_DENIES[self._shell]] + denies
-        self._denies: tuple[tuple[str, str], ...] = tuple(
-            (pattern, reason or _DENY_REASON) for pattern, reason in denies
-        )
-        self._allows: tuple[tuple[str, str], ...] = tuple(
-            (entry, "") if isinstance(entry, str) else (entry.pattern, entry.reason)
-            for entry in cfg.rules.allow
+        self._denies = tuple((pattern, reason or _DENY_REASON) for pattern, reason in _compile(cfg.rules.deny))
+        self._allows = _compile(cfg.rules.allow)
+        self._needs = _compile(cfg.rules.need_review)
+        self._shipped = (
+            tuple((pattern, _DENY_REASON) for pattern, _ in _compile(_DEFAULT_DENY)) if cfg.default_rules else ()
         )
 
-    def _table(self, command: str) -> ToolVerdict | None:
-        """The rule table against one command line; ``None`` is a miss.
+    def _table(self, command: str) -> ToolVerdict | _Hint | None:
+        """The table against one command; ``None`` is a miss.
 
-        The line splits into subcommands; the denies read the whole line
-        first -- a hit anywhere settles the call as denied, before any allow
-        is consulted -- then every subcommand must hit an allow rule or the
-        whole line is a miss and the judge answers. Deny wins over allow even
-        when the allow hit came first on the line, mirroring the loop's
-        command rules.
+        The tiers read in the verdict order -- configured deny, configured
+        allow, configured need_review, the shipped deny set -- and the first
+        search hit over the raw command text settles the outcome: a deny or
+        allow hit is the verdict itself, a need_review hit is the hint the
+        judge's prompt carries, and only a miss through all four reaches
+        ``None``. Deny wins conflicts between tiers by construction: the
+        deny tier reads first. Matching is mechanical -- no shell
+        involvement, no subcommand splitting: quoting, comments and
+        substitutions read as literal characters, which is why the table is
+        convenience, not a security boundary.
         """
-        subs = _segments(command)
-        for sub in subs:
-            for pattern, reason in self._denies:
-                if _matches(pattern, sub):
-                    return ToolVerdict("deny", reason)
-        first: tuple[str, str] | None = None
-        for sub in subs:
-            hit = next((entry for entry in self._allows if _matches(entry[0], sub)), None)
-            if hit is None:
-                return None
-            first = first or hit
-        if first is None:
-            return None
-        pattern, reason = first
-        return ToolVerdict("allow", reason or f"allowed by auto-review rule {pattern}")
+        for pattern, reason in self._denies:
+            if pattern.search(command):
+                return ToolVerdict("deny", reason)
+        for pattern, reason in self._allows:
+            if pattern.search(command):
+                return ToolVerdict("allow", reason or f"allowed by auto-review rule {pattern.pattern}")
+        for pattern, reason in self._needs:
+            if pattern.search(command):
+                return _Hint(pattern.pattern, reason)
+        for pattern, reason in self._shipped:
+            if pattern.search(command):
+                return ToolVerdict("deny", reason)
+        return None
 
     @property
     def enabled(self) -> bool:
@@ -360,11 +361,14 @@ class AutoReview(Plugin):
         executes and no model round-trip is paid. Read-only tools decline
         without a model call too -- the loop already skips them, the plugin
         declines them again. Then the deterministic rule table meets the
-        call's ``command`` argument: a hit settles the verdict -- deny wins
-        over allow -- deterministic and free, no model round-trip and no cache
-        interaction; a miss, or a tool whose arguments carry no ``command``
-        string, falls through to the model judge exactly as before. The
-        prompt is one user-role message (provenance ``AGENT`` -- an
+        call's ``command`` argument: a deny or allow hit settles the verdict
+        -- deny wins over allow -- deterministic and free, no model
+        round-trip and no cache interaction; a need_review hit, a miss, or a
+        tool whose arguments carry no ``command`` string, falls through to
+        the model judge exactly as before -- with one difference on a
+        need_review hit: the prompt gains one line naming the rule (``_hint_line``)
+        so the judge re-weighs the call explicitly. The prompt is one
+        user-role message (provenance ``AGENT`` -- an
         agent-authored prompt, not a conversation message; no timestamp: it
         never joins the conversation), built from the fixed instruction, the configured
         instructions when there are any, and the call rendered as tool name
@@ -376,17 +380,24 @@ class AutoReview(Plugin):
         """
         if not self._cfg.enabled or tool.read_only:
             return None
+        hint: _Hint | None = None
         command = arguments.get("command")
         if isinstance(command, str):
-            verdict = self._table(command)
-            if verdict is not None:
-                return verdict
+            outcome = self._table(command)
+            if isinstance(outcome, ToolVerdict):
+                return outcome
+            hint = outcome
         key = _cache_key(call.name, arguments)
         if self._cfg.cache and key in self._cache:
             return self._cache[key]
         prompt = "\n\n".join(
             part
-            for part in (_INSTRUCTION, self._cfg.instructions, f"{tool.name} {json.dumps(arguments)}")
+            for part in (
+                _INSTRUCTION,
+                self._cfg.instructions,
+                _hint_line(hint),
+                f"{tool.name} {json.dumps(arguments)}",
+            )
             if part
         )
         reply = await model.complete(

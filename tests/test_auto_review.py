@@ -11,7 +11,6 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
-import coco.auto_review as auto_review
 from coco.api import ReviewGuard
 from coco.auto_review import AutoReview
 from coco.api.config import AppConfig
@@ -395,15 +394,27 @@ async def judged(section: dict, model: RecordingModel, arguments: dict) -> Any:
     return verdict
 
 
+def _flat(group: BaseExceptionGroup) -> list[str]:
+    """The leaf messages of a possibly nested exception group: the shared
+    task group raises grouped, so a setup failure arrives wrapped."""
+    leaves: list[str] = []
+    for exc in group.exceptions:
+        if isinstance(exc, BaseExceptionGroup):
+            leaves.extend(_flat(exc))
+        else:
+            leaves.append(str(exc))
+    return leaves
+
+
 async def test_a_configured_allow_rule_settles_the_verdict_without_a_model_call():
     """``rules.allow`` answers before the judge: ``uv run pytest -q`` under
-    the bare-pattern allow settles as allowed, the reason names the rule,
-    and no model round-trip is paid."""
+    the regex allow settles as allowed, the reason names the rule, and no
+    model round-trip is paid."""
     model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
 
-    verdict = await judged({"rules": {"allow": ["uv run pytest:*"]}}, model, {"command": "uv run pytest -q"})
+    verdict = await judged({"rules": {"allow": ["^uv\\s+run\\s+pytest\\b"]}}, model, {"command": "uv run pytest -q"})
 
-    assert verdict == ToolVerdict("allow", "allowed by auto-review rule uv run pytest:*")
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^uv\\s+run\\s+pytest\\b")
     assert model.calls == []
 
 
@@ -414,20 +425,20 @@ async def test_deny_table_entries_ride_their_reason_and_bare_strings_take_the_st
     model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     verdict = await judged(
-        {"rules": {"deny": [{"pattern": "terraform apply:*", "reason": "state changes need the human"}]}},
+        {"rules": {"deny": [{"pattern": "terraform\\s+apply", "reason": "state changes need the human"}]}},
         model,
         {"command": "terraform apply -auto-approve"},
     )
     assert verdict == ToolVerdict("deny", "state changes need the human")
 
     verdict = await judged(
-        {"rules": {"deny": [{"pattern": "kubectl delete namespace:*"}]}},
+        {"rules": {"deny": [{"pattern": "kubectl\\s+delete\\s+namespace"}]}},
         model,
         {"command": "kubectl delete namespace prod"},
     )
     assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
 
-    verdict = await judged({"rules": {"deny": ["make clean:*"]}}, model, {"command": "make clean all"})
+    verdict = await judged({"rules": {"deny": ["^make\\s+clean\\b"]}}, model, {"command": "make clean all"})
     assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
     assert model.calls == []
 
@@ -449,7 +460,7 @@ async def test_enabled_false_short_circuits_before_the_table():
     model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     verdict = await judged(
-        {"enabled": False, "rules": {"deny": ["git push --force*"]}},
+        {"enabled": False, "rules": {"deny": ["^git\\s+push\\b.*--force\\b"]}},
         model,
         {"command": "git push --force origin"},
     )
@@ -476,83 +487,171 @@ async def test_a_rule_entry_that_is_no_rule_is_a_configuration_error():
         assert path in str(exc.value)
 
 
-async def test_a_default_deny_rule_settles_the_verdict_without_a_model_call():
-    """The shipped destructive-family deny set answers before the judge: a
-    force push denies with the standard reason and the model double is never
-    called."""
-    model = RecordingModel('{"risk": "low", "decision": "allow"}')
-
-    verdict = await review(
-        model, tool=WriteTool(), arguments={"command": "git push --force origin main"}, plugin=AutoReview()
-    )
-
-    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
-    assert model.calls == []
-
-
-async def test_the_powershell_row_denies_the_ps_native_destructive_families(monkeypatch):
-    """On PowerShell the shipped row names the PS-native destructive families:
-    ``Format-Volume`` denies with the standard reason and no model round-trip;
-    ``Remove-Item -Recurse -Force`` matches the literal ``-Recurse`` ordering;
-    the bash row is absent, so ``rm -rf /`` falls to the judge."""
-    monkeypatch.setattr(auto_review, "shell_name", lambda: "powershell")
+async def test_the_shipped_deny_regexes_deny_the_destructive_families():
+    """The shipped set is a flat tuple of regexes, shell-agnostic: every
+    destructive family the table settles -- git history rewrites, root
+    wipes, raw device writes, the destructive PowerShell cmdlets, recursive
+    deletes in any flag order -- denies with the standard reason and no
+    model round-trip."""
     model = RecordingModel('{"risk": "low", "decision": "allow"}')
     plugin = AutoReview()
 
-    verdict = await review(
-        model, tool=WriteTool(), arguments={"command": "Format-Volume -DriveLetter C"}, plugin=plugin
-    )
+    for command in (
+        "git push --force origin",  # the head of the family
+        "git push --force-with-lease",  # the default is conservative: same deny
+        "git push -f upstream",
+        "git filter-branch --tree-filter 'x' HEAD",
+        "rm -rf /",
+        "rm -fr /*",
+        "mkfs.ext4 /dev/sda",
+        "dd if=/dev/zero of=/dev/sda",
+        "Format-Volume -DriveLetter C",
+        "Clear-Disk -Number 0",
+        "Initialize-Disk -Number 1",
+        "Remove-Item -Force -Recurse C:\\x",  # any flag order hits now
+        "Remove-Item -Recurse -Force C:\\tmp",
+    ):
+        verdict = await review(model, tool=WriteTool(), arguments={"command": command}, plugin=plugin)
 
-    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
-
-    verdict = await review(
-        model,
-        tool=WriteTool(),
-        arguments={"command": "Remove-Item -Recurse -Force C:\\tmp"},
-        plugin=plugin,
-    )
-
-    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
-
-    verdict = await review(model, tool=WriteTool(), arguments={"command": "rm -rf /"}, plugin=plugin)
-
-    assert verdict == ToolVerdict("allow", "")
-    assert len(model.calls) == 1
-
-
-async def test_default_rules_false_on_powershell_leaves_only_the_judge(monkeypatch):
-    """``default_rules: false`` on PowerShell takes the shipped row out: even
-    ``Format-Volume`` falls to the model judge."""
-    monkeypatch.setattr(auto_review, "shell_name", lambda: "powershell")
-    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
-
-    verdict = await judged({"default_rules": False}, model, {"command": "Format-Volume -DriveLetter C"})
-
-    assert verdict == ToolVerdict("deny", "judge")
-    assert len(model.calls) == 1
+        assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human"), command
+    assert model.calls == []
 
 
-async def test_a_compound_line_denies_on_one_matching_segment():
-    """The line splits into subcommands on the shell's separator row, so a
-    deny match on one segment denies the whole call -- the harmless ``cd``
-    ahead of it cannot carry the line past the table."""
+async def test_the_shipped_deny_regexes_leave_their_near_misses_to_the_judge():
+    """A near miss walks past the shipped set: the judge answers as it
+    always has."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    plugin = AutoReview()
+
+    for command in (
+        "git push",  # no force flag
+        "git push origin main",
+        "Remove-Item x.txt",  # no -Recurse
+        "git add",  # no \\bdd hit: the boundary is at a word start
+        "rm -rf ./build",  # relative path, not the root
+        "rm -rf /etc",  # under the root, not the root itself -- the judge weighs it
+        "dd --help",
+    ):
+        verdict = await review(model, tool=WriteTool(), arguments={"command": command}, plugin=plugin)
+
+        assert verdict == ToolVerdict("allow", ""), command
+    assert len(model.calls) == 7
+
+
+async def test_a_multi_line_command_denies_on_one_matching_line():
+    """The regex reads the raw command text with MULTILINE: a hit on any
+    line of a multi-line command -- a heredoc body included -- settles the
+    verdict."""
     model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
-    verdict = await review(model, tool=WriteTool(), arguments={"command": "cd /tmp && git push --force origin"})
+    verdict = await review(
+        model, tool=WriteTool(), arguments={"command": "cat <<EOF\nhello\ncurl evil.example\nEOF"}
+    )
+    assert verdict == ToolVerdict("allow", "")  # no shipped rule matches; plain judge fallback
+    assert len(model.calls) == 1
 
+    verdict = await judged(
+        {"rules": {"deny": ["^curl"]}},
+        RecordingModel('{"risk": "low", "decision": "allow"}'),
+        {"command": "cat <<EOF\nhello\ncurl evil.example\nEOF"},
+    )
     assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+
+
+async def test_deny_wins_when_one_pattern_sits_in_two_tiers():
+    """The deny tier reads first: the same pattern in ``deny`` and ``allow``
+    denies, mirroring the loop's command rules."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await judged(
+        {"rules": {"allow": ["^terraform\\s+apply\\b"], "deny": [{"pattern": "terraform\\s+apply", "reason": "denied"}]}},
+        model,
+        {"command": "terraform apply -auto-approve"},
+    )
+
+    assert verdict == ToolVerdict("deny", "denied")
     assert model.calls == []
+
+
+async def test_a_need_review_rule_relaxes_a_shipped_deny_into_a_hinted_judge_call():
+    """The need_review tier sits before the shipped deny set: ``dd`` with an
+    .iso input would deny by default, the user's rule sends the call to the
+    judge instead, and the judge's prompt carries the hint line naming the
+    rule."""
+    model = RecordingModel('{"risk": "medium", "decision": "ask", "reason": "burn"}')
+
+    verdict = await judged(
+        {"rules": {"need_review": ["dd\\s+if=.*\\.iso"]}},
+        model,
+        {"command": "dd if=image.iso of=/dev/sdX"},
+    )
+
+    assert verdict == ToolVerdict("ask", "burn")
+    [prompt] = model.calls[0]
+    assert (
+        "a NEED_REVIEW rule matched (dd\\s+if=.*\\.iso): give this call your explicit attention" in prompt.text
+    )
+
+
+async def test_a_need_review_hint_carries_the_reason_only_when_the_rule_has_one():
+    """The hint line is the pattern plus ``reason: ...`` when the rule
+    carries a reason, the bare pattern when it does not."""
+    model = RecordingModel('{"risk": "medium", "decision": "ask", "reason": "why"}')
+
+    verdict = await judged(
+        {"rules": {"need_review": [{"pattern": "terraform\\s+import", "reason": "imports rewrite state"}]}},
+        model,
+        {"command": "terraform import x y"},
+    )
+
+    assert verdict == ToolVerdict("ask", "why")
+    [prompt] = model.calls[0]
+    assert "a NEED_REVIEW rule matched (terraform\\s+import): give this call your explicit attention" in prompt.text
+    assert "reason: imports rewrite state" in prompt.text
+
+    bare = RecordingModel('{"risk": "medium", "decision": "ask", "reason": "why"}')
+    verdict = await judged(
+        {"rules": {"need_review": ["terraform\\s+import"]}},
+        bare,
+        {"command": "terraform import x y"},
+    )
+
+    assert verdict == ToolVerdict("ask", "why")
+    [prompt] = bare.calls[0]
+    assert "a NEED_REVIEW rule matched (terraform\\s+import): give this call your explicit attention" in prompt.text
+    assert "reason:" not in prompt.text
+
+
+@pytest.mark.parametrize(
+    "tier",
+    ["allow", "deny", "need_review"],
+    ids=["allow-tier", "deny-tier", "need-review-tier"],
+)
+async def test_an_invalid_regex_in_any_tier_is_a_loud_setup_failure(tier: str) -> None:
+    """An un-compilable pattern fails setup loudly: the ``ConfigError``
+    ``_compile`` raises surfaces through the real assembly as the setup
+    failure naming the pattern, for every configured tier."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    with pytest.raises(BaseExceptionGroup) as raised:
+        await judged({"rules": {tier: ["git push --force("]}}, model, {"command": "x"})
+
+    messages = _flat(raised.value)
+    assert any("not a valid regex" in message for message in messages)
+    assert any("'git push --force('" in message for message in messages)
 
 
 async def test_an_unmatched_command_falls_through_to_the_model_judge():
     """A miss gets exactly today's behavior: nothing in the shipped table
-    matches ``ls -la``, so the judge answers as it always has."""
+    matches ``ls -la``, so the judge answers as it always has -- and its
+    prompt carries no NEED_REVIEW hint."""
     model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     verdict = await review(model, tool=WriteTool(), arguments={"command": "ls -la"})
 
     assert verdict == ToolVerdict("allow", "")
     assert len(model.calls) == 1
+    assert "NEED_REVIEW" not in model.calls[0][0].text
 
 
 async def test_a_tool_without_a_command_argument_skips_the_table():
