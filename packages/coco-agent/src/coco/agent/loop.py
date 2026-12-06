@@ -233,7 +233,10 @@ class _Rule:
 #: read-only inspection set per shell, global (no path scope). An ``x:*``
 #: rule admits the bare head and the head with arguments; a subcommand
 #: carrying a redirection or a substitution never matches an allow rule --
-#: both can write or run what the rule never saw. ``find`` is absent on
+#: both can write or run what the rule never saw. The set is convenience,
+#: not a security boundary: ``sed -n:*`` reads ``-e`` expressions and
+#: ``pylint --init-hook`` executes code -- the boundary is the review and
+#: the gate. ``find`` is absent on
 #: purpose: ``-delete``/``-exec`` write, and the loop does not parse flags.
 #: The PowerShell row names cmdlets, not aliases: alias tables are dynamic
 #: (``rm`` names ``Remove-Item``), so an alias allowance would approve what
@@ -247,6 +250,9 @@ _BUILTIN_ALLOWS: Mapping[str, tuple[_Rule, ...]] = {
         _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
         _Rule("git show:*"), _Rule("git blame:*"),
         _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
+        _Rule("pyright:*"), _Rule("mypy:*"), _Rule("pylint:*"), _Rule("flake8:*"),
+        _Rule("uv run pyright:*"), _Rule("uv run mypy:*"),
+        _Rule("uv run pylint:*"), _Rule("uv run flake8:*"),
     ),
     "powershell": (
         _Rule("Get-Content:*"), _Rule("Get-ChildItem:*"), _Rule("Select-String:*"),
@@ -255,6 +261,9 @@ _BUILTIN_ALLOWS: Mapping[str, tuple[_Rule, ...]] = {
         _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
         _Rule("git show:*"), _Rule("git blame:*"),
         _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
+        _Rule("pyright:*"), _Rule("mypy:*"), _Rule("pylint:*"), _Rule("flake8:*"),
+        _Rule("uv run pyright:*"), _Rule("uv run mypy:*"),
+        _Rule("uv run pylint:*"), _Rule("uv run flake8:*"),
     ),
 }
 
@@ -757,7 +766,9 @@ class AgentLoop(Plugin, Loop):
     static rules and the review, for the commands a plugin knows. Rules sit
     before review: an allow rule or hook is the approval (a REVIEW line
     names it), a deny refuses without a reviewer round-trip; these rules are
-    convenience, not a security boundary. And
+    convenience, not a security boundary -- the built-in inspection set
+    admits ``pylint --init-hook`` the way ``sed -n:*`` already could, so
+    the boundary is the review and the gate. And
     ``strict_final_answer`` (default false) makes the loop ask once for a
     bare one-line answer when the final reply arrives wrapped in prose or
     markdown. ``tool_result_chars`` (default 16000) clips one tool result

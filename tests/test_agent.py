@@ -2695,6 +2695,37 @@ async def test_a_builtin_allow_rule_runs_the_command_without_review_or_gate():
     assert reviews == [{"call": "t1", "text": "allowed by rule ls:*"}]
 
 
+@pytest.mark.parametrize(
+    ("command", "rule"),
+    [
+        ("pyright .", "pyright:*"),
+        ("mypy pkg/", "mypy:*"),
+        ("pylint src", "pylint:*"),
+        ("flake8 app.py", "flake8:*"),
+        ("uv run pyright .", "uv run pyright:*"),
+        ("uv run mypy pkg/", "uv run mypy:*"),
+        ("uv run pylint src", "uv run pylint:*"),
+        ("uv run flake8 app.py", "uv run flake8:*"),
+    ],
+)
+async def test_the_type_checkers_join_the_built_in_allow_set(command: str, rule: str) -> None:
+    """pyright, mypy, pylint and flake8 -- bare and under ``uv run`` -- join
+    the built-in inspection set: each executes with no gate ask and one
+    REVIEW line naming the rule. Convenience, not a boundary: ``pylint
+    --init-hook`` executes code, so the review and the gate stay the fence."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments=json.dumps({"command": command})),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+    )
+
+    assert CommandTool.ran_with == [{"command": command}]
+    assert StubGate.asked == []
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": f"allowed by rule {rule}"}]
+
+
 async def test_a_review_line_still_clips_at_the_identification_width():
     """REVIEW texts keep the subscriber clip while tool arguments keep more:
     the REVIEW line names the call, it does not carry its payload."""

@@ -67,3 +67,14 @@ async def test_a_powershell_command_walks_the_ps_builtins() -> None:
 
     assert loop._command_verdict("Get-Content notes.txt") == ("allow", "Get-Content:*")
     assert loop._command_verdict("Remove-Item notes.txt") is None
+
+
+def test_the_type_checkers_sit_in_the_powershell_row() -> None:
+    """pyright, mypy, pylint and flake8 -- bare and under ``uv run`` -- join
+    the inspection set of the PowerShell row too, named as the same heads
+    the bash row carries."""
+    heads = {
+        "pyright:*", "mypy:*", "pylint:*", "flake8:*",
+        "uv run pyright:*", "uv run mypy:*", "uv run pylint:*", "uv run flake8:*",
+    }
+    assert heads <= {rule.command for rule in _BUILTIN_ALLOWS["powershell"]}
