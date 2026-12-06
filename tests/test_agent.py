@@ -3119,6 +3119,7 @@ def _loop_plan(loop_config: Mapping[str, Any]) -> Any:
         ({"strict_final_answer": "yes"}, "$.strict_final_answer"),
         ({"max_rounds": 0}, "$.max_rounds"),
         ({"tool_result_chars": True}, "$.tool_result_chars"),
+        ({"reply_tool_calls": 0}, "$.reply_tool_calls"),
         ({"permissions": {"x": "maybe"}}, "$.permissions"),
         ({"allow": "ls:*"}, "$.allow"),
         ({"allow": ["ok", 5]}, "$.allow[1]"),
@@ -3130,6 +3131,7 @@ def _loop_plan(loop_config: Mapping[str, Any]) -> Any:
         "bool-as-word",
         "rounds-below-one",
         "bool-as-number",
+        "cap-below-one",
         "policy-outside-the-three",
         "rule-list-as-string",
         "junk-rule-entry",
@@ -3830,6 +3832,250 @@ async def test_the_round_limit_stops_the_loop_with_a_balanced_ledger():
     assert asked == answered == {"t1", "t2"}, "the ledger stays balanced"
 
 
+def _distinct_calls(count: int) -> tuple[ToolCall, ...]:
+    """``count`` read calls, one argument each, so no two are duplicates."""
+    return tuple(
+        ToolCall(id=f"t{n}", name="read_thing", arguments=f'{{"n": {n}}}') for n in range(count)
+    )
+
+
+def _tool_texts(outcome: TurnOutcome) -> list[str]:
+    """The ledger's tool messages, in call order."""
+    return [cast(str, m.content) for m in outcome.session.messages if m.role == "tool"]
+
+
+async def test_a_reply_over_the_cap_runs_the_first_calls_and_drops_the_rest():
+    """Forty calls in one reply under the default cap of 32: the first 32 run
+    and land as before, the 33rd carries the explanation -- the cap, the drop
+    count, where the work continues -- and every later call the short marker.
+    Each dropped call is still a tool message, so the ledger stays balanced,
+    and still a started/finished pair, so the rail and the trace show it. The
+    next model call carries one call-time line asking for a re-plan: it never
+    lands in the ledger, and the turn's CORRECTION event records it."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=_distinct_calls(40)), Message.agent("done")
+    )
+
+    assert outcome.failure is None
+    # Execution order is the scheduler's; which calls ran is the cap's.
+    assert sorted(args["n"] for args in ThingTool.ran_with) == list(range(32)), "the first 32 ran"
+    results = _tool_texts(outcome)
+    assert results[:32] == ["the content"] * 32
+    assert results[32] == (
+        "(error: the reply carried more than 32 tool calls; 8 calls were dropped "
+        "— continue in the next round with the rest)"
+    )
+    assert results[33:] == ["(error: dropped — reply exceeded the tool-call limit)"] * 7
+    assert [m.role for m in outcome.session.messages] == [
+        "user",
+        "assistant",
+        *["tool"] * 40,
+        "assistant",
+    ]
+    assert outcome.session.messages[-1].content == "done"
+    finished = [settled(e.detail) for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert len(finished) == 40, "every call, run or dropped, closes its rail line"
+    assert [d for d in finished if d and d["call"] == "t32"] == [
+        {
+            "call": "t32",
+            "tool": "read_thing",
+            "result": (
+                "(error: the reply carried more than 32 tool calls; 8 calls were dropped "
+                "— continue in the next round with the rest)"
+            ),
+        }
+    ]
+    assert [d for d in finished if d and d["call"] == "t39"] == [
+        {
+            "call": "t39",
+            "tool": "read_thing",
+            "result": "(error: dropped — reply exceeded the tool-call limit)",
+        }
+    ]
+    note = (
+        "Your reply was truncated at 32 tool calls; the calls beyond them did not "
+        "run. Re-plan the remaining work."
+    )
+    assert [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION] == [
+        {"text": note, "reason": "reply_tool_calls"}
+    ]
+    assert ScriptedModel.messages_seen[1][-1] == Message.human(note), "the note rides the next call"
+    assert outcome.session.messages[-2].role == "tool", "and never lands in the ledger"
+
+
+async def test_the_cap_narrows_through_the_configuration():
+    """``reply_tool_calls: 5``: the sixth call carries the explanation under
+    the configured cap, and the note names the same number."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=_distinct_calls(8)),
+        Message.agent("done"),
+        loop_config={"reply_tool_calls": 5},
+    )
+
+    assert sorted(args["n"] for args in ThingTool.ran_with) == list(range(5))
+    results = _tool_texts(outcome)
+    assert results[5] == (
+        "(error: the reply carried more than 5 tool calls; 3 calls were dropped "
+        "— continue in the next round with the rest)"
+    )
+    assert results[6:] == ["(error: dropped — reply exceeded the tool-call limit)"] * 2
+    assert cast(str, ScriptedModel.messages_seen[1][-1].content).startswith(
+        "Your reply was truncated at 5 tool calls"
+    )
+    assert outcome.failure is None
+
+
+async def test_a_cap_of_one_drops_the_second_call():
+    """The cap may be one: the second call is dropped, and the explanation
+    reads in the singular."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id="t1", name="read_thing"),
+                ToolCall(id="t2", name="read_thing", arguments='{"x": 2}'),
+            ),
+        ),
+        Message.agent("done"),
+        loop_config={"reply_tool_calls": 1},
+    )
+
+    assert ThingTool.ran_with == [{}]
+    assert _tool_texts(outcome) == [
+        "the content",
+        "(error: the reply carried more than 1 tool call; 1 call was dropped "
+        "— continue in the next round with the rest)",
+    ]
+    assert outcome.failure is None
+
+
+async def test_an_exact_repeat_in_one_reply_reuses_the_first_result():
+    """The same read five times in one reply: it runs once. Each repeat lands
+    as its own tool message -- the ledger stays balanced -- carrying the
+    original's result with a note naming the call it repeats, and still gets
+    its started/finished pair so the rail shows it; only the one run is
+    timed."""
+    calls = tuple(
+        ToolCall(id=f"t{n}", name="read_thing", arguments='{"x": 1}') for n in range(5)
+    )
+
+    outcome = await scripted_turn(Message.agent("", tool_calls=calls), Message.agent("done"))
+
+    assert ThingTool.ran_with == [{"x": 1}]
+    assert _tool_texts(outcome) == [
+        "the content",
+        *["the content\n(duplicate of call t0: result reused)"] * 4,
+    ]
+    assert outcome.session.messages[-1].content == "done"
+    finished = [settled(e.detail) for e in outcome.events if e.kind is EventKind.TOOL_FINISHED]
+    assert finished == [
+        {"call": "t0", "tool": "read_thing", "result": "the content"},
+        *[
+            {
+                "call": f"t{n}",
+                "tool": "read_thing",
+                "result": "the content\n(duplicate of call t0: result reused)",
+            }
+            for n in range(1, 5)
+        ],
+    ]
+    timed = [
+        e.detail is not None and "duration" in e.detail
+        for e in outcome.events
+        if e.kind is EventKind.TOOL_FINISHED
+    ]
+    assert timed == [True, False, False, False, False]
+    assert outcome.failure is None
+
+
+async def test_a_repeated_write_reuses_its_result_and_never_resolves_again():
+    """Two identical ``write_thing`` calls, the gate attached: the gate sees
+    one, the tool runs once, and the repeat reuses the first result with the
+    note. Had the repeat resolved, the write tools' digest guard would have
+    refused a second write of the same content; the dedup is uniform over
+    tools, so the reuse happens before any of that, and the note keeps the
+    model informed."""
+    call = ToolCall(id="t1", name="write_thing", arguments='{"x": 1}')
+
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(call, ToolCall(id="t2", name="write_thing", arguments=call.arguments)),
+        ),
+        Message.agent("done"),
+        gate=True,
+    )
+
+    assert StubGate.asked == [("write_thing", 'write_thing {"x": 1}')], "the repeat never resolves"
+    assert WriteTool.ran_with == [{"x": 1}]
+    assert _tool_texts(outcome) == [
+        "the content",
+        "the content\n(duplicate of call t1: result reused)",
+    ]
+    assert outcome.failure is None
+
+
+async def test_a_repeat_of_a_refused_call_reuses_the_refusal():
+    """A refusal is a result like any other: the repeat carries it with the
+    note, and nothing is decided twice."""
+    calls = tuple(ToolCall(id=f"t{n}", name="write_thing") for n in range(2))
+
+    outcome = await scripted_turn(Message.agent("", tool_calls=calls), Message.agent("done"))
+
+    refusal = "(denied: write_thing needs approval and no UI is attached)"
+    assert _tool_texts(outcome) == [refusal, f"{refusal}\n(duplicate of call t0: result reused)"]
+
+
+async def test_a_repeat_still_takes_a_slot_under_the_cap():
+    """The cap is positional over every call the reply carries: under a cap
+    of two, three identical reads run once, reuse once and drop once -- a
+    flood of repeats is bounded like any flood."""
+    calls = tuple(ToolCall(id=f"t{n}", name="read_thing") for n in range(3))
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=calls),
+        Message.agent("done"),
+        loop_config={"reply_tool_calls": 2},
+    )
+
+    assert ThingTool.ran_with == [{}]
+    assert _tool_texts(outcome) == [
+        "the content",
+        "the content\n(duplicate of call t0: result reused)",
+        "(error: the reply carried more than 2 tool calls; 1 call was dropped "
+        "— continue in the next round with the rest)",
+    ]
+
+
+async def test_a_capped_reply_and_a_guard_nudge_ride_the_next_call_as_one_message():
+    """Both corrections in one round -- the cap's line and the guard's --
+    reach the next model call as one human message, the cap's line first;
+    each keeps its own CORRECTION line."""
+
+    class Nudging(RecordingGuard):
+        verdicts: ClassVar[list[TurnVerdict | None]] = [
+            TurnVerdict("nudge", "repeat", "change course")
+        ]
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=_distinct_calls(3)),
+        Message.agent("done"),
+        loop_config={"reply_tool_calls": 2},
+        guard=Nudging,
+    )
+
+    cap_line = (
+        "Your reply was truncated at 2 tool calls; the calls beyond them did not run. "
+        "Re-plan the remaining work."
+    )
+    assert ScriptedModel.messages_seen[1][-1] == Message.human(f"{cap_line}\nchange course")
+    assert [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION] == [
+        {"text": cap_line, "reason": "reply_tool_calls"},
+        {"text": "change course", "reason": "work_guard_nudge"},
+    ]
+    assert outcome.failure is None
+
+
 async def test_a_provider_failure_interrupts_the_turn_but_still_closes_it():
     """The second model call fails: the exception propagates and the ledger is
     left balanced. The failure gets an ERROR line with its full message and
@@ -4283,14 +4529,15 @@ async def test_the_gate_is_asked_serially_in_call_order_before_any_tool_runs():
 async def test_a_mixed_batch_lands_the_ledger_in_call_order():
     """Three calls -- approved, refused by policy, approved: the round's tool
     messages read in call position, the executed results and the denial
-    interleaved by where each call sits."""
+    interleaved by where each call sits. The two reads carry different
+    arguments: an exact repeat would be deduplicated."""
     outcome = await scripted_turn(
         Message.agent(
             "",
             tool_calls=(
                 ToolCall(id="t1", name="read_thing"),
                 ToolCall(id="t2", name="write_thing"),
-                ToolCall(id="t3", name="read_thing"),
+                ToolCall(id="t3", name="read_thing", arguments='{"x": 3}'),
             ),
         ),
         Message.agent("done"),
@@ -4301,6 +4548,8 @@ async def test_a_mixed_batch_lands_the_ledger_in_call_order():
         "(denied: write_thing needs approval and no UI is attached)",
         "the content",
     ]
+    # Execution order is the scheduler's: the two reads ran, each with its own arguments.
+    assert sorted(ThingTool.ran_with, key=sorted) == [{}, {"x": 3}]
     assert WriteTool.ran_with == []
     assert outcome.session.messages[-1].content == "done"
 

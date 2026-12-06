@@ -154,6 +154,34 @@ _DEGENERATE_NUDGE = (
     "short line."
 )
 
+#: The result of a dropped call after the reply's first: the first dropped
+#: call carries the explanation (``_cap_exceeded``), and a reply carrying a
+#: thousand calls still needs a thousand tool messages -- one explanation
+#: per reply is enough.
+_REPLY_CAP_DROPPED = "(error: dropped — reply exceeded the tool-call limit)"
+
+#: The corrective line the next model call carries after a capped reply:
+#: call-time-only like a guard's nudge, never landed in the ledger.
+_REPLY_CAP_NUDGE = (
+    "Your reply was truncated at {cap} tool calls; the calls beyond them did "
+    "not run. Re-plan the remaining work."
+)
+
+#: The note a duplicate call's reused result ends with, naming the call whose
+#: result it repeats.
+_DUPLICATE_NOTE = "(duplicate of call {id}: result reused)"
+
+
+def _cap_exceeded(cap: int, dropped: int) -> str:
+    """The first dropped call's result: the cap, how many calls the reply
+    carried beyond it, and where the work continues."""
+    calls = "call" if cap == 1 else "calls"
+    count = "1 call was" if dropped == 1 else f"{dropped} calls were"
+    return (
+        f"(error: the reply carried more than {cap} tool {calls}; {count} dropped "
+        "— continue in the next round with the rest)"
+    )
+
 #: The turn's reply when a corrective retry also produced no answer and no
 #: tool call: the ledger keeps no empty assistant message, and the turn's
 #: close names the drop instead of ending on empty text.
@@ -190,6 +218,14 @@ def _clip(text: str, limit: int = _CLIP) -> str:
 #: almost nothing useful from a 260k-character HTML dump, while the context
 #: cost compounds every later round. ``tool_result_chars: 0`` disables it.
 _TOOL_RESULT_CHARS = 16_000
+
+#: How many tool calls one reply may carry (``reply_tool_calls``). The round
+#: budget bounds model rounds, not the calls one reply carries, and a free
+#: model was seen to answer with 1165 identical ``read_file`` calls: 144
+#: concurrent reads raised, and the turn died in the tool nursery. A call
+#: past the cap does not resolve -- its result text says so, and the next
+#: model call carries one line asking for a re-plan.
+_REPLY_TOOL_CAP = 32
 
 #: How many times one model call retries after a rate limit (HTTP 429), and
 #: the first wait in seconds; the delay doubles per wait. A rate limit is the
@@ -793,9 +829,10 @@ class _Batch:
     """One round's in-flight ledger state, shared between ``run_turn`` and the
     repair pass in its ``finally``. While a round runs, ``calls`` is the batch
     in call order and ``results`` holds every landed text keyed by call id --
-    phase-1 refusals and executed results alike; once the round's ledger lands,
-    both empty out, so the repair has nothing to recover. A plain dict is safe:
-    trio tasks are single-threaded, so no result write overlaps the repair.
+    phase-1 refusals, dropped-call markers and executed results alike; once
+    the round's ledger lands, both empty out, so the repair has nothing to
+    recover. A plain dict is safe: trio tasks are single-threaded, so no
+    result write overlaps the repair.
     """
 
     def __init__(self) -> None:
@@ -830,7 +867,14 @@ class LoopConfig(Section, frozen=True):
     at least 0) bounds the waits one model call makes after a rate limit,
     each a doubling delay that starts at ``rate_limit_base_seconds``
     (default 2, at least 0) and never exceeds 60 seconds; ``0`` retries
-    disables the waits.
+    disables the waits. ``reply_tool_calls`` (default 32, at least 1) caps
+    the tool calls one reply may carry, since the round budget bounds
+    rounds, not calls: a call past the cap does not run -- its result text
+    says so, and the next model call carries one line asking for a
+    re-plan. An exact repeat of an earlier call in the same reply, same
+    name and arguments, never runs again either, whatever the cap: it
+    reuses that call's result with a note naming it. The reuse is not
+    configurable -- mechanical containment, like the tools' digest guard.
     """
 
     max_rounds: Annotated[int, msgspec.Meta(ge=1)] = 40
@@ -842,6 +886,7 @@ class LoopConfig(Section, frozen=True):
     tool_result_chars: Annotated[int, msgspec.Meta(ge=0)] = _TOOL_RESULT_CHARS
     rate_limit_retries: Annotated[int, msgspec.Meta(ge=0)] = _RATE_LIMIT_RETRIES
     rate_limit_base_seconds: Annotated[float, msgspec.Meta(ge=0)] = _RATE_LIMIT_BASE_SECONDS
+    reply_tool_calls: Annotated[int, msgspec.Meta(ge=1)] = _REPLY_TOOL_CAP
 
 
 class AgentLoop(Plugin, Loop):
@@ -858,7 +903,8 @@ class AgentLoop(Plugin, Loop):
     Its ``agent-loop`` section is ``LoopConfig``, whose docstring says what
     each field does: the round budget, the per-tool permission policies, the
     shell-command rules and their built-in inspection set, the strict final
-    answer, the ledger clip and the rate-limit waits. Rule hooks
+    answer, the ledger clip, the rate-limit waits and the per-reply tool-call
+    cap. Rule hooks
     (``CommandRuleSpec``) answer between the static rules and the review,
     for the commands a plugin knows. When a
     ``review_tool`` implementation is assembled, every non-read-only call is
@@ -884,6 +930,7 @@ class AgentLoop(Plugin, Loop):
         self._tool_result_chars = _TOOL_RESULT_CHARS
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
         self._rate_limit_base = _RATE_LIMIT_BASE_SECONDS
+        self._reply_tool_calls = _REPLY_TOOL_CAP
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
@@ -903,6 +950,7 @@ class AgentLoop(Plugin, Loop):
         self._tool_result_chars = cfg.tool_result_chars
         self._rate_limit_retries = cfg.rate_limit_retries
         self._rate_limit_base = cfg.rate_limit_base_seconds
+        self._reply_tool_calls = cfg.reply_tool_calls
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
@@ -1193,6 +1241,17 @@ class AgentLoop(Plugin, Loop):
                 )
                 rounds += 1
                 tool_calls += len(batch_calls)
+                if len(reply.tool_calls) > self._reply_tool_calls:
+                    # A capped reply: the dropped calls already say so in the
+                    # ledger; the next main call also carries one call-time
+                    # line asking for a re-plan, on the guard's nudge seam.
+                    pending_nudge = _REPLY_CAP_NUDGE.format(cap=self._reply_tool_calls)
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.CORRECTION,
+                            detail={"text": pending_nudge, "reason": "reply_tool_calls"},
+                        )
+                    )
                 # A committed round is progress: the incomplete-reply retry
                 # re-arms, so the guard's budget tracks attempt pairs rather
                 # than the whole turn. Consecutive failures still close the
@@ -1272,11 +1331,14 @@ class AgentLoop(Plugin, Loop):
                         )
                     )
                     nudged = True
-                    pending_nudge = verdict.text or _GUARD_NUDGE
+                    # A capped reply's note may already be staged for this
+                    # call: both ride as one message, each with its own line.
+                    guard_nudge = verdict.text or _GUARD_NUDGE
+                    pending_nudge = f"{pending_nudge}\n{guard_nudge}" if pending_nudge else guard_nudge
                     ctx.emit(
                         Event(
                             kind=EventKind.CORRECTION,
-                            detail={"text": pending_nudge, "reason": "work_guard_nudge"},
+                            detail={"text": guard_nudge, "reason": "work_guard_nudge"},
                         )
                     )
             reply_text = capilogue or final_marker or next(
@@ -1628,6 +1690,16 @@ class AgentLoop(Plugin, Loop):
         """One tool round, in two phases: resolve every call in order -- policy,
         arguments, gate, review -- then run the approved ones together.
 
+        The reply's containment comes first, before any call resolves: a call
+        past ``reply_tool_calls`` is dropped -- its result text says so, the
+        first dropped call at length -- and an exact repeat of an earlier call
+        in the same reply, same name and arguments, never resolves or runs
+        again; it reuses the original's result, a note naming the call
+        appended, composed once the original has landed. Dropped calls and
+        repeats get their started/finished pair like any refusal, so the rail
+        and the trace stay complete. A turn interrupted before a repeat's text
+        composes fills it like any unanswered call.
+
         Phase 1 is strictly serial, so approvals and reviews never overlap:
         each refusal lands in the batch ledger right away, each approval yields
         a plan. Phase 2 runs the plans as task-group children; every child
@@ -1642,31 +1714,32 @@ class AgentLoop(Plugin, Loop):
         batch.calls = tuple(calls)
         batch.results = {}
         plans: list[_Plan] = []
-        for call in batch.calls:
-            resolved = await self._resolve(ctx, call, tools, model, spec)
+        # The reply's containment, before any call resolves. A call past the
+        # cap is dropped outright. An exact repeat of an earlier call -- same
+        # name, same arguments -- never resolves or runs again: it reuses that
+        # call's result, so a reply carrying one call a thousand times runs it
+        # once. ``firsts`` is the reply's first call per pair; ``reuses`` pairs
+        # each repeat with its original, in call order, their texts composed
+        # once the originals have landed.
+        cap = self._reply_tool_calls
+        dropped = max(len(calls) - cap, 0)
+        firsts: dict[tuple[str, str], ToolCall] = {}
+        reuses: list[tuple[ToolCall, ToolCall]] = []
+        for position, call in enumerate(batch.calls):
+            resolved: str | _Plan
+            if position >= cap:
+                resolved = _cap_exceeded(cap, dropped) if position == cap else _REPLY_CAP_DROPPED
+            elif (first := firsts.get((call.name, call.arguments))) is not None:
+                reuses.append((call, first))
+                continue
+            else:
+                firsts[(call.name, call.arguments)] = call
+                resolved = await self._resolve(ctx, call, tools, model, spec)
             if isinstance(resolved, str):
-                # A refusal is still an event the front must show: the call
-                # happened, and the operator saw (or caused) its answer.
-                ctx.emit(
-                    Event(
-                        kind=EventKind.TOOL_STARTED,
-                        detail={
-                            "call": call.id,
-                            "tool": call.name,
-                            "args": _clip(call.arguments, _ARGS_CLIP),
-                        },
-                    )
-                )
-                ctx.emit(
-                    Event(
-                        kind=EventKind.TOOL_FINISHED,
-                        detail={
-                            "call": call.id,
-                            "tool": call.name,
-                            "result": _clip(resolved, _RESULT_CLIP),
-                        },
-                    )
-                )
+                # A refusal -- or a dropped call's marker -- is still an event
+                # the front must show: the call happened, and the operator saw
+                # (or caused) its answer.
+                self._settled(ctx, call, resolved)
                 batch.results[call.id] = _ledger_result(resolved, self._tool_result_chars)
             else:
                 plans.append(resolved)
@@ -1674,6 +1747,13 @@ class AgentLoop(Plugin, Loop):
             async with anyio.create_task_group() as tg:
                 for plan in plans:
                     tg.start_soon(self._run_one, ctx, plan, batch.results)
+        for call, first in reuses:
+            # The repeat's text is its original's result with the note
+            # appended: what the model would have seen again, and why this is
+            # a copy rather than a second run.
+            reused = f"{batch.results[first.id]}\n{_DUPLICATE_NOTE.format(id=first.id)}"
+            self._settled(ctx, call, reused)
+            batch.results[call.id] = reused
         for call in batch.calls:
             result = msgspec.structs.replace(
                 Message.tool(call.id, batch.results[call.id]), timestamp=time.time()
@@ -1716,6 +1796,24 @@ class AgentLoop(Plugin, Loop):
             )
         )
         results[call.id] = _ledger_result(result, self._tool_result_chars)
+
+    def _settled(self, ctx: Context, call: ToolCall, result: str) -> None:
+        """One call answered without running -- a refusal, a dropped call, a
+        duplicate's reused result -- still gets its started/finished pair: the
+        call happened, and the operator must see its answer like any refusal's.
+        Nothing is timed: nothing ran."""
+        ctx.emit(
+            Event(
+                kind=EventKind.TOOL_STARTED,
+                detail={"call": call.id, "tool": call.name, "args": _clip(call.arguments, _ARGS_CLIP)},
+            )
+        )
+        ctx.emit(
+            Event(
+                kind=EventKind.TOOL_FINISHED,
+                detail={"call": call.id, "tool": call.name, "result": _clip(result, _RESULT_CLIP)},
+            )
+        )
 
     async def _resolve(
         self, ctx: Context, call: ToolCall, tools: Sequence[Tool], model: Model, spec: ModelSpec

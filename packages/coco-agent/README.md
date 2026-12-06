@@ -24,6 +24,7 @@ the core never imports.
   | `tool_result_chars` | 16000 | at least 0 | clips one tool result into the ledger head-and-tail around a `…(clipped N chars)` marker; 0 disables |
   | `rate_limit_retries` | 4 | at least 0 | waits one model call makes after a rate limit; 0 disables the waits |
   | `rate_limit_base_seconds` | 2.0 | at least 0 | the first wait; each retry doubles it, capped at 60 s |
+  | `reply_tool_calls` | 32 | at least 1 | tool calls one reply may carry; a call past the cap does not run -- its result text says so, and the next model call carries a re-plan note |
 
   The shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows)
   and the compound command splits quote-aware on its separator row; `python -m
@@ -47,7 +48,14 @@ the core never imports.
   wrapped answer still beats a marker. `tool_result_chars` clips one tool
   result into the ledger, keeping its head and tail around a `…(clipped N
   chars)` marker, so a 260k-character HTML dump cannot compound through every
-  later round. The turn emits `TURN_STARTED`,
+  later round. A reply's calls dedupe and cap before any of them resolves: an
+  exact repeat of an earlier call in the same reply, same name and arguments,
+  reuses that call's result with a note naming it and never runs again, and
+  a call past `reply_tool_calls` does not run either -- the first dropped
+  call's result names the cap and the count, the rest a short marker, and the
+  next model call carries one line asking for a re-plan. Dropped calls and
+  repeats still land as tool messages with a started/finished pair, so the
+  ledger stays balanced and the rail complete. The turn emits `TURN_STARTED`,
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
   `TOOL_STARTED`, `TOOL_FINISHED`, `GUARD` and `TURN_FINISHED` on one causal
   chain. `GUARD` reports a turn guard's applied `action` (`nudge` or `stop`),
