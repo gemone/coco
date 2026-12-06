@@ -231,10 +231,11 @@ class _Rule:
 
 #: The commands the loop approves without a reviewer or the operator: the
 #: read-only inspection set per shell, global (no path scope). An ``x:*``
-#: rule admits the bare head and the head with arguments; a subcommand
-#: carrying a redirection or a substitution never matches an allow rule --
-#: both can write or run what the rule never saw. The set is convenience,
-#: not a security boundary: ``sed -n:*`` reads ``-e`` expressions and
+#: rule admits the bare head and the head with arguments; a redirect that
+#: writes a file, an input redirection or a substitution never matches an
+#: allow rule -- the harmless stream moves are stripped from the matching
+#: view first, and the rest can write or run what the rule never saw. The set
+#: is convenience, not a security boundary: ``sed -n:*`` reads ``-e`` expressions and
 #: ``pylint --init-hook`` executes code -- the boundary is the review and
 #: the gate. ``find`` is absent on
 #: purpose: ``-delete``/``-exec`` write, and the loop does not parse flags.
@@ -266,6 +267,13 @@ _BUILTIN_ALLOWS: Mapping[str, tuple[_Rule, ...]] = {
         _Rule("uv run pylint:*"), _Rule("uv run flake8:*"),
     ),
 }
+
+#: Redirects that only move a stream out of the way: they write nothing the rule
+#: could not see. Stripped from the line before the split -- the splitter would
+#: otherwise cut ``2>&1`` at its ``&`` -- so the strip edits only the matching
+#: view; every other redirect, an input redirection or a substitution still
+#: disqualifies the allow match.
+_HARMLESS_REDIRECTS = re.compile(r"(?:2>&1|2>[ \t]?/dev/null|&>[ \t]?/dev/null|>[ \t]?/dev/null)(?=\s|$)")
 
 
 def _subcommands(command: str, separators: tuple[str, ...] | None = None) -> list[str]:
@@ -1721,14 +1729,18 @@ class AgentLoop(Plugin, Loop):
         directory, allow when every subcommand matches an allow rule in its
         own. The walk tracks ``cd`` -- ``cd /tmp && rm x`` evaluates ``rm``
         under /tmp -- and an unresolvable directory matches nothing scoped.
-        Each subcommand is matched in two views, raw and module form --
-        ``python -m pytest`` matches the ``pytest:*`` heads as ``pytest``
-        and still matches ``python:*`` raw, deny and allow alike; the
-        redirect guard and the directory walk keep the raw form. A
-        subcommand carrying a redirection or a substitution can match deny
-        rules but never an allow rule. ``None`` falls through to the rule
-        hooks, review and the gate."""
-        subs = _subcommands(command)
+        Each subcommand matches the rules in two views, raw and module form
+        -- ``python -m pytest`` matches the ``pytest:*`` heads as ``pytest``
+        and still matches ``python:*`` raw, deny and allow alike; only the
+        rules' view changes, the command that runs and the rule hooks keep
+        what the model wrote. The harmless stream moves (``2>&1``,
+        ``>/dev/null`` and friends) are stripped from the line before the
+        split -- the splitter would cut ``2>&1`` at its ``&`` -- so they no
+        longer disqualify an allow match; a redirect that writes a file, an
+        input redirection or a substitution still does: process
+        substitution ``<(...)`` runs a command. ``None`` falls through to
+        the rule hooks, review and the gate."""
+        subs = _subcommands(_HARMLESS_REDIRECTS.sub("", command))
         home = Path.cwd()
         cwd: Path | None = home
         first = ""
@@ -1738,7 +1750,7 @@ class AgentLoop(Plugin, Loop):
             for rule in self._denies:
                 if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path, cwd, home):
                     return "deny", rule.command
-            if ">" in sub or "$(" in sub or "`" in sub:
+            if ">" in sub or "<" in sub or "$(" in sub or "`" in sub:
                 return None
             for rule in (*self._allows, *_BUILTIN_ALLOWS[self._shell]):
                 if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path, cwd, home):
