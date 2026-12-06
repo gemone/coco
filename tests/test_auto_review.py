@@ -5,6 +5,7 @@ the real machinery -- a RealContext, the pluggy relay -- so the guard's
 sync/async pairing is part of what is checked.
 """
 
+import json
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
@@ -369,4 +370,155 @@ async def test_disabling_the_cache_reviews_every_call():
         [second] = [await answer for answer in answers]
 
     assert first == second
+    assert len(model.calls) == 2
+
+
+async def judged(section: dict, model: RecordingModel, arguments: dict) -> Any:
+    """One ``review_tool`` call through the real pluggy relay with the given
+    section configured; the section converts at context construction, so a
+    junk table fails there, not in the hook."""
+    found = {"auto-review": entry("auto-review", AutoReview)}
+    app = AppConfig(plugin_config={"auto-review": section})
+    plan = solve(list(found), found, app, "p")
+
+    async with assembly(plan, config=app) as (ctx, asm):
+        await asm.setup_all()
+        answers = ctx.hook.review_tool(
+            call=ToolCall(id="t1", name="write_thing", arguments=json.dumps(arguments)),
+            tool=WriteTool(),
+            arguments=arguments,
+            model=model,
+            spec=ModelSpec(id="wire"),
+        )
+        [verdict] = [await answer for answer in answers]
+    return verdict
+
+
+async def test_a_configured_allow_rule_settles_the_verdict_without_a_model_call():
+    """``rules.allow`` answers before the judge: ``uv run pytest -q`` under
+    the bare-pattern allow settles as allowed, the reason names the rule,
+    and no model round-trip is paid."""
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
+
+    verdict = await judged({"rules": {"allow": ["uv run pytest:*"]}}, model, {"command": "uv run pytest -q"})
+
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule uv run pytest:*")
+    assert model.calls == []
+
+
+async def test_deny_table_entries_ride_their_reason_and_bare_strings_take_the_standard_one():
+    """A ``pattern``/``reason`` deny hands its reason to the verdict, a table
+    without a reason and a bare string take the shipped standard text -- both
+    entry shapes parse, and no model round-trip is paid either way."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await judged(
+        {"rules": {"deny": [{"pattern": "terraform apply:*", "reason": "state changes need the human"}]}},
+        model,
+        {"command": "terraform apply -auto-approve"},
+    )
+    assert verdict == ToolVerdict("deny", "state changes need the human")
+
+    verdict = await judged(
+        {"rules": {"deny": [{"pattern": "kubectl delete namespace:*"}]}},
+        model,
+        {"command": "kubectl delete namespace prod"},
+    )
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+
+    verdict = await judged({"rules": {"deny": ["make clean:*"]}}, model, {"command": "make clean all"})
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+    assert model.calls == []
+
+
+async def test_default_rules_false_leaves_only_the_configured_rules():
+    """``default_rules: false`` takes the shipped deny set out: the same
+    force push falls to the model judge unless configured otherwise."""
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
+
+    verdict = await judged({"default_rules": False}, model, {"command": "git push --force origin"})
+
+    assert verdict == ToolVerdict("deny", "judge")
+    assert len(model.calls) == 1
+
+
+async def test_enabled_false_short_circuits_before_the_table():
+    """The enabled check precedes the table: a disabled reviewer declines a
+    call its own deny rule would catch -- no verdict, no model call."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await judged(
+        {"enabled": False, "rules": {"deny": ["git push --force*"]}},
+        model,
+        {"command": "git push --force origin"},
+    )
+
+    assert verdict is None
+    assert model.calls == []
+
+
+async def test_a_rule_entry_that_is_no_rule_is_a_configuration_error():
+    """The rules convert through the declared spec at context construction:
+    an entry that is neither text nor a pattern table names the entry's path."""
+    for rules, path in (
+        ({"deny": [42]}, "$.rules.deny[0]"),
+        ({"deny": [{"command": "x"}]}, "$.rules.deny[0]"),
+        ({"deny": [{"pattern": ""}]}, "$.rules.deny[0].pattern"),
+    ):
+        found = {"auto-review": entry("auto-review", AutoReview)}
+        app = AppConfig(plugin_config={"auto-review": {"rules": rules}})
+
+        with pytest.raises(ConfigError) as exc:
+            solve(list(found), found, app, "p")
+
+        assert "plugin 'auto-review' configuration failed validation" in str(exc.value)
+        assert path in str(exc.value)
+
+
+async def test_a_default_deny_rule_settles_the_verdict_without_a_model_call():
+    """The shipped destructive-family deny set answers before the judge: a
+    force push denies with the standard reason and the model double is never
+    called."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await review(
+        model, tool=WriteTool(), arguments={"command": "git push --force origin main"}, plugin=AutoReview()
+    )
+
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+    assert model.calls == []
+
+
+async def test_a_compound_line_denies_on_one_matching_segment():
+    """The line splits into subcommands on the shell's separator row, so a
+    deny match on one segment denies the whole call -- the harmless ``cd``
+    ahead of it cannot carry the line past the table."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await review(model, tool=WriteTool(), arguments={"command": "cd /tmp && git push --force origin"})
+
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+    assert model.calls == []
+
+
+async def test_an_unmatched_command_falls_through_to_the_model_judge():
+    """A miss gets exactly today's behavior: nothing in the shipped table
+    matches ``ls -la``, so the judge answers as it always has."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await review(model, tool=WriteTool(), arguments={"command": "ls -la"})
+
+    assert verdict == ToolVerdict("allow", "")
+    assert len(model.calls) == 1
+
+
+async def test_a_tool_without_a_command_argument_skips_the_table():
+    """No ``command`` argument -- or one that is not text -- and the table
+    does not apply: the call goes straight to the model judge."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    first = await review(model, tool=WriteTool(), arguments={"path": "x"})
+    second = await review(model, tool=WriteTool(), arguments={"command": 42})
+
+    assert first == second == ToolVerdict("allow", "")
     assert len(model.calls) == 2

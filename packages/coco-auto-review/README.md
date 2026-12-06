@@ -54,6 +54,15 @@ implementations in the order pluggy delivers them and takes the first
 verdict; a deployment swaps the reviewer by registering a competing
 implementation of the same hook.
 
+Before the judge sits a deterministic rule table: `rules.allow` and
+`rules.deny` hold command rules, and a shipped destructive-family deny set
+rides along by default (`default_rules`). A hit settles the verdict with
+zero model round-trips -- deny wins over allow, mirroring the loop's
+command rules -- and a miss falls through to the model judge unchanged.
+The table is convenience, not a security boundary: its splitter is lighter
+than the loop's quote-aware one, so quoting and substitutions walk past
+it; the boundary is the review and the gate.
+
 ## Configuration
 
 ```yaml
@@ -61,6 +70,13 @@ auto-review:
   enabled: true
   instructions: never allow anything under /etc
   cache: true
+  default_rules: true
+  rules:
+    allow: ["uv run pytest:*"]            # bare pattern, or:
+    deny:
+      - "git push --force*"
+      - pattern: "dd *"
+        reason: "raw disk writes need the human"
 ```
 
 `instructions` is extra review text joining the prompt; the default is "".
@@ -78,5 +94,32 @@ true. The verdict call itself runs on a
 fraction of the main call's generation budget (256 tokens), because a verdict
 is one word plus a short reason -- the reasoning-heavy default only added
 latency.
+
+`default_rules` (default true) ships the destructive-family deny set:
+`git push --force*`, `git push -f*` (history rewrite on the remote),
+`git filter-branch*` (local history rewrite), `rm -rf /*`, `rm -fr /*`
+(root wipe), `mkfs*`, `dd *` (raw device writes) -- each denied as
+"destructive beyond the working tree; ask the human". Configured deny rules
+extend the defaults; false leaves only the configured rules. No allow rules
+ship: the loop's built-in inspection set already allows reads, and widening
+what runs without the judge is the operator's decision, never a default.
+
+`rules` is the deterministic table consulted before the judge: `allow` and
+`deny` hold command rules, each entry a bare string (`"uv run pytest:*"`) or
+a table (`pattern` with an optional `reason`). A `pattern` matches a
+subcommand: exact (`make`), `x:*` (the bare `x` and the head with
+arguments), or `x*` (the prefix with anything glued after it -- `mkfs*`
+catches `mkfs.ext4`). The command line splits into subcommands first
+(on the platform shell's separators), deny wins over allow, a deny hit
+settles the call as denied, every subcommand an allow hit settles it as
+allowed -- with the entry's `reason`, or `allowed by auto-review rule
+<pattern>` when the entry is a bare string -- and any other subcommand is a
+miss: the call gets exactly the model judge the section's other fields
+configure. Only tools carrying a `command` argument meet the table; any
+other tool goes to the judge untouched. A rule entry that is not a string
+and not a `pattern` table is a configuration error naming the field, e.g.
+`$.rules.deny[0]`. The table is convenience, not a security boundary: its
+splitter does not honor quoting, comments or substitutions -- a separator
+inside quotes still cuts -- so the boundary is the review and the gate.
 
 Add `auto-review` to a profile's plugin list to assemble it.
