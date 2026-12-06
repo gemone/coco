@@ -38,21 +38,39 @@ def discovered(**plugins: type) -> dict[str, Discovered]:
     return {key: entry(key, cls) for key, cls in plugins.items()}
 
 
+#: The profile synthetic plans ride. A context re-reads its plan's profile file
+#: on reload, so the name has to be one that exists: the bundled empty profile,
+#: whose file carries no sections.
+TEST_PROFILE = "default"
+
+
 def plan_from(
-    found: Mapping[str, Discovered], *, select: Mapping[str, str] | None = None, profile: str = "p"
+    found: Mapping[str, Discovered],
+    *,
+    select: Mapping[str, str] | None = None,
+    profile: str = TEST_PROFILE,
+    config: AppConfig | None = None,
 ) -> Plan:
-    """A plan over a discovery result the caller built; its keys are the listing."""
-    return solve(list(found), found, AppConfig(select=dict(select or {})), profile)
+    """A plan over a discovery result the caller built; its keys are the listing.
+    Solved against ``config``, or against a bare one carrying only ``select``."""
+    return solve(list(found), found, config or AppConfig(select=dict(select or {})), profile)
 
 
-def plan_of(*classes: type, select: Mapping[str, str] | None = None, profile: str = "test") -> Plan:
+def plan_of(
+    *classes: type,
+    select: Mapping[str, str] | None = None,
+    profile: str = TEST_PROFILE,
+    config: AppConfig | None = None,
+) -> Plan:
     """A plan for these plugin classes, keyed by class name."""
-    return plan_from(discovered(**{c.__name__: c for c in classes}), select=select, profile=profile)
+    found = discovered(**{c.__name__: c for c in classes})
+    return plan_from(found, select=select, profile=profile, config=config)
 
 
 def real_ctx(*classes: type, config: AppConfig | None = None) -> RealContext:
-    """A RealContext over the plan for these plugin classes."""
-    return RealContext(plan=plan_of(*classes), config=config or AppConfig())
+    """A RealContext over the plan for these plugin classes, solved against
+    ``config`` as well: the plan's tables are the ones the context hands out."""
+    return RealContext(plan=plan_of(*classes, config=config), config=config or AppConfig())
 
 
 async def set_up(plugin: Plugin, key: str, *, config: AppConfig | None = None) -> None:
@@ -62,7 +80,7 @@ async def set_up(plugin: Plugin, key: str, *, config: AppConfig | None = None) -
     key is the one the plan under test will list the plugin by: the storage
     grant builds on it."""
     found = {key: entry(key, type(plugin))}
-    plan = solve(list(found), found, config or AppConfig(), "p")
+    plan = solve(list(found), found, config or AppConfig(), TEST_PROFILE)
     ctx = RealContext(plan=plan, config=config or AppConfig())
     with ctx.installing(key):
         await plugin.setup(ctx)
@@ -113,9 +131,10 @@ async def assembly(plan, *, bus=None, config=None):
     belong inside the block, where the fixtures are still alive.
 
     Pass ``bus`` to run one alongside; a test that subscribes needs it, and this
-    is the only place the wiring lives. Pass ``config`` to hand the plugins a
-    snapshot other than the empty default -- the same one the plan was solved
-    with.
+    is the only place the wiring lives. Pass ``config`` for the snapshot the
+    context keeps beside the plan -- the same one the plan was solved with,
+    through ``plan_of(..., config=...)``: a plugin reads its section off the
+    plan's tables, so a config the plan never saw hands it nothing.
     """
     async with anyio.create_task_group() as tg:
         ctx = RealContext(plan=plan, config=config or AppConfig(), bus=bus, task_group=tg)

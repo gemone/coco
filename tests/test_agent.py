@@ -64,7 +64,7 @@ from coco.core.plan import plan_for
 from coco.core.resolve import solve
 from coco.core.yaml import read_yaml, write_yaml
 from coco.sessions import SessionStore
-from conftest import assembly, entry, real_ctx, set_up
+from conftest import TEST_PROFILE, assembly, entry, real_ctx, set_up
 from typer.testing import CliRunner
 
 pytestmark = pytest.mark.anyio
@@ -236,7 +236,7 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
         "agent-echo": Discovered(key="agent-echo", cls=EchoModel),
         "audit": Discovered(key="audit", cls=Audit),
     }
-    plan = solve(list(found), found, AppConfig(), "p")
+    plan = solve(list(found), found, AppConfig(), TEST_PROFILE)
     bus = EventBus()
 
     async with assembly(plan, bus=bus) as (ctx, asm):
@@ -859,7 +859,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
         "console": entry("console", RecordingConsole),
         "quiet-loop": entry("quiet-loop", QuietLoop),
     }
-    plan = solve(list(found), found, AppConfig(), "p")
+    plan = solve(list(found), found, AppConfig(), TEST_PROFILE)
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
@@ -1053,7 +1053,7 @@ async def run_drive(
     if store:
         found["sessions"] = entry("sessions", SessionStore)
     found.update(extra or {})
-    plan = solve(list(found), found, AppConfig(), "p")
+    plan = solve(list(found), found, config, TEST_PROFILE)
 
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()

@@ -24,7 +24,7 @@ pytestmark = pytest.mark.anyio
 async def system(root: Path, **section: object) -> str:
     """One turn's fragment from the real plugin over one config section."""
     app = AppConfig(plugin_config={"SystemContext": dict(section)})
-    async with assembly(plan_of(SystemContext), config=app) as (ctx, asm):
+    async with assembly(plan_of(SystemContext, config=app), config=app) as (ctx, asm):
         await asm.setup_all()
         [fragment] = ctx.hook.system_context(root=root, session=Session(id="t"))
     return fragment

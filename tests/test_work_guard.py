@@ -59,7 +59,7 @@ def verdict(snap: TurnSnapshot) -> TurnVerdict | None:
 async def configured(snap: TurnSnapshot, **section: object) -> TurnVerdict | None:
     """One verdict from the real plugin over one config section."""
     app = AppConfig(plugin_config={"WorkGuard": dict(section)})
-    async with assembly(plan_of(WorkGuard), config=app) as (ctx, asm):
+    async with assembly(plan_of(WorkGuard, config=app), config=app) as (ctx, asm):
         await asm.setup_all()
         results = ctx.hook.turn_guard(snapshot=snap)
     return results[0] if results else None

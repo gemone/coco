@@ -273,7 +273,7 @@ async def test_the_path_field_relocates_the_file(state_home, tmp_path):
     config = AppConfig(plugin_config={"History": {"path": str(relocated)}})
 
     bus = EventBus()
-    async with assembly(plan_of(History), bus=bus, config=config) as (ctx, asm):
+    async with assembly(plan_of(History, config=config), bus=bus, config=config) as (ctx, asm):
         await asm.setup_all()
         ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
         await bus.drain()

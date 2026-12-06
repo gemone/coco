@@ -239,6 +239,65 @@ def test_run_reports_a_failing_section_and_exits_two(failing_section):
     assert "plugin 'x' configuration failed validation" in result.output
 
 
+# --- profiles carry configuration: every plan command reads the chain ---------
+
+
+def test_a_section_the_profile_carries_reaches_the_plan(coco_home, monkeypatch):
+    """A bad value in a profile file is the same mistake as one in config.yaml:
+    the plan converts the merged table and names the plugin, whichever command
+    asks for the plan."""
+    monkeypatch.setattr(discovery, "plugins", lambda: {"x": entry("x", Declared)})
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "bad.yaml").write_text("plugins: [x]\nx:\n  no_progress_nudge: 0\n")
+
+    explained = runner.invoke(app, ["explain", "-p", "bad"])
+    assert explained.exit_code == 2
+    assert "plugin 'x' configuration failed validation" in explained.output
+
+    doctored = runner.invoke(app, ["doctor"])
+    assert doctored.exit_code == 1
+    assert "bad: FAIL — plugin 'x' configuration failed validation" in doctored.output
+
+
+def test_an_override_of_a_plugin_the_profile_does_not_install_is_reported(coco_home):
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "bad.yaml").write_text("plugins: []\n")
+    (coco_home / "config.yaml").write_text("profiles:\n  bad:\n    ghost:\n      a: 1\n")
+
+    explained = runner.invoke(app, ["explain", "-p", "bad"])
+    assert explained.exit_code == 2
+    assert "profile 'bad' overrides plugin 'ghost', which it does not install" in explained.output
+
+    doctored = runner.invoke(app, ["doctor"])
+    assert doctored.exit_code == 1
+    assert "bad: FAIL — profile 'bad' overrides plugin 'ghost'" in doctored.output
+    assert "default: ok" in doctored.output, "the sweep goes on past the failing profile"
+
+
+def test_an_override_under_a_profile_that_does_not_exist_fails_the_sweep(coco_home):
+    """``profiles:`` is global: one ghost name fails every profile in the
+    sweep, each line naming it and the profiles that do exist."""
+    (coco_home / "config.yaml").write_text("profiles:\n  ghost:\n    x:\n      a: 1\n")
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert "default: FAIL — profile 'ghost' does not exist; available: " in result.output
+    assert "agent: FAIL — profile 'ghost' does not exist" in result.output, "every profile fails alike"
+
+
+def test_doctor_sweeps_a_profile_from_a_profile_paths_directory(coco_home):
+    (coco_home / "extras").mkdir()
+    (coco_home / "extras" / "extra.yaml").write_text("plugins: []\n")
+    (coco_home / "config.yaml").write_text("core:\n  profile_paths: [extras]\n")
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "extra: ok (0 plugin(s))" in result.output
+    assert "default: ok" in result.output
+
+
 # --- `coco explain <plugin>`: the definition surface ---------------------------
 
 class CommandRule(msgspec.Struct, forbid_unknown_fields=True, kw_only=True, frozen=True):

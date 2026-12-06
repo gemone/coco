@@ -254,7 +254,7 @@ def doctor() -> None:
         discovered = discovery.plugins()
         config = load()  # parsed once; the profiles differ, the layers do not
         # One directory scan for the whole sweep, not one per profile.
-        profiles = registry.profile_files()
+        profiles = registry.profile_files(config)
     except CocoError as exc:
         _fail(exc)
     failed = 0

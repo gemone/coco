@@ -8,26 +8,34 @@ without running anything.
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from coco.api.config import AppConfig
 from coco.api.errors import (
     CapabilityNotFound,
+    ConfigError,
     ContractViolation,
     DependencyCycle,
     DependencyMissing,
     DiscoveryError,
 )
 from coco.core import sections
+from coco.core.config import plugin_tables
 from coco.core.discovery import Discovered
 
 
 @dataclass(frozen=True, slots=True)
 class Plan:
-    """The resolved assembly. Pure data; nothing is instantiated yet."""
+    """The resolved assembly. Pure data; nothing is instantiated yet.
+
+    ``plugin_config`` is the merged table set the assembly was validated
+    against -- the one source a context reads a plugin's section from.
+    """
 
     order: tuple[Discovered, ...]
     selected: Mapping[type, str]  # capability -> chosen impl
     profile: str
+    plugin_config: dict[str, Any]
 
 
 def names(values: Mapping[str, object] | Iterable[str]) -> str:
@@ -174,9 +182,33 @@ def _toposort(
     return order
 
 
+def _check_overrides(order: list[Discovered], config: AppConfig, profile: str) -> None:
+    """Every plugin ``profiles.<profile>`` overrides must be in the assembly: an
+    override for a plugin the profile does not install would never apply, and
+    silently so. The profile's own overrides only -- another profile's are its
+    business."""
+    installed = {entry.key for entry in order}
+    stray = sorted(config.profiles.get(profile, {}).keys() - installed)
+    if stray:
+        raise ConfigError(
+            f"profile {profile!r} overrides plugin {stray[0]!r}, which it does not install"
+        )
+
+
 def solve(
-    names: list[str], discovered: Mapping[str, Discovered], config: AppConfig, profile: str
+    names: list[str],
+    discovered: Mapping[str, Discovered],
+    config: AppConfig,
+    profile: str,
+    plugin_config: Mapping[str, Any] | None = None,
 ) -> Plan:
+    """Resolve ``names`` into a plan for ``profile``.
+
+    ``plugin_config`` is the effective plugin tables, as ``plan_for`` merges
+    them. ``None`` -- a caller that has no profile file at hand -- reads the
+    tables off ``config`` alone: the global sections under the
+    ``profiles.<profile>`` overrides, nothing carried.
+    """
     entries = _collect(names, discovered, profile)
     providers = _providers(entries)
     # Every capability anything discovered provides, whether or not this profile
@@ -188,8 +220,13 @@ def solve(
     }
     order = _toposort(entries, providers)
     selected = _selected(providers, config, universe)
-    # Last, so a structural error -- a cycle, a missing provider, a bad select --
-    # keeps precedence over a bad section. The raise is the point: the converted
-    # instances are built again where they are handed out, never carried on the plan.
-    sections.configs(order, config.plugin_config)
-    return Plan(order=tuple(order), selected=selected, profile=profile)
+    # After the structural checks, so a cycle, a missing provider or a bad
+    # select keeps precedence; before the conversion, so an override that
+    # cannot apply is reported even when a section is bad too.
+    _check_overrides(order, config, profile)
+    tables = plugin_tables(config, {}, profile) if plugin_config is None else plugin_config
+    # Last, so every error above it keeps precedence over a bad section. The
+    # raise is the point: the converted instances are built again where they
+    # are handed out, never carried on the plan.
+    sections.configs(order, tables)
+    return Plan(order=tuple(order), selected=selected, profile=profile, plugin_config=dict(tables))

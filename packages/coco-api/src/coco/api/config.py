@@ -2,10 +2,11 @@
 
 Layered config, low to high: built-in defaults, the user's file, then the
 project's. Sections merge field by field — a key present in a higher layer wins,
-and keys the higher layer omits survive. The result is frozen as one snapshot,
-though the mapping fields in it are ordinary dicts.
-
-A profile contributes only the plugin list; it is not a config layer.
+and keys the higher layer omits survive. A plugin's table has two more layers
+around those: the section a profile file carries sits below the user's file, and
+the ``profiles.<name>`` overrides sit above everything, for that profile alone.
+The result is frozen as one snapshot, though the mapping fields in it are
+ordinary dicts.
 """
 
 from typing import Any
@@ -64,6 +65,12 @@ class CoreConfig(Section, frozen=True):
     profile: str = "default"
     journal: JournalConfig = JournalConfig()
     paths: PathsConfig = PathsConfig()
+    #: Extra profile directories, relative to the config home or absolute,
+    #: ``~`` expanded. Searched after the user's own ``profiles/`` directory
+    #: and before the bundled package, so a user profile still shadows one an
+    #: extra directory ships; an earlier entry shadows a later one. A directory
+    #: that does not exist is skipped.
+    profile_paths: list[str] = []
 
 
 class AppConfig(Section, frozen=True):
@@ -73,6 +80,11 @@ class AppConfig(Section, frozen=True):
     #: protocol. The core does not know which names exist until it has seen
     #: which plugins provide them.
     select: dict[str, str] = {}
+    #: Profile name -> the plugin sections that profile alone reads on top of
+    #: the global ones. Applied only when that profile is assembled; a key
+    #: naming a plugin the profile does not install, or a name that is not a
+    #: registered profile, fails at planning rather than never applying.
+    profiles: dict[str, dict[str, Any]] = {}
     #: Sections the core does not recognize, kept verbatim for plugins to read.
     #: Unknown keys inside a *known* section are still a hard error; unknown
     #: top-level sections are how a plugin gets its own configuration without

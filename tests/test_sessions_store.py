@@ -109,8 +109,9 @@ async def store_for(config: Mapping[str, Any] | None = None) -> SessionStore:
     """A set-up ``SessionStore``: the plan knows the plugin under its real
     entry-point key, the config section is whatever the test passes."""
     found = {"sessions": entry("sessions", SessionStore)}
-    plan = solve(list(found), found, AppConfig(), profile="sessions")
-    ctx = RealContext(plan=plan, config=AppConfig(plugin_config={"sessions": dict(config or {})}))
+    app = AppConfig(plugin_config={"sessions": dict(config or {})})
+    plan = solve(list(found), found, app, profile="sessions")
+    ctx = RealContext(plan=plan, config=app)
     store = SessionStore()
     with ctx.installing("sessions"):
         await store.setup(ctx)

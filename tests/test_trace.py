@@ -52,7 +52,7 @@ async def test_every_event_lands_as_one_json_line(tmp_path):
     ]
 
     bus = EventBus()
-    async with assembly(plan_of(Trace), bus=bus, config=_config(path)) as (ctx, asm):
+    async with assembly(plan_of(Trace, config=_config(path)), bus=bus, config=_config(path)) as (ctx, asm):
         await asm.setup_all()
         for event in events:
             ctx.emit(event)
@@ -120,7 +120,7 @@ async def test_a_blank_padded_path_is_stripped(tmp_path):
     trace = Trace()
     config = AppConfig(plugin_config={"Trace": {"path": f"  {path}  "}})
 
-    async with assembly(plan_of(Trace), bus=EventBus(), config=config) as (ctx, _asm):
+    async with assembly(plan_of(Trace, config=config), bus=EventBus(), config=config) as (ctx, _asm):
         with ctx.installing("Trace"):
             await trace.setup(ctx)
         assert trace._path == path
@@ -148,7 +148,7 @@ async def test_reasoning_text_is_kept_verbatim(tmp_path):
     path = tmp_path / "events.jsonl"
     text = "line one\nline two:  quota 429 is not a reason to drop this\n" + "x" * 500
     bus = EventBus()
-    async with assembly(plan_of(Trace), bus=bus, config=_config(path)) as (ctx, asm):
+    async with assembly(plan_of(Trace, config=_config(path)), bus=bus, config=_config(path)) as (ctx, asm):
         await asm.setup_all()
         ctx.emit(Event(kind=EventKind.ASSISTANT_REASONING, trace_id="t", detail={"text": text}))
         await bus.drain()
@@ -166,7 +166,7 @@ async def test_teardown_closes_the_stream_and_stays_closed(tmp_path):
     trace = Trace()
 
     bus = EventBus()
-    async with assembly(plan_of(Trace), bus=bus, config=_config(path)) as (ctx, _asm):
+    async with assembly(plan_of(Trace, config=_config(path)), bus=bus, config=_config(path)) as (ctx, _asm):
         with ctx.installing("Trace"):
             await trace.setup(ctx)
         ctx.emit(Event(kind=EventKind.TURN_STARTED, trace_id="t"))

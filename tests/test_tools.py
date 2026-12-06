@@ -172,7 +172,7 @@ async def test_coding_tools_reads_the_timeout_cap_from_its_config_section():
     """``CodingTools.setup`` reads ``timeout_cap`` from the plugin's own
     config section; the ``run_command`` it contributes then enforces it."""
     config = AppConfig(plugin_config={"CodingTools": {"timeout_cap": 5}})
-    plan = plan_of(builtin.CodingTools)
+    plan = plan_of(builtin.CodingTools, config=config)
 
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
@@ -617,7 +617,7 @@ async def test_the_assembled_run_command_serves_a_simple_read(tmp_path, monkeypa
 async def test_intercept_commands_false_turns_the_policy_off(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = AppConfig(plugin_config={"CodingTools": {"intercept_commands": False}})
-    plan = plan_of(builtin.CodingTools)
+    plan = plan_of(builtin.CodingTools, config=config)
 
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
@@ -657,7 +657,7 @@ async def test_a_numeric_string_timeout_cap_converts(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = AppConfig(plugin_config={"CodingTools": {"timeout_cap": "5"}})
 
-    async with assembly(plan_of(builtin.CodingTools), config=config) as (ctx, asm):
+    async with assembly(plan_of(builtin.CodingTools, config=config), config=config) as (ctx, asm):
         await asm.setup_all()
         tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
         command = next(tool for tool in tools if tool.name == "run_command")

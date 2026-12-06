@@ -23,10 +23,11 @@ from coco.api.errors import (
     DiscoveryError,
 )
 from coco.api.plugin import Plugin
-from coco.core import discovery, sections
+from coco.core import discovery, registry, sections
 from coco.core.config import load
 from coco.core.context import RealContext
-from coco.core.registry import plugin_names
+from coco.core.plan import plan_for
+from coco.core.registry import ProfileDefinition, plugin_names
 from coco.core.resolve import Plan, solve
 from conftest import (
     ChatTransport,
@@ -568,7 +569,7 @@ def test_a_plugin_section_split_across_files_validates_as_one(coco_home):
     (coco_home / "config.yaml").write_text("import: [nudge.yaml]\nDeclared:\n  no_progress_nudge: 2\n")
 
     config = load()
-    ctx = RealContext(plan=plan_of(Declared), config=config)
+    ctx = RealContext(plan=plan_of(Declared, config=config), config=config)
     with ctx.installing("Declared"):
         assert ctx.config(Nudge) == Nudge(no_progress_nudge=2, label="split")
 
@@ -769,12 +770,16 @@ def test_the_spec_form_is_setup_only_too():
 
 
 def test_construction_validates_the_declared_sections():
-    """The context converts the sections itself, so one built against a bad
-    config fails at construction, with the error the plan raises."""
+    """The context converts the plan's tables itself, so one built against a
+    plan whose tables fail validation fails at construction, with the error
+    the plan raises. The plan is built by hand for it: a solved one would have
+    refused the same tables first."""
     bad: dict[str, Any] = {"Declared": {"no_progress_nudge": 0}}
+    solved = plan_of(Declared)
+    plan = Plan(order=solved.order, selected=solved.selected, profile=solved.profile, plugin_config=bad)
 
     with pytest.raises(ConfigError, match="Declared"):
-        RealContext(plan=plan_of(Declared), config=AppConfig(plugin_config=bad))
+        RealContext(plan=plan, config=AppConfig())
 
 
 def test_a_config_spec_that_is_not_a_struct_is_a_contract_violation():
@@ -805,6 +810,186 @@ def test_reload_converts_the_new_sections_before_swapping_them_in(coco_home):
         ctx.reload()
     with ctx.installing("Declared"):
         assert ctx.config(Nudge) == Nudge(label="first"), "a failed reload keeps the old snapshot"
+
+
+# --- profiles carry configuration --------------------------------------------
+
+
+def _profile(coco_home, name: str, text: str) -> None:
+    """One user profile file under the relocated config home."""
+    (coco_home / "profiles").mkdir(exist_ok=True)
+    (coco_home / "profiles" / f"{name}.yaml").write_text(text)
+
+
+def _plan(coco_home, profile: str) -> Plan:
+    """The plan for ``profile`` with ``Declared`` discovered, over the files
+    ``coco_home`` holds."""
+    return plan_for(load(), profile=profile, discovered=discovered(Declared=Declared))
+
+
+def test_the_profiles_section_is_a_core_section(coco_home):
+    """``profiles:`` is known to the core: it is read into ``AppConfig.profiles``
+    and never passes through as a plugin's table."""
+    (coco_home / "config.yaml").write_text("profiles:\n  mine:\n    Declared:\n      label: x\n")
+
+    config = load()
+
+    assert config.profiles == {"mine": {"Declared": {"label": "x"}}}
+    assert "profiles" not in config.plugin_config
+
+
+def test_a_profile_file_carries_sections_into_the_plan(coco_home):
+    """Every top-level key beside ``plugins`` is a section the profile carries:
+    the plan's tables hold it, merged under the global ones."""
+    _profile(coco_home, "mine", "plugins: [Declared]\nDeclared:\n  label: carried\n")
+    (coco_home / "config.yaml").write_text("Declared:\n  no_progress_nudge: 3\n")
+
+    plan = _plan(coco_home, "mine")
+
+    assert plan.plugin_config == {"Declared": {"label": "carried", "no_progress_nudge": 3}}
+
+
+def test_the_global_sections_beat_what_the_profile_carries(coco_home):
+    _profile(coco_home, "mine", "plugins: [Declared]\nDeclared:\n  label: carried\n")
+    (coco_home / "config.yaml").write_text("Declared:\n  label: global\n")
+
+    assert _plan(coco_home, "mine").plugin_config["Declared"]["label"] == "global"
+
+
+def test_a_profile_override_beats_the_global_sections_for_that_profile_alone(coco_home):
+    """``profiles.<name>`` is the top layer, and only while that profile runs:
+    the same section stays global for every other profile."""
+    _profile(coco_home, "mine", "plugins: [Declared]\n")
+    _profile(coco_home, "other", "plugins: [Declared]\n")
+    (coco_home / "config.yaml").write_text(
+        "Declared:\n  label: global\nprofiles:\n  mine:\n    Declared:\n      label: override\n"
+    )
+
+    assert _plan(coco_home, "mine").plugin_config["Declared"]["label"] == "override"
+    assert _plan(coco_home, "other").plugin_config["Declared"]["label"] == "global"
+
+
+def test_an_override_for_a_plugin_the_profile_does_not_install_is_rejected(coco_home):
+    """An override nobody would read is a mistake, not a no-op: the plan names
+    the plugin and the profile, before any section is converted -- the bad
+    value beside it is not what gets reported."""
+    _profile(coco_home, "mine", "plugins: [Declared]\n")
+    (coco_home / "config.yaml").write_text(
+        "profiles:\n  mine:\n    Declared:\n      no_progress_nudge: 0\n    Ghost:\n      a: 1\n"
+    )
+
+    with pytest.raises(ConfigError) as exc:
+        _plan(coco_home, "mine")
+
+    assert str(exc.value) == "profile 'mine' overrides plugin 'Ghost', which it does not install"
+
+
+def test_an_override_under_a_profile_that_does_not_exist_is_rejected(coco_home):
+    """The ``profiles`` section is global: a name that is no registered profile
+    fails every plan, naming the ghost and the profiles that do exist."""
+    _profile(coco_home, "mine", "plugins: []\n")
+    (coco_home / "config.yaml").write_text("profiles:\n  ghost:\n    Declared:\n      label: x\n")
+
+    with pytest.raises(ConfigError) as exc:
+        _plan(coco_home, "mine")
+
+    assert str(exc.value).startswith("profile 'ghost' does not exist; available: ")
+    assert "default" in str(exc.value) and "mine" in str(exc.value), "the registered ones are named"
+
+
+def test_a_carried_section_that_is_not_a_table_is_rejected(coco_home):
+    _profile(coco_home, "mine", "plugins: [Declared]\nDeclared: yes\n")
+
+    with pytest.raises(ConfigError) as exc:
+        _plan(coco_home, "mine")
+
+    assert str(exc.value) == "profile 'mine': section 'Declared' must be a table"
+
+
+def test_plugin_names_reads_the_listing_and_profile_the_whole_file(coco_home):
+    """``plugin_names`` keeps both of its spellings, over ``profile``, which
+    also hands back the carried sections."""
+    _profile(coco_home, "mine", "plugins: [a, b]\nDeclared:\n  label: carried\n")
+    files = registry.profile_files()
+
+    assert plugin_names("mine") == ["a", "b"]
+    assert plugin_names("mine", files) == ["a", "b"]
+    assert registry.profile("mine", files) == ProfileDefinition(
+        plugins=["a", "b"], carried={"Declared": {"label": "carried"}}
+    )
+
+
+def test_profile_paths_directories_are_searched_between_user_and_bundled(
+    coco_home, tmp_path
+):
+    """``core.profile_paths`` names extra directories, relative to the config
+    home or absolute: searched after the user's own and before the bundled
+    package, in the declared order. A missing one is skipped; the user's own
+    profile shadows an extra one, and an earlier entry shadows a later."""
+    (coco_home / "extras").mkdir()
+    (coco_home / "extras" / "from-extra.yaml").write_text("plugins: [first]\n")
+    (coco_home / "extras" / "dup.yaml").write_text("plugins: [first]\n")
+    absolute = tmp_path / "elsewhere"
+    absolute.mkdir()
+    (absolute / "from-absolute.yaml").write_text("plugins: []\n")
+    (absolute / "dup.yaml").write_text("plugins: [second]\n")
+    _profile(coco_home, "from-extra", "plugins: [user]\n")
+    (coco_home / "config.yaml").write_text(
+        f"core:\n  profile_paths: [extras, {absolute}, missing-dir]\n"
+    )
+
+    config = load()
+    files = registry.profile_files(config)
+
+    assert config.core.profile_paths == ["extras", str(absolute), "missing-dir"]
+    assert registry.plugin_names("from-absolute", files) == []
+    assert registry.plugin_names("dup", files) == ["first"], "the first directory to ship it wins"
+    assert registry.plugin_names("from-extra", files) == ["user"], "the user's own shadows an extra"
+    assert "default" in files, "the bundled profiles are still there"
+    plan = plan_for(config, profile="from-extra", discovered=discovered(user=Plugin))
+    assert [entry.key for entry in plan.order] == ["user"]
+
+
+def test_the_context_hands_out_the_plan_tables_not_the_config(coco_home):
+    """The plan's tables are the single source: the context converts those, so
+    the top of the chain -- the profile's own override, over the global table
+    -- reaches the plugin, and a table sitting on the config beside the plan
+    is not consulted."""
+    _profile(coco_home, "mine", "plugins: [Declared]\n")
+    (coco_home / "config.yaml").write_text(
+        "Declared:\n  label: global\nprofiles:\n  mine:\n    Declared:\n      label: override\n"
+    )
+    beside = AppConfig(plugin_config={"Declared": {"label": "beside the plan"}})
+
+    ctx = RealContext(plan=_plan(coco_home, "mine"), config=beside)
+
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge) == Nudge(label="override")
+
+
+def test_reload_merges_the_chain_again_before_swapping_it_in(coco_home):
+    """Reload re-reads the config and the profile file alike and merges them
+    the way the plan did, before anything is swapped: a carried section the
+    operator rewrote is picked up beside the global one, and a section that
+    fails validation raises and leaves the old snapshot in place."""
+    _profile(coco_home, "mine", "plugins: [Declared]\nDeclared:\n  label: first\n")
+    ctx = RealContext(plan=_plan(coco_home, "mine"), config=load())
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge).label == "first"
+
+    _profile(coco_home, "mine", "plugins: [Declared]\nDeclared:\n  label: second\n")
+    (coco_home / "config.yaml").write_text("Declared:\n  no_progress_nudge: 2\n")
+    ctx.reload()
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge) == Nudge(no_progress_nudge=2, label="second"), "both files re-read"
+
+    (coco_home / "config.yaml").write_text("Declared:\n  no_progress_nudge: 0\n")
+    with pytest.raises(ConfigError):
+        ctx.reload()
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge) == Nudge(no_progress_nudge=2, label="second"), (
+            "a failed reload keeps the old snapshot"
+        )
 
 
 # --- the definition surface ---------------------------------------------------
@@ -925,10 +1110,12 @@ def test_a_malformed_credentials_file_raises(coco_home):
 
 def test_reload_re_reads_the_config_and_drops_cached_credentials(coco_home):
     """Reload refreshes data only: the same context picks up a rewritten
-    config and credentials, while its plan and registrations stay in place."""
+    config and credentials, while its plan and registrations stay in place.
+    Both plugins are in the plan throughout: a raw section is served to a
+    plan plugin, whichever of them the rewritten config carries a table for."""
     (coco_home / "config.yaml").write_text("one:\n  value: 1\n")
     (coco_home / "credentials.yaml").write_text("key: first\n")
-    ctx = real_ctx()
+    ctx = RealContext(plan=plan_from(discovered(one=Plugin, two=Plugin)), config=AppConfig())
     ctx.reload()
     with ctx.installing("one"):
         assert ctx.config() == {"value": 1}

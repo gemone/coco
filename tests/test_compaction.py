@@ -90,7 +90,7 @@ async def _fold(
     bus = EventBus()
     folded = None
     failure: BaseException | None = None
-    async with assembly(plan_of(Compaction, Audit), config=config, bus=bus) as (ctx, asm):
+    async with assembly(plan_of(Compaction, Audit, config=config), config=config, bus=bus) as (ctx, asm):
         await asm.setup_all()
         try:
             for answer in ctx.hook.session_context(

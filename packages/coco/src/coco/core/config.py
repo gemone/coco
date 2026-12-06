@@ -7,6 +7,7 @@ global, then project. A key present in both layers merges one level deep when
 both values are mappings, and any other collision takes the later layer's value.
 """
 
+from collections.abc import Mapping
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -25,7 +26,10 @@ CORE_SECTIONS = tuple(f for f in AppConfig.__struct_fields__ if f != "plugin_con
 _GLOB_MARKS = ("*", "?", "[")
 
 
-def _merge(low: dict[str, Any], high: dict[str, Any]) -> dict[str, Any]:
+def merge_tables(low: Mapping[str, Any], high: Mapping[str, Any]) -> dict[str, Any]:
+    """One level of merge: a key both tables carry merges when both values are
+    mappings, and any other collision takes ``high``. The one merge every
+    layering in coco uses -- files, imports, and the plugin tables below."""
     out = dict(low)
     for key, value in high.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
@@ -33,6 +37,19 @@ def _merge(low: dict[str, Any], high: dict[str, Any]) -> dict[str, Any]:
         else:
             out[key] = value
     return out
+
+
+def plugin_tables(config: AppConfig, carried: Mapping[str, Any], profile: str) -> dict[str, Any]:
+    """The plugin tables one assembly reads, merged low to high: the sections
+    the profile file carries, the global sections, then the ``profiles.<name>``
+    overrides -- each through the same one-level merge, so a higher layer wins
+    a key and leaves the rest of a table alone.
+
+    The one place the chain is computed. ``plan_for`` builds the plan's tables
+    from here and a context's ``reload`` rebuilds them the same way, so neither
+    can layer them differently from the other.
+    """
+    return merge_tables(merge_tables(carried, config.plugin_config), config.profiles.get(profile, {}))
 
 
 def _imported(path: Path, entries: list[str]) -> list[Path]:
@@ -78,8 +95,8 @@ def _document(path: Path, stack: tuple[Path, ...]) -> dict[str, Any]:
         raise ConfigError(f"{path}: import must be a list of strings")
     merged: dict[str, Any] = {}
     for target in _imported(path, entries):
-        merged = _merge(merged, _document(target, (*stack, resolved)))
-    return _merge(merged, document)
+        merged = merge_tables(merged, _document(target, (*stack, resolved)))
+    return merge_tables(merged, document)
 
 
 def load() -> AppConfig:
@@ -93,7 +110,7 @@ def load() -> AppConfig:
     # Low to high: the user's config, then the project's. Resolved per call, not
     # at import, so a test or container can still set COCO_CONFIG_HOME.
     for layer in (paths.config_file(), paths.project_config_file()):
-        merged = _merge(merged, _document(layer, ()))
+        merged = merge_tables(merged, _document(layer, ()))
 
     known = {k: v for k, v in merged.items() if k in CORE_SECTIONS}
     known["plugin_config"] = {k: v for k, v in merged.items() if k not in CORE_SECTIONS}

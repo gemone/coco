@@ -27,7 +27,8 @@ from coco.api.errors import CapabilityNotFound, ContractViolation
 from coco.api.hooks import PLUGGY_PROJECT
 from coco.api.models import Event
 from coco.api.plugin import StoreSlot
-from coco.core import paths, sections
+from coco.core import paths, registry, sections
+from coco.core.config import plugin_tables
 from coco.core.constants import SHUTDOWN_TIMEOUT
 from coco.core.credentials import load as load_credentials
 from coco.core.crypto import decrypt, is_encrypted, load_or_create_keyfile
@@ -61,10 +62,12 @@ class RealContext(Context):
         #: passes through), and every listed section already converted through
         #: it. ``config`` hands these out; a section that fails conversion is a
         #: ConfigError here, before any setup runs, exactly as at plan time.
+        #: The tables come off the plan -- the merged chain the assembly was
+        #: validated against -- never off the config's global sections alone.
         self._config_specs: dict[str, type[Section] | None] = {
             entry.key: getattr(entry.cls, "config_spec", None) for entry in plan.order
         }
-        self._configs = sections.configs(plan.order, config.plugin_config)
+        self._configs = sections.configs(plan.order, plan.plugin_config)
 
         #: (capability, implementation name) -> (owner, object). The canonical
         #: map: the owner can never disagree with the capability it was
@@ -133,7 +136,7 @@ class RealContext(Context):
                     f"plugin {self._current!r} declares its configuration; "
                     f"read it through ctx.config({declared.__name__})"
                 )
-            return self._app_config.plugin_config.get(self._current, {})
+            return self._configs.get(self._current, {})
         if spec is not declared:
             named = declared.__name__ if declared is not None else "no config_spec"
             raise ContractViolation(
@@ -353,16 +356,24 @@ class RealContext(Context):
         """Re-read the data the assembly reads, without re-solving it.
 
         The plan and the capability table stay as they are. The app config is
-        re-read from disk, its declared sections converted again, and the
-        decoded credentials are dropped, so the next ``secret`` call sees the
-        file as it is now. Both are computed before either is swapped in: a
-        config that fails to load or to validate leaves the old snapshot in
-        place. Re-resolving the assembly is a restart, not a reload.
+        re-read from disk and the plugin tables are merged again the way the
+        plan merged them -- the profile file's carried sections re-read beside
+        the global sections and the profile's overrides, so a rewritten profile
+        is picked up like a rewritten config -- then the declared sections are
+        converted again and the decoded credentials are dropped, so the next
+        ``secret`` call sees the file as it is now. Everything is computed
+        before anything is swapped in: a config that fails to load, a profile
+        that fails to read or a section that fails to validate leaves the old
+        snapshot in place. Re-resolving the assembly is a restart, not a
+        reload.
         """
         from coco.core.config import load
 
         app = load()
-        converted = sections.configs(self._plan.order, app.plugin_config)
+        carried = registry.profile(self._plan.profile, registry.profile_files(app)).carried
+        converted = sections.configs(
+            self._plan.order, plugin_tables(app, carried, self._plan.profile)
+        )
         self._app_config = app
         self._configs = converted
         self._secrets = None
