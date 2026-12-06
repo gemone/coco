@@ -6,8 +6,19 @@ pruned to a rolling window. Model reasoning is stored separately in a
 `{id}.reasoning.jsonl` sidecar (full text, one line per call); the turn line
 keeps only `reasoning_chars`, so the ledger carries the conversation body.
 `SessionStore.reasoning()` reads the sidecar back. Depends only on `coco-api` -- the `Sessions`
-capability -- plus `platformdirs`, and registers through the same `coco.plugins`
-entry point any third-party store would use.
+capability -- and registers through the same `coco.plugins` entry point any
+third-party store would use.
+
+## Storage
+
+The store writes only where the core granted it a slot (`StoreSlot("sessions",
+"data")` on the plugin): the user scope rides `<data home>/sessions/sessions/`
+-- the plugin's key, then the slot -- which `COCO_DATA_HOME` relocates, and
+`location: project` relocates it to `.coco/sessions`, beside the project
+config. Before the grant the store wrote one level up, straight into
+`<data home>/sessions/`; on setup those transcripts, their reasoning sidecars
+and the `assets/` tree move into the granted directory, never over a file
+already there.
 
 Session ids are opaque uuid4 hex: uniqueness is probabilistic in the 128-bit
 space, with the begin line's exclusive create as the deterministic backstop,

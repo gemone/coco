@@ -6,8 +6,13 @@ sessions store emits -- ``SESSION_BEGUN``/``SESSION_LOADED`` name the active
 session, so no drive has to tell it. With no session events at all (no
 sessions plugin, an ephemeral run) the ring stays process-local and never
 persists.
+
+The rings live in the core's storage grant, ``<state home>/history/history/``,
+and the plugin writes nowhere else unless its ``path`` field relocates the
+file.
 """
 
+import contextlib
 import tempfile
 import threading
 from pathlib import Path
@@ -18,7 +23,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.history import PromptHistory
 from coco.api.models import Event
-from coco.api.plugin import Plugin
+from coco.api.plugin import Plugin, StoreSlot
 
 #: The producer-side names this plugin consumes: the sessions store's own
 #: vocabulary, namespaced by its entry-point key (documented there). They
@@ -41,25 +46,35 @@ _MAX_SESSIONS = 16
 #: full mailbox is the bus's overflow story, not the plugin's.
 _CAPACITY = 256
 
+#: The ring file's name inside the granted slot.
+_FILE_NAME = "history.yaml"
 
-def _history_file(home: Path, override: str) -> Path:
-    """The ring store: the state home's ``history.yaml`` -- the same file, in
-    the same shape, the front's own state module kept before the plugin
-    existed, so existing rings carry over untouched. The state-home levers
-    are the context's (``state_home``); the section's ``path`` wins over
-    them."""
-    if override:
-        return Path(override).expanduser()
-    return Path(home) / "history.yaml"
+
+def _carry_over(granted: Path, legacy: Path) -> Path:
+    """The granted ring file, holding the rings that predate the grant.
+
+    Before the plugin rode the core's grant, its rings lived at the state
+    home's own ``history.yaml`` -- the file the front's own state module kept
+    before the plugin existed. On the first setup after the move that file is
+    renamed into the granted directory, once and only when the granted file
+    does not exist yet, so rings written since are never overwritten; a file
+    that cannot move stays where it is. The format and the keying are the
+    same either way.
+    """
+    if not granted.exists() and legacy.is_file():
+        with contextlib.suppress(OSError):
+            legacy.replace(granted)
+    return granted
 
 
 class HistoryConfig(Section, frozen=True):
     """The ``history`` section.
 
-    ``path`` relocates the ring file (default "" -- the state home's
-    ``history.yaml``): ``~`` expands, a relative path walks from the working
-    directory, and the file's parent directories are created on the first
-    write.
+    ``path`` relocates the ring file (default "" -- ``history.yaml`` under the
+    plugin's granted storage slot, ``<state home>/history/history/``, which
+    ``COCO_STATE_HOME`` relocates): ``~`` expands, a relative path walks from
+    the working directory, and the file's parent directories are created on
+    the first write.
     """
 
     path: str = ""
@@ -77,6 +92,7 @@ class History(Plugin):
 
     provides = ((PromptHistory, "history"),)
     config_spec = HistoryConfig
+    stores = (StoreSlot("history"),)
 
     def __init__(self) -> None:
         self._ctx: Context | None = None
@@ -94,7 +110,12 @@ class History(Plugin):
         self._ctx = ctx
         ctx.provide(PromptHistory, "history", self)
         cfg = ctx.config(HistoryConfig)
-        self._file = _history_file(ctx.state_home(), cfg.path)
+        if cfg.path:
+            self._file = Path(cfg.path).expanduser()
+        else:
+            self._file = _carry_over(
+                ctx.store("history") / _FILE_NAME, ctx.state_home() / _FILE_NAME
+            )
         ctx.subscribe(
             self._on_session,
             kinds=(SESSION_BEGUN, SESSION_LOADED),

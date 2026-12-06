@@ -441,14 +441,12 @@ source = { editable = "packages/coco-sessions" }
 dependencies = [
     { name = "coco-api" },
     { name = "msgspec" },
-    { name = "platformdirs" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "msgspec", specifier = ">=0.22.0" },
-    { name = "platformdirs", specifier = ">=4.13" },
 ]
 
 [[package]]

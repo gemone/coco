@@ -26,7 +26,7 @@ from coco.api.hooks import hookimpl
 from coco.api.models import Event, EventKind, Message, Session
 from coco.core.bus import EventBus
 from coco.sessions import SessionStore
-from conftest import RecordingFront, assembly, plan_of
+from conftest import RecordingFront, assembly, plan_of, set_up
 
 pytestmark = pytest.mark.anyio
 
@@ -303,7 +303,9 @@ async def test_the_sessions_panel_round_trips_through_the_live_server(
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(tui, "ChatApp", FakeApp)
-    SessionStore().turn_done(Session(id="20261108-150001", messages=[Message.human("hello there")]))
+    seed = SessionStore()
+    await set_up(seed, "SessionStore")  # the key plan_of lists it by: the grant builds on it
+    seed.turn_done(Session(id="20261108-150001", messages=[Message.human("hello there")]))
 
     async with assembly(plan_of(ChatUI, AgentPanels, SessionStore), bus=EventBus()) as (ctx, asm):
         await asm.setup_all()

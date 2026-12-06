@@ -12,12 +12,14 @@ process-local and never persists.
 
 ## Storage
 
-One file, the state home's `history.yaml`, keyed by session id -- the same
-file, in the same shape, the front's own state module kept before this plugin
-existed, so existing rings carry over untouched. The state-home levers are
-the core's: `COCO_STATE_HOME` relocates the file, an explicit
-`COCO_CONFIG_HOME` keeps it beside the configuration, and the section's own
-`path` wins over both. Each ring keeps its last
+One file, `history.yaml` under the plugin's granted storage slot
+(`StoreSlot("history")`: `<state home>/history/history/`), keyed by session
+id, in the same shape the front's own state module kept before this plugin
+existed. The file that predates the grant -- the state home's own
+`history.yaml` -- moves into the granted directory on the first setup after
+the move. The state-home levers are the core's: `COCO_STATE_HOME` relocates
+the grant, an explicit `COCO_CONFIG_HOME` keeps the state home beside the
+configuration, and the section's own `path` wins over both. Each ring keeps its last
 hundred lines (a line longer than 2000 characters is dropped -- pasted
 documents stay in the session, not the file); the file keeps the rings of the
 last sixteen sessions written, oldest first. Persistence is best-effort: an

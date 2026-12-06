@@ -23,10 +23,25 @@ Provides = tuple[tuple[type, str], ...]
 class StoreSlot:
     """A storage slot a plugin asks the core for: ``name`` is the directory name
     under the plugin's namespace, ``kind`` picks the home (``state`` for small
-    local state, ``data`` for bulk data)."""
+    local state, ``data`` for bulk data).
+
+    The name is one bare directory name: empty, a separator or a dot segment
+    would address something other than a slot of the plugin's own, so the
+    declaration is refused at construction.
+    """
 
     name: str
     kind: Literal["state", "data"] = "state"
+
+    def __post_init__(self) -> None:
+        if (
+            not self.name
+            or self.name in (".", "..")
+            or "/" in self.name
+            or "\\" in self.name
+            or ".." in self.name
+        ):
+            raise ValueError("store slot names are bare directory names")
 
 
 class Plugin:

@@ -154,7 +154,7 @@ the core never imports.
 
   ```yaml
   sessions:
-    location: user   # user | project -- the data home, or .coco/sessions
+    location: user   # user | project -- the core's grant under the data home, or .coco/sessions
     keep: 20         # rolling retention of the newest sessions, 0 keeps all
   ```
 

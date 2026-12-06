@@ -64,7 +64,7 @@ from coco.core.plan import plan_for
 from coco.core.resolve import solve
 from coco.core.yaml import read_yaml, write_yaml
 from coco.sessions import SessionStore
-from conftest import assembly, entry, real_ctx
+from conftest import assembly, entry, real_ctx, set_up
 from typer.testing import CliRunner
 
 pytestmark = pytest.mark.anyio
@@ -449,7 +449,7 @@ def test_chat_ephemeral_touches_no_session_file(coco_home, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert result.stdout == "echo: hi\n"
-    assert not list((data / "sessions").glob("*.jsonl")), "nothing was persisted"
+    assert not list((data / "sessions" / "sessions").glob("*.jsonl")), "nothing was persisted"
 
 
 def test_ephemeral_and_resume_are_mutually_exclusive(coco_home):
@@ -483,7 +483,7 @@ def test_chat_resumes_the_latest_session_across_invocations(coco_home, monkeypat
     assert first.exit_code == 0, first.output
     assert second.exit_code == 0, second.output
     assert "resumed" in second.stderr
-    [session] = list((data / "sessions").glob("*.jsonl"))
+    [session] = list((data / "sessions" / "sessions").glob("*.jsonl"))
     transcript = session.read_text()
     assert '"one"' in transcript
     assert '"two"' in transcript
@@ -1439,11 +1439,14 @@ class FailingLoop(Plugin, Loop):
         raise ProviderError("boom")
 
 
-def seed_session(tmp_path, session_id: str, *texts: str) -> None:
-    """One stored session file, written through the real store so the drive
-    reads back the shipped format rather than a test double's."""
+async def seed_session(tmp_path, session_id: str, *texts: str) -> None:
+    """One stored session file, written through the real store -- set up
+    under the drive's key, so it lands in the same granted directory -- so
+    the drive reads back the shipped format rather than a test double's."""
     session = Session(id=session_id, messages=[Message.human(text) for text in texts])
-    SessionStore().turn_done(session)
+    store = SessionStore()
+    await set_up(store, "sessions")
+    store.turn_done(session)
 
 
 async def test_the_latest_session_resumes_by_default(coco_home, monkeypatch, tmp_path):
@@ -1451,7 +1454,7 @@ async def test_the_latest_session_resumes_by_default(coco_home, monkeypatch, tmp
     begins it, announces it with the store's title, and the next turn runs on
     the loaded messages."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "hello there", "second question")
+    await seed_session(tmp_path, "seed01", "hello there", "second question")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1466,7 +1469,7 @@ async def test_the_new_flag_starts_a_fresh_session(coco_home, monkeypatch, tmp_p
     """``--new`` ignores the saved store: fresh session, no resume notice, the
     turn runs on the one message the session holds."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "hello there")
+    await seed_session(tmp_path, "seed01", "hello there")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1482,7 +1485,7 @@ async def test_the_agent_entry_starts_fresh_without_resuming(coco_home, monkeypa
     resumed unless ``--resume`` names it; the fresh turn runs on its own
     message alone."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "hello there")
+    await seed_session(tmp_path, "seed01", "hello there")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1519,8 +1522,8 @@ async def test_the_resume_flag_loads_by_id_prefix(coco_home, monkeypatch, tmp_pa
     """``--resume <prefix>`` loads the one matching session; the notice names
     it with the store's title, and the turn carries its history."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "first session opener")
-    seed_session(tmp_path, "seed02", "second session opener")
+    await seed_session(tmp_path, "seed01", "first session opener")
+    await seed_session(tmp_path, "seed02", "second session opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1535,7 +1538,7 @@ async def test_an_unknown_resume_prefix_reports_and_starts_fresh(coco_home, monk
     """A prefix that matches nothing is a report, not a crash: the drive says
     why and starts a fresh session instead."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "hello there")
+    await seed_session(tmp_path, "seed01", "hello there")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1553,7 +1556,7 @@ async def test_a_valueless_resume_hands_the_choice_to_the_front(coco_home, monke
     session starts fresh until a row is chosen. The panel reads the store
     itself; the drive hands over no list."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "hello there")
+    await seed_session(tmp_path, "seed01", "hello there")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
     await run_drive([], config=config, monkeypatch=monkeypatch, store=True, resume="")
@@ -1581,8 +1584,8 @@ async def test_a_bare_sessions_line_opens_the_panel_by_name(coco_home, monkeypat
     panel by name -- the panel lists the store itself, so nothing crosses but
     the name -- and the drive reports nothing of its own."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "first opener")
-    seed_session(tmp_path, "seed02", "second opener")
+    await seed_session(tmp_path, "seed01", "first opener")
+    await seed_session(tmp_path, "seed02", "second opener")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
     await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True)
@@ -1599,8 +1602,8 @@ async def test_a_bare_sessions_line_lists_the_rows_where_no_panel_can_open(
     itself: every stored session, newest first, numbered with the ids the
     ``/sessions <id>`` switch needs, as a report."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "first opener")
-    seed_session(tmp_path, "seed02", "second opener", "and more")
+    await seed_session(tmp_path, "seed01", "first opener")
+    await seed_session(tmp_path, "seed02", "second opener", "and more")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
     await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True, console=ListingConsole)
@@ -1616,7 +1619,7 @@ async def test_a_sessions_switch_rebinds_the_session(coco_home, monkeypatch, tmp
     loaded messages onto the front and reports the switch; the next turn runs
     on the switched session's history."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    await seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1636,7 +1639,7 @@ async def test_a_sessions_switch_reports_an_unknown_prefix(coco_home, monkeypatc
     """A ``/sessions`` prefix that matches nothing keeps the current session:
     the switch reports the reason and the turn runs on what was loaded."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener", "two opener")
+    await seed_session(tmp_path, "seed01", "one opener", "two opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1652,7 +1655,7 @@ async def test_sessions_new_starts_a_fresh_transcript(coco_home, monkeypatch, tm
     the next turn runs on one message, and the fresh id is not the resumed
     one."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener")
+    await seed_session(tmp_path, "seed01", "one opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1677,7 +1680,7 @@ async def test_a_turn_lands_the_session_on_disk(coco_home, monkeypatch, tmp_path
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True)
 
-    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    [file] = (tmp_path / "sessions" / "sessions").glob("*.jsonl")
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     assert [line["kind"] for line in lines] == ["begin", "turn"], "one turn, one turn line"
     [turn] = (line for line in lines if line["kind"] == "turn")
@@ -1685,6 +1688,7 @@ async def test_a_turn_lands_the_session_on_disk(coco_home, monkeypatch, tmp_path
     assert turn["messages"][0]["content"] == "hi"
     assert isinstance(turn["messages"][0]["ts"], float), "the drive stamps the user message"
     store = SessionStore()
+    await set_up(store, "sessions")
     [info] = store.list_sessions()
     assert info.title == "hi", "the title is the fold's first user message, not stored data"
 
@@ -1699,7 +1703,7 @@ async def test_a_failed_turn_still_lands_the_session(coco_home, monkeypatch, tmp
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, loop_plugin=FailingLoop)
 
-    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    [file] = (tmp_path / "sessions" / "sessions").glob("*.jsonl")
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     [turn] = (line for line in lines if line["kind"] == "turn")
     assert [m["role"] for m in turn["messages"]] == ["user"], "the reply never landed"
@@ -1744,7 +1748,7 @@ async def test_compact_folds_the_session_through_the_hook(coco_home, monkeypatch
     drive's session, the store lands a compact line, the front replays the
     folded transcript, and the report names the before and after counts."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    await seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
     Folding.calls = []
@@ -1769,7 +1773,7 @@ async def test_compact_folds_the_session_through_the_hook(coco_home, monkeypatch
     assert [m.content for m in messages] == ["one opener", "two opener", "three opener"]
     assert adapter_name == "EchoModel", "the hook gets the selection's adapter"
     assert spec.id == "wire-fast", "and its resolved spec"
-    lines = [json.loads(line) for line in (tmp_path / "sessions" / "seed01.jsonl").read_text().splitlines()]
+    lines = [json.loads(line) for line in (tmp_path / "sessions" / "sessions" / "seed01.jsonl").read_text().splitlines()]
     assert [line["kind"] for line in lines] == ["turn", "compact", "turn"], (
         "the fold lands as its own line kind, the next turn resumes appending"
     )
@@ -1783,7 +1787,7 @@ async def test_compact_reports_when_the_hook_declines(coco_home, monkeypatch, tm
     """A ``session_context`` implementation that answers ``None`` declines: the
     conversation stays as it was, nothing lands, and the drive says so."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    await seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
     Folding.calls = []
@@ -1800,7 +1804,7 @@ async def test_compact_reports_when_the_hook_declines(coco_home, monkeypatch, tm
     )
 
     assert RecordingConsole.reports == ["resumed seed01 — one opener", "nothing folded"]
-    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    [file] = (tmp_path / "sessions" / "sessions").glob("*.jsonl")
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     assert [line["kind"] for line in lines] == ["turn"], "no compact line landed"
     assert len(RecordingConsole.history) == 1, "startup replayed; the fold replayed nothing"
@@ -1811,7 +1815,7 @@ async def test_a_failed_fold_is_reported_and_keeps_the_session(coco_home, monkey
     and decline are different outcomes: the session keeps its messages, no
     compact line lands, and the next line still runs a turn."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    await seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
     Folding.calls = []
@@ -1831,7 +1835,7 @@ async def test_a_failed_fold_is_reported_and_keeps_the_session(coco_home, monkey
     assert "folded" not in "".join(RecordingConsole.reports)
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 4, "the turn after the failure ran on the untouched session"
-    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    [file] = (tmp_path / "sessions" / "sessions").glob("*.jsonl")
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     assert [line["kind"] for line in lines] == ["turn", "turn"], "no compact line landed"
     # The landing is incremental: the failed fold added nothing, so the next
@@ -1844,7 +1848,7 @@ async def test_a_cancelled_fold_is_reported_and_keeps_the_session(coco_home, mon
     lands inside the fold is reported, the session stays as it was, and the
     drive goes on."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    await seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
     Folding.calls = []
@@ -1867,7 +1871,7 @@ async def test_a_cancelled_fold_is_reported_and_keeps_the_session(coco_home, mon
     assert Folding.calls, "the cancel landed inside the fold, not before it"
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 4, "the turn after the cancel ran on the untouched session"
-    [file] = (tmp_path / "sessions").glob("*.jsonl")
+    [file] = (tmp_path / "sessions" / "sessions").glob("*.jsonl")
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     assert [line["kind"] for line in lines] == ["turn", "turn"], "no compact line landed"
 
@@ -1878,7 +1882,7 @@ async def test_a_fold_that_answers_leaves_no_dangling_coroutine(coco_home, monke
     on collection -- so the drive closes whatever break, a failure or a
     cancel leaves behind."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
+    await seed_session(tmp_path, "seed01", "one opener", "two opener", "three opener")
     remember(coco_home, "local/fast")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
@@ -1995,7 +1999,7 @@ async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeyp
     reports at startup, a turn that keeps it over the line stays quiet, and a
     session without the metadata never reports."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "opener", "y" * 70)
+    await seed_session(tmp_path, "seed01", "opener", "y" * 70)
     remember(coco_home, "local/fast")
     windowed = AppConfig(
         plugin_config={
@@ -2036,7 +2040,7 @@ async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_pa
     reminder: the next crossing reports again, and the fold itself is silent
     about the window it just relieved."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    seed_session(tmp_path, "seed01", "opener", "y" * 70, "third opener")
+    await seed_session(tmp_path, "seed01", "opener", "y" * 70, "third opener")
     remember(coco_home, "local/fast")
     Folding.calls = []
     Folding.declines = False

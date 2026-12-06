@@ -38,6 +38,24 @@ def test_a_slot_is_frozen():
         slot.kind = "state"  # pyright: ignore[reportAttributeAccessIssue]
 
 
+@pytest.mark.parametrize(
+    "name", ["", ".", "..", "a/b", "a\\b", "..cache", "a..b"], ids=repr
+)
+def test_a_slot_name_is_one_bare_directory_name(name: str):
+    """The name is joined under the plugin's namespace as one path segment:
+    an empty name, a separator or a dot segment would address the namespace
+    itself or escape it, so the declaration is refused at construction."""
+    with pytest.raises(ValueError, match="bare directory names"):
+        StoreSlot(name)
+
+
+def test_a_dotted_name_is_accepted():
+    """A single dot inside a name is an ordinary character: ``cache.v2`` is
+    one directory name, only the ``..`` run and the dot segments are
+    refused."""
+    assert StoreSlot("cache.v2").name == "cache.v2"
+
+
 def test_the_base_plugin_declares_no_storage():
     """The default is no storage: the core does not hand a plugin directories
     it did not ask for."""

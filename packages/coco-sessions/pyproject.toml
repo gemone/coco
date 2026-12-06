@@ -1,5 +1,5 @@
 # The session store: every conversation lands on disk as a JSONL turn log.
-# Depends on the contract (coco-api) and platformdirs for the user-scope
+# Depends on the contract (coco-api) alone -- the core grants the user-scope
 # directory -- never on the application or the core. Third parties contribute
 # their own stores through the same extension point.
 
@@ -12,7 +12,6 @@ requires-python = ">=3.14"
 dependencies = [
     "coco-api",
     "msgspec>=0.22.0",
-    "platformdirs>=4.13",
 ]
 
 [project.entry-points."coco.plugins"]

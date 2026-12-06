@@ -6,8 +6,10 @@ persistence -- against the plugin's own file, plus the end-to-end chain from
 the store's emissions to the plugin's rings.
 """
 
-import pytest
+from pathlib import Path
 from typing import Any, cast
+
+import pytest
 
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
@@ -32,9 +34,15 @@ def state_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def data_home(tmp_path, monkeypatch):
-    """A relocated data home for the sessions store's directory."""
+    """A relocated data home; the sessions store's grant under it, keyed as
+    ``plan_of`` keys the plugin."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    return tmp_path / "data" / "coco" / "sessions"
+    return tmp_path / "data" / "coco" / "SessionStore" / "sessions"
+
+
+#: The granted slot under the plugin's key -- ``plan_of`` keys a plugin by
+#: its class name -- and the ring file inside it.
+GRANT = Path("History") / "history"
 
 
 def _plugin(ctx) -> History:
@@ -69,18 +77,18 @@ async def test_the_ring_keys_on_the_session_lifecycle(state_home):
         await bus.drain()
         assert plugin.current() == ["a", "b"]
 
-        ring_file = state_home / "history.yaml"
+        ring_file = state_home / GRANT / "history.yaml"
         assert "s1" in ring_file.read_text(encoding="utf-8")
         await asm.rollback()
 
 
 async def test_an_existing_history_file_carries_over(state_home):
-    """Rings written before the plugin existed are read as its own: the file,
-    the format, and the keying are unchanged."""
+    """The rings that predate the grant lived at the state home's own
+    ``history.yaml``: the first setup moves that file into the granted
+    directory, and the format and the keying are unchanged."""
     state_home.mkdir(parents=True)
-    (state_home / "history.yaml").write_text(
-        "s9:\n- older one\n- older two\n", encoding="utf-8"
-    )
+    legacy = state_home / "history.yaml"
+    legacy.write_text("s9:\n- older one\n- older two\n", encoding="utf-8")
 
     bus = EventBus()
     async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
@@ -88,6 +96,40 @@ async def test_an_existing_history_file_carries_over(state_home):
         ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s9"}))
         await bus.drain()
         assert _plugin(ctx).current() == ["older one", "older two"]
+        await asm.rollback()
+
+    granted = state_home / GRANT / "history.yaml"
+    assert granted.read_text(encoding="utf-8") == "s9:\n- older one\n- older two\n"
+    assert not legacy.exists(), "the file moved, it was not copied"
+
+
+async def test_a_ring_written_since_the_grant_is_never_overwritten(state_home):
+    """The move is once: a granted file that exists already is the ring file,
+    and a legacy file still sitting beside it is left alone."""
+    (state_home / GRANT).mkdir(parents=True)
+    (state_home / GRANT / "history.yaml").write_text("s1:\n- newer\n", encoding="utf-8")
+    (state_home / "history.yaml").write_text("s9:\n- older\n", encoding="utf-8")
+
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
+        await bus.drain()
+        assert _plugin(ctx).current() == ["newer"]
+        await asm.rollback()
+
+    assert (state_home / "history.yaml").read_text(encoding="utf-8") == "s9:\n- older\n"
+
+
+async def test_the_rings_land_in_the_granted_slot(state_home):
+    """The default file is the core's grant under the state home,
+    ``<state home>/history/history/`` -- the plugin's key, the slot, the
+    file -- and the core created the directory."""
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        with ctx.installing("History"):
+            assert ctx.store("history") == state_home / GRANT
         await asm.rollback()
 
 
@@ -114,7 +156,7 @@ async def test_without_session_events_the_ring_stays_process_local(state_home):
         plugin = _plugin(ctx)
         plugin.append("in memory")
         assert plugin.current() == ["in memory"]
-        assert not (state_home / "history.yaml").exists()
+        assert not (state_home / GRANT / "history.yaml").exists()
         await asm.rollback()
 
 
@@ -198,8 +240,9 @@ async def test_a_refusing_bus_never_blocks_the_store(state_home, data_home):
 
 
 async def test_the_relocation_levers_move_the_file(state_home, tmp_path, monkeypatch):
-    """COCO_STATE_HOME relocates the store; an explicit COCO_CONFIG_HOME
-    keeps it beside the configuration -- the same levers the core names."""
+    """COCO_STATE_HOME relocates the grant; an explicit COCO_CONFIG_HOME
+    keeps the state home beside the configuration -- the same levers the
+    core names, resolved through the grant rather than by the plugin."""
     config_home = tmp_path / "config"
     monkeypatch.setenv("COCO_CONFIG_HOME", str(config_home))
 
@@ -209,8 +252,18 @@ async def test_the_relocation_levers_move_the_file(state_home, tmp_path, monkeyp
         ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
         await bus.drain()
         _plugin(ctx).append("beside the config")
-        assert (config_home / "history.yaml").exists()
+        assert (config_home / GRANT / "history.yaml").exists()
         await asm.rollback()
+
+    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path / "state-elsewhere"))
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
+        await bus.drain()
+        _plugin(ctx).append("in the state home")
+        await asm.rollback()
+    assert (tmp_path / "state-elsewhere" / GRANT / "history.yaml").exists()
 
 
 async def test_the_path_field_relocates_the_file(state_home, tmp_path):

@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 import coco.sessions as sessions_module
+from coco.core import paths
 from coco.api.config import AppConfig
 from coco.api.errors import CocoError, ConfigError
 from coco.api.models import ImagePart, Message, Session, TextPart, ToolCall
@@ -116,6 +117,13 @@ async def store_for(config: Mapping[str, Any] | None = None) -> SessionStore:
     return store
 
 
+def store_dir(data_home: Path) -> Path:
+    """The user-scope store's directory: the core's grant,
+    ``<data home>/<plugin key>/<slot>/`` -- the key and the slot are both
+    ``sessions``."""
+    return data_home / "sessions" / "sessions"
+
+
 def write_session(store: SessionStore, session: Session) -> None:
     """Name and land one session, the way the drive does."""
     store.begin(session)
@@ -187,13 +195,12 @@ async def test_a_colliding_pick_regenerates_instead_of_sharing(data_home, monkey
     picks = iter([collision, fresh])
     monkeypatch.setattr(sessions_module.uuid, "uuid4", lambda: uuid.UUID(next(picks)))
 
-    (data_home / "sessions").mkdir(parents=True)
-    (data_home / "sessions" / f"{collision}.jsonl").write_text("")
+    (store_dir(data_home) / f"{collision}.jsonl").write_text("")
     session = Session(id="cli")
     store.begin(session)
 
     assert session.id == fresh
-    lines = _lines(data_home / "sessions" / f"{fresh}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{fresh}.jsonl")
     assert lines[0]["kind"] == "begin"
     assert lines[0]["id"] == fresh
 
@@ -207,7 +214,7 @@ async def test_begin_reserves_the_id_against_other_processes(data_home):
     session = Session(id="cli")
     store.begin(session)
 
-    path = data_home / "sessions" / f"{session.id}.jsonl"
+    path = store_dir(data_home) / f"{session.id}.jsonl"
     assert path.exists(), "the id is reserved on disk"
     lines = _lines(path)
     assert lines[0]["seq"] == 0
@@ -281,8 +288,8 @@ async def test_load_takes_the_file_id_not_the_file_field(data_home):
 
     session = Session(id="cli")
     write_session(store, session)
-    (data_home / "sessions" / f"{session.id}.jsonl").rename(
-        data_home / "sessions" / "19990101-010101.jsonl"
+    (store_dir(data_home) / f"{session.id}.jsonl").rename(
+        store_dir(data_home) / "19990101-010101.jsonl"
     )
     loaded = store.load("19990101")
     assert loaded.id == "19990101-010101"
@@ -295,7 +302,7 @@ async def test_the_begin_line_pins_created_while_updated_stamps_each_turn(data_h
 
     session = Session(id="cli")
     write_session(store, session)
-    path = data_home / "sessions" / f"{session.id}.jsonl"
+    path = store_dir(data_home) / f"{session.id}.jsonl"
     first = _lines(path)
     session.append(Message.agent("a reply"))
     store.turn_done(session)
@@ -311,7 +318,7 @@ async def test_a_torn_file_does_not_block_the_next_turn(data_home):
 
     session = Session(id="cli")
     store.begin(session)
-    path = data_home / "sessions" / f"{session.id}.jsonl"
+    path = store_dir(data_home) / f"{session.id}.jsonl"
     path.write_text("::: not json :::\n", encoding="utf-8")
     session.append(Message.human("again"))
     store.turn_done(session)
@@ -327,7 +334,7 @@ async def test_the_listing_skips_a_corrupt_file(data_home):
 
     good = Session(id="cli")
     write_session(store, good)
-    junk_dir = data_home / "sessions"
+    junk_dir = store_dir(data_home)
     (junk_dir / "19990101-000000.jsonl").write_text("---\n- [a, b")
     (junk_dir / "19990101-000100.jsonl").write_text(
         '{"seq":0,"kind":"note","updated":"2024-01-01 09:00:00"}\n'
@@ -376,7 +383,7 @@ async def test_pruning_drops_the_oldest_beyond_keep(data_home, steps):
         write_session(store, session)
         ids.append(session.id)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
+    stems = sorted(p.stem for p in (store_dir(data_home)).glob("*.jsonl"))
     assert stems == sorted(ids[1:])
 
 
@@ -390,7 +397,7 @@ async def test_keep_one_keeps_only_the_current(data_home):
     current = Session(id="cli")
     write_session(store, current)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
+    stems = sorted(p.stem for p in (store_dir(data_home)).glob("*.jsonl"))
     assert stems == [current.id]
 
 
@@ -404,7 +411,7 @@ async def test_keep_zero_keeps_everything(data_home):
         write_session(store, session)
         ids.append(session.id)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
+    stems = sorted(p.stem for p in (store_dir(data_home)).glob("*.jsonl"))
     assert stems == sorted(ids)
 
 
@@ -484,21 +491,36 @@ async def test_a_numeric_string_keep_converts(data_home):
     current = Session(id="cli")
     write_session(store, current)
 
-    stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
+    stems = sorted(p.stem for p in (store_dir(data_home)).glob("*.jsonl"))
     assert stems == [current.id]
+
+
+async def test_the_store_lands_in_the_granted_slot(data_home):
+    """The user scope is the core's grant, ``<data home>/<plugin key>/<slot>/``
+    -- the key and the slot are both ``sessions`` -- and the core created the
+    directory: the store computes no address of its own."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    write_session(store, session)
+
+    assert store._dir == data_home / "sessions" / "sessions"
+    assert store._dir.is_dir()
+    assert (store_dir(data_home) / f"{session.id}.jsonl").is_file()
+    assert not (data_home / "sessions" / f"{session.id}.jsonl").exists()
 
 
 async def test_without_the_override_the_platform_names_the_directory(monkeypatch, tmp_path):
     """No ``COCO_DATA_HOME``: platformdirs decides -- pinned to the Unix
     resolver here so the assertion holds on every platform the suite runs on."""
-    monkeypatch.setattr(sessions_module, "PlatformDirs", Unix)
+    monkeypatch.setattr(paths, "PlatformDirs", Unix)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     store = await store_for()
 
     session = Session(id="cli")
     write_session(store, session)
 
-    assert (tmp_path / "coco" / "sessions" / f"{session.id}.jsonl").is_file()
+    assert (tmp_path / "coco" / "sessions" / "sessions" / f"{session.id}.jsonl").is_file()
 
 
 async def test_the_override_expanduser_tildes(data_home, tmp_path, monkeypatch):
@@ -511,7 +533,72 @@ async def test_the_override_expanduser_tildes(data_home, tmp_path, monkeypatch):
     session = Session(id="cli")
     write_session(store, session)
 
-    assert (tmp_path / "relocated-data" / "sessions" / f"{session.id}.jsonl").is_file()
+    assert (tmp_path / "relocated-data" / "sessions" / "sessions" / f"{session.id}.jsonl").is_file()
+
+
+async def test_a_store_that_predates_the_grant_carries_over(data_home):
+    """Before the grant the store wrote one level up, straight into
+    ``<data home>/sessions/``: on setup those transcripts, their reasoning
+    sidecars and the assets tree move into the grant -- moved, not copied --
+    and the listing, the load and the reasoning reader see them there."""
+    legacy = data_home / "sessions"
+    legacy.mkdir(parents=True)
+    (legacy / "seed01.jsonl").write_text(
+        json.dumps({"seq": 0, "kind": "begin", "id": "seed01", "created": "2024-01-01 09:00:00"}) + "\n"
+        + json.dumps({"seq": 1, "kind": "turn", "updated": "2024-01-01 09:01:00",
+                      "messages": [{"role": "user", "provenance": "human", "content": "older question"}]}) + "\n",
+        encoding="utf-8",
+    )
+    (legacy / "seed01.reasoning.jsonl").write_text(
+        json.dumps({"seq": 1, "ts": 1.0, "call": "0", "text": "older thinking"}) + "\n", encoding="utf-8"
+    )
+    (legacy / "assets" / "seed01").mkdir(parents=True)
+    asset = legacy / "assets" / "seed01" / f"{hashlib.sha256(b'x').hexdigest()}.png"
+    asset.write_bytes(b"x")
+    (legacy / "notes.txt").write_text("not a session file", encoding="utf-8")
+
+    store = await store_for()
+
+    granted = store_dir(data_home)
+    assert (granted / "seed01.jsonl").is_file()
+    assert not (legacy / "seed01.jsonl").exists()
+    assert (granted / "seed01.reasoning.jsonl").is_file()
+    assert (granted / "assets" / "seed01" / asset.name).is_file()
+    assert not (legacy / "assets").exists(), "the emptied tree left with its files"
+    assert (legacy / "notes.txt").is_file(), "nothing that is not the store's moves"
+    [info] = store.list_sessions()
+    assert info.id == "seed01"
+    assert store.load("seed01").messages[0].text == "older question"
+    assert store.reasoning("seed01") == [{"seq": 1, "ts": 1.0, "call": "0", "text": "older thinking"}]
+
+
+async def test_a_session_in_the_grant_is_never_overwritten(data_home):
+    """The move is per file and never replaces: a legacy file whose name
+    already exists in the grant -- a session the older process still had open
+    -- stays where it is, and the granted copy is what loads."""
+    legacy = data_home / "sessions"
+    granted = store_dir(data_home)
+    granted.mkdir(parents=True)
+    for directory in (legacy, granted):
+        (directory / "seed01.jsonl").write_text(
+            json.dumps({"seq": 0, "kind": "begin", "id": "seed01", "created": "2024-01-01 09:00:00"}) + "\n"
+            + json.dumps({"seq": 1, "kind": "turn", "updated": "2024-01-01 09:01:00",
+                          "messages": [{"role": "user", "provenance": "human",
+                                        "content": "newer" if directory == granted else "older"}]}) + "\n",
+            encoding="utf-8",
+        )
+
+    store = await store_for()
+
+    assert store.load("seed01").messages[0].text == "newer"
+    assert (legacy / "seed01.jsonl").is_file()
+
+
+def test_a_store_before_setup_has_no_directory():
+    """The grant is setup's to give: a store nothing has set up refuses to
+    land a turn rather than writing into a directory of its own."""
+    with pytest.raises(RuntimeError, match="before its setup"):
+        SessionStore().turn_done(Session(id="cli", messages=[Message.human("hi")]))
 
 
 # --- the JSONL fold ---------------------------------------------------------------
@@ -535,7 +622,7 @@ async def test_a_folded_conversation_lands_as_a_compact_line(data_home):
     session.append(Message.human("after"))
     store.turn_done(session)
 
-    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     assert [line["kind"] for line in lines] == ["begin", "turn", "compact", "turn"]
     assert [line["seq"] for line in lines] == [0, 1, 2, 3]
     loaded = store.load(session.id)
@@ -562,7 +649,7 @@ async def test_a_restarted_store_appends_after_the_compact_line(data_home):
     loaded.append(Message.human("after"))
     resumed.turn_done(loaded)
 
-    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     assert [line["kind"] for line in lines] == ["begin", "turn", "compact", "turn"]
     assert [line["seq"] for line in lines] == [0, 1, 2, 3]
     assert [m["content"] for m in lines[3]["messages"]] == ["after"]
@@ -578,7 +665,7 @@ async def test_a_torn_tail_line_is_ignored(data_home):
 
     session = Session(id="cli")
     write_session(store, session)
-    path = data_home / "sessions" / f"{session.id}.jsonl"
+    path = store_dir(data_home) / f"{session.id}.jsonl"
     with path.open("a", encoding="utf-8") as fh:
         fh.write('{"seq":2,"kind":"turn","updated":"2024-01-01 09:00')
 
@@ -602,7 +689,7 @@ async def test_a_failed_append_leaves_its_turn_for_the_next_landing(data_home, m
     store.begin(session)
     session.append(Message.human("first"))
     store.turn_done(session)
-    path = data_home / "sessions" / f"{session.id}.jsonl"
+    path = store_dir(data_home) / f"{session.id}.jsonl"
 
     real = sessions_module._append
     failed = {"once": False}
@@ -645,7 +732,7 @@ async def test_a_stamped_message_round_trips_through_load(data_home):
     session.append(Message.agent("reply"))
     store.turn_done(session)
 
-    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     landed = lines[1]["messages"]
     assert landed[0]["ts"] == 1735689600.0
     assert "ts" not in landed[1]
@@ -670,13 +757,13 @@ async def test_a_thinking_message_lands_its_text_in_the_sidecar(data_home):
     session.append(Message.human("plain"))
     store.turn_done(session)
 
-    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     landed = lines[1]["messages"]
     assert landed[0]["reasoning_chars"] == len("pondering")
     assert "reasoning" not in landed[0], "the body lives in the sidecar"
     assert "reasoning_chars" not in landed[1], "no thinking, no marker"
 
-    sidecar = _lines(data_home / "sessions" / f"{session.id}.reasoning.jsonl")
+    sidecar = _lines(store_dir(data_home) / f"{session.id}.reasoning.jsonl")
     assert sidecar == [
         {"seq": 1, "ts": 1735689600.0, "call": "0", "text": "pondering"}
     ]
@@ -725,7 +812,7 @@ async def test_a_reasoning_sidecar_and_marker_are_stripped_when_absent(data_home
 async def test_an_old_inline_reasoning_session_still_loads(data_home):
     """A transcript written before the sidecar keeps its inline ``reasoning``:
     the fold is unchanged for it, and the sidecar reader reads empty."""
-    home = data_home / "sessions"
+    home = store_dir(data_home)
     home.mkdir(parents=True)
     line = {
         "seq": 0,
@@ -768,11 +855,11 @@ async def test_a_compact_landing_splits_reasoning_too(data_home):
     )
     store.turn_done(folded)
 
-    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     assert lines[-1]["kind"] == "compact"
     assert lines[-1]["messages"][-1]["reasoning_chars"] == len("folded")
     assert "reasoning" not in lines[-1]["messages"][-1]
-    sidecar = _lines(data_home / "sessions" / f"{session.id}.reasoning.jsonl")
+    sidecar = _lines(store_dir(data_home) / f"{session.id}.reasoning.jsonl")
     assert [entry["text"] for entry in sidecar] == ["first", "folded"]
 
 
@@ -782,7 +869,7 @@ async def test_dropping_a_session_removes_its_reasoning_sidecar(data_home):
     store.begin(session)
     session.append(replace(Message.agent("reply"), reasoning="thinking"))
     store.turn_done(session)
-    sidecar = data_home / "sessions" / f"{session.id}.reasoning.jsonl"
+    sidecar = store_dir(data_home) / f"{session.id}.reasoning.jsonl"
     assert sidecar.exists()
 
     store.drop(session.id)
@@ -821,10 +908,10 @@ async def test_an_image_lands_as_a_sidecar_asset_and_round_trips(data_home):
     store.turn_done(session)
 
     digest = hashlib.sha256(_PAYLOAD).hexdigest()
-    asset = data_home / "sessions" / "assets" / session.id / f"{digest}.png"
+    asset = store_dir(data_home) / "assets" / session.id / f"{digest}.png"
     assert asset.read_bytes() == _PAYLOAD
 
-    line = _lines(data_home / "sessions" / f"{session.id}.jsonl")[1]["messages"][0]
+    line = _lines(store_dir(data_home) / f"{session.id}.jsonl")[1]["messages"][0]
     assert line["content"][0] == {"type": "text", "text": "look"}
     assert line["content"][1] == {
         "type": "image",
@@ -853,7 +940,7 @@ async def test_the_same_image_lands_once_per_session(data_home):
     session.append(Message.human("two", images=(image,)))
     store.turn_done(session)
 
-    assets = data_home / "sessions" / "assets" / session.id
+    assets = store_dir(data_home) / "assets" / session.id
     assert sorted(p.name for p in assets.iterdir()) == [f"{hashlib.sha256(_PAYLOAD).hexdigest()}.png"]
     loaded = store.load(session.id)
     assert [m.images[0].data for m in loaded.messages] == [image.data, image.data]
@@ -867,11 +954,11 @@ async def test_a_text_only_transcript_keeps_the_bare_string_shape(data_home):
     session = Session(id="cli")
     write_session(store, session)
 
-    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     assert lines[1]["messages"] == [
         {"role": "user", "provenance": "human", "content": f"question {session.id}"}
     ]
-    assert not (data_home / "sessions" / "assets").exists()
+    assert not (store_dir(data_home) / "assets").exists()
 
 
 async def test_listing_and_titles_never_resolve_assets(data_home, monkeypatch):
@@ -902,12 +989,12 @@ async def test_pruning_removes_the_session_assets(data_home):
     store.begin(first)
     first.append(Message.human("", images=(_image(),)))
     store.turn_done(first)
-    assets = data_home / "sessions" / "assets" / first.id
+    assets = store_dir(data_home) / "assets" / first.id
     assert assets.is_dir()
 
     write_session(store, Session(id="cli"))
 
-    assert not (data_home / "sessions" / f"{first.id}.jsonl").exists()
+    assert not (store_dir(data_home) / f"{first.id}.jsonl").exists()
     assert not assets.exists()
 
 
@@ -920,7 +1007,7 @@ async def test_a_missing_asset_degrades_to_a_placeholder(data_home):
     store.begin(session)
     session.append(Message.human("look", images=(_image(),)))
     store.turn_done(session)
-    assets = data_home / "sessions" / "assets" / session.id
+    assets = store_dir(data_home) / "assets" / session.id
     for asset in assets.iterdir():
         asset.unlink()
 
@@ -944,8 +1031,8 @@ async def test_a_renamed_transcript_degrades_its_images(data_home):
     store.begin(session)
     session.append(Message.human("look", images=(_image(),)))
     store.turn_done(session)
-    (data_home / "sessions" / f"{session.id}.jsonl").rename(
-        data_home / "sessions" / "19990101-010101.jsonl"
+    (store_dir(data_home) / f"{session.id}.jsonl").rename(
+        store_dir(data_home) / "19990101-010101.jsonl"
     )
 
     loaded = store.load("19990101")
@@ -962,7 +1049,7 @@ async def test_an_invalid_ref_degrades_instead_of_escaping(data_home):
     store = await store_for()
 
     stem = "20240101-090000"
-    sessions_dir = data_home / "sessions"
+    sessions_dir = store_dir(data_home)
     assets = sessions_dir / "assets" / stem
     assets.mkdir(parents=True)
     outside = sessions_dir / "assets" / "secret.png"
@@ -1008,7 +1095,7 @@ async def test_a_symlinked_session_asset_dir_degrades(data_home):
     store = await store_for()
 
     stem = "20240101-090001"
-    sessions_dir = data_home / "sessions"
+    sessions_dir = store_dir(data_home)
     outside = data_home / "outside"
     outside.mkdir()
     digest = "1" * 64

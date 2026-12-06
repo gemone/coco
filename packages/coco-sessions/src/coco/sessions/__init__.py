@@ -18,6 +18,11 @@ full text, so analytics and evals can still see it. An old transcript that
 carries inline ``reasoning`` keeps loading exactly as before; the sidecar is an
 append-only landing log, so a compact re-land appends its messages' thinking
 again under the compact line's own ``seq``.
+
+The store writes only where the core granted it a slot: the user scope rides
+``<data home>/sessions/sessions/`` -- the plugin's namespace, then the slot --
+and ``location: project`` relocates it to ``.coco/sessions``. On setup the
+store that predates the grant, which lived one level up, moves into it.
 """
 
 import base64
@@ -36,7 +41,6 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
 
 import msgspec
-from platformdirs import PlatformDirs
 
 from coco.api.config import Section
 from coco.api.context import Context
@@ -49,7 +53,7 @@ from coco.api.models import (
     Session,
     TextPart,
 )
-from coco.api.plugin import Plugin
+from coco.api.plugin import Plugin, StoreSlot
 from coco.api.sessions import SessionInfo, Sessions
 
 #: The id a chat entry (``coco agent`` / ``coco chat``) starts with before the
@@ -126,36 +130,61 @@ def _segment(value: str) -> str:
 _IMAGE_MISSING = "[image missing: {name}]"
 
 
-def _user_dir() -> Path:
-    """The user-scope store: ``<data home>/sessions``.
-
-    ``COCO_DATA_HOME`` relocates the data home -- the same lever the core's
-    ``COCO_CONFIG_HOME`` is, so a test or a container can move the store
-    without touching ``$HOME``. Unset, ``platformdirs`` names the platform's
-    data directory (``~/.local/share/coco`` on Unix).
-    """
-    override = os.environ.get("COCO_DATA_HOME")
-    if override:
-        home = Path(override).expanduser()
-    else:
-        home = Path(PlatformDirs(appname=_APP_NAME, appauthor=False).user_data_dir)
-    return home / "sessions"
-
-
 def _project_dir() -> Path:
     """The project-scope store, beside the project config: relative to the
     working tree, so it travels with the repository."""
     return Path(f".{_APP_NAME}") / "sessions"
 
 
+def _carry_over(granted: Path) -> None:
+    """Move the store that predates the grant into the granted directory.
+
+    Before the store rode the core's grant it wrote straight into the
+    plugin's namespace -- the granted directory's parent, ``<data
+    home>/sessions/`` -- as ``{id}.jsonl`` transcripts, their
+    ``{id}.reasoning.jsonl`` sidecars and one ``assets/`` tree. On every
+    setup those land in the grant, one file at a time, and never over a file
+    the grant already holds: a file that cannot move, or whose name is taken,
+    stays where it is, and nothing is deleted, so a store an older process
+    still writes into converges rather than breaks.
+    """
+    legacy = granted.parent
+    for path in legacy.glob("*.jsonl"):
+        target = granted / path.name
+        if path.is_file() and not target.exists():
+            with contextlib.suppress(OSError):
+                path.replace(target)
+    assets = legacy / "assets"
+    if not assets.is_dir():
+        return
+    (granted / "assets").mkdir(parents=True, exist_ok=True)
+    for session_dir in assets.iterdir():
+        if not session_dir.is_dir():
+            continue
+        target = granted / "assets" / session_dir.name
+        if not target.exists():
+            with contextlib.suppress(OSError):
+                session_dir.replace(target)
+            continue
+        for asset in session_dir.iterdir():
+            if not (target / asset.name).exists():
+                with contextlib.suppress(OSError):
+                    asset.replace(target / asset.name)
+        with contextlib.suppress(OSError):
+            session_dir.rmdir()
+    with contextlib.suppress(OSError):
+        assets.rmdir()
+
+
 class SessionsConfig(Section, frozen=True):
     """The ``sessions`` section: where the store lives and how much it keeps.
 
     ``location`` is ``"user"`` -- the default -- or ``"project"``. The user
-    scope keeps the store in the user's data home, ``<data home>/sessions``,
-    which ``COCO_DATA_HOME`` relocates; the project scope drops it into
-    ``.coco/sessions`` beside the project config, relative to the working
-    tree, so it travels with the repository and takes no override.
+    scope rides the core's storage grant, ``<data home>/sessions/sessions/``
+    -- the plugin's namespace, then the slot -- which ``COCO_DATA_HOME``
+    relocates; the project scope drops the store into ``.coco/sessions``
+    beside the project config, relative to the working tree, so it travels
+    with the repository and takes no override.
     ``keep`` bounds the rolling store (at least 0; default 20): the newest
     ``keep`` sessions stay, ``0`` keeps everything, and the current session
     is never pruned.
@@ -476,14 +505,19 @@ class SessionStore(Plugin):
     written once.
 
     Its ``sessions`` config section is ``SessionsConfig``, whose docstring
-    says what ``location`` and ``keep`` do.
+    says what ``location`` and ``keep`` do. The store writes only where the
+    core granted it a slot, or where ``location: project`` says.
     """
 
     provides = ((Sessions, "sessions"),)
     config_spec = SessionsConfig
+    stores = (StoreSlot("sessions", "data"),)
 
     def __init__(self) -> None:
-        self._dir = _user_dir()
+        #: The store's directory once setup resolved it: the core's grant,
+        #: or the declared project location. None before that -- a store
+        #: that has not been set up has nowhere to land.
+        self._granted: Path | None = None
         self._cfg = SessionsConfig()
         #: The setup context, kept for the lifecycle events: begin and load
         #: emit, so every caller of the store lands in the record.
@@ -501,8 +535,21 @@ class SessionStore(Plugin):
         ctx.provide(Sessions, "sessions", self)
         self._ctx = ctx
         cfg = ctx.config(SessionsConfig)
-        self._dir = _project_dir() if cfg.location == "project" else _user_dir()
         self._cfg = cfg
+        if cfg.location == "project":
+            self._granted = _project_dir()
+        else:
+            self._granted = ctx.store("sessions")
+            _carry_over(self._granted)
+
+    @property
+    def _dir(self) -> Path:
+        """The granted directory, once setup resolved it. The store lands
+        files only after its setup: before that there is no grant, and the
+        store picks no directory of its own."""
+        if self._granted is None:
+            raise RuntimeError("the store has no directory before its setup: the core grants it there")
+        return self._granted
 
     def begin(self, session: Session) -> None:
         """Name a new session: the placeholder gets a random uuid4 hex id, a

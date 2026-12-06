@@ -55,6 +55,19 @@ def real_ctx(*classes: type, config: AppConfig | None = None) -> RealContext:
     return RealContext(plan=plan_of(*classes), config=config or AppConfig())
 
 
+async def set_up(plugin: Plugin, key: str, *, config: AppConfig | None = None) -> None:
+    """Set ``plugin`` up under its entry-point key in a bare RealContext -- no
+    task group, no bus -- so a test can use what setup gives a plugin (its
+    configuration, its storage grant) without assembling a whole plan. The
+    key is the one the plan under test will list the plugin by: the storage
+    grant builds on it."""
+    found = {key: entry(key, type(plugin))}
+    plan = solve(list(found), found, config or AppConfig(), "p")
+    ctx = RealContext(plan=plan, config=config or AppConfig())
+    with ctx.installing(key):
+        await plugin.setup(ctx)
+
+
 @pytest.fixture
 def coco_home(tmp_path, monkeypatch):
     """A relocated user config root: config.yaml, profiles/, credentials.yaml and

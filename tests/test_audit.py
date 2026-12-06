@@ -44,7 +44,7 @@ from coco.provider_anthropic.convert import (
 from coco.provider_openai.convert import ChatStreamAccumulator, from_chat_completion
 from coco.provider_openai.convert_responses import ResponsesStreamAccumulator
 from test_agent import RecordingGuard, ScriptedModel, Streamed, ThingTool, scripted_turn
-from test_sessions_store import _lines, store_for
+from test_sessions_store import _lines, store_dir, store_for
 
 pytestmark = pytest.mark.anyio
 
@@ -79,7 +79,7 @@ async def test_audited_messages_round_trip_through_the_session_store(data_home):
     session.append(Message.human("plain"))
     store.turn_done(session)
 
-    lines = _lines(data_home / "sessions" / f"{session.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     landed = lines[1]["messages"]
     assert landed[0]["finish_reason"] == "stop"
     assert landed[0]["usage"] == {"input_tokens": 12, "output_tokens": 34}
@@ -92,7 +92,7 @@ async def test_audited_messages_round_trip_through_the_session_store(data_home):
 async def test_an_old_session_without_audit_fields_still_loads(data_home):
     """Old transcripts carry no ``finish_reason``/``usage`` keys: the fields
     default to ``None`` and the fold stays decodable."""
-    home = data_home / "sessions"
+    home = store_dir(data_home)
     home.mkdir(parents=True)
     line = {
         "seq": 0,
@@ -141,7 +141,7 @@ async def test_the_store_forks_a_session_into_a_fresh_id_with_its_history(data_h
     assert list(source.messages) == before, "the source is untouched"
     assert {info.id for info in store.list_sessions()} == {source.id, forked.id}
 
-    lines = _lines(data_home / "sessions" / f"{forked.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{forked.id}.jsonl")
     assert [line["kind"] for line in lines] == ["begin", "turn"], "one seeded line"
     assert [m["content"] for m in lines[1]["messages"]] == ["hello", "hi"]
     assert list(store.load(forked.id).messages) == before
@@ -156,8 +156,8 @@ async def test_dropping_a_session_removes_its_file_assets_and_listing(data_home)
     store.begin(session)
     session.append(Message.human("hi"))
     store.turn_done(session)
-    path = data_home / "sessions" / f"{session.id}.jsonl"
-    assets = data_home / "sessions" / "assets" / session.id
+    path = store_dir(data_home) / f"{session.id}.jsonl"
+    assets = store_dir(data_home) / "assets" / session.id
     assets.mkdir(parents=True)
     (assets / "asset.png").write_bytes(b"x")
     store.load(session.id)  # warm the live cursor
@@ -186,7 +186,7 @@ async def test_adopt_commits_a_fork_and_lands_only_the_delta(data_home):
 
     store.adopt(fork, target)
 
-    lines = _lines(data_home / "sessions" / f"{target.id}.jsonl")
+    lines = _lines(store_dir(data_home) / f"{target.id}.jsonl")
     assert [line["kind"] for line in lines] == ["begin", "turn", "turn"]
     assert [m["content"] for m in lines[2]["messages"]] == ["reply"], "only the delta"
     loaded = store.load(target.id)
