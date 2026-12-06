@@ -35,6 +35,7 @@ from conftest import (
     NeedsTransport,
     Transport,
     discovered,
+    entry,
     plan_from,
     plan_of,
     real_ctx,
@@ -990,6 +991,84 @@ def test_reload_merges_the_chain_again_before_swapping_it_in(coco_home):
         assert ctx.config(Nudge) == Nudge(no_progress_nudge=2, label="second"), (
             "a failed reload keeps the old snapshot"
         )
+
+
+# --- exclusive profiles -------------------------------------------------------
+
+
+class CodePrompt(Plugin):
+    """Bound to the ``code`` profile: any other profile that installs it fails."""
+
+    exclusive_profiles = ("code",)
+
+
+def test_a_plugin_bound_to_other_profiles_refuses_the_assembly(coco_home):
+    """The binding is checked at planning, naming the plugin and both profile
+    names; in a bound profile the same plugin installs. A driver's injection
+    joins the listing, so it is held to the binding alike."""
+    _profile(coco_home, "code", "plugins: [code-prompt]\n")
+    _profile(coco_home, "agent", "plugins: [code-prompt]\n")
+    found = discovered(**{"code-prompt": CodePrompt})
+
+    plan = plan_for(load(), profile="code", discovered=found)
+    assert [e.key for e in plan.order] == ["code-prompt"]
+
+    with pytest.raises(ConfigError) as exc:
+        plan_for(load(), profile="agent", discovered=found)
+    assert str(exc.value) == (
+        "plugin 'code-prompt' is exclusive to profile 'code'; profile 'agent' cannot install it"
+    )
+
+    _profile(coco_home, "bare", "plugins: []\n")
+    with pytest.raises(ConfigError, match="profile 'bare' cannot install it"):
+        plan_for(load(), profile="bare", extra={"code-prompt": entry("code-prompt", CodePrompt)})
+
+
+def test_a_plugin_bound_to_several_profiles_names_them_all(coco_home):
+    class Reviewer(Plugin):
+        exclusive_profiles = ("code", "review")
+
+    _profile(coco_home, "review", "plugins: [p]\n")
+    _profile(coco_home, "agent", "plugins: [p]\n")
+    found = discovered(p=Reviewer)
+
+    assert [e.key for e in plan_for(load(), profile="review", discovered=found).order] == ["p"]
+
+    with pytest.raises(ConfigError) as exc:
+        plan_for(load(), profile="agent", discovered=found)
+    assert str(exc.value) == (
+        "plugin 'p' is exclusive to profiles 'code', 'review'; profile 'agent' cannot install it"
+    )
+
+
+def test_an_unbound_plugin_installs_wherever_it_is_listed(coco_home):
+    _profile(coco_home, "agent", "plugins: [p]\n")
+
+    plan = plan_for(load(), profile="agent", discovered=discovered(p=Plugin))
+
+    assert [e.key for e in plan.order] == ["p"]
+
+
+def test_a_structural_error_keeps_precedence_over_an_exclusive_binding():
+    """The binding is checked once the structure is solved: a missing provider
+    is reported as that, with the binding still violated beside it."""
+
+    class Bound(CodePrompt):
+        requires = (Loop,)
+
+    with pytest.raises(DependencyMissing):
+        plan_from(discovered(bound=Bound), profile="agent")
+
+
+def test_an_exclusive_binding_that_is_not_a_tuple_of_names_is_a_violation():
+    """A declaration the core cannot read a profile out of is the plugin's bug,
+    whatever profile installs it."""
+
+    class Bound(Plugin):
+        exclusive_profiles = "code"  # pyright: ignore[reportAssignmentType]
+
+    with pytest.raises(ContractViolation, match=r"Bound.*not a tuple of profile names"):
+        plan_of(Bound)
 
 
 # --- the definition surface ---------------------------------------------------

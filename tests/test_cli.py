@@ -298,6 +298,52 @@ def test_doctor_sweeps_a_profile_from_a_profile_paths_directory(coco_home):
     assert "default: ok" in result.output
 
 
+# --- exclusive_profiles: the binding fails every plan command ----------------
+
+
+class CodePrompt(Plugin):
+    """Bound to the ``code`` profile: any other profile that installs it fails."""
+
+    exclusive_profiles = ("code",)
+
+
+@pytest.fixture
+def exclusive_plugin(coco_home, monkeypatch):
+    """The bound plugin discovered under one key; the ``code`` profile installs
+    it where it belongs, and a user ``agent`` profile shadows the bundled one
+    to install it where it does not."""
+    monkeypatch.setattr(
+        discovery, "plugins", lambda: {"code-prompt": entry("code-prompt", CodePrompt)}
+    )
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "code.yaml").write_text("plugins: [code-prompt]\n")
+    (coco_home / "profiles" / "agent.yaml").write_text("plugins: [code-prompt]\n")
+
+
+def test_doctor_names_the_profile_that_cannot_install_an_exclusive_plugin(exclusive_plugin):
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert (
+        "agent: FAIL — plugin 'code-prompt' is exclusive to profile 'code'; "
+        "profile 'agent' cannot install it"
+    ) in result.output
+    assert "code: ok (1 plugin(s))" in result.output
+    assert "default: ok" in result.output, "the sweep goes on past the refusing profile"
+
+
+def test_explain_and_run_refuse_an_exclusive_plugin_outside_its_profile(exclusive_plugin):
+    explained = runner.invoke(app, ["explain", "-p", "agent"])
+    assert explained.exit_code == 2
+    assert "plugin 'code-prompt' is exclusive to profile 'code'; profile 'agent' cannot install it" in (
+        explained.output
+    )
+
+    ran = runner.invoke(app, ["run", "-p", "agent"])
+    assert ran.exit_code == 2
+    assert "is exclusive to profile 'code'" in ran.output
+
+
 # --- `coco explain <plugin>`: the definition surface ---------------------------
 
 class CommandRule(msgspec.Struct, forbid_unknown_fields=True, kw_only=True, frozen=True):

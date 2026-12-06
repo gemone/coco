@@ -182,6 +182,28 @@ def _toposort(
     return order
 
 
+def _check_exclusive(entries: list[Discovered], profile: str) -> None:
+    """A plugin bound to profiles installs in those alone. The binding is read
+    off the class like every other declaration, so the refusal belongs to
+    planning: it names the plugin and both profile names, before any setup.
+    A binding that is not a tuple of profile names is the plugin's broken
+    declaration, which no profile can fix."""
+    for entry in entries:
+        bound = getattr(entry.cls, "exclusive_profiles", ())
+        if not isinstance(bound, tuple) or not all(isinstance(name, str) for name in bound):
+            raise ContractViolation(
+                f"plugin {entry.key!r} declares exclusive_profiles {bound!r}, "
+                f"which is not a tuple of profile names"
+            )
+        if bound and profile not in bound:
+            label = "profile" if len(bound) == 1 else "profiles"
+            listed = ", ".join(repr(name) for name in bound)
+            raise ConfigError(
+                f"plugin {entry.key!r} is exclusive to {label} {listed}; "
+                f"profile {profile!r} cannot install it"
+            )
+
+
 def _check_overrides(order: list[Discovered], config: AppConfig, profile: str) -> None:
     """Every plugin ``profiles.<profile>`` overrides must be in the assembly: an
     override for a plugin the profile does not install would never apply, and
@@ -221,8 +243,10 @@ def solve(
     order = _toposort(entries, providers)
     selected = _selected(providers, config, universe)
     # After the structural checks, so a cycle, a missing provider or a bad
-    # select keeps precedence; before the conversion, so an override that
-    # cannot apply is reported even when a section is bad too.
+    # select keeps precedence; before the conversion, so a binding that
+    # refuses the profile, or an override that cannot apply, is reported even
+    # when a section is bad too.
+    _check_exclusive(entries, profile)
     _check_overrides(order, config, profile)
     tables = plugin_tables(config, {}, profile) if plugin_config is None else plugin_config
     # Last, so every error above it keeps precedence over a bad section. The
