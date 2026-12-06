@@ -2726,6 +2726,94 @@ async def test_the_type_checkers_join_the_built_in_allow_set(command: str, rule:
     assert reviews == [{"call": "t1", "text": f"allowed by rule {rule}"}]
 
 
+async def test_python_dash_m_matches_the_rules_by_its_tool():
+    """``python -m pytest -q`` matches as ``pytest -q``: a configured
+    ``pytest:*`` head admits it. ``uv run python -m pytest -q`` matches as
+    ``uv run pytest -q``: the built-in ``uv run pytest:*`` head admits it.
+    The REVIEW line names the rule; the command that runs is the one the
+    model wrote."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "python -m pytest -q"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": ["pytest:*"]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "python -m pytest -q"}]
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": "allowed by rule pytest:*"}]
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "uv run python -m pytest -q"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "uv run python -m pytest -q"}]
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": "allowed by rule uv run pytest:*"}]
+
+
+async def test_a_deny_on_the_launcher_still_refuses_python_dash_m():
+    """``deny: python:*`` matches the raw form, so it still refuses ``python
+    -m pytest``; deny runs before any allow view."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "python -m pytest"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": ["pytest:*"], "deny": ["python:*"]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied: run_command by rule python:*)"
+
+
+async def test_a_deny_on_the_tool_now_refuses_python_dash_m():
+    """``deny: pytest:*`` matches the module form, so ``python -m pytest`` is
+    refused where only the bare head used to be."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "python -m pytest"}'),)),
+        Message.agent("done"),
+        loop_config={"deny": ["pytest:*"]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied: run_command by rule pytest:*)"
+
+
+async def test_an_allow_on_the_launcher_still_admits_python_dash_m():
+    """``allow: python:*`` matches the raw form: ``python -m pytest`` stays
+    admitted through the launcher head."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "python -m pytest"}'),)),
+        Message.agent("done"),
+        loop_config={"allow": ["python:*"]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "python -m pytest"}]
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": "allowed by rule python:*"}]
+
+
+async def test_an_unlisted_module_walks_the_normal_path():
+    """``python -m x``: no rule speaks for ``x`` in either view, so the call
+    walks the normal path -- the gate decides, and the operator's no is the
+    result."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "python -m x"}'),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert StubGate.asked == [("run_command", "run_command · python -m x")]
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
 async def test_a_review_line_still_clips_at_the_identification_width():
     """REVIEW texts keep the subscriber clip while tool arguments keep more:
     the REVIEW line names the call, it does not carry its payload."""

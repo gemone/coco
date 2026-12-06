@@ -341,6 +341,21 @@ def _subcommands(command: str, separators: tuple[str, ...] | None = None) -> lis
     return subs
 
 
+def _module_form(sub: str) -> str:
+    """``python -m X`` as ``X`` and ``uv run python -m X`` as ``uv run X``;
+    anything else unchanged.
+
+    Only the rules' view of the subcommand changes; the command that runs is
+    the one the model wrote, and the rule hooks still receive the raw
+    command.
+    """
+    if sub.startswith("uv run python -m "):
+        return "uv run " + sub[len("uv run python -m "):]
+    if sub.startswith("python -m "):
+        return sub[len("python -m "):]
+    return sub
+
+
 def _rule_matches(rule: str, sub: str) -> bool:
     """One rule head against one subcommand: ``x:*`` admits the bare ``x``
     and the head with arguments; a rule without it is exact. These rules are
@@ -1705,7 +1720,11 @@ class AgentLoop(Plugin, Loop):
         no rule speaks: deny when any subcommand matches a deny rule in its
         directory, allow when every subcommand matches an allow rule in its
         own. The walk tracks ``cd`` -- ``cd /tmp && rm x`` evaluates ``rm``
-        under /tmp -- and an unresolvable directory matches nothing scoped. A
+        under /tmp -- and an unresolvable directory matches nothing scoped.
+        Each subcommand is matched in two views, raw and module form --
+        ``python -m pytest`` matches the ``pytest:*`` heads as ``pytest``
+        and still matches ``python:*`` raw, deny and allow alike; the
+        redirect guard and the directory walk keep the raw form. A
         subcommand carrying a redirection or a substitution can match deny
         rules but never an allow rule. ``None`` falls through to the rule
         hooks, review and the gate."""
@@ -1714,13 +1733,15 @@ class AgentLoop(Plugin, Loop):
         cwd: Path | None = home
         first = ""
         for sub in subs:
+            module = _module_form(sub)
+            forms = (sub, module) if module != sub else (sub,)
             for rule in self._denies:
-                if _rule_matches(rule.command, sub) and _in_scope(rule.path, cwd, home):
+                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path, cwd, home):
                     return "deny", rule.command
             if ">" in sub or "$(" in sub or "`" in sub:
                 return None
             for rule in (*self._allows, *_BUILTIN_ALLOWS[self._shell]):
-                if _rule_matches(rule.command, sub) and _in_scope(rule.path, cwd, home):
+                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path, cwd, home):
                     first = first or rule.command
                     break
             else:

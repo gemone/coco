@@ -7,7 +7,7 @@ are facts the loop and the tool must agree on.
 """
 
 import pytest
-from coco.agent.loop import AgentLoop, _BUILTIN_ALLOWS, _subcommands
+from coco.agent.loop import AgentLoop, _BUILTIN_ALLOWS, _module_form, _subcommands
 from coco.api.shells import SEPARATORS, invocation, shell_name
 
 pytestmark = pytest.mark.anyio
@@ -78,3 +78,16 @@ def test_the_type_checkers_sit_in_the_powershell_row() -> None:
         "uv run pyright:*", "uv run mypy:*", "uv run pylint:*", "uv run flake8:*",
     }
     assert heads <= {rule.command for rule in _BUILTIN_ALLOWS["powershell"]}
+
+
+def test_the_module_form_reads_the_tool_not_the_launcher() -> None:
+    """``python -m X`` reads as ``X`` and ``uv run python -m X`` as ``uv run
+    X``; every other string keeps its shape."""
+    assert _module_form("python -m pytest -q") == "pytest -q"
+    assert _module_form("python -m pytest") == "pytest"
+    assert _module_form("uv run python -m pytest -q") == "uv run pytest -q"
+    assert _module_form("uv run python -m x") == "uv run x"
+    assert _module_form("uv run pytest -q") == "uv run pytest -q"
+    assert _module_form("python") == "python"
+    assert _module_form("python -m") == "python -m"
+    assert _module_form("cat foo") == "cat foo"
