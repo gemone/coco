@@ -1119,9 +1119,9 @@ class ChatApp(App[None]):
     #approval-body { width: 1fr; height: auto; max-height: 3; }
     #approval-question { width: 1fr; }
     #approval-actions { width: 1fr; height: auto; }
-    #approval-bar Button { background: transparent; border: round $panel-lighten-1; color: $text-muted; margin: 0 1 0 0; }
-    #approval-bar Button.-success { border: round $success; color: $success; }
-    #approval-bar Button.-error { border: round $error; color: $error; }
+    #approval-bar Button { background: transparent; border: none; height: 1; min-width: 0; padding: 0; color: $text-muted; margin: 0 2 0 0; }
+    #approval-bar Button.-success { color: $success; text-style: bold; }
+    #approval-bar Button.-error { color: $error; text-style: bold; }
     #approval-bar Button:hover, #approval-bar Button:focus { background: $panel-lighten-1; }
     ViewerScreen { align: center bottom; }
     #viewer { width: 90; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
