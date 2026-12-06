@@ -33,6 +33,7 @@ from coco.api.hooks import (
     SystemSpec,
     ToolReviewSpec,
     ToolVerdict,
+    WriteSpec,
     hookimpl,
     hookspec,
 )
@@ -137,6 +138,7 @@ __all__ = [
     "ToolsSpec",
     "UiPlugin",
     "UiSpec",
+    "WriteSpec",
     "hookimpl",
     "hookspec",
 ]

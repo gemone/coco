@@ -14,6 +14,7 @@ checked against what was asked for. No model, no loop.
 import hashlib
 import time
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -91,23 +92,30 @@ async def test_an_empty_read_is_the_footer_alone(tmp_path, monkeypatch):
 
 
 async def test_write_file_creates_parents_and_reports_lines_and_bytes(tmp_path, monkeypatch):
+    """A created file's result is its head line and the digest footer: the
+    content is the call's own argument, so there is no diff to show."""
     monkeypatch.chdir(tmp_path)
     out = await builtin.WriteFile().run({"path": "deep/dir/file.txt", "content": "héllo\nworld\n"})
-    assert out == "created deep/dir/file.txt (2 lines, 13 bytes)"
+    assert out == f"created deep/dir/file.txt (2 lines, 13 bytes)\n{footer('héllo\nworld\n')}"
     assert (tmp_path / "deep" / "dir" / "file.txt").read_text() == "héllo\nworld\n"
 
 
 async def test_write_file_says_when_it_overwrote_an_existing_file(tmp_path, monkeypatch):
     """The rail's one line tells created from overwritten: a write that
     replaces a file is the case a reader most wants named. The overwrite
-    carries the digest of the read it was composed from."""
+    carries the digest of the read it was composed from, and the result
+    shows what it changed: the diff, then the digest of what landed."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "f.txt").write_text("old\n")
     read = await builtin.ReadFile().run({"path": "f.txt"})
     out = await builtin.WriteFile().run(
         {"path": "f.txt", "content": "new\n", "expected_digest": digest_of(read)}
     )
-    assert out == "overwrote f.txt (1 lines, 4 bytes)"
+    assert out == (
+        "overwrote f.txt (1 lines, 4 bytes)\n"
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n"
+        f"{footer('new\n')}"
+    )
     assert (tmp_path / "f.txt").read_text() == "new\n"
 
 
@@ -120,14 +128,17 @@ async def test_overwriting_an_existing_file_without_a_digest_is_refused(tmp_path
     with pytest.raises(ValueError, match=r"overwriting f.txt needs expected_digest.*read_file it first"):
         await builtin.WriteFile().run({"path": "f.txt", "content": "new\n"})
     assert (tmp_path / "f.txt").read_text() == "old\n"
-    assert await builtin.WriteFile().run({"path": "new.txt", "content": "x"}) == "created new.txt (1 lines, 1 bytes)"
+    assert await builtin.WriteFile().run({"path": "new.txt", "content": "x"}) == (
+        f"created new.txt (1 lines, 1 bytes)\n{footer('x')}"
+    )
 
 
 async def test_a_stale_overwrite_is_refused_with_the_actual_digest(tmp_path, monkeypatch):
     """The conflict scenario from the write-semantics evaluation: the model
     reads config.py, another writer changes it, the model writes the whole
     file from its stale read. The refusal names both digests; the re-read
-    hands back the current one and the retry lands."""
+    hands back the current one and the retry lands, its diff showing the
+    foreign change kept and the model's own made."""
     monkeypatch.chdir(tmp_path)
     seed = '"""Runtime configuration."""\n\nDEBUG = True\n'
     foreign = seed + "LOG_LEVEL = \"warning\"\n"
@@ -152,7 +163,11 @@ async def test_a_stale_overwrite_is_refused_with_the_actual_digest(tmp_path, mon
     out = await builtin.WriteFile().run(
         {"path": "config.py", "content": fresh, "expected_digest": current}
     )
-    assert out == f"overwrote config.py (4 lines, {len(fresh.encode())} bytes)"
+    assert out == (
+        f"overwrote config.py (4 lines, {len(fresh.encode())} bytes)\n"
+        "--- a/config.py\n+++ b/config.py\n@@ -2,3 +2,3 @@\n \n-DEBUG = True\n"
+        f"+DEBUG = False\n LOG_LEVEL = \"warning\"\n{footer(fresh)}"
+    )
     assert (tmp_path / "config.py").read_text() == fresh
 
 
@@ -169,7 +184,7 @@ async def test_the_expected_digest_is_accepted_in_its_printed_and_bare_forms(
     out = await builtin.WriteFile().run(
         {"path": "f.txt", "content": "new\n", "expected_digest": handed}
     )
-    assert out == "overwrote f.txt (1 lines, 4 bytes)"
+    assert out.startswith("overwrote f.txt (1 lines, 4 bytes)\n")
 
 
 @pytest.mark.parametrize("bad", ["abc", "sha256:", "zzzzzzzzzzzzzzzz", 7, True])
@@ -184,29 +199,82 @@ async def test_a_malformed_expected_digest_is_named(tmp_path, monkeypatch, bad):
 async def test_write_file_counts_an_empty_file_as_no_lines(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = await builtin.WriteFile().run({"path": "empty.txt", "content": ""})
-    assert out == "created empty.txt (0 lines, 0 bytes)"
+    assert out == f"created empty.txt (0 lines, 0 bytes)\n{footer('')}"
     assert (tmp_path / "empty.txt").read_text() == ""
 
 
 async def test_edit_file_replaces_the_one_match(tmp_path, monkeypatch):
+    """The result is the head line, a one-context unified diff of the change
+    and the digest footer of what landed: the proof in the model's own
+    frame, where the old shape only described the arguments."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "f.txt").write_text("alpha beta")
     out = await builtin.EditFile().run(
         {"path": "f.txt", "old_string": "beta", "new_string": "BETA"}
     )
-    assert out == "edited f.txt (1 -> 1 lines)"
+    assert out == (
+        "edited f.txt (1 -> 1 lines)\n"
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-alpha beta\n+alpha BETA\n"
+        f"{footer('alpha BETA')}"
+    )
     assert (tmp_path / "f.txt").read_text() == "alpha BETA"
 
 
 async def test_edit_file_reports_a_multi_line_replacement(tmp_path, monkeypatch):
-    """The line delta is what the rail's one line can say about the change."""
+    """The line delta is what the rail's one line can say about the change;
+    the diff shows it."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "f.txt").write_text("one\ntwo\n")
     out = await builtin.EditFile().run(
         {"path": "f.txt", "old_string": "one\ntwo", "new_string": "one\ntwo\nthree"}
     )
-    assert out == "edited f.txt (2 -> 3 lines)"
+    assert out == (
+        "edited f.txt (2 -> 3 lines)\n"
+        "--- a/f.txt\n+++ b/f.txt\n@@ -2 +2,2 @@\n two\n+three\n"
+        f"{footer('one\ntwo\nthree\n')}"
+    )
     assert (tmp_path / "f.txt").read_text() == "one\ntwo\nthree\n"
+
+
+async def test_an_edit_shows_each_hunk_with_one_line_of_context(tmp_path, monkeypatch):
+    """Two hunks far apart come back as two hunks, each with one line of
+    context on either side and nothing between them."""
+    monkeypatch.chdir(tmp_path)
+    lines = [f"line {no}" for no in range(1, 11)]
+    (tmp_path / "f.txt").write_text("\n".join(lines) + "\n")
+    edited = [f"LINE {no}" if no in (2, 9) else f"line {no}" for no in range(1, 11)]
+
+    out = await builtin.EditFile().run(
+        {"path": "f.txt", "old_string": "\n".join(lines), "new_string": "\n".join(edited)}
+    )
+
+    assert out == (
+        "edited f.txt (10 -> 10 lines)\n"
+        "--- a/f.txt\n+++ b/f.txt\n"
+        "@@ -1,3 +1,3 @@\n line 1\n-line 2\n+LINE 2\n line 3\n"
+        "@@ -8,3 +8,3 @@\n line 8\n-line 9\n+LINE 9\n line 10\n"
+        f"{footer(chr(10).join(edited) + chr(10))}"
+    )
+
+
+async def test_a_long_diff_folds_into_a_count(tmp_path, monkeypatch):
+    """The diff is capped: a change touching forty lines shows the first
+    thirty diff lines and a count of the rest."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("\n".join(f"old {no}" for no in range(40)) + "\n")
+    out = await builtin.EditFile().run(
+        {"path": "f.txt", "old_string": "old", "new_string": "NEW", "replace_all": True}
+    )
+    lines = out.split("\n")
+    assert lines[0] == "edited f.txt (40 replaced; 1 -> 1 lines)"
+    assert lines[1 : 1 + builtin._DIFF_LINES] == [
+        "--- a/f.txt",
+        "+++ b/f.txt",
+        "@@ -1,40 +1,40 @@",
+        *[f"-old {no}" for no in range(27)],
+    ]
+    assert lines[1 + builtin._DIFF_LINES] == f"… ({83 - builtin._DIFF_LINES} more)"
+    assert lines[-1] == footer("\n".join(f"NEW {no}" for no in range(40)) + "\n")
 
 
 async def test_edit_file_without_a_match_raises(tmp_path, monkeypatch):
@@ -958,7 +1026,7 @@ async def test_three_edits_to_one_file_in_one_round_all_land(tmp_path, monkeypat
 
     results = await one_round(*edits)
 
-    assert sorted(results) == [
+    assert sorted(result.split("\n", 1)[0] for result in results) == [
         "edited calc.py (1 -> 1 lines)",
         "edited calc.py (1 -> 1 lines)",
         "edited calc.py (5 -> 9 lines)",
@@ -986,7 +1054,7 @@ async def test_a_round_of_writes_to_two_files_does_not_wait_on_each_other(tmp_pa
         (builtin.WriteFile(), {"path": "c.txt", "content": "C\n"}),
     )
 
-    assert sorted(results) == [
+    assert sorted(result.split("\n", 1)[0] for result in results) == [
         "created c.txt (1 lines, 2 bytes)",
         "overwrote a.txt (1 lines, 2 bytes)",
         "overwrote b.txt (1 lines, 2 bytes)",
@@ -1016,6 +1084,338 @@ async def test_a_symlink_shares_its_targets_lock(tmp_path, monkeypatch):
 
     assert len(results) == 3, "every call landed"
     assert (tmp_path / "real.txt").read_text() == "A\nB\nC\n"
+
+
+async def test_the_digest_footer_is_deterministic_and_content_addressed(tmp_path, monkeypatch):
+    """The digest footer names what landed: the same content gives the same
+    digest on every write, a different content a different one."""
+    monkeypatch.chdir(tmp_path)
+    first = await builtin.WriteFile().run({"path": "a.txt", "content": "same\n"})
+    second = await builtin.WriteFile().run({"path": "b.txt", "content": "same\n"})
+    other = await builtin.WriteFile().run({"path": "c.txt", "content": "other\n"})
+    assert first.split("\n")[-1] == second.split("\n")[-1] == footer("same\n")
+    assert other.split("\n")[-1] == footer("other\n") != footer("same\n")
+
+
+# --- replace_all ---------------------------------------------------------------
+
+
+async def test_replace_all_moves_every_occurrence_and_counts_them(tmp_path, monkeypatch):
+    """The uniqueness rule is the default; ``replace_all`` trades it for every
+    occurrence, and the head line says how many moved."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("x\ny\nx\n")
+    out = await builtin.EditFile().run(
+        {"path": "f.txt", "old_string": "x", "new_string": "b", "replace_all": True}
+    )
+    assert out == (
+        "edited f.txt (2 replaced; 1 -> 1 lines)\n"
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n-x\n+b\n y\n-x\n+b\n"
+        f"{footer('b\ny\nb\n')}"
+    )
+    assert (tmp_path / "f.txt").read_text() == "b\ny\nb\n"
+
+
+async def test_replace_all_with_one_occurrence_still_counts(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("one\n")
+    out = await builtin.EditFile().run(
+        {"path": "f.txt", "old_string": "one", "new_string": "two", "replace_all": True}
+    )
+    assert out.split("\n")[0] == "edited f.txt (1 replaced; 1 -> 1 lines)"
+
+
+async def test_replace_all_without_a_match_is_still_a_miss(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("one\n")
+    with pytest.raises(ValueError, match="old_string not found in"):
+        await builtin.EditFile().run(
+            {"path": "f.txt", "old_string": "zzz", "new_string": "two", "replace_all": True}
+        )
+
+
+async def test_without_replace_all_the_uniqueness_rule_stands(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("x\ny\nx\n")
+    with pytest.raises(ValueError, match="matches 2 times"):
+        await builtin.EditFile().run(
+            {"path": "f.txt", "old_string": "x", "new_string": "b", "replace_all": False}
+        )
+
+
+@pytest.mark.parametrize("bad", ["true", "false", 1])
+async def test_a_non_boolean_replace_all_is_refused(tmp_path, monkeypatch, bad):
+    """A string ``"false"`` read as truthy would replace every occurrence on
+    a call that meant the opposite, so only a boolean is taken."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("x\n")
+    with pytest.raises(ValueError, match="replace_all must be a boolean"):
+        await builtin.EditFile().run(
+            {"path": "f.txt", "old_string": "x", "new_string": "b", "replace_all": bad}
+        )
+    assert (tmp_path / "f.txt").read_text() == "x\n"
+
+
+# --- the after_write hook ------------------------------------------------------
+
+
+def relay(seen: list[dict[str, Any]], answer: list[str | None]) -> builtin.AfterWrite:
+    """A relay double: one implementation recording what it was handed."""
+
+    def call(**facts: Any) -> list[str | None]:
+        seen.append(facts)
+        return answer
+
+    return call
+
+
+async def test_an_after_write_note_joins_the_result_after_the_digest(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.WriteFile(notify=relay([], ["ruff: clean"])).run(
+        {"path": "f.txt", "content": "x\n"}
+    )
+    assert out == f"created f.txt (1 lines, 2 bytes)\n{footer('x\n')}\nruff: clean"
+    every = await builtin.WriteFile(notify=relay([], ["one", None, "two"])).run(
+        {"path": "g.txt", "content": "x\n"}
+    )
+    assert every.endswith(f"{footer('x\n')}\none\ntwo"), "every note lands, None adds nothing"
+
+
+async def test_a_raising_after_write_is_reported_and_the_write_stands(tmp_path, monkeypatch):
+    """Fail-open: the hook cannot fail the write it observes. Its failure is
+    the note the model reads, naming the exception."""
+
+    def broken(**facts: Any) -> list[str | None]:
+        raise RuntimeError("boom")
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("a\n")
+    out = await builtin.EditFile(notify=broken).run(
+        {"path": "f.txt", "old_string": "a", "new_string": "b"}
+    )
+    assert out.endswith(f"{footer('b\n')}\n(after_write: RuntimeError: boom)")
+    assert (tmp_path / "f.txt").read_text() == "b\n"
+
+
+async def test_without_an_implementation_nothing_changes(tmp_path, monkeypatch):
+    """No relay, a relay with no implementation and one answering ``None``
+    all leave the result as the tool alone shapes it."""
+    monkeypatch.chdir(tmp_path)
+    for notify in (None, relay([], []), relay([], [None])):
+        (tmp_path / "f.txt").unlink(missing_ok=True)
+        written = await builtin.WriteFile(notify=notify).run({"path": "f.txt", "content": "a\n"})
+        out = await builtin.EditFile(notify=notify).run(
+            {"path": "f.txt", "old_string": "a", "new_string": "b"}
+        )
+        assert written == f"created f.txt (1 lines, 2 bytes)\n{footer('a\n')}"
+        assert out == (
+            "edited f.txt (1 -> 1 lines)\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n"
+            f"{footer('b\n')}"
+        )
+
+
+async def test_the_hook_sees_the_write_before_after_and_error(tmp_path, monkeypatch):
+    """A created file has no before; an edit hands over both texts; a refused
+    write runs the hook too, with the failure and no after -- and its note
+    rides along on the error."""
+    monkeypatch.chdir(tmp_path)
+    seen: list[dict[str, Any]] = []
+    write = builtin.WriteFile(notify=relay(seen, ["seen"]))
+    edit = builtin.EditFile(notify=relay(seen, ["seen"]))
+
+    await write.run({"path": "new.txt", "content": "x\n"})
+    await edit.run({"path": "new.txt", "old_string": "x", "new_string": "y"})
+    with pytest.raises(ValueError) as failed:
+        await write.run({"path": "new.txt", "content": "z\n"})
+
+    path = tmp_path / "new.txt"
+    assert [
+        (f["tool"].name, f["path"], f["before"], f["after"], f["error"])
+        for f in seen[:2]
+    ] == [("write_file", path, None, "x\n", None), ("edit_file", path, "x\n", "y\n", None)]
+    refused = seen[2]
+    assert (refused["tool"].name, refused["path"], refused["before"], refused["after"]) == (
+        "write_file",
+        path,
+        "y\n",
+        None,
+    )
+    assert isinstance(refused["error"], ValueError)
+    assert str(refused["error"]).startswith("overwriting new.txt needs expected_digest")
+    assert str(failed.value).endswith("\nseen"), "the note rides along on the error"
+    assert (tmp_path / "new.txt").read_text() == "y\n"
+
+
+async def test_the_assembly_hands_the_write_tools_the_after_write_relay(tmp_path, monkeypatch):
+    """``CodingTools.setup`` declares the spec; a consumer registers its
+    implementation beside the built-in tools, and the assembled write tools
+    carry the relay -- so a plugin's note reaches the model through the real
+    pluggy wiring."""
+    from coco.api import WriteSpec
+    from coco.api.hooks import hookimpl
+    from coco.api.plugin import Plugin
+
+    class Journal(Plugin):
+        provides = ()
+
+        async def setup(self, ctx):
+            ctx.register_hookspecs(WriteSpec)
+            ctx.register_hooks(self)
+
+        @hookimpl
+        def after_write(self, tool, path, before, after, error):
+            assert error is None
+            return f"journal: {path.name} now {len(after.splitlines())} lines"
+
+    monkeypatch.chdir(tmp_path)
+    plan = plan_of(builtin.CodingTools, Journal)
+
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+        tools = {tool.name: tool for contributed in ctx.hook.tools() for tool in contributed}
+        out = await tools["write_file"].run({"path": "f.txt", "content": "a\nb\n"})
+        edit = await tools["edit_file"].run(
+            {"path": "f.txt", "old_string": "b", "new_string": "c"}
+        )
+
+    assert out == f"created f.txt (2 lines, 4 bytes)\n{footer('a\nb\n')}\njournal: f.txt now 2 lines"
+    assert edit.endswith(f"{footer('a\nc\n')}\njournal: f.txt now 2 lines")
+
+
+# --- scripted scenarios: a code file and a document ----------------------------
+
+
+async def test_a_code_file_is_read_edited_in_one_round_and_renamed_throughout(tmp_path, monkeypatch):
+    """The coding scenario end to end: the read prints the digest; three
+    edits go out in one round and land under the lock, each result showing
+    the lines it moved and the digest of the state it produced; a rename
+    through ``replace_all`` follows alone, its diff and digest exact; the
+    file still runs."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "calc.py").write_text(CALC)
+    read = await builtin.ReadFile().run({"path": "calc.py"})
+    assert read == f"{CALC}{footer(CALC)}", "the read ends with the digest"
+
+    results = await one_round(
+        *[
+            (builtin.EditFile(), {"path": "calc.py", "old_string": old, "new_string": new})
+            for old, new in CALC_EDITS
+        ]
+    )
+    assert sorted(r.split("\n")[0] for r in results) == [
+        "edited calc.py (1 -> 1 lines)",
+        "edited calc.py (1 -> 1 lines)",
+        "edited calc.py (5 -> 9 lines)",
+    ]
+
+    def moved(result: str) -> list[str]:
+        """The diff's changed lines, without its two header lines."""
+        return [line for line in result.split("\n")[2:] if line[:1] in "-+" and line[:3] not in ("---", "+++")]
+
+    assert sorted(map(moved, results)) == sorted(
+        [
+            ["-TAX_RATE = 0.10", "+TAX_RATE = 0.12"],
+            [
+                '-__all__ = ["add", "subtotal", "total"]',
+                '+__all__ = ["add", "subtotal", "total", "multiply"]',
+            ],
+            ["+", "+", "+def multiply(a, b):", "+    return a * b"],
+        ]
+    )
+    digests = {r.split("\n")[-1].split(" ")[0] for r in results}
+    landed = (tmp_path / "calc.py").read_text()
+    assert len(digests) == 3, "each edit produced its own state"
+    assert f"(sha256:{hashlib.sha256(landed.encode()).hexdigest()[:16]}," in digests, "the last one is on disk"
+    assert landed == CALC.replace(*CALC_EDITS[0]).replace(*CALC_EDITS[1]).replace(*CALC_EDITS[2])
+
+    renamed = await builtin.EditFile().run(
+        {"path": "calc.py", "old_string": "items", "new_string": "prices", "replace_all": True}
+    )
+    final = landed.replace("items", "prices")
+    removed = [line for line in moved(renamed) if line[0] == "-"]
+    added = [line for line in moved(renamed) if line[0] == "+"]
+    assert renamed.split("\n")[0] == "edited calc.py (8 replaced; 1 -> 1 lines)"
+    assert [line[1:].replace("items", "prices") for line in removed] == [line[1:] for line in added]
+    assert len(added) == 7, "eight occurrences over seven lines: the count is of occurrences"
+    assert renamed.endswith(footer(final))
+    assert (tmp_path / "calc.py").read_text() == final
+
+    namespace: dict = {}
+    exec(compile(final, "calc.py", "exec"), namespace)
+    assert namespace["TAX_RATE"] == 0.12
+    assert namespace["multiply"](3, 4) == 12
+    assert namespace["total"]([100]) == 112.0
+    assert namespace["avg"]([2, 4]) == 3.0
+
+
+DEPLOY = """# Deployment Guide
+
+The service ships as a container image and is started by the platform.
+
+## Steps
+
+- Build the image
+- Push it to the registry
+- Restart the deployment
+"""
+
+DEPLOY_HEADING = DEPLOY.replace("# Deployment Guide", "# Rolling Out the Service")
+DEPLOY_PARAGRAPH = DEPLOY_HEADING.replace(
+    "The service ships as a container image and is started by the platform.",
+    "The service ships as a container image; the platform starts it and keeps it running.",
+)
+DEPLOY_LIST = DEPLOY_PARAGRAPH.replace(
+    "- Restart the deployment",
+    "- Restart the deployment\n- Watch the logs until the first health check passes",
+)
+
+
+async def test_a_document_is_edited_hunk_by_hunk_with_each_diff_checked(tmp_path, monkeypatch):
+    """The doc-editing scenario: a heading change, a paragraph rewrite and a
+    list append, one after the other on a markdown file. Each result's diff
+    is the exact hunk with one line of context, and its digest is the digest
+    of the content the next edit starts from."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "DEPLOY.md").write_text(DEPLOY)
+    edit = builtin.EditFile()
+
+    heading = await edit.run(
+        {"path": "DEPLOY.md", "old_string": "# Deployment Guide", "new_string": "# Rolling Out the Service"}
+    )
+    paragraph = await edit.run(
+        {
+            "path": "DEPLOY.md",
+            "old_string": "The service ships as a container image and is started by the platform.",
+            "new_string": "The service ships as a container image; the platform starts it and keeps it running.",
+        }
+    )
+    listing = await edit.run(
+        {
+            "path": "DEPLOY.md",
+            "old_string": "- Restart the deployment",
+            "new_string": "- Restart the deployment\n- Watch the logs until the first health check passes",
+        }
+    )
+
+    assert heading == (
+        "edited DEPLOY.md (1 -> 1 lines)\n--- a/DEPLOY.md\n+++ b/DEPLOY.md\n"
+        "@@ -1,2 +1,2 @@\n-# Deployment Guide\n+# Rolling Out the Service\n \n"
+        f"{footer(DEPLOY_HEADING)}"
+    )
+    assert paragraph == (
+        "edited DEPLOY.md (1 -> 1 lines)\n--- a/DEPLOY.md\n+++ b/DEPLOY.md\n"
+        "@@ -2,3 +2,3 @@\n \n-The service ships as a container image and is started by the platform.\n"
+        "+The service ships as a container image; the platform starts it and keeps it running.\n \n"
+        f"{footer(DEPLOY_PARAGRAPH)}"
+    )
+    assert listing == (
+        "edited DEPLOY.md (1 -> 2 lines)\n--- a/DEPLOY.md\n+++ b/DEPLOY.md\n"
+        "@@ -9 +9,2 @@\n - Restart the deployment\n+- Watch the logs until the first health check passes\n"
+        f"{footer(DEPLOY_LIST)}"
+    )
+    assert (tmp_path / "DEPLOY.md").read_text() == DEPLOY_LIST
+    reread = await builtin.ReadFile().run({"path": "DEPLOY.md"})
+    assert reread == f"{DEPLOY_LIST}{footer(DEPLOY_LIST)}", "a read agrees with the last digest"
 
 
 async def test_a_repeat_read_of_an_unchanged_file_returns_a_digest(tmp_path, monkeypatch):

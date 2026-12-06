@@ -213,6 +213,43 @@ class CommandSpec:
         ...
 
 
+class WriteSpec:
+    """Extension point: observe a file write right after it happened.
+
+    The caller is the tool: ``write_file`` and ``edit_file`` hand every
+    registered implementation the write's facts once the write is over, on
+    failure too. ``path`` is the file written; ``tool`` the tool that wrote
+    it; ``before`` the content the file held beforehand (``None`` when there
+    was no file); ``after`` the content written (``None`` when nothing
+    landed); ``error`` the exception for a write that failed, ``None`` for
+    one that did not. An implementation returns a note -- one line appended
+    to the tool result the model reads, after the diff and the digest -- or
+    ``None`` to add nothing; every implementation's note lands, in the order
+    pluggy delivers them. The hook cannot veto or change the write: that is
+    ``ToolReviewSpec``'s point, before execution.
+
+    The hook is synchronous and runs on the thread that wrote the file,
+    before the next write to the same path can start: an implementation
+    reads or rewrites ``path`` without racing a same-path call from the same
+    round, and keeps to what the content in hand costs -- a digest, a
+    journal line, a formatter run -- leaving slower work to a task it starts
+    here. It is fail-open: an implementation that raises is itself reported
+    as the note -- the write stands -- and the implementations after it do
+    not run for that write. A hook with no implementations changes no result.
+    """
+
+    @hookspec
+    def after_write(
+        self,
+        tool: Tool,
+        path: Path,
+        before: str | None,
+        after: str | None,
+        error: BaseException | None,
+    ) -> str | None:
+        ...
+
+
 @dataclass(frozen=True)
 class ToolObservation:
     """One executed tool call, described for a turn guard.

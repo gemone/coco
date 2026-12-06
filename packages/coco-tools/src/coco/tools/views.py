@@ -4,7 +4,8 @@ The views are display-only: the result text -- not the view -- is what the
 model reads, what the ledger keeps and what an export carries. Each view
 names the headline, the status and the folded body a front's rail shows,
 parsing the tool's own result shapes (an ``exit`` line, the repeat-read
-digest, the ``(no matches)`` markers) out of the result the loop already
+digest, the digest footer under a read or a write, the diff a write result
+carries, the ``(no matches)`` markers) out of the result the loop already
 delivered. A result no branch can read still returns a view -- the display
 layer never turns a result away -- and the loop's refusal wrappers turn
 into the failed rail with the reason as the status.
@@ -153,39 +154,59 @@ def _peel(result: str) -> tuple[list[str], re.Match[str] | None]:
 def _write_file(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
 ) -> ToolView:
-    """The rail row for ``write_file``: the path as headline, the result
-    line minus its path as the status."""
+    """The rail row for ``write_file``: the path as headline, the result's
+    first line minus its path as the status with the digest after it, the
+    diff of an overwrite (and any hook note) as the folded body."""
     headline = str(arguments.get("path", ""))
     early = _convention(headline, result, duration)
     if early is not None:
         return early
     assert isinstance(result, str)
+    head, _, rest = result.partition("\n")
     meta = ""
-    if (written := _WRITE_RESULT.match(result)) is not None:
+    if (written := _WRITE_RESULT.fullmatch(head)) is not None:
         meta = f"{written[1]} ({written[2]} lines, {written[3]} bytes)"
-    return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta=meta)
+    body, meta = _fold(rest, meta)
+    return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta=meta, body=body)
 
 
-#: The one-line results ``write_file`` and ``edit_file`` answer with; the
-#: status drops the path so it carries only the facts.
+#: The first line of the results ``write_file`` and ``edit_file`` answer
+#: with; the status drops the path so it carries only the facts.
 _WRITE_RESULT = re.compile(r"^(created|overwrote) .+ \((\d+) lines, (\d+) bytes\)$")
-_EDIT_RESULT = re.compile(r"^edited .+ \((\d+) -> (\d+) lines\)$")
+_EDIT_RESULT = re.compile(r"^edited .+ \((?:(\d+) replaced; )?(\d+) -> (\d+) lines\)$")
+
+
+def _fold(rest: str, meta: str) -> tuple[str | None, str]:
+    """A write result's lines after its head, as the fold body and the status
+    addition: the digest footer moves to the status, the diff and any hook
+    note stay in the body."""
+    lines, footer = _peel(rest)
+    if footer is not None:
+        meta = f"{meta} · sha256:{footer[1]}" if meta else f"sha256:{footer[1]}"
+    return "\n".join(lines).strip("\n") or None, meta
 
 
 def _edit_file(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
 ) -> ToolView:
     """The rail row for ``edit_file``: the path as headline, the line delta
-    as the status, and the change as a small unified diff over the two
-    argument strings."""
+    -- with the replacement count under ``replace_all`` -- as the status with
+    the digest after it, the diff the result carries (and any hook note) as
+    the folded body. A result without a diff, from a transcript older than
+    the shape, folds a small diff over the two argument strings instead."""
     path = str(arguments.get("path", ""))
     early = _convention(path, result, duration)
     if early is not None:
         return early
     assert isinstance(result, str)
-    meta, body = "", None
-    if (edited := _EDIT_RESULT.match(result)) is not None:
-        meta = f"edited ({edited[1]} -> {edited[2]} lines)"
+    head, _, rest = result.partition("\n")
+    meta = ""
+    if (edited := _EDIT_RESULT.fullmatch(head)) is not None:
+        meta = f"edited ({edited[2]} -> {edited[3]} lines)"
+        if edited[1]:
+            meta = f"edited ({edited[1]} replaced · {edited[2]} -> {edited[3]} lines)"
+    body, meta = _fold(rest, meta)
+    if body is None:
         old, new = arguments.get("old_string"), arguments.get("new_string")
         if isinstance(old, str) and isinstance(new, str):
             body = "\n".join(

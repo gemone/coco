@@ -1479,6 +1479,30 @@ async def test_a_one_line_read_file_keeps_its_content_through_the_shipped_views(
         assert text.count("created") == 1, "the status summarizes the result; the line adds no echo"
 
 
+async def test_an_edit_result_shows_its_digest_on_the_rail_and_folds_its_diff():
+    """End to end through the shipped views: an edit result's head and digest
+    footer are the status; the diff it carries folds under the row, and the
+    row echoes none of it."""
+    views = ToolViews()
+    app = ChatApp(Bridge())
+    result = (
+        "edited f.txt (1 -> 1 lines)\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-alpha\n+b\n"
+        "(sha256:9d6c7f3e2a1b4c5d, 1 lines, 2 bytes)"
+    )
+    async with app.run_test(size=(100, 30)):
+        edited = views.tool_view(
+            "edit_file", {"path": "f.txt", "old_string": "alpha", "new_string": "b"}, result, 0.01
+        )
+        assert edited is not None
+        app.show_tool(
+            {"call": "t1", "tool": "edit_file", "args": '{"path": "f.txt"}', "result": result},
+            edited,
+        )
+        line = block_text(tool_blocks(app)[0])
+        assert "edited (1 -> 1 lines) · sha256:9d6c7f3e2a1b4c5d" in line
+        assert "alpha" not in line and "+++ b/f.txt" not in line, "the folded diff stays folded"
+
+
 def test_the_duration_reads_as_seconds_then_minutes():
     """Nothing under 0.05s or while the call runs; tenths under a minute;
     ``m:ss`` beyond."""

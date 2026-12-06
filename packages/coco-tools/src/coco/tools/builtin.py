@@ -30,7 +30,7 @@ import msgspec
 
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.hooks import CommandSpec, CommandVerdict, hookimpl
+from coco.api.hooks import CommandSpec, CommandVerdict, WriteSpec, hookimpl
 from coco.api.tools import Tool, ToolPlugin
 from coco.api.shells import invocation, shell_name
 from coco.api.ui import UiSpec
@@ -56,6 +56,9 @@ _FOREGROUND_CAP = 180.0
 #: How long ``run_command`` waits for its drains after the shell exits; a
 #: background child holding the pipe must not hold the result.
 _DRAIN_GRACE = 0.2
+#: The most diff lines one ``write_file``/``edit_file`` result carries; the
+#: rest fold into a count.
+_DIFF_LINES = 30
 
 
 class ToolsConfig(Section, frozen=True):
@@ -326,8 +329,9 @@ def _path_lock(path: Path) -> threading.Lock:
         return _path_locks.setdefault(key, threading.Lock())
 
 
-def _require_fresh(path: Path, shown: str, raw: Any) -> None:
-    """Refuse to overwrite ``path`` unless ``raw`` names its current digest.
+def _require_fresh(text: str, shown: str, raw: Any) -> None:
+    """Refuse to overwrite a file holding ``text`` unless ``raw`` names its
+    current digest.
 
     A whole-file write composed from a read the model never made, or a stale
     one, silently reverts what changed since. The refusal names the digest
@@ -339,13 +343,74 @@ def _require_fresh(path: Path, shown: str, raw: Any) -> None:
             "the last line of your latest read_file of it; read_file it first"
         )
     expected = _digest_arg(raw)
-    actual = _digest(path.read_text(encoding="utf-8", errors="replace"))
+    actual = _digest(text)
     if actual != expected:
         raise ValueError(
             f"{shown} changed since your read (expected sha256:{expected}, "
             f"actual sha256:{actual}); read_file it again and retry with the "
             "current digest"
         )
+
+
+def _unified(before: str, after: str, shown: str) -> str:
+    """A unified diff of what a write changed, one line of context around
+    each hunk, capped at ``_DIFF_LINES`` lines with a count of the rest.
+    Empty when the text did not change."""
+    lines = list(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile=f"a/{shown}",
+            tofile=f"b/{shown}",
+            lineterm="",
+            n=1,
+        )
+    )
+    if len(lines) > _DIFF_LINES:
+        lines = [*lines[:_DIFF_LINES], f"… ({len(lines) - _DIFF_LINES} more)"]
+    return "\n".join(lines)
+
+
+#: The ``after_write`` relay, as the write tools hold it: every registered
+#: implementation's note for one write, or ``None`` when none is registered.
+AfterWrite = Callable[..., list[str | None]]
+
+
+def _after_write(
+    caller: AfterWrite | None,
+    tool: Tool,
+    path: Path,
+    before: str | None,
+    after: str | None,
+    error: BaseException | None,
+) -> list[str]:
+    """The notes the ``after_write`` implementations return for one write, in
+    delivery order, ``None`` answers dropped. Fail-open: a raising
+    implementation becomes the note that names its failure, and the write
+    it observed stands."""
+    if caller is None:
+        return []
+    try:
+        answers = caller(tool=tool, path=path, before=before, after=after, error=error)
+    except Exception as exc:
+        return [f"(after_write: {type(exc).__name__}: {exc})"]
+    return [note for note in answers if note is not None]
+
+
+def _write_result(head: str, diff: str, after: str, notes: list[str]) -> str:
+    """A write result: the head line, the diff when there is one, the digest
+    footer, then any after_write notes."""
+    return "\n".join([head, *([diff] if diff else []), _digest_line(after), *notes])
+
+
+def _settle(error: BaseException | None, notes: list[str]) -> None:
+    """Re-raise a failed write, the after_write notes riding along on its
+    message when any came back; a write that landed passes through."""
+    if error is None:
+        return
+    if notes:
+        raise ValueError("\n".join([str(error), *notes])) from error
+    raise error
 
 
 #: What this process last handed back per file: the content digest and size.
@@ -535,12 +600,15 @@ class WriteFile:
     ``read_file`` printed on the last line of its latest full read -- so a
     write composed from a stale read is refused with the file's actual digest
     instead of silently reverting what changed since. Creating a file needs
-    none. Same-path writes in one round are serialized: the read-check-write
-    runs under the path's lock, so two calls on one file apply one after the
-    other and both land.
+    none. The result carries the file's digest footer, and a unified diff
+    when it overwrote something. Same-path writes in one round are
+    serialized: the read-check-write runs under the path's lock, so two
+    calls on one file apply one after the other and both land. After the
+    write, success or failure, the ``after_write`` hook observes it, and a
+    note it returns joins the result.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, notify: AfterWrite | None = None) -> None:
         self.name = "write_file"
         self.description = (
             "Create or overwrite a text file, creating parent directories. An "
@@ -548,7 +616,10 @@ class WriteFile:
             "sha256:… value on the last line of your latest read_file of it: "
             "a file that changed since that read is refused with its current "
             "digest -- read_file it again and retry. To change part of an "
-            "existing file, use edit_file."
+            "existing file, use edit_file. The result carries a unified diff "
+            "of what an overwrite changed and the file's new digest, line "
+            "count and byte count, so you can check what landed without "
+            "reading the file again."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -572,6 +643,7 @@ class WriteFile:
             "required": ["path", "content"],
         }
         self.read_only = False
+        self._notify = notify
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
@@ -579,24 +651,40 @@ class WriteFile:
         shown = _display(path, root)
         content = arguments["content"]
 
-        def write() -> bool:
-            """Write the file under its path lock; answer whether it existed."""
+        def write() -> tuple[str | None, list[str]]:
+            """Write the file under its path lock; answer what it held before
+            and the after_write notes."""
             with _path_lock(path):
-                existed = path.exists()
-                if existed:
-                    _require_fresh(path, shown, arguments.get("expected_digest"))
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content, encoding="utf-8")
-                return existed
+                before: str | None = None
+                error: BaseException | None = None
+                try:
+                    before = (
+                        path.read_text(encoding="utf-8", errors="replace")
+                        if path.exists()
+                        else None
+                    )
+                    if before is not None:
+                        _require_fresh(before, shown, arguments.get("expected_digest"))
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content, encoding="utf-8")
+                except Exception as exc:
+                    error = exc
+                notes = _after_write(
+                    self._notify, self, path, before, None if error else content, error
+                )
+            _settle(error, notes)
+            return before, notes
 
-        existed = await anyio.to_thread.run_sync(write)
+        before, notes = await anyio.to_thread.run_sync(write)
         # One line, sized the way the transcript reads it: created or
         # overwritten, how many lines, how many bytes.
-        action = "overwrote" if existed else "created"
-        return (
+        action = "overwrote" if before is not None else "created"
+        head = (
             f"{action} {shown} "
             f"({_lines(content)} lines, {len(content.encode('utf-8'))} bytes)"
         )
+        diff = _unified(before, content, shown) if before is not None else ""
+        return _write_result(head, diff, content, notes)
 
 
 def _match_lines(text: str, old: str) -> str:
@@ -645,17 +733,25 @@ def _edit_miss(text: str, old: str, path: Path) -> str:
 class EditFile:
     """``edit_file``: one exact occurrence replaced, uniqueness required.
 
-    Same-path writes in one round are serialized: the read, the match check
-    and the write run under the path's lock, so two edits to one file apply
-    one after the other and both land.
+    ``replace_all`` trades the uniqueness rule for every occurrence, and the
+    result counts them. The result carries the file's digest footer and a
+    unified diff of the change. Same-path writes in one round are serialized:
+    the read, the match check and the write run under the path's lock, so
+    two edits to one file apply one after the other and both land. After the
+    write, success or failure, the ``after_write`` hook observes it, and a
+    note it returns joins the result.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, notify: AfterWrite | None = None) -> None:
         self.name = "edit_file"
         self.description = (
-            "Replace one exact occurrence of old_string in a file. old_string "
-            "must match the file byte for byte, whitespace included, and occur "
-            "exactly once."
+            "Replace one exact occurrence of old_string in a file, or every "
+            "occurrence with replace_all=true. old_string must match the file "
+            "byte for byte, whitespace included; without replace_all it must "
+            "occur exactly once. The result carries a unified diff of the "
+            "change and the file's new digest, line count and byte count, so "
+            "you can check what landed without reading the file again. "
+            "Several edits to one file in one round land one after the other."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -669,33 +765,60 @@ class EditFile:
                     "type": "string",
                     "description": "replacement text",
                 },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "replace every occurrence of old_string instead of requiring exactly one",
+                },
             },
             "required": ["path", "old_string", "new_string"],
         }
         self.read_only = False
+        self._notify = notify
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
         path = root / arguments["path"]
+        shown = _display(path, root)
         old = arguments["old_string"]
         new = arguments["new_string"]
+        replace_all = arguments.get("replace_all", False)
+        if not isinstance(replace_all, bool):
+            raise ValueError("replace_all must be a boolean")
 
-        def apply() -> None:
-            """Read, check and write under the path lock."""
+        def apply() -> tuple[str, str, int, list[str]]:
+            """Read, check and write under the path lock; answer the text
+            before, the text after, how many occurrences moved and the
+            after_write notes."""
             with _path_lock(path):
-                text = path.read_text(encoding="utf-8", errors="replace")
-                count = text.count(old)
-                if count == 0:
-                    raise ValueError(_edit_miss(text, old, path))
-                if count > 1:
-                    raise ValueError(
-                        f"old_string matches {count} times in {path} (lines "
-                        f"{_match_lines(text, old)}); edit needs a unique match"
-                    )
-                path.write_text(text.replace(old, new), encoding="utf-8")
+                before = after = ""
+                count = 0
+                error: BaseException | None = None
+                try:
+                    before = path.read_text(encoding="utf-8", errors="replace")
+                    count = before.count(old)
+                    if count == 0:
+                        raise ValueError(_edit_miss(before, old, path))
+                    if count > 1 and not replace_all:
+                        raise ValueError(
+                            f"old_string matches {count} times in {path} (lines "
+                            f"{_match_lines(before, old)}); edit needs a unique match"
+                        )
+                    after = before.replace(old, new)
+                    path.write_text(after, encoding="utf-8")
+                except Exception as exc:
+                    error = exc
+                notes = _after_write(
+                    self._notify, self, path, before, None if error else after, error
+                )
+            _settle(error, notes)
+            return before, after, count, notes
 
-        await anyio.to_thread.run_sync(apply)
-        return f"edited {_display(path, root)} ({_lines(old)} -> {_lines(new)} lines)"
+        before, after, count, notes = await anyio.to_thread.run_sync(apply)
+        delta = f"{_lines(old)} -> {_lines(new)} lines"
+        head = f"edited {shown} ({delta})"
+        if replace_all:
+            head = f"edited {shown} ({count} replaced; {delta})"
+        return _write_result(head, _unified(before, after, shown), after, notes)
 
 
 #: Process-group leaders (the session leader pid) whose group may still have
@@ -1257,12 +1380,14 @@ class CodingTools(ToolPlugin):
         self._timeout_cap = _FOREGROUND_CAP
         self._tools: tuple[Tool, ...] | None = None
         self._policy: Callable[[str], CommandVerdict | None] | None = None
+        self._after_write: AfterWrite | None = None
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension points, then read the ``tools`` section."""
         #: Declared before the base setup registers this plugin's hooks: the
         #: registration guard must know ``command_policy``'s spec by then.
         ctx.register_hookspecs(CommandSpec)
+        ctx.register_hookspecs(WriteSpec)
         ctx.register_hookspecs(UiSpec)
         await super().setup(ctx)
         ctx.register_hooks(ToolViews())
@@ -1280,6 +1405,9 @@ class CodingTools(ToolPlugin):
                 return None
 
             self._policy = consult
+        # The write tools' post-write point: absent until a consumer registers
+        # an implementation, so the getattr guard is what keeps it optional.
+        self._after_write = getattr(ctx.hook, "after_write", None)
         self._tools = None
 
     @hookimpl
@@ -1296,8 +1424,8 @@ class CodingTools(ToolPlugin):
             glob = Glob()
             self._tools = (
                 read,
-                WriteFile(),
-                EditFile(),
+                WriteFile(notify=self._after_write),
+                EditFile(notify=self._after_write),
                 RunCommand(
                     self._timeout_cap,
                     policy=self._policy,

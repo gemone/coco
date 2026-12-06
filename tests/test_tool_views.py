@@ -153,6 +153,73 @@ def test_edit_file_folds_a_unified_diff():
     assert v.body == "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n one\n two\n+three"
 
 
+WRITE_RESULT = (
+    "overwrote f.txt (1 lines, 4 bytes)\n"
+    "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    "(sha256:3b28c908b4a8f1d2, 1 lines, 4 bytes)"
+)
+EDIT_RESULT = (
+    "edited f.txt (1 -> 1 lines)\n"
+    "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-alpha beta\n+alpha BETA\n"
+    "(sha256:9d6c7f3e2a1b4c5d, 1 lines, 11 bytes)"
+)
+
+
+def test_a_write_result_folds_its_diff_and_puts_the_digest_on_the_status():
+    """The result the tools answer with now: the head line names the action
+    and the size, the diff is the fold body, the digest footer moves to the
+    status after the head's facts."""
+    v = view("write_file", {"path": "f.txt", "content": "new\n"}, WRITE_RESULT)
+    assert (v.headline, v.meta, v.body, v.failed) == (
+        "f.txt",
+        "overwrote (1 lines, 4 bytes) · sha256:3b28c908b4a8f1d2",
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new",
+        False,
+    )
+    created = view(
+        "write_file",
+        {"path": "f.txt", "content": "x\n"},
+        f"created f.txt (1 lines, 2 bytes)\n(sha256:3b28c908b4a8f1d2, 1 lines, 2 bytes)",
+    )
+    assert (created.meta, created.body) == (
+        "created (1 lines, 2 bytes) · sha256:3b28c908b4a8f1d2",
+        None,
+    ), "a created file carries no diff, so the raw result folds"
+
+
+def test_an_edit_result_folds_the_diff_it_carries():
+    v = view("edit_file", {"path": "f.txt", "old_string": "beta", "new_string": "BETA"}, EDIT_RESULT)
+    assert (v.meta, v.body) == (
+        "edited (1 -> 1 lines) · sha256:9d6c7f3e2a1b4c5d",
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-alpha beta\n+alpha BETA",
+    )
+    replaced = view(
+        "edit_file",
+        {"path": "f.txt", "old_string": "x", "new_string": "b", "replace_all": True},
+        "edited f.txt (2 replaced; 1 -> 1 lines)\n--- a/f.txt\n+++ b/f.txt\n"
+        "@@ -1,3 +1,3 @@\n-x\n+b\n y\n-x\n+b\n(sha256:0f1e2d3c4b5a6978, 3 lines, 6 bytes)",
+    )
+    assert (replaced.meta, replaced.body) == (
+        "edited (2 replaced · 1 -> 1 lines) · sha256:0f1e2d3c4b5a6978",
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n-x\n+b\n y\n-x\n+b",
+    )
+
+
+def test_an_after_write_note_stays_in_the_fold():
+    """A note a write hook appended after the digest footer is the model's to
+    read, so it stays with the body; the footer before it still lands on the
+    status."""
+    noted = view(
+        "write_file",
+        {"path": "f.txt", "content": "new\n"},
+        f"{WRITE_RESULT}\nruff: clean",
+    )
+    assert (noted.meta, noted.body) == (
+        "overwrote (1 lines, 4 bytes) · sha256:3b28c908b4a8f1d2",
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\nruff: clean",
+    )
+
+
 def test_edit_file_miss_is_a_failed_view():
     miss = "(error: old_string not found in f.txt; the closest line is 2: 'def delta():')"
     v = view("edit_file", {"path": "f.txt", "old_string": "x", "new_string": "y"}, miss)

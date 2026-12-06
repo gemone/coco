@@ -94,7 +94,7 @@ packages/
       context.py            # Context 协议
       config.py             # 配置模型（msgspec，frozen；Section 基类与 core 节）
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
-      hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约，SystemSpec 声明系统提示词契约，TurnSpec 声明回合守卫契约（TurnSnapshot → TurnVerdict | None），ToolReviewSpec 声明工具审查契约，CommandSpec 声明 run_command 的命令策略契约（command → serve/deny/None）
+      hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约，SystemSpec 声明系统提示词契约，TurnSpec 声明回合守卫契约（TurnSnapshot → TurnVerdict | None），ToolReviewSpec 声明工具审查契约，CommandSpec 声明 run_command 的命令策略契约（command → serve/deny/None），WriteSpec 声明写入后观察契约（after_write → note | None，写工具在写入后调用，不可否决）
       errors.py             # 错误类型（含 BusOverflow / BusClosed）
       provider.py           # Model 协议、ModelSpec、FacadePlugin 基类
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）

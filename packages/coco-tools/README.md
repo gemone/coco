@@ -14,10 +14,27 @@ working.
 
 `read_file` reads one text file, and also lists a directory (`glob`), searches
 the file line by line (`pattern`), and reads a line range (`offset`/`limit`);
-its output stays clipped at 2000 lines / 256 KB. A repeat read of an unchanged
-file answers with a one-line digest instead of the text -- the model already
-has it -- and `force=true` reads the bytes again, which is the way back after
-a compaction dropped them.
+its output stays clipped at 2000 lines / 256 KB. Every full read ends with a
+digest line -- the file's `sha256:` prefix, line count and byte count -- and
+a repeat read of an unchanged file answers with a one-line digest instead of
+the text -- the model already has it -- and `force=true` reads the bytes
+again, which is the way back after a compaction dropped them.
+
+`write_file` creates a file or overwrites one, and an overwrite needs
+`expected_digest`: the `sha256:…` value on the last line of the latest
+`read_file` of that file. A write composed from a stale read is refused with
+the digest the file actually has; a new file needs none. `edit_file` replaces
+one exact occurrence of `old_string` (every occurrence with
+`replace_all=true`, counted in the result). Every write result carries a
+unified diff of what changed (one line of context, capped at 30 lines) and
+the digest line of what landed, so the model can check the write without a
+verification read. Two writes to one file in one round apply one after the
+other under a per-path lock; writes to different files stay concurrent. After
+each write, on failure too, the `WriteSpec.after_write` implementations run
+(`coco.api.hooks`): each may return a note that joins the result, none can
+veto the write, and one that raises is reported as the note while the write
+stands. The toolset declares the spec; a consumer registers its
+implementation.
 
 `run_command` consults a command policy before a shell starts. The built-in
 policy serves a simple read through the file tools -- `cat`, `head`, `ls`,
@@ -62,9 +79,11 @@ point (`coco.api.ui`), and they are display-only -- the result text stays
 what the model read, what the ledger keeps and what an export carries. Each
 view reads its row off the call's arguments and result: `read_file` shows the
 path decorated with the read mode (`/{glob}`, ` ~pattern`, `:offset[-end]`)
-and answers a repeat read with the digest as the status; `write_file` and
-`edit_file` reduce the result line to `created (3 lines, 13 bytes)`-shaped
-facts, the edit's folded body a small unified diff; `glob` and `grep` lift
+and answers a repeat read with the digest as the status, a full read's digest
+line as the status over the text; `write_file` and `edit_file` reduce the
+result's first line to `created (3 lines, 13 bytes)`-shaped facts with the
+digest after them, and fold the diff the result carries (plus any
+`after_write` note) as the body; `glob` and `grep` lift
 the counts, the cap notes and the skipped-file note onto the rail; `task`
 reads the job's state line; `web_fetch` strips the URL's scheme, reports the
 body size, and names the `render=true` retry on a no-content page;
