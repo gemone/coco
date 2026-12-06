@@ -31,12 +31,15 @@ doctor` therefore sweeps both shapes at once:
 
 ```
 $ coco doctor
-agent: ok (3 plugin(s))
+agent: ok (10 plugin(s))
 anthropic: ok (4 plugin(s))
+code: ok (12 plugin(s))
 default: ok (0 plugin(s))
-echo: ok (4 plugin(s))
+echo: ok (10 plugin(s))
 openai: ok (4 plugin(s))
 openai-responses: ok (4 plugin(s))
+state home /home/you/.local/state/coco: ok
+data home /home/you/.local/share/coco: ok
 ```
 
 `coco run` assembles the profile, hosts the event bus until it settles, and tears
@@ -77,7 +80,7 @@ application, and each plugin depends on the contract alone (or, for
 ```bash
 uv sync
 uv run coco ls                          # what was discovered
-uv run coco doctor                      # solve every profile, run none
+uv run coco doctor                      # solve every profile, probe homes and secrets, run none
 uv run coco explain -p default          # what would be assembled, and in what order
 uv run coco run -p default              # assemble, host the bus, shut down
 uv run coco explain -p echo             # the tool loop, wired to the offline echo model

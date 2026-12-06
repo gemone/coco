@@ -143,7 +143,7 @@ packages/
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, clock, context, auto-review, agent-commands, trace, work-guard]
-      profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent / code / eval-code 三个 profile 里（测试与开发）
+      profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent 与 code profile 里（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
@@ -249,7 +249,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 核心的节各自对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完；声明过的插件节在求解末步过各自的声明，见「声明式配置」。结构一律 `frozen=True`，配置因此天然是只读快照。
 
-核心自己的节是 `core`：`profile` 指定装配的 profile，`journal` 控制机器级事件日志——`enabled` 默认关，`path` 缺省为状态主目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖）的 `events.jsonl`。启用时由运行时在自己的装配作用域内持有这个通配订阅，先于所有插件，从第一个事件起全量入账。
+核心自己的节是 `core` 与 `profiles`。`core.profile` 指定装配的 profile；`journal` 控制机器级事件日志——`enabled` 默认关，`path` 缺省为状态主目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖）的 `events.jsonl`，启用时由运行时在自己的装配作用域内持有这个通配订阅，先于所有插件，从第一个事件起全量入账。`profiles` 按 profile 名存放该装配独有的覆盖节，只在运行那个 profile 时生效，在层级链里的位置见「Profile」。
 
 **已知节里的未知键报错，未知的顶层节放行。** 前者是拼写错误（`core: {profle: fast}` 当场失败），后者是插件自己的命名空间，原样收进 `plugin_config`——核心不认识插件的字段。插件经 `ctx.config()` 只读到自己那一节（按插件 key 命名空间）：声明过的插件拿到按声明转换的冻结实例，未声明的拿到原样表，见「声明式配置」。`ctx.plugin` 就是它在 profile 里的名字。
 
@@ -277,17 +277,21 @@ core:
 
 **存储授权。** `StoreSlot` 是请求而非地址：`name` 是插件命名空间下的一个裸目录名（空、`.`、`..`、带分隔符的名字在构造时拒绝——它能寻址到别人名下），`kind` 选 home。`ctx.store(name)` 返回 `<home>/<插件键>/<name>/`，目录由 core 在授予时创建；home 每次调用按当前配置解析，reload 搬走 `core.paths` 即搬走下一次授予。装运的迁移是一次性的：history 与 sessions 授权前的旧落点在首个 setup 迁入授予目录，从不覆盖已存在的文件，迁移后列表与恢复照常。重定位是声明内的例外：`sessions.location: project`（`.coco/sessions`，随仓库走）与插件自己节的路径字段（`history.path`、`trace.path`）；trace 的操作者指定路径是具名例外——它是操作者点的文件，不走 store。
 
-**呈现。** `coco explain <plugin>` 打印一个插件的声明定义：docstring、FIELDS 表（名字 / 类型 / 默认 / 约束）与 SET 当前值；坏节先打印定义再红字报错，退出码 2；未声明节打印一行透传说明。`explain core` 渲染 core 自己的节，SET 只列偏离默认的字段。`coco doctor` 逐 profile 求解，坏节以 `<profile>: FAIL —` 红字点名，退出码 1。
+**呈现。** `coco explain <plugin>` 打印一个插件的声明定义：docstring、FIELDS 表（名字 / 类型 / 默认 / 约束）与 SET 当前值，SET 的每个键标注胜出层——`(profiles:<name>)` 的独有覆盖、`(config)` 的全局节、`(profile:<name>)` 的携带节；未设的键不上 SET，默认生效；没有任何键被设时打印 `(none -- defaults apply)`；坏节先打印定义再红字报错，退出码 2；未声明节打印一行透传说明。`explain core` 渲染 core 自己的节，SET 只列偏离默认的字段，不带链标注。`coco doctor` 逐 profile 求解——携带节、全局节、独有覆盖、独有绑定与声明校验在同一条链上——坏节以 `<profile>: FAIL —` 红字点名；随后探测物理侧：state / data home 各做一次 mkdir（`<label> home <path>: ok` 暗色，失败红字计入退出码 1），provider 声明的 secret 对照 credentials.yaml 在场检查，缺失以 `secret 'x' is not set (coco secret set x)` 黄字警告、不改变退出码，坏掉的 provider 表或凭据文件照常 FAIL；全程不探网络。
 
 ## Profile
 
-Profile 是数据：一列插件名。它**从不 import 插件类**，所以分不出内置与第三方，两者也就没有差别。哪个实现被选用不是 Profile 的决定——`select` 映射在配置层。列表顺序也是 Profile 的决定：依赖合法时，插件按列表顺序 setup（`coco explain` 显示的 order 就是它）。
+Profile 是数据：一列插件名加上它携带的配置节。它**从不 import 插件类**，所以分不出内置与第三方，两者也就没有差别。哪个实现被选用不是 Profile 的决定——`select` 映射在配置层。列表顺序也是 Profile 的决定：依赖合法时，插件按列表顺序 setup（`coco explain` 显示的 order 就是它）。
 
-两个来源，用户优先：`<config>/profiles/<name>.yaml`，然后是随包分发的 `coco.profiles` 数据包（可为空——纯核心构建可以一个 Profile 都不带）。同名时用户覆盖内置。Profile 文件用 `plugins` 键列出插件名。
+Profile 文件用 `plugins` 键列出插件名，其余每个顶层键都是一份携带节——该装配最低的配置层（值必须是映射，否则 `ConfigError` 点名 profile 与键）。每个插件实际读到的表按层级合出，低到高：struct 字段默认 < profile 携带节 < config.yaml 全局节 < `profiles.<name>` 独有覆盖，覆盖只在运行那个 profile 时生效。`profiles:` 是核心节，住 config.yaml；覆盖里的插件键必须是该 profile 装的插件，`profiles:` 下的每个名字必须能解析到已注册的 profile，两者都在规划期具名报错。合并由 `plugin_tables` 一次完成，产物随 `Plan.plugin_config` 分发——`RealContext` 的构造与 reload、驱动与 `explain` 的 SET 标注读的是同一张表。携带节与全局节走同一套声明校验，谁设的都一样拦。
+
+插件可以显式声明 `exclusive_profiles`（类属性，与 `provides` 同列）把自己绑到指定的 profile 名单：名单外的 profile 装配它，规划期即失败，点名插件与两个 profile——`plugin 'x' is exclusive to profile 'code'; profile 'agent' cannot install it`（名单有多个名字时用复数）。声明非元组是 `ContractViolation`。`registry.profile(name)` 读整份文件（`ProfileDefinition(plugins, carried)`），`plugin_names` 保持只取清单的旧路径。
+
+目录来源，用户优先：`<config>/profiles/`，然后 `core.profile_paths` 显式引入的额外目录（相对 config home 或绝对、`~` 展开，按声明序），然后随包分发的 `coco.profiles` 数据包（可为空——纯核心构建可以一个 Profile 都不带），最后 `coco.profile_packages` 入口点。同名时高处覆盖低处。
 
 ## 求解
 
-`resolve.solve(names, discovered, config, profile)` 产出 `Plan(order, selected, profile)`。纯静态，不执行任何 `setup`。
+`resolve.solve(names, discovered, config, profile, plugin_config)` 产出 `Plan(order, selected, profile, plugin_config)`。纯静态，不执行任何 `setup`。
 
 任一失败即启动失败，并列出缺失名与可用名：
 
@@ -300,6 +304,9 @@ Profile 是数据：一列插件名。它**从不 import 插件类**，所以分
 | 同一实现名被两个插件提供 | `implementation 'l' is claimed by both …` |
 | `requires` 成环 | `dependency cycle among: …` |
 | 声明的配置节校验失败 | ``plugin 'x' configuration failed validation: Expected `int`, got `str` - at `$.keep` `` |
+| `profiles.<name>` 覆盖了未安装的插件 | `profile 'x' overrides plugin 'y', which it does not install` |
+| `profiles:` 下的名字未注册 | `profile 'ghost' does not exist; available: …` |
+| 独有绑定名单外的 profile 装配了插件 | `plugin 'x' is exclusive to profile 'code'; profile 'agent' cannot install it` |
 
 空插件列表不属于任何一类——`Plan(order=())` **是成功的结果**。校验器是用来拦写错的，不是用来拦空集的。
 

@@ -90,6 +90,26 @@ A field never reads an environment variable (the shipped legacy exceptions say
 so in their field prose), and unknown keys are refused: a typo in a section is
 a configuration error naming the field.
 
+## Binding to profiles
+
+A plugin names the profiles it is meant for with `exclusive_profiles` on the
+class, beside `provides`:
+
+```python
+class MyPlugin(Plugin):
+    exclusive_profiles = ("code",)
+```
+
+Empty -- the default -- installs the plugin wherever a profile lists it. A
+non-empty tuple binds it to those names: an assembly from any other profile
+that lists it fails at planning, naming the plugin and both profile names --
+`plugin 'x' is exclusive to profile 'code'; profile 'agent' cannot install it`
+(the plural `profiles` when the tuple names several). The binding is read off
+the class like every other declaration, so it is checked before any setup
+runs; a declaration that is not a tuple of profile names is the plugin's own
+broken declaration, a plan-time `ContractViolation` no operator configuration
+can fix.
+
 ## Declaring storage
 
 A plugin that keeps local files declares its slots on the class, beside

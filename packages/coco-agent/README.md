@@ -243,11 +243,18 @@ leaves. `--resume <id-prefix>` resumes a saved session, `--new` starts fresh,
 and the terminal entry starts fresh by default. `coco agent` refuses to start
 off a tty and points at `coco chat`. A message sent before any selection reports that no
 model is selected and runs no turn. The bundled `agent` profile lists the
-tools, loop, session store, compaction, clock, context and built-in commands
-plugins; `echo` adds the echo adapter; the provider packages bundle profiles
-of their own (`coco agent -p openai`); the separate `coco-code-agent`
-distribution ships a `code` profile that adds its coding prompt fragment to
-the same assembly (`coco agent -p code`, or `coco chat -p code` for print).
+tools, loop, session store, compaction, clock, context, auto-review, built-in
+commands, trace and work-guard plugins; `echo` adds the echo adapter; the
+provider packages bundle profiles of their own (`coco agent -p openai`); the
+separate `coco-code-agent` distribution ships a `code` profile that adds its
+coding prompt fragment to the same assembly (`coco agent -p code`, or
+`coco chat -p code` for print).
+
+`core.profile_paths` in `config.yaml` names further profile directories, each
+relative to the config home or absolute (`~` expanded). They are searched
+after the user's own `profiles/` directory and before the bundled package, an
+earlier entry shadowing a later one; a directory that does not exist is
+skipped.
 
 `coco chat` is pipe-clean: each stdin line is one turn, only the assistant's
 reply text goes to stdout, and model notices, session reports, tool lines and
