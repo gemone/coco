@@ -10,6 +10,7 @@ Lifecycle is runtime's job: the core only loads and organizes. ``setup`` and
 
 from typing import ClassVar
 
+from coco.api.config import Section
 from coco.api.context import Context
 
 #: Capability type -> the implementation name this plugin provides, e.g.
@@ -25,12 +26,19 @@ class Plugin:
     ``setup``: ``select`` validation and ``coco doctor`` both run before setup,
     and neither can check a name it cannot see yet.
 
+    ``config_spec`` declares this plugin's configuration section as a ``Section``
+    struct, on the class like ``provides``: the plan validates the declaration
+    before any setup runs, and ``ctx.config(Spec)`` hands back the converted,
+    frozen instance. ``None`` -- the default -- keeps the raw ``[<plugin>]``
+    table passing through verbatim, the third-party adoption path.
+
     ``requires`` are hard dependencies and take part in ordering. ``wants`` are
     soft: they do not affect ordering, and the plugin handles their absence
     itself with ``ctx.try_select``.
     """
 
     provides: ClassVar[Provides] = ()
+    config_spec: ClassVar[type[Section] | None] = None
     requires: ClassVar[tuple[type, ...]] = ()
     wants: ClassVar[tuple[type, ...]] = ()
 

@@ -90,7 +90,10 @@ class RealContext(Context):
         outside it, so a stale plugin's name can never be mistaken for one's own."""
         return self._current or ""
 
-    def config(self) -> Mapping[str, Any]:
+    # The spec-form door is contract-only until the plan validates declared
+    # sections and hands out their converted instances; the raw table is all
+    # the core serves today.
+    def config(self) -> Mapping[str, Any]:  # pyright: ignore[reportIncompatibleMethodOverride]
         """This plugin's own configuration table; empty when it has none.
 
         Setup-time, like every other door here: outside setup there is no

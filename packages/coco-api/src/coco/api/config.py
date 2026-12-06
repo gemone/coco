@@ -14,10 +14,26 @@ import msgspec
 
 #: The config is a read-only snapshot once merged, and freezing is also what
 #: lets nested structs be used as defaults without a default_factory.
-_STRUCT: dict[str, bool] = {"forbid_unknown_fields": True, "kw_only": True, "frozen": True}
+class Section(msgspec.Struct, forbid_unknown_fields=True, kw_only=True, frozen=True):
+    """A plugin's configuration section, declared as a struct.
+
+    The struct is the definition: field names are the section's keys, the
+    annotations are the types and constraints (``Annotated[int, msgspec.Meta(ge=1)]``,
+    ``Literal[...]``, nested structs, ``str | SomeStruct`` for two-shaped entries),
+    the defaults are the effective values, and the docstring is the description
+    ``coco explain <plugin>`` prints. Unknown keys are refused, so a typo in a
+    section is a configuration error naming the field, never a silently ignored key.
+    Values convert with ``strict=False``: an int lands in a float field and a numeric
+    string lands in an int field, as the core's own sections do; a bool never stands
+    in for a number.
+
+    A declaration restates ``frozen=True`` -- the type checkers' dataclass rule
+    does not see msgspec's inherited options -- and the instance is frozen
+    either way, at the base and at every subclass.
+    """
 
 
-class JournalConfig(msgspec.Struct, **_STRUCT):
+class JournalConfig(Section, frozen=True):
     """The core events journal: machine-global, off by default.
 
     ``enabled`` turns the journal on; ``path`` names the file, empty meaning
@@ -29,12 +45,12 @@ class JournalConfig(msgspec.Struct, **_STRUCT):
     path: str = ""
 
 
-class CoreConfig(msgspec.Struct, **_STRUCT):
+class CoreConfig(Section, frozen=True):
     profile: str = "default"
     journal: JournalConfig = JournalConfig()
 
 
-class AppConfig(msgspec.Struct, **_STRUCT):
+class AppConfig(Section, frozen=True):
     core: CoreConfig = CoreConfig()
     #: Capability name -> implementation name. The capability name is the
     #: protocol's class name, as declared by whatever layer defines that

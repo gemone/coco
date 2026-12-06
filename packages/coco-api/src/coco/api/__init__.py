@@ -9,7 +9,7 @@ capability, so a deployment that needs no translation carries none.
 """
 
 from coco.api.commands import Command, CommandPlugin, CommandsSpec
-from coco.api.config import AppConfig, CoreConfig
+from coco.api.config import AppConfig, CoreConfig, Section
 from coco.api.context import Context, EventHandler, ShutdownCallback, Subscription
 from coco.api.errors import (
     BusClosed,
@@ -118,6 +118,7 @@ __all__ = [
     "ProviderError",
     "ReviewGuard",
     "Role",
+    "Section",
     "Session",
     "SessionInfo",
     "Sessions",

@@ -7,12 +7,14 @@ Runtime owns the task group and the setup / teardown sequence around it.
 
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, overload
 
 import pluggy
+from coco.api.config import Section
 from coco.api.models import Event
 
 T = TypeVar("T")
+SectionT = TypeVar("SectionT", bound=Section)
 ShutdownCallback = Callable[[], Awaitable[None] | None]
 EventHandler = Callable[[Event], Awaitable[None]]
 
@@ -159,13 +161,34 @@ class Context(Protocol):
         """
         ...
 
+    @overload
     def config(self) -> Mapping[str, Any]:
-        """This plugin's own ``[<plugin>]`` table, empty when it has none.
+        """This plugin's own ``[<plugin>]`` table, verbatim, empty when it has none.
 
-        Sections are namespaced by plugin key, so one plugin never sees another's
-        options. Read it during ``setup``: outside setup there is no plugin the
+        Sections are namespaced by plugin key, so one plugin never sees
+        another's options. The raw door stays open only for a plugin that
+        declares no ``config_spec``: a declared plugin reads its section
+        through its spec alone, so the raw call there is a
+        ``ContractViolation`` -- one door per plugin keeps a declared section
+        from being read past its declared types.
+
+        Setup-only in both forms: outside setup there is no plugin the
         question could be about, and asking raises. The mapping is the merged
         snapshot and must not be mutated.
+        """
+        ...
+
+    @overload
+    def config(self, spec: type[SectionT]) -> SectionT:
+        """This plugin's section, converted through its declared struct.
+
+        ``spec`` must be the struct the plugin declared as ``config_spec``: the
+        section was converted at plan time -- defaults applied, constraints
+        enforced, unknown keys refused -- and the instance handed back is
+        frozen. Naming a struct the plugin did not declare is a
+        ``ContractViolation``; there is no second, ad-hoc conversion path.
+
+        Setup-only, like the raw form.
         """
         ...
 

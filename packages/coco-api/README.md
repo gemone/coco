@@ -39,6 +39,53 @@ non-streaming. The keyword is a breaking change for existing implementations:
 every `Model` must accept `on_delta` in `complete`; the in-tree adapters are
 updated. `Delta`, `DeltaKind` and `DeltaSink` are exported from `coco.api`.
 
+## Declaring configuration
+
+A plugin declares its configuration as a struct. The struct is the definition:
+field names are the section's keys, the annotations are the types and
+constraints, the defaults are the effective values, and the struct's docstring
+is the description `coco explain <plugin>` prints beside the current values.
+
+```python
+class MyConfig(Section, frozen=True):
+    """The plugin's section, described for ``coco explain``."""
+
+    retries: Annotated[int, msgspec.Meta(ge=1)] = 3
+
+
+class MyPlugin(Plugin):
+    config_spec = MyConfig
+```
+
+The plugin reads its section through the spec, and only through the spec --
+`ctx.config(MyConfig).retries`. The section was converted at plan time, so the
+handed-back instance is frozen, defaults applied, constraints enforced, and
+unknown keys refused. For a plugin that declares no `config_spec`, the raw
+`ctx.config()` call still returns the verbatim `[<plugin>]` table; a declared
+plugin's raw call is a `ContractViolation` -- one door per plugin keeps a
+declared section from being read past its declared types.
+
+Fields follow the registration spec. Every field states four things: the key
+(the field name), the type and constraints (the annotation), the default (the
+effective value -- there are no "absent means something else" fields), and the
+description (prose in the struct docstring). The kinds a field may take:
+
+- **bool** exact: `enabled: bool = False`; a bool never stands in for a number.
+- **int and float** with `Annotated[int, msgspec.Meta(ge=1)]` value bounds; a
+  numeric string converts (`"3"` → `3`), a bool does not.
+- **enum**: `Literal["project", "machine"]`.
+- **text**: `profile: str = "default"`.
+- **path**: a string, `~` expanded, its relative base stated in the field
+  prose, empty meaning the default location.
+- **credential name**: the `credentials.yaml` name, read through `ctx.secret`;
+  the secret itself never sits in config.
+- **lists and free mappings**.
+- **nested `Section`**: `journal: JournalConfig = JournalConfig()`.
+
+A field never reads an environment variable (the shipped legacy exceptions say
+so in their field prose), and unknown keys are refused: a typo in a section is
+a configuration error naming the field.
+
 Third-party plugins declare a dependency on this distribution:
 
 ```toml
