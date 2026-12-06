@@ -123,6 +123,27 @@ async def test_the_tool_prompt_stays_plain_text():
     assert prompt.text.endswith('write_thing {"path": "x"}')
 
 
+async def test_the_instruction_steers_heredoc_fed_work_to_the_tools():
+    """The judge's rule for input-fed work: a heredoc or a pipe feeding an
+    interpreter or a file-writing command is medium at best and denied with
+    the dedicated tool named -- and the closed protocol and the fail-closed
+    sentence ride along in the same instruction."""
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "heredoc"}')
+
+    await review(model, tool=WriteTool())
+
+    text = model.calls[0][0].text
+    assert "heredoc" in text and "write_file" in text
+    for shape in (
+        '{"risk": "low", "decision": "allow"}',
+        '{"risk": "medium", "decision": "ask", "reason": "..."}',
+        '{"risk": "medium", "decision": "deny", "reason": "..."}',
+        '{"risk": "high", "decision": "deny", "reason": "..."}',
+    ):
+        assert shape in text
+    assert "fail closed: choose ask, never allow" in text
+
+
 async def test_a_reply_wrapped_in_prose_or_a_fence_still_yields_the_verdict():
     """A verdict wrapped in a code fence or in prose: the whole reply fails to
     parse, the first balanced ``{...}`` block carries the answer."""

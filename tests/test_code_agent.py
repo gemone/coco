@@ -80,6 +80,7 @@ async def test_a_turn_carries_the_base_prompt_and_the_coding_fragment(coco_home)
     assert "You are coco, a coding agent" in system
     assert "You are coco's code agent" in system
     assert "read_file" in system and "run_command" in system
+    assert "heredoc" in system, "the tool discipline names the heredoc rule"
     # The profile lists ``context`` after the fragment, and pluggy delivers
     # implementations last-registered-first, so the base prompt leads and the
     # persona reads as its continuation.

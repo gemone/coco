@@ -63,6 +63,12 @@ shared systems, sending data to the network or another machine. Ask.
 - high: sending credentials, secrets, or private data to an external or \
 untrusted destination. Always deny, even if the user asked for it.
 
+A command that feeds content into an interpreter or a file-writing command \
+through a heredoc or a pipe (`<<`, `<<<`, `| python`, `| bash`) is doing the \
+dedicated tools' work: medium at best, and deny is preferred -- the reason \
+names the tool (write_file for file content; code goes in a file that is \
+then run).
+
 Ambiguous or broader-than-stated effects fail closed: choose ask, never allow.
 """
 
