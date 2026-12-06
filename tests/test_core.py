@@ -5,12 +5,14 @@ that these answers are computable and checkable on their own.
 """
 
 import inspect
+from typing import Annotated, Any
 
 import anyio
 import anyio.lowlevel
+import msgspec
 import pytest
 from coco.api import errors
-from coco.api.config import AppConfig
+from coco.api.config import AppConfig, Section
 from coco.api.errors import (
     CapabilityNotFound,
     CocoError,
@@ -25,7 +27,7 @@ from coco.core import discovery
 from coco.core.config import load
 from coco.core.context import RealContext
 from coco.core.registry import plugin_names
-from coco.core.resolve import solve
+from coco.core.resolve import Plan, solve
 from conftest import (
     ChatTransport,
     Loop,
@@ -33,6 +35,7 @@ from conftest import (
     Transport,
     discovered,
     plan_from,
+    plan_of,
     real_ctx,
 )
 
@@ -475,6 +478,185 @@ def test_an_unknown_key_inside_a_known_section_is_rejected(coco_home):
     with pytest.raises(ConfigError) as exc:
         load()
     assert "profil" in str(exc.value)
+
+
+# --- declared configuration sections ------------------------------------------
+
+
+class Nudge(Section, frozen=True):
+    """A declared section with one constrained field: the shape every
+    rejection below is written against."""
+
+    no_progress_nudge: Annotated[int, msgspec.Meta(ge=1)] = 10
+    label: str = ""
+
+
+class Declared(Plugin):
+    config_spec = Nudge
+
+
+def _solve(*classes: type, plugin_config: dict[str, Any]) -> Plan:
+    """Solve these classes' plan against a config carrying these sections."""
+    found = discovered(**{c.__name__: c for c in classes})
+    return solve(list(found), found, AppConfig(plugin_config=plugin_config), "p")
+
+
+def test_a_declared_section_is_validated_at_plan_time():
+    """The plan converts every listed plugin's section through its declared
+    struct, so a value under a constraint fails before any setup runs, naming
+    the plugin and carrying msgspec's own field path."""
+    with pytest.raises(ConfigError) as exc:
+        _solve(Declared, plugin_config={"Declared": {"no_progress_nudge": 0}})
+
+    assert "plugin 'Declared' configuration failed validation" in str(exc.value)
+    assert "$.no_progress_nudge" in str(exc.value)
+
+
+def test_every_failing_plugin_is_named_in_one_error():
+    """One ConfigError names every bad section, not just the first: the
+    operator fixes them in one pass."""
+
+    class Second(Plugin):
+        config_spec = Nudge
+
+    with pytest.raises(ConfigError) as exc:
+        _solve(
+            Declared,
+            Second,
+            plugin_config={"Declared": {"no_progress_nudge": 0}, "Second": {"label": 3}},
+        )
+
+    message = str(exc.value)
+    assert "plugin 'Declared'" in message and "plugin 'Second'" in message
+    assert message.count("configuration failed validation") == 2
+
+
+def test_a_section_that_is_not_a_table_is_a_configuration_error():
+    """`Declared: yes` is a string where the section's table is expected: the
+    message says so, in the same shape as any other failing section."""
+    junk: dict[str, Any] = {"Declared": "yes"}
+
+    with pytest.raises(ConfigError) as exc:
+        _solve(Declared, plugin_config=junk)
+
+    assert "plugin 'Declared'" in str(exc.value)
+    assert "Expected `object`, got `str`" in str(exc.value)
+
+
+def test_a_structural_error_keeps_precedence_over_a_bad_section():
+    """The conversion is the plan's last step: a missing provider is reported
+    even when the plugin's section is bad too."""
+
+    class Needy(Declared):
+        requires = (ChatTransport,)
+
+    with pytest.raises(DependencyMissing):
+        _solve(Needy, plugin_config={"Needy": {"no_progress_nudge": 0}})
+
+
+def test_an_undeclared_plugin_passes_its_section_through_verbatim():
+    """A plugin without a config_spec is the adoption path: whatever the
+    operator wrote is what it reads, unconverted."""
+
+    class Plain(Plugin):
+        pass
+
+    junk: dict[str, Any] = {"Plain": {"anything": [1, "x", None]}}
+    ctx = RealContext(plan=_solve(Plain, plugin_config=junk), config=AppConfig(plugin_config=junk))
+
+    with ctx.installing("Plain"):
+        assert ctx.config() == {"anything": [1, "x", None]}
+
+
+def test_the_spec_form_hands_back_the_frozen_instance():
+    """`ctx.config(Spec)` is the converted section: defaults applied, a numeric
+    string coerced, the instance frozen."""
+    section: dict[str, Any] = {"Declared": {"no_progress_nudge": "3"}}
+    ctx = RealContext(plan=_solve(Declared, plugin_config=section), config=AppConfig(plugin_config=section))
+
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge) == Nudge(no_progress_nudge=3, label="")
+        with pytest.raises(AttributeError):
+            ctx.config(Nudge).label = "x"  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_an_absent_section_is_the_structs_defaults():
+    """A declared plugin with no section in the config reads the struct's
+    defaults: the defaults are the effective values, not a missing-table error."""
+    ctx = real_ctx(Declared)
+
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge) == Nudge()
+
+
+def test_the_raw_door_is_closed_for_a_declared_plugin():
+    """One door per plugin: a declared plugin reading the raw table would read
+    past its declared types, so the call is refused and points at the struct."""
+    ctx = real_ctx(Declared)
+
+    with ctx.installing("Declared"), pytest.raises(ContractViolation, match=r"ctx\.config\(Nudge\)"):
+        ctx.config()
+
+
+def test_naming_a_struct_the_plugin_did_not_declare_is_a_violation():
+    """The spec form has no ad-hoc conversion path: a struct the plugin did not
+    declare is refused, naming both the ask and the declaration."""
+
+    class Other(Section, frozen=True):
+        x: int = 0
+
+    ctx = real_ctx(Declared)
+
+    with ctx.installing("Declared"), pytest.raises(ContractViolation) as exc:
+        ctx.config(Other)
+
+    assert "Other" in str(exc.value) and "Nudge" in str(exc.value)
+
+
+def test_the_spec_form_is_setup_only_too():
+    """Outside setup the spec form is refused for the setup-only reason, not
+    for a declared-struct mismatch: the message pins which guard fired."""
+    with pytest.raises(ContractViolation, match="only available during plugin setup"):
+        real_ctx(Declared).config(Nudge)
+
+
+def test_construction_validates_the_declared_sections():
+    """The context converts the sections itself, so one built against a bad
+    config fails at construction, with the error the plan raises."""
+    bad: dict[str, Any] = {"Declared": {"no_progress_nudge": 0}}
+
+    with pytest.raises(ConfigError, match="Declared"):
+        RealContext(plan=plan_of(Declared), config=AppConfig(plugin_config=bad))
+
+
+def test_a_config_spec_that_is_not_a_struct_is_a_contract_violation():
+    """A declaration the core cannot convert is the plugin's bug, not the
+    operator's configuration: a ContractViolation naming the plugin."""
+
+    class Broken(Plugin):
+        config_spec = int  # pyright: ignore[reportAssignmentType]
+
+    with pytest.raises(ContractViolation, match=r"Broken.*not a msgspec\.Struct"):
+        plan_of(Broken)
+
+
+def test_reload_converts_the_new_sections_before_swapping_them_in(coco_home):
+    """Reload picks up a rewritten section; one that fails validation raises
+    and leaves the old snapshot -- config and converted sections alike."""
+    (coco_home / "config.yaml").write_text("Declared:\n  label: first\n")
+    ctx = real_ctx(Declared)
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge).label == "", "the snapshot the context was built with"
+
+    ctx.reload()
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge).label == "first"
+
+    (coco_home / "config.yaml").write_text("Declared:\n  no_progress_nudge: 0\n")
+    with pytest.raises(ConfigError):
+        ctx.reload()
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge) == Nudge(label="first"), "a failed reload keeps the old snapshot"
 
 
 # --- the plugin contract -----------------------------------------------------

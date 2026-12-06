@@ -17,22 +17,23 @@ from collections.abc import Awaitable, Iterable, Iterator, Mapping
 import contextlib
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar, cast, overload
 
 import anyio
 import pluggy
-from coco.api.config import AppConfig
+from coco.api.config import AppConfig, Section
 from coco.api.context import Context, EventHandler, ShutdownCallback, Subscription
 from coco.api.errors import CapabilityNotFound, ContractViolation
 from coco.api.hooks import PLUGGY_PROJECT
 from coco.api.models import Event
-from coco.core import paths
+from coco.core import paths, sections
 from coco.core.constants import SHUTDOWN_TIMEOUT
 from coco.core.credentials import load as load_credentials
 from coco.core.crypto import decrypt, is_encrypted, load_or_create_keyfile
 from coco.core.resolve import Plan, names
 
 T = TypeVar("T")
+SectionT = TypeVar("SectionT", bound=Section)
 
 
 class RealContext(Context):
@@ -54,6 +55,15 @@ class RealContext(Context):
         #: The spec classes already declared, so the contract's several
         #: contributors can each declare it without racing the first.
         self._specs: set[type] = set()
+
+        #: Each plan entry's declared section struct (``None`` = the raw table
+        #: passes through), and every listed section already converted through
+        #: it. ``config`` hands these out; a section that fails conversion is a
+        #: ConfigError here, before any setup runs, exactly as at plan time.
+        self._config_specs: dict[str, type[Section] | None] = {
+            entry.key: getattr(entry.cls, "config_spec", None) for entry in plan.order
+        }
+        self._configs = sections.configs(plan.order, config.plugin_config)
 
         #: (capability, implementation name) -> (owner, object). The canonical
         #: map: the owner can never disagree with the capability it was
@@ -93,11 +103,20 @@ class RealContext(Context):
         outside it, so a stale plugin's name can never be mistaken for one's own."""
         return self._current or ""
 
-    # The spec-form door is contract-only until the plan validates declared
-    # sections and hands out their converted instances; the raw table is all
-    # the core serves today.
-    def config(self) -> Mapping[str, Any]:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """This plugin's own configuration table; empty when it has none.
+    @overload
+    def config(self) -> Mapping[str, Any]: ...
+
+    @overload
+    def config(self, spec: type[SectionT]) -> SectionT: ...
+
+    def config(self, spec: type[Section] | None = None) -> Mapping[str, Any] | Section:
+        """This plugin's section: the raw table, or the instance of its declared struct.
+
+        One door per plugin. A plugin that declares no ``config_spec`` reads the
+        raw table; a declared plugin reads the converted, frozen instance through
+        its struct alone -- the raw call there would read past the declared types,
+        so it is a ``ContractViolation``, as is naming a struct the plugin did
+        not declare.
 
         Setup-time, like every other door here: outside setup there is no
         plugin whose configuration could be meant, so asking is a violation
@@ -105,7 +124,23 @@ class RealContext(Context):
         """
         if self._current is None:
             raise ContractViolation("configuration is only available during plugin setup")
-        return self._app_config.plugin_config.get(self._current, {})
+        declared = self._config_specs.get(self._current)
+        if spec is None:
+            if declared is not None:
+                raise ContractViolation(
+                    f"plugin {self._current!r} declares its configuration; "
+                    f"read it through ctx.config({declared.__name__})"
+                )
+            return self._app_config.plugin_config.get(self._current, {})
+        if spec is not declared:
+            named = declared.__name__ if declared is not None else "no config_spec"
+            raise ContractViolation(
+                f"plugin {self._current!r} asked for its configuration as {spec.__name__!r}; "
+                f"it declares {named}"
+            )
+        # Reached only for a plan key whose declared struct `spec` is, and the
+        # plan converted every such key: the instance is there, already frozen.
+        return cast(Section, self._configs[self._current])
 
     def store(self, name: str) -> Path:
         """The plugin's declared storage slot.
@@ -309,13 +344,18 @@ class RealContext(Context):
         """Re-read the data the assembly reads, without re-solving it.
 
         The plan and the capability table stay as they are. The app config is
-        re-read from disk and the decoded credentials are dropped, so the next
-        ``secret`` call sees the file as it is now. Re-resolving the assembly
-        is a restart, not a reload.
+        re-read from disk, its declared sections converted again, and the
+        decoded credentials are dropped, so the next ``secret`` call sees the
+        file as it is now. Both are computed before either is swapped in: a
+        config that fails to load or to validate leaves the old snapshot in
+        place. Re-resolving the assembly is a restart, not a reload.
         """
         from coco.core.config import load
 
-        self._app_config = load()
+        app = load()
+        converted = sections.configs(self._plan.order, app.plugin_config)
+        self._app_config = app
+        self._configs = converted
         self._secrets = None
 
     def secret(self, name: str) -> str | None:

@@ -5,7 +5,11 @@ the commands a user types, because the acceptance claim -- "an empty profile
 starts and exits 0" -- is only true if the command does that.
 """
 
+from typing import Annotated
+
+import msgspec
 import pytest
+from coco.api.config import Section
 from coco.api.errors import DiscoveryError
 from coco.api.plugin import Plugin
 from coco.cli import app
@@ -171,6 +175,54 @@ def test_run_reports_an_unreadable_config_and_exits_two(coco_home):
 
     assert result.exit_code == 2
     assert "not valid YAML" in result.output
+
+
+# --- a declared section that fails validation: every command reports it -------
+
+
+class Nudge(Section, frozen=True):
+    no_progress_nudge: Annotated[int, msgspec.Meta(ge=1)] = 10
+
+
+class Declared(Plugin):
+    config_spec = Nudge
+
+
+@pytest.fixture
+def failing_section(coco_home, monkeypatch):
+    """A plugin with a declared section, listed by one profile, whose section
+    in the config fails validation. The bundled default profile lists nothing
+    and keeps passing: the verdict is the profile's, not the config's alone."""
+    monkeypatch.setattr(discovery, "plugins", lambda: {"x": entry("x", Declared)})
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "bad.yaml").write_text("plugins: [x]\n")
+    (coco_home / "config.yaml").write_text("x:\n  no_progress_nudge: 0\n")
+
+
+def test_doctor_names_the_failing_section_and_still_sweeps_the_rest(failing_section):
+    """`doctor` prints what solve raises: the profile listing the plugin fails
+    with the plugin and the field named; a profile that does not list it is ok."""
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert "bad: FAIL — plugin 'x' configuration failed validation:" in result.output
+    assert "$.no_progress_nudge" in result.output
+    assert "default: ok" in result.output
+
+
+def test_explain_reports_a_failing_section_and_exits_two(failing_section):
+    result = runner.invoke(app, ["explain", "-p", "bad"])
+
+    assert result.exit_code == 2
+    assert "plugin 'x' configuration failed validation" in result.output
+
+
+def test_run_reports_a_failing_section_and_exits_two(failing_section):
+    """The failure is the plan's, so it surfaces before any setup runs."""
+    result = runner.invoke(app, ["run", "-p", "bad"])
+
+    assert result.exit_code == 2
+    assert "plugin 'x' configuration failed validation" in result.output
 
 
 # --- the secret facade: values never sit on disk in plaintext -----------------

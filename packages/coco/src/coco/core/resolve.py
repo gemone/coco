@@ -17,6 +17,7 @@ from coco.api.errors import (
     DependencyMissing,
     DiscoveryError,
 )
+from coco.core import sections
 from coco.core.discovery import Discovered
 
 
@@ -185,8 +186,10 @@ def solve(
         for item in discovered.values()
         for cap, _ in item.cls.provides
     }
-    return Plan(
-        order=tuple(_toposort(entries, providers)),
-        selected=_selected(providers, config, universe),
-        profile=profile,
-    )
+    order = _toposort(entries, providers)
+    selected = _selected(providers, config, universe)
+    # Last, so a structural error -- a cycle, a missing provider, a bad select --
+    # keeps precedence over a bad section. The raise is the point: the converted
+    # instances are built again where they are handed out, never carried on the plan.
+    sections.configs(order, config.plugin_config)
+    return Plan(order=tuple(order), selected=selected, profile=profile)
