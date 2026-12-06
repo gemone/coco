@@ -3019,6 +3019,59 @@ async def test_a_configured_allow_rule_extends_the_built_ins():
     assert reviews == [{"call": "t1", "text": "allowed by rule uv run mypy:*"}]
 
 
+@pytest.mark.parametrize(
+    "config",
+    [{}, {"builtin_rules": True}],
+    ids=["absent", "explicit-true"],
+)
+async def test_builtin_rules_default_keeps_the_built_ins(config: dict) -> None:
+    """Without the key -- or with it true -- the built-in inspection set stays
+    on: ``ls -la`` is the approval, no gate ask."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "ls -la"}'),)),
+        Message.agent("done"),
+        loop_config=config,
+        tool_plugin=CommandTools,
+        gate=True,
+    )
+
+    assert CommandTool.ran_with == [{"command": "ls -la"}]
+    assert StubGate.asked == []
+
+
+async def test_builtin_rules_false_leaves_the_builtin_heads_to_the_gate():
+    """``builtin_rules: false`` switches the built-in inspection set off:
+    ``ls -la`` matches nothing, so the gate decides."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "ls -la"}'),)),
+        Message.agent("done"),
+        loop_config={"builtin_rules": False},
+        tool_plugin=CommandTools,
+        gate=True,
+        gate_answer=False,
+    )
+
+    assert StubGate.asked == [("run_command", "run_command · ls -la")]
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_builtin_rules_false_keeps_the_configured_allow():
+    """With the built-ins off, a configured ``allow`` rule still approves:
+    the switch only removes the inspection set, never the operator's own
+    rules."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat foo"}'),)),
+        Message.agent("done"),
+        loop_config={"builtin_rules": False, "allow": ["cat:*"]},
+        tool_plugin=CommandTools,
+    )
+
+    assert CommandTool.ran_with == [{"command": "cat foo"}]
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews == [{"call": "t1", "text": "allowed by rule cat:*"}]
+
+
 class RuleHook(FacadePlugin):
     """A ``command_rule`` double: the scripted verdict answers every consult;
     ``None`` declines; ``failure`` raises like a broken plugin. Records the

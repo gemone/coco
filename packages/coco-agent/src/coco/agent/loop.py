@@ -785,7 +785,9 @@ class AgentLoop(Plugin, Loop):
     compound command splits on the shell's separator row (quote-aware, per
     the table in this module), every subcommand must match an allow rule in
     its own directory, and any deny match refuses -- deny first, even under
-    an ``allow`` policy. Rule hooks (``CommandRuleSpec``) answer between the
+    an ``allow`` policy. ``builtin_rules`` (default true) adds the built-in
+    read-only inspection set to the allow side; false leaves only the
+    configured rules. Rule hooks (``CommandRuleSpec``) answer between the
     static rules and the review, for the commands a plugin knows. Rules sit
     before review: an allow rule or hook is the approval (a REVIEW line
     names it), a deny refuses without a reviewer round-trip; these rules are
@@ -818,6 +820,7 @@ class AgentLoop(Plugin, Loop):
         self._permissions: dict[str, str] = {}
         self._allows: tuple[_Rule, ...] = ()
         self._denies: tuple[_Rule, ...] = ()
+        self._builtin_rules = True
         self._strict_final_answer = False
         self._tool_result_chars = _TOOL_RESULT_CHARS
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
@@ -836,6 +839,7 @@ class AgentLoop(Plugin, Loop):
         self._shell = shell_name()
         self._allows = _rules(section.get("allow"))
         self._denies = _rules(section.get("deny"))
+        self._builtin_rules = section.get("builtin_rules", True) is not False
         self._strict_final_answer = section.get("strict_final_answer") is True
         raw = section.get("tool_result_chars")
         if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
@@ -1752,7 +1756,7 @@ class AgentLoop(Plugin, Loop):
                     return "deny", rule.command
             if ">" in sub or "<" in sub or "$(" in sub or "`" in sub:
                 return None
-            for rule in (*self._allows, *_BUILTIN_ALLOWS[self._shell]):
+            for rule in (*self._allows, *(_BUILTIN_ALLOWS[self._shell] if self._builtin_rules else ())):
                 if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path, cwd, home):
                     first = first or rule.command
                     break
