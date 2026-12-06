@@ -577,6 +577,70 @@ def test_explain_core_lists_the_set_core_values(coco_home):
     assert "(none -- defaults apply)" not in result.output
 
 
+# --- SET labels: each value names the layer that set it ------------------------
+
+
+def test_explain_labels_the_deepest_layer_per_set_key(guard_plugin, coco_home):
+    """The labels follow the merge: a key set in all three layers names the
+    ``profiles.<name>`` override, a key set in carried and global names the
+    global layer, a key set in the profile file alone names it -- one label
+    per key, and keys nobody set stay off SET."""
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "mine.yaml").write_text(
+        "plugins: []\n"
+        "work-guard:\n"
+        "  no_progress_nudge: 1\n"
+        "  mode: off\n"
+        "  no_progress_stop: 5\n"
+    )
+    (coco_home / "config.yaml").write_text(
+        "core:\n"
+        "  profile: mine\n"
+        "work-guard:\n"
+        "  no_progress_nudge: 4\n"
+        "  mode: guard\n"
+        "profiles:\n"
+        "  mine:\n"
+        "    work-guard:\n"
+        "      no_progress_nudge: 80\n"
+    )
+
+    result = runner.invoke(app, ["explain", "work-guard"])
+
+    assert result.exit_code == 0, result.output
+    assert "  no_progress_nudge: 80  (profiles:mine)" in result.output
+    assert "  mode: guard  (config)" in result.output
+    assert "  no_progress_stop: 5  (profile:mine)" in result.output
+    assert "  enabled:" not in result.output, "keys nobody set stay off SET"
+
+
+def test_explain_labels_a_carried_value_when_it_is_the_only_layer(guard_plugin, coco_home):
+    """A profile file's section alone on the chain labels ``profile:<name>``."""
+    (coco_home / "profiles").mkdir()
+    (coco_home / "profiles" / "mine.yaml").write_text(
+        "plugins: []\nwork-guard:\n  no_progress_nudge: 3\n"
+    )
+    (coco_home / "config.yaml").write_text("core:\n  profile: mine\n")
+
+    result = runner.invoke(app, ["explain", "work-guard"])
+
+    assert result.exit_code == 0, result.output
+    assert "  no_progress_nudge: 3  (profile:mine)" in result.output
+    assert "(none -- defaults apply)" not in result.output
+
+
+def test_explain_labels_a_global_value_config_without_any_chain(guard_plugin, coco_home):
+    """With no profile sections and no overrides the global layer is the whole
+    chain, and the label names it."""
+    (coco_home / "config.yaml").write_text("work-guard:\n  no_progress_nudge: 4\n")
+
+    result = runner.invoke(app, ["explain", "work-guard"])
+
+    assert result.exit_code == 0, result.output
+    assert "  no_progress_nudge: 4  (config)" in result.output
+    assert "  mode:" not in result.output
+
+
 # --- the secret facade: values never sit on disk in plaintext -----------------
 
 

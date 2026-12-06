@@ -24,7 +24,7 @@ from coco.agent.catalogue import CatalogueError, providers
 from coco.api.config import AppConfig, CoreConfig
 from coco.api.errors import RATE_LIMITED, ConfigError, CocoError, DiscoveryError, ProviderError
 from coco.core import discovery, registry, sections
-from coco.core.config import load
+from coco.core.config import load, plugin_tables
 from coco.core.credentials import load as load_credentials
 from coco.core.plan import plan_for
 from coco.core.paths import data_home, state_home
@@ -130,9 +130,12 @@ def explain(
 def _explain_plugin(key: str) -> None:
     """``coco explain <key>``: one plugin's declared definition -- or the core's
     own, for ``core`` -- with the values the operator's files set on top of the
-    defaults. The definition prints first: an operator diagnosing a bad section
-    wants the shape and the current values, then the error from the one
-    conversion path, styled like every other startup failure."""
+    defaults, each labeled with the layer that set it. The chain is the current
+    profile's, rebuilt through the same merge the plan computes, so SET names
+    the winner a run would take. The definition prints first: an operator
+    diagnosing a bad section wants the shape and the current values, then the
+    error from the one conversion path, styled like every other startup
+    failure."""
     try:
         found = discovery.plugins()
         config = load()
@@ -149,7 +152,17 @@ def _explain_plugin(key: str) -> None:
 
     entry = found[key]
     spec = getattr(entry.cls, "config_spec", None)
-    raw = config.plugin_config.get(key, {})
+    # The current profile's chain, rebuilt so SET can say which layer set each
+    # value. A current profile that cannot resolve contributes no carried
+    # sections -- the definition surface keeps answering; the plan commands
+    # are the ones that refuse the name.
+    name = config.core.profile
+    try:
+        carried = registry.profile(name, registry.profile_files(config)).carried
+    except CocoError:
+        carried = {}
+    overrides = config.profiles.get(name, {})
+    raw = plugin_tables(config, carried, name).get(key, {})
     if spec is None:
         typer.echo(
             f"plugin {key!r} declares no configuration; its [{key}] section passes through verbatim"
@@ -166,7 +179,15 @@ def _explain_plugin(key: str) -> None:
             _fail(exc)
         raise typer.Exit(code=2)
 
-    _print_definition(key, spec, f"{key}  ({entry.dist} {entry.version})", _table(raw))
+    section = _table(raw)
+    labels = _set_labels(
+        section,
+        _table(carried.get(key, {})),
+        _table(config.plugin_config.get(key, {})),
+        _table(overrides.get(key, {})),
+        name,
+    )
+    _print_definition(key, spec, f"{key}  ({entry.dist} {entry.version})", section, labels)
     try:
         sections.configs((entry,), {key: raw})
     except CocoError as exc:
@@ -201,10 +222,12 @@ def _print_definition(
     spec: type[msgspec.Struct],
     header: str,
     section: Mapping[str, object],
+    labels: Mapping[str, str] | None = None,
 ) -> None:
     """The definition: header line, section name, the struct's docstring
     re-indented to two spaces, the FIELDS table, then SET for the keys
-    ``section`` actually carries, in the struct's field order."""
+    ``section`` actually carries, in the struct's field order, each with its
+    source label when one is given."""
     docs = sections.definition(spec)
     typer.echo(header)
     typer.echo(f"section: {key}")
@@ -232,7 +255,10 @@ def _print_definition(
         typer.echo("  (none -- defaults apply)")
         return
     for name, value in rows:
-        typer.echo(f"  {name}: {_value_text(value)}")
+        line = f"  {name}: {_value_text(value)}"
+        if labels is not None and name in labels:
+            line = f"{line}  {labels[name]}"
+        typer.echo(line)
 
 
 def _value_text(value: object) -> str:
@@ -248,6 +274,32 @@ def _table(raw: object) -> Mapping[str, object]:
     keys to list, and the one conversion path still reports it after the
     definition prints."""
     return raw if isinstance(raw, dict) else {}
+
+
+def _set_labels(
+    section: Mapping[str, object],
+    carried: Mapping[str, object],
+    global_table: Mapping[str, object],
+    overrides: Mapping[str, object],
+    profile: str,
+) -> dict[str, str]:
+    """A label per SET key naming the layer that set it: the ``profiles.<name>``
+    override wins, then the global table, then the profile file's carried
+    sections -- the deepest layer that mentions the key, the same per-key
+    winner the one-level merge takes. ``carried``, ``global_table`` and
+    ``overrides`` are the one plugin's section as each layer holds it. Every
+    key in the merged section comes from one of the three, so a merged key
+    never misses its label; a key set nowhere is not in the section and stays
+    off SET with the defaults."""
+    labels: dict[str, str] = {}
+    for field in section:
+        if field in overrides:
+            labels[field] = f"(profiles:{profile})"
+        elif field in global_table:
+            labels[field] = "(config)"
+        elif field in carried:
+            labels[field] = f"(profile:{profile})"
+    return labels
 
 
 @app.command()
