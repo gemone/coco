@@ -425,6 +425,154 @@ def test_a_higher_layer_omitting_a_key_leaves_the_lower_layers_value(tmp_path, c
     assert config.plugin_config == {"myplugin": {"a": 1}}
 
 
+# --- import ----------------------------------------------------------------------
+
+
+def test_imported_documents_merge_before_the_importing_file(coco_home):
+    """``import:`` pulls other documents in. Theirs merge first, a later entry
+    overriding an earlier one; the importing file's own keys override all of
+    them -- through the same one-level merge the layers use."""
+    (coco_home / "a.yaml").write_text("core:\n  profile: from-a\nselect:\n  Chat: a\n  Loop: l\n")
+    (coco_home / "b.yaml").write_text("core:\n  profile: from-b\n")
+    (coco_home / "config.yaml").write_text("import: [a.yaml, b.yaml]\nselect:\n  Chat: main\n")
+
+    config = load()
+
+    assert config.core.profile == "from-b", "a later import overrides an earlier one"
+    assert config.select == {"Chat": "main", "Loop": "l"}, (
+        "the importing file's key won, and the import's other key survived"
+    )
+
+
+def test_a_glob_import_expands_in_sorted_order(coco_home):
+    """A pattern entry expands to its matches sorted by name, so which file
+    wins does not depend on the directory's order; non-matching files stay out."""
+    parts = coco_home / "config.d"
+    parts.mkdir()
+    (parts / "c.yaml").write_text("myplugin:\n  from: c\n  only_c: 1\n")
+    (parts / "a.yaml").write_text("myplugin:\n  from: a\n")
+    (parts / "b.yaml").write_text("myplugin:\n  from: b\n")
+    (parts / "notes.txt").write_text("not: yaml\n")
+    (coco_home / "config.yaml").write_text("import: ['config.d/*.yaml']\n")
+
+    assert load().plugin_config == {"myplugin": {"from": "c", "only_c": 1}}
+
+
+def test_a_glob_import_that_matches_nothing_imports_nothing(coco_home):
+    (coco_home / "config.yaml").write_text("import: ['config.d/*.yaml']\nmyplugin:\n  a: 1\n")
+
+    assert load().plugin_config == {"myplugin": {"a": 1}}
+
+
+def test_a_missing_explicit_import_is_a_config_error(coco_home):
+    """A plain entry names one file: a missing one is a typo, refused -- never
+    read as the empty document a missing layer is."""
+    (coco_home / "config.yaml").write_text("import: [missing.yaml]\n")
+
+    with pytest.raises(ConfigError) as exc:
+        load()
+
+    assert str(exc.value) == f"{coco_home / 'config.yaml'}: imported path does not exist: missing.yaml"
+
+
+def test_an_import_cycle_names_the_chain(coco_home):
+    (coco_home / "a.yaml").write_text("import: [b.yaml]\n")
+    (coco_home / "b.yaml").write_text("import: [a.yaml]\n")
+    (coco_home / "config.yaml").write_text("import: [a.yaml]\n")
+
+    with pytest.raises(ConfigError) as exc:
+        load()
+
+    a, b = (coco_home / "a.yaml").resolve(), (coco_home / "b.yaml").resolve()
+    assert str(exc.value) == f"import cycle: {a} -> {b} -> {a}"
+
+
+def test_an_import_that_is_not_a_list_of_strings_is_rejected(coco_home):
+    for bad in ("import: config.d/*.yaml\n", "import: [a.yaml, 2]\n"):
+        (coco_home / "config.yaml").write_text(bad)
+
+        with pytest.raises(ConfigError, match="import must be a list of strings"):
+            load()
+
+
+def test_the_import_key_never_reaches_the_result(coco_home):
+    """``import`` is the reader's instruction, not a section: consumed in the
+    importing file and in an imported one alike, so no plugin sees it."""
+    (coco_home / "a.yaml").write_text("import: []\n")
+    (coco_home / "config.yaml").write_text("import: [a.yaml]\n")
+
+    assert "import" not in load().plugin_config
+
+
+def test_an_absolute_import_is_rejected(coco_home):
+    """Entries are relative to the importing file. An absolute one is refused
+    in both forms alike -- a plain path would otherwise work where a pattern
+    cannot, and either would escape the layer's directory."""
+    (coco_home / "a.yaml").write_text("core:\n  profile: a\n")
+
+    for entry in ("/etc/coco/*.yaml", str(coco_home / "a.yaml")):
+        (coco_home / "config.yaml").write_text(f"import: [{entry}]\n")
+
+        with pytest.raises(ConfigError, match="import must be relative to the importing file"):
+            load()
+
+
+def test_an_imported_plugin_section_flows_into_plugin_config(coco_home):
+    (coco_home / "plugins.yaml").write_text("myplugin:\n  option: 1\n")
+    (coco_home / "config.yaml").write_text("import: [plugins.yaml]\n")
+
+    assert load().plugin_config == {"myplugin": {"option": 1}}
+
+
+def test_each_import_resolves_beside_its_own_file(coco_home, tmp_path, monkeypatch):
+    """An imported file's imports are relative to *that* file, and the project
+    layer's imports sit in the project's own directory: a nested import and a
+    project-layer relative path land in the same merged document."""
+    project = tmp_path / "project"
+    (project / ".coco" / "deeper").mkdir(parents=True)
+    (project / ".coco" / "deeper" / "leaf.yaml").write_text("myplugin:\n  b: 2\n")
+    (project / ".coco" / "extra.yaml").write_text("import: [deeper/leaf.yaml]\nmyplugin:\n  a: 1\n")
+    (project / ".coco" / "config.yaml").write_text("import: [./extra.yaml]\n")
+    monkeypatch.chdir(project)
+
+    assert load().plugin_config == {"myplugin": {"a": 1, "b": 2}}
+
+
+def test_the_layer_merge_sits_on_top_of_the_imports(coco_home, tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    (project / ".coco").mkdir(parents=True)
+    (coco_home / "a.yaml").write_text("core:\n  profile: imported\n")
+    (coco_home / "config.yaml").write_text("import: [a.yaml]\n")
+    (project / ".coco" / "config.yaml").write_text("core:\n  profile: project\n")
+    monkeypatch.chdir(project)
+
+    assert load().core.profile == "project"
+
+
+def test_an_imported_file_is_read_with_the_same_guards(coco_home):
+    """A malformed import is a configuration error naming the imported file,
+    exactly like any other file the core reads."""
+    (coco_home / "a.yaml").write_text("a: 1\na: 2\n")
+    (coco_home / "config.yaml").write_text("import: [a.yaml]\n")
+
+    with pytest.raises(ConfigError, match="duplicate key") as exc:
+        load()
+
+    assert str(coco_home / "a.yaml") in str(exc.value)
+
+
+def test_a_plugin_section_split_across_files_validates_as_one(coco_home):
+    """A section assembled from several files is one table by the time the plan
+    converts it: the declared struct sees the merged whole, not a fragment."""
+    (coco_home / "nudge.yaml").write_text("Declared:\n  label: split\n")
+    (coco_home / "config.yaml").write_text("import: [nudge.yaml]\nDeclared:\n  no_progress_nudge: 2\n")
+
+    config = load()
+    ctx = RealContext(plan=plan_of(Declared), config=config)
+    with ctx.installing("Declared"):
+        assert ctx.config(Nudge) == Nudge(no_progress_nudge=2, label="split")
+
+
 def test_a_plugin_sees_only_its_own_config():
     """Config sections are namespaced by plugin key: one plugin must never read
     another's options, and a plugin with no section gets an empty mapping."""

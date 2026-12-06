@@ -1,10 +1,13 @@
 """Layered configuration.
 
-Layers stack low to high: global, then project. A key present in both layers
-merges one level deep when both values are mappings, and any other collision
-takes the later layer's value.
+Each file may import further files through a top-level ``import:`` list: the
+imported documents merge first (later entries overriding earlier ones), then
+the importing file's own keys override all of them. Layers stack low to high:
+global, then project. A key present in both layers merges one level deep when
+both values are mappings, and any other collision takes the later layer's value.
 """
 
+from pathlib import Path, PurePath
 from typing import Any
 
 import msgspec
@@ -18,6 +21,9 @@ from coco.core.yaml import read_yaml
 #: contract cannot silently demote it to plugin passthrough.
 CORE_SECTIONS = tuple(f for f in AppConfig.__struct_fields__ if f != "plugin_config")
 
+#: The characters that make an import entry a pattern rather than a path.
+_GLOB_MARKS = ("*", "?", "[")
+
 
 def _merge(low: dict[str, Any], high: dict[str, Any]) -> dict[str, Any]:
     out = dict(low)
@@ -27,6 +33,53 @@ def _merge(low: dict[str, Any], high: dict[str, Any]) -> dict[str, Any]:
         else:
             out[key] = value
     return out
+
+
+def _imported(path: Path, entries: list[str]) -> list[Path]:
+    """The files one ``import:`` list names, each relative to ``path``'s directory.
+
+    A pattern entry expands to its matches in sorted order -- an empty list when
+    nothing matches -- so the order is the file names', never the directory's.
+    A plain entry must name an existing file; a missing one is the operator's
+    typo and is refused here rather than read as an empty document. An absolute
+    entry is refused in both forms: it would escape the layer's directory, and
+    a plain one would silently work where a pattern cannot.
+    """
+    found: list[Path] = []
+    for entry in entries:
+        if PurePath(entry).is_absolute():
+            raise ConfigError(f"{path}: import must be relative to the importing file: {entry}")
+        if any(mark in entry for mark in _GLOB_MARKS):
+            found.extend(sorted(p for p in path.parent.glob(entry) if p.is_file()))
+            continue
+        target = path.parent / entry
+        if not target.is_file():
+            raise ConfigError(f"{path}: imported path does not exist: {entry}")
+        found.append(target)
+    return found
+
+
+def _document(path: Path, stack: tuple[Path, ...]) -> dict[str, Any]:
+    """One file as a merged layer: its imports' documents, then its own keys.
+
+    Imports are followed depth-first; each imported file is read with the same
+    guards and its own ``import:`` resolved relative to *that* file. ``stack``
+    is the chain of files being read, so a file that imports its own ancestor
+    is a cycle. The ``import`` key is consumed here and never reaches the
+    merged result -- it is the reader's instruction, not a section.
+    """
+    resolved = path.resolve()
+    if resolved in stack:
+        chain = (*stack[stack.index(resolved) :], resolved)
+        raise ConfigError("import cycle: " + " -> ".join(str(p) for p in chain))
+    document = read_yaml(path)
+    entries = document.pop("import", [])
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        raise ConfigError(f"{path}: import must be a list of strings")
+    merged: dict[str, Any] = {}
+    for target in _imported(path, entries):
+        merged = _merge(merged, _document(target, (*stack, resolved)))
+    return _merge(merged, document)
 
 
 def load() -> AppConfig:
@@ -40,7 +93,7 @@ def load() -> AppConfig:
     # Low to high: the user's config, then the project's. Resolved per call, not
     # at import, so a test or container can still set COCO_CONFIG_HOME.
     for layer in (paths.config_file(), paths.project_config_file()):
-        merged = _merge(merged, read_yaml(layer))
+        merged = _merge(merged, _document(layer, ()))
 
     known = {k: v for k, v in merged.items() if k in CORE_SECTIONS}
     known["plugin_config"] = {k: v for k, v in merged.items() if k not in CORE_SECTIONS}
