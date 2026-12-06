@@ -21,8 +21,12 @@ runner = CliRunner()
 
 
 @pytest.fixture(autouse=True)
-def _isolated_home(coco_home):
-    """No host config, profiles or credentials leaking into a CLI test."""
+def _isolated_home(coco_home, monkeypatch):
+    """No host config, profiles or credentials leaking into a CLI test. The
+    state and data homes follow: doctor probes the homes with a mkdir, and the
+    probe must not create directories in the developer's real home."""
+    monkeypatch.setenv("COCO_STATE_HOME", str(coco_home / "state"))
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
 
 
 def test_ls_says_so_when_nothing_is_discovered(monkeypatch):
@@ -296,6 +300,91 @@ def test_doctor_sweeps_a_profile_from_a_profile_paths_directory(coco_home):
     assert result.exit_code == 0, result.output
     assert "extra: ok (0 plugin(s))" in result.output
     assert "default: ok" in result.output
+
+
+# --- doctor probes: the homes and the secrets, never the network --------------
+
+
+def test_doctor_probes_the_homes(coco_home):
+    """The homes resolve through the same levers a run takes, and the one mkdir
+    probe creates them: the ok lines name the resolved paths."""
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert f"state home {coco_home / 'state'}: ok" in result.output
+    assert f"data home {coco_home / 'data'}: ok" in result.output
+    assert (coco_home / "state").is_dir(), "the probe creates the state home"
+    assert (coco_home / "data").is_dir(), "the probe creates the data home"
+
+
+def test_doctor_fails_when_a_home_cannot_be_created(coco_home, monkeypatch):
+    """A home under an existing file cannot be created: the probe fails, the
+    verdict is the exit code, and the resolved path is named."""
+    monkeypatch.delenv("COCO_STATE_HOME")
+    blocker = coco_home / "blocker"
+    blocker.write_text("not a directory\n")
+    (coco_home / "config.yaml").write_text(f"core:\n  paths:\n    state: {blocker / 'under'}\n")
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert f"state home {blocker / 'under'}: FAIL" in result.output
+    assert "data home" in result.output, "the probe continues to the second home"
+
+
+def _provider_table() -> str:
+    """A minimal provider entry naming one secret."""
+    return "provider:\n  glm:\n    type: openai\n    secret: glm_api_key\n    url: https://example.invalid\n"
+
+
+def test_doctor_warns_about_a_missing_provider_secret(coco_home):
+    """A provider naming a credential the credentials file lacks draws a
+    warning line; the exit stays clean because a warning is not a failure."""
+    (coco_home / "config.yaml").write_text(_provider_table())
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "secret 'glm_api_key' is not set (coco secret set glm_api_key)" in result.output
+    assert "default: ok" in result.output
+
+
+def test_doctor_is_quiet_about_a_set_provider_secret(coco_home):
+    """A credential present in the credentials file draws no line at all."""
+    from conftest import write_credentials
+
+    write_credentials(coco_home, glm_api_key="sk-glm")
+    (coco_home / "config.yaml").write_text(_provider_table())
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "is not set" not in result.output
+
+
+def test_doctor_fails_on_a_provider_table_that_cannot_be_read(coco_home):
+    """An unreadable provider table is a real configuration error: FAIL line
+    and exit 1, even though every profile still solves."""
+    (coco_home / "config.yaml").write_text("provider:\n  glm:\n    url: https://example.invalid\n")
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert "providers: FAIL" in result.output
+    assert "type is required" in result.output
+    assert "default: ok" in result.output, "the profiles still sweep clean"
+
+
+def test_doctor_fails_on_an_unreadable_credentials_file(coco_home):
+    """A credentials file whose values are not strings cannot be probed: the
+    doctor reports the failure instead of dying on it."""
+    (coco_home / "config.yaml").write_text(_provider_table())
+    (coco_home / "credentials.yaml").write_text("glm_api_key: 7\n")
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1
+    assert "credentials: FAIL" in result.output
 
 
 # --- exclusive_profiles: the binding fails every plan command ----------------

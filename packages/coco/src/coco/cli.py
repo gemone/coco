@@ -20,11 +20,14 @@ from typing import NoReturn
 import anyio
 import msgspec
 import typer
+from coco.agent.catalogue import CatalogueError, providers
 from coco.api.config import AppConfig, CoreConfig
 from coco.api.errors import RATE_LIMITED, ConfigError, CocoError, DiscoveryError, ProviderError
 from coco.core import discovery, registry, sections
 from coco.core.config import load
+from coco.core.credentials import load as load_credentials
 from coco.core.plan import plan_for
+from coco.core.paths import data_home, state_home
 from coco.core.resolve import names
 
 app = typer.Typer(
@@ -249,7 +252,9 @@ def _table(raw: object) -> Mapping[str, object]:
 
 @app.command()
 def doctor() -> None:
-    """Solve every profile without running any of them. Sweeps all, so no --profile."""
+    """Solve every profile without running any of them, then probe the global
+    surfaces a run needs: the state and data homes and the secrets the
+    providers name. Sweeps all, so no --profile. Never touches the network."""
     try:
         discovered = discovery.plugins()
         config = load()  # parsed once; the profiles differ, the layers do not
@@ -266,6 +271,42 @@ def doctor() -> None:
             typer.secho(f"{name}: FAIL — {exc}", fg=typer.colors.RED)
             continue
         typer.secho(f"{name}: ok ({len(plan.order)} plugin(s))", fg=typer.colors.GREEN)
+    # The sweep validates configuration; the homes are the physical side. Both
+    # resolve through the same levers a run takes, and the one mkdir probe is
+    # what a run's first write would do.
+    for label, home in (
+        ("state", state_home(config.core.paths)),
+        ("data", data_home(config.core.paths)),
+    ):
+        try:
+            home.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            failed += 1
+            typer.secho(f"{label} home {home}: FAIL — {exc}", fg=typer.colors.RED)
+        else:
+            typer.secho(f"{label} home {home}: ok", dim=True)
+    # Secrets are advice, not a verdict: an absent credential warns and the
+    # exit stays clean -- the provider may never be called, or the key may be
+    # set later. An unreadable provider table or credentials file is a real
+    # configuration error, so it fails like one.
+    try:
+        configured = providers(config.plugin_config)
+    except CatalogueError as exc:
+        failed += 1
+        typer.secho(f"providers: FAIL — {exc}", fg=typer.colors.RED)
+        configured = ()
+    try:
+        credentials = load_credentials()
+    except CocoError as exc:
+        failed += 1
+        typer.secho(f"credentials: FAIL — {exc}", fg=typer.colors.RED)
+        credentials = {}
+    for provider in configured:
+        if provider.secret and provider.secret not in credentials:
+            typer.secho(
+                f"secret {provider.secret!r} is not set (coco secret set {provider.secret})",
+                fg=typer.colors.YELLOW,
+            )
     if failed:
         raise typer.Exit(code=1)
 
@@ -307,7 +348,6 @@ def secret_set(
 def secret_list() -> None:
     """List credential names and whether each value is encrypted."""
     from coco.core.crypto import is_encrypted
-    from coco.core.credentials import load as load_credentials
 
     table = load_credentials()
     if not table:
