@@ -86,9 +86,11 @@ head of the raw HTML, with a pointer to `render=true` for JavaScript-rendered
 pages.
 
 `web_search(query, count=8)` -- a web search, the results as title-url lines.
-A Brave Search API key (`web-fetch.brave_key` in the plugin's config section,
-or the `BRAVE_API_KEY` environment variable) switches to the reliable backend;
-the keyless DuckDuckGo Lite backend is best-effort and loses to bot
+A Brave Search API key switches to the reliable backend, found by precedence:
+`web-fetch.brave_key` (the key inline), `web-fetch.brave_secret` (a
+`credentials.yaml` name, read through `ctx.secret`), or the `BRAVE_API_KEY`
+environment variable (a legacy lever); the keyless DuckDuckGo Lite backend is
+best-effort and loses to bot
 challenges, where the error says what to configure.
 
 ## JavaScript rendering

@@ -8,9 +8,9 @@ so retries, rollbacks and corrective prompts leave no trace there. This plugin
 is that trace: one JSON object per event, appended and flushed as it arrives.
 
 The recorder is configuration-driven: ``trace.path`` names the file and
-``trace.enabled`` (default true when a path is present) is the on/off knob.
-Without a ``trace`` section, without a string ``path``, or with
-``enabled: false`` it subscribes to nothing and writes nothing. The path is
+``trace.enabled`` (default true) is the on/off knob. Without a ``trace``
+section, without a ``path``, or with ``enabled: false`` it subscribes to
+nothing and writes nothing. The path is
 fixed for the process: setup is the only place configuration and registration
 are available, and no session id exists there, so a ``{session}`` placeholder
 cannot be substituted -- callers point at a per-process file instead.
@@ -24,6 +24,7 @@ here would silently change what everyone downstream can observe.
 from pathlib import Path
 from typing import TextIO
 
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, event_line
 from coco.api.plugin import Plugin
@@ -31,6 +32,22 @@ from coco.api.plugin import Plugin
 #: Room for a streaming burst: assistant deltas multiply a turn's event count,
 #: and a recorder that falls behind would fail the session it is auditing.
 _CAPACITY = 1024
+
+
+class TraceConfig(Section, frozen=True):
+    """The ``trace`` section: the event recorder's file and switch.
+
+    ``path`` names the JSONL file every bus event is appended to, one line
+    each (default "" -- the recorder stays inert): ``~`` expands, a relative
+    path walks from the working directory, the parent directories are created
+    on setup, and the file is fixed for the life of the process -- no session
+    id exists at setup, so a ``{session}`` placeholder is not substituted.
+    ``enabled`` (default true) turns the recorder off when false, without
+    deleting the path.
+    """
+
+    enabled: bool = True
+    path: str = ""
 
 
 class Trace(Plugin):
@@ -42,6 +59,8 @@ class Trace(Plugin):
     after teardown has no stream to write to and returns.
     """
 
+    config_spec = TraceConfig
+
     def __init__(self) -> None:
         self._path: Path | None = None
         self._out: TextIO | None = None
@@ -49,18 +68,15 @@ class Trace(Plugin):
     async def setup(self, ctx: Context) -> None:
         """Open the configured file and subscribe to every event.
 
-        A missing, non-string or empty ``path`` leaves the plugin inert, as
-        does ``enabled: false``; the knob defaults to on when a path exists.
+        An empty ``path`` leaves the plugin inert, as does ``enabled: false``.
         Any other failure to create or open the file is a setup failure: a
         trace that silently writes nowhere is worse than a loud
         misconfiguration.
         """
-        if ctx.config().get("enabled") is False:
+        cfg = ctx.config(TraceConfig)
+        if not cfg.enabled or not cfg.path.strip():
             return
-        raw = ctx.config().get("path")
-        if not isinstance(raw, str) or not raw.strip():
-            return
-        self._path = Path(raw).expanduser()
+        self._path = Path(cfg.path.strip()).expanduser()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._out = self._path.open("a", encoding="utf-8")
         ctx.subscribe(self._record, capacity=_CAPACITY, name="trace")

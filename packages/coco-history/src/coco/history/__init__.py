@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.history import PromptHistory
 from coco.api.models import Event
@@ -52,6 +53,18 @@ def _history_file(home: Path, override: str) -> Path:
     return Path(home) / "history.yaml"
 
 
+class HistoryConfig(Section, frozen=True):
+    """The ``history`` section.
+
+    ``path`` relocates the ring file (default "" -- the state home's
+    ``history.yaml``): ``~`` expands, a relative path walks from the working
+    directory, and the file's parent directories are created on the first
+    write.
+    """
+
+    path: str = ""
+
+
 class History(Plugin):
     """Provides ``PromptHistory`` as ``history``: per-session input rings.
 
@@ -63,6 +76,7 @@ class History(Plugin):
     """
 
     provides = ((PromptHistory, "history"),)
+    config_spec = HistoryConfig
 
     def __init__(self) -> None:
         self._ctx: Context | None = None
@@ -79,7 +93,8 @@ class History(Plugin):
     async def setup(self, ctx: Context) -> None:
         self._ctx = ctx
         ctx.provide(PromptHistory, "history", self)
-        self._file = _history_file(ctx.state_home(), str(ctx.config().get("path", "")))
+        cfg = ctx.config(HistoryConfig)
+        self._file = _history_file(ctx.state_home(), cfg.path)
         ctx.subscribe(
             self._on_session,
             kinds=(SESSION_BEGUN, SESSION_LOADED),

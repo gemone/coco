@@ -33,11 +33,12 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 
 import msgspec
 from platformdirs import PlatformDirs
 
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.errors import CocoError
 from coco.api.models import (
@@ -73,10 +74,6 @@ _UPDATED_FORMAT = "%Y-%m-%d %H:%M:%S"
 #: The picker's title: the first user message, clipped. Approximate because
 #: the boundary cuts at a character, not a sentence.
 _TITLE_CLIP = 40
-
-#: Defaults for the ``sessions`` config section.
-_DEFAULT_LOCATION = "user"
-_DEFAULT_KEEP = 20
 
 #: The store names itself, not the core: the plugin ships without the
 #: application, so the app name is pinned here to the core's.
@@ -149,6 +146,23 @@ def _project_dir() -> Path:
     """The project-scope store, beside the project config: relative to the
     working tree, so it travels with the repository."""
     return Path(f".{_APP_NAME}") / "sessions"
+
+
+class SessionsConfig(Section, frozen=True):
+    """The ``sessions`` section: where the store lives and how much it keeps.
+
+    ``location`` is ``"user"`` -- the default -- or ``"project"``. The user
+    scope keeps the store in the user's data home, ``<data home>/sessions``,
+    which ``COCO_DATA_HOME`` relocates; the project scope drops it into
+    ``.coco/sessions`` beside the project config, relative to the working
+    tree, so it travels with the repository and takes no override.
+    ``keep`` bounds the rolling store (at least 0; default 20): the newest
+    ``keep`` sessions stay, ``0`` keeps everything, and the current session
+    is never pruned.
+    """
+
+    location: Literal["user", "project"] = "user"
+    keep: Annotated[int, msgspec.Meta(ge=0)] = 20
 
 
 def _title(messages: list[Message]) -> str:
@@ -461,17 +475,16 @@ class SessionStore(Plugin):
     the listing and ``latest`` sort by; ``created`` is the begin line's stamp,
     written once.
 
-    Its ``sessions`` config section: ``location`` is ``"user"`` -- the data
-    home -- or ``"project"``, which drops the store into ``.coco/sessions``
-    beside the project config (an unknown value falls back to the default);
-    ``keep`` bounds the rolling store (default 20), ``0`` keeps everything.
+    Its ``sessions`` config section is ``SessionsConfig``, whose docstring
+    says what ``location`` and ``keep`` do.
     """
 
     provides = ((Sessions, "sessions"),)
+    config_spec = SessionsConfig
 
     def __init__(self) -> None:
         self._dir = _user_dir()
-        self._keep = _DEFAULT_KEEP
+        self._cfg = SessionsConfig()
         #: The setup context, kept for the lifecycle events: begin and load
         #: emit, so every caller of the store lands in the record.
         self._ctx: Context | None = None
@@ -487,13 +500,9 @@ class SessionStore(Plugin):
         """Resolve the store's directory and retention from its config section."""
         ctx.provide(Sessions, "sessions", self)
         self._ctx = ctx
-        section = ctx.config()
-        self._dir = (
-            _project_dir()
-            if section.get("location", _DEFAULT_LOCATION) == "project"
-            else _user_dir()
-        )
-        self._keep = int(section.get("keep", _DEFAULT_KEEP))
+        cfg = ctx.config(SessionsConfig)
+        self._dir = _project_dir() if cfg.location == "project" else _user_dir()
+        self._cfg = cfg
 
     def begin(self, session: Session) -> None:
         """Name a new session: the placeholder gets a random uuid4 hex id, a
@@ -767,9 +776,9 @@ class SessionStore(Plugin):
     def _prune(self, *, exclude: str) -> None:
         """Drop the oldest sessions beyond ``keep``; the current one is
         excluded, and ``keep <= 0`` disables the pass entirely."""
-        if self._keep <= 0:
+        if self._cfg.keep <= 0:
             return
-        surplus = [i.id for i in self._listing(exclude=exclude)][self._keep - 1 :]
+        surplus = [i.id for i in self._listing(exclude=exclude)][self._cfg.keep - 1 :]
         for session_id in surplus:
             with contextlib.suppress(OSError):
                 (self._dir / f"{session_id}.jsonl").unlink()

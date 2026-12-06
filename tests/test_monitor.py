@@ -9,10 +9,15 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 import pytest
+import msgspec
+from coco.api.config import AppConfig, Section
 from coco.api.context import Context
+from coco.api.errors import ConfigError
 from coco.api.models import Event, EventKind, Message, ToolCall
 from coco.api.provider import ModelSpec
-from coco.monitor import MonitorModel, _GIVE_UP, _is_give_up, _verdict
+from coco.monitor import MonitorConfig, MonitorModel, _GIVE_UP, _is_give_up, _verdict
+
+from conftest import real_ctx
 
 pytestmark = pytest.mark.anyio
 
@@ -46,7 +51,9 @@ class ScriptedInner:
 
 
 class FakeCtx:
-    """The slice of the plugin context the wrapper touches."""
+    """The slice of the plugin context the wrapper touches: its section
+    converted through the declared spec, the way the plan does it before
+    setup, and the inner adapter it selects."""
 
     def __init__(self, section: Mapping[str, Any], inner: Any) -> None:
         self._section = section
@@ -54,8 +61,8 @@ class FakeCtx:
         self.provided: Any = None
         self.emitted: list[Event] = []
 
-    def config(self) -> Mapping[str, Any]:
-        return self._section
+    def config(self, spec: type[Section]) -> Section:
+        return msgspec.convert(self._section, spec, strict=False)
 
     def provide(self, cap: type, name: str, obj: Any) -> None:
         self.provided = (cap, name, obj)
@@ -294,3 +301,59 @@ async def test_a_call_without_tools_is_never_reviewed():
 
     assert reply is original
     assert len(inner.calls) == 1
+
+
+async def test_nested_params_reach_the_review_verbatim():
+    """``params`` is a free mapping: whatever the operator wrote -- nested
+    tables, lists, nulls -- rides into the review's request parameters as
+    written, on top of the turn's own."""
+    inner = ScriptedInner(give_up(), monitor_says("ACCEPT"))
+    nested = {"a": [1, None, 2.5], "b": {"c": "d"}}
+    plugin, _ctx = await monitor(inner, {"params": {"temperature": 0, "extra": nested}})
+
+    await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+
+    review_spec = inner.calls[1]["spec"]
+    assert review_spec.params["temperature"] == 0
+    assert review_spec.params["extra"] == nested
+    assert inner.calls[0]["spec"].params == {"max_tokens": 16384}, "the turn keeps its own"
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"lookback": 0}, "$.lookback"),
+        ({"max_tokens": 0}, "$.max_tokens"),
+        ({"max_retries": -1}, "$.max_retries"),
+        ({"params": [1]}, "$.params"),
+        ({"inner": 7}, "$.inner"),
+        ({"enabled": "off"}, "$.enabled"),
+    ],
+    ids=[
+        "lookback-under-one",
+        "tokens-under-one",
+        "negative-retries",
+        "params-as-list",
+        "inner-as-number",
+        "switch-as-word",
+    ],
+)
+def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str):
+    """The section converts through ``MonitorConfig`` before any setup: a
+    count under its bound, a params that is not a table or a text field of
+    the wrong kind names the plugin and the field -- where the monitor used
+    to keep its default and assemble anyway."""
+    with pytest.raises(ConfigError) as exc:
+        real_ctx(MonitorModel, config=AppConfig(plugin_config={"MonitorModel": section}))
+
+    assert "plugin 'MonitorModel' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
+
+
+def test_the_defaults_are_the_structs_defaults():
+    """An absent section is the struct's defaults: the same values the
+    wrapper used to seed by hand."""
+    assert MonitorConfig() == MonitorConfig(
+        enabled=True, inner="openai", model="", url="", secret_name="", params={},
+        max_retries=2, lookback=12, max_tokens=512,
+    )

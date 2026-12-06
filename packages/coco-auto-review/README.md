@@ -64,18 +64,17 @@ auto-review:
 ```
 
 `instructions` is extra review text joining the prompt; the default is "".
-Junk (a non-string) falls back to the default.
+A value that is not text is a configuration error naming the field.
 
 `enabled` switches review off when false; the default is true. A disabled
 reviewer declines every tool call immediately -- no model round-trip -- and
-the turn proceeds as if no reviewer were present. Junk (a non-boolean) falls
-back to the default. The option is read once in the plugin's setup, so a
-change takes effect when the process starts; `/reload` re-reads configuration
-but does not rebuild plugins.
+the turn proceeds as if no reviewer were present. The option is read once in
+the plugin's setup, so a change takes effect when the process starts;
+`/reload` re-reads configuration but does not rebuild plugins.
 
 `cache` keeps a repeat (tool, arguments) pair's verdict: the second identical
 call is answered from the first verdict, no model round-trip. The default is
-true; junk (a non-boolean) falls back to it. The verdict call itself runs on a
+true. The verdict call itself runs on a
 fraction of the main call's generation budget (256 tokens), because a verdict
 is one word plus a short reason -- the reasoning-heavy default only added
 latency.

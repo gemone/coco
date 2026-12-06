@@ -10,6 +10,7 @@ import pytest
 from typing import Any, cast
 
 from coco.api.config import AppConfig
+from coco.api.errors import ConfigError
 from coco.api.history import PromptHistory
 from coco.api.models import Event, Message, Session
 from coco.api.sessions import Sessions
@@ -17,7 +18,7 @@ from coco.core.bus import EventBus
 from coco.history import HISTORY_APPENDED, History
 from coco.sessions import SESSION_BEGUN, SESSION_LOADED, SessionStore
 
-from conftest import assembly, plan_of
+from conftest import assembly, plan_of, real_ctx
 
 pytestmark = pytest.mark.anyio
 
@@ -210,3 +211,33 @@ async def test_the_relocation_levers_move_the_file(state_home, tmp_path, monkeyp
         _plugin(ctx).append("beside the config")
         assert (config_home / "history.yaml").exists()
         await asm.rollback()
+
+
+async def test_the_path_field_relocates_the_file(state_home, tmp_path):
+    """``path`` wins over every state-home lever: the rings land in the named
+    file, parent directories created, and nothing lands at the default."""
+    relocated = tmp_path / "elsewhere" / "rings.yaml"
+    config = AppConfig(plugin_config={"History": {"path": str(relocated)}})
+
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=config) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
+        await bus.drain()
+        _plugin(ctx).append("relocated")
+        await asm.rollback()
+
+    assert "s1" in relocated.read_text(encoding="utf-8")
+    assert not (state_home / "history.yaml").exists()
+
+
+def test_a_path_that_is_not_text_is_rejected(state_home):
+    """The section converts through ``HistoryConfig`` before any setup: a
+    non-text path is a configuration error naming the field, where the
+    plugin used to coerce whatever it found."""
+    junk = AppConfig(plugin_config={"History": {"path": 7}})
+
+    with pytest.raises(ConfigError, match=r"\$\.path") as exc:
+        real_ctx(History, config=junk)
+
+    assert "plugin 'History' configuration failed validation" in str(exc.value)

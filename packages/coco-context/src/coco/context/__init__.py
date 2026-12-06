@@ -16,7 +16,11 @@ is context, never a reason the agent cannot answer.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated
 
+import msgspec
+
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import SystemSpec, hookimpl
 from coco.api.models import Session
@@ -24,7 +28,7 @@ from coco.api.plugin import Plugin
 
 #: Read, in this order, from every directory from the working directory up to
 #: the filesystem root; the nearest files land last, so a project's own file
-#: follows any more general one above it.
+#: follows any more general one above it. The ``files`` default starts here.
 _DEFAULT_FILES = ("AGENTS.md", "CLAUDE.md")
 
 #: The standing instructions. ``{root}`` is the turn's working directory.
@@ -49,8 +53,8 @@ _FILES_PREAMBLE = (
 #: The note appended to the last file when the character budget runs out.
 _CLIPPED = "\n…(clipped)"
 
-#: Defaults for the ``context`` config section. ``max_chars`` bounds the
-#: project files' total, not the standing instructions; ``0`` removes the cap.
+#: The ``max_chars`` default: the project files' total, not the standing
+#: instructions; ``0`` removes the cap.
 _DEFAULT_MAX_CHARS = 20_000
 
 
@@ -60,23 +64,39 @@ def _wrap(path: Path, text: str) -> str:
     return f"## {path}\n\n{text.rstrip()}"
 
 
+class ContextConfig(Section, frozen=True):
+    """The ``context`` section: the standing instructions' two extra sources.
+
+    ``files`` is the list of names looked for at each directory from the
+    working directory up to the filesystem root (default ``AGENTS.md`` and
+    ``CLAUDE.md``). The list replaces the defaults whole and every name is a
+    non-empty string; ``[]`` reads no project file. ``max_chars`` caps the
+    project files' total (at least 0; default 20000): the file that crosses
+    the cap is cut with a clipped note and the rest are dropped; ``0`` keeps
+    everything. ``instructions`` is extra text appended to the standing
+    instructions (default ""), the place for deployment-specific rules that
+    do not belong in a repository file.
+    """
+
+    files: list[Annotated[str, msgspec.Meta(min_length=1)]] = msgspec.field(
+        default_factory=lambda: list(_DEFAULT_FILES)
+    )
+    max_chars: Annotated[int, msgspec.Meta(ge=0)] = _DEFAULT_MAX_CHARS
+    instructions: str = ""
+
+
 class SystemContext(Plugin):
     """Provides the shipped system-context strategy.
 
     Provides no capability: it contributes one ``@hookimpl``. Its ``context``
-    config section: ``files`` is the list of names looked for at each
-    directory (default ``AGENTS.md`` and ``CLAUDE.md``), ``max_chars`` caps
-    the project files' total (default 20000, ``0`` keeps everything), and
-    ``instructions`` is extra text appended to the standing instructions --
-    the place for deployment-specific rules that do not belong in a file.
-    Junk falls back to the defaults, like ``keep`` in the session store: a
-    misconfigured context must not block the assembly.
+    config section is ``ContextConfig``, whose docstring says what each
+    field does.
     """
 
+    config_spec = ContextConfig
+
     def __init__(self) -> None:
-        self._files = _DEFAULT_FILES
-        self._max_chars = _DEFAULT_MAX_CHARS
-        self._extra = ""
+        self._cfg = ContextConfig()
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point and this implementation, then read the
@@ -84,17 +104,7 @@ class SystemContext(Plugin):
         implementation."""
         ctx.register_hookspecs(SystemSpec)
         ctx.register_hooks(self)
-        section = ctx.config()
-        files = section.get("files", list(_DEFAULT_FILES))
-        if isinstance(files, list) and all(isinstance(name, str) and name for name in files):
-            self._files = tuple(files)
-        try:
-            limit = int(section.get("max_chars", _DEFAULT_MAX_CHARS))
-        except (TypeError, ValueError):
-            limit = _DEFAULT_MAX_CHARS
-        self._max_chars = limit if limit >= 0 else _DEFAULT_MAX_CHARS
-        extra = section.get("instructions", "")
-        self._extra = extra.strip() if isinstance(extra, str) else ""
+        self._cfg = ctx.config(ContextConfig)
 
     @hookimpl
     def system_context(self, root: Path, session: Session) -> str:
@@ -105,8 +115,9 @@ class SystemContext(Plugin):
         the filesystem root and a path already read is never read twice.
         """
         parts = [_BASE.format(root=root)]
-        if self._extra:
-            parts.append(self._extra)
+        extra = self._cfg.instructions.strip()
+        if extra:
+            parts.append(extra)
         found = self._discover(root)
         if found:
             parts.append(_FILES_PREAMBLE)
@@ -123,7 +134,7 @@ class SystemContext(Plugin):
         found: list[tuple[Path, str]] = []
         seen: set[Path] = set()
         for directory in reversed([root, *root.parents]):
-            for name in self._files:
+            for name in self._cfg.files:
                 path = directory / name
                 try:
                     resolved = path.resolve()
@@ -151,13 +162,13 @@ class SystemContext(Plugin):
         spent = 0
         for path, text in found:
             section = _wrap(path, text)
-            if self._max_chars:
-                room = self._max_chars - spent
+            if self._cfg.max_chars:
+                room = self._cfg.max_chars - spent
                 if room <= 0:
                     break
                 if len(section) > room:
                     sections.append(section[:room] + _CLIPPED)
-                    spent = self._max_chars
+                    spent = self._cfg.max_chars
                     break
             sections.append(section)
             spent += len(section)

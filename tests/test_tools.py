@@ -8,11 +8,12 @@ extension point, and the aggregation yields the wire names.
 
 import pytest
 from coco.api.config import AppConfig
+from coco.api.errors import ConfigError
 from coco.core.config import load
 from coco.core.plan import plan_for
 from coco.tools import builtin
 
-from conftest import assembly, plan_of
+from conftest import assembly, plan_of, real_ctx
 
 pytestmark = pytest.mark.anyio
 
@@ -626,6 +627,43 @@ async def test_intercept_commands_false_turns_the_policy_off(tmp_path, monkeypat
 
     assert out.startswith("exit 0")
     assert (tmp_path / "out.txt").read_text() == "hi\n", "the shell ran as written"
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"timeout_cap": 0}, "$.timeout_cap"),
+        ({"timeout_cap": -5}, "$.timeout_cap"),
+        ({"timeout_cap": "x"}, "$.timeout_cap"),
+        ({"intercept_commands": "no"}, "$.intercept_commands"),
+    ],
+    ids=["cap-zero", "cap-negative", "cap-as-word", "switch-as-word"],
+)
+async def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str):
+    """The section converts through ``ToolsConfig`` before any setup: a cap
+    that is not a positive number or a switch that is not a boolean names
+    the plugin and the field -- where the toolset used to keep its default
+    and assemble anyway."""
+    with pytest.raises(ConfigError) as exc:
+        real_ctx(builtin.CodingTools, config=AppConfig(plugin_config={"CodingTools": section}))
+
+    assert "plugin 'CodingTools' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
+
+
+async def test_a_numeric_string_timeout_cap_converts(tmp_path, monkeypatch):
+    """``timeout_cap: "5"`` lands in the float field, as in every declared
+    section: the quoted cap is the one ``run_command`` enforces."""
+    monkeypatch.chdir(tmp_path)
+    config = AppConfig(plugin_config={"CodingTools": {"timeout_cap": "5"}})
+
+    async with assembly(plan_of(builtin.CodingTools), config=config) as (ctx, asm):
+        await asm.setup_all()
+        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        command = next(tool for tool in tools if tool.name == "run_command")
+        out = await command.run({"command": "true", "timeout": 6})
+
+    assert out.startswith("(timeout capped at 5s of the requested 6s")
 
 
 async def test_read_file_searches_with_a_pattern(tmp_path, monkeypatch):

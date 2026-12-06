@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Message, Provenance
@@ -90,32 +91,43 @@ def _cache_key(name: str, arguments: dict) -> str:
     return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
 
 
+class AutoReviewConfig(Section, frozen=True):
+    """The ``auto-review`` section: the model judge's three switches.
+
+    ``instructions`` is extra review text joining the fixed prompt (default
+    ""), the place for a deployment's own policy. ``enabled`` (default true)
+    switches review off: a disabled reviewer declines every call without a
+    model round-trip, and the turn proceeds as if no reviewer were present.
+    ``cache`` (default true) keeps a repeat ``(tool, arguments)`` pair's
+    verdict, so the second identical call is answered from the first without
+    a second round-trip. All three are read once in setup: a change takes
+    effect when the process starts.
+    """
+
+    instructions: str = ""
+    enabled: bool = True
+    cache: bool = True
+
+
 class AutoReview(Plugin):
     """Provides the shipped reviewer on the ``review_tool`` contract.
 
     Provides ``ReviewGuard`` so the drive can tell the front whether review is
-    in effect, contributes one ``@hookimpl``, and reads its options:
-    ``instructions`` -- extra review instructions joining the prompt;
-    ``enabled`` -- default true, where false declines every call without a
-    model round-trip; and ``cache`` -- default true, where identical
-    (tool, arguments) calls keep their verdict without a second model
-    round-trip. Junk (a non-string instruction, a non-boolean switch)
-    falls back to the defaults, like ``keep_turns`` in compaction: a
-    misconfigured review must not block the assembly.
+    in effect, contributes one ``@hookimpl``, and reads its options through
+    ``AutoReviewConfig``, whose docstring says what each does.
     """
 
     provides = ((ReviewGuard, "auto-review"),)
+    config_spec = AutoReviewConfig
 
     def __init__(self) -> None:
-        self._instructions = ""
-        self._enabled = True
-        self._cache_enabled = True
+        self._cfg = AutoReviewConfig()
         self._cache: dict[str, ToolVerdict] = {}
 
     @property
     def enabled(self) -> bool:
         """Whether review is in effect, as configured at setup."""
-        return self._enabled
+        return self._cfg.enabled
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point and this implementation, then read the
@@ -123,13 +135,7 @@ class AutoReview(Plugin):
         ctx.provide(ReviewGuard, "auto-review", self)
         ctx.register_hookspecs(ToolReviewSpec)
         ctx.register_hooks(self)
-        section = ctx.config()
-        instructions = section.get("instructions", "")
-        self._instructions = instructions if isinstance(instructions, str) else ""
-        enabled = section.get("enabled", True)
-        self._enabled = enabled if isinstance(enabled, bool) else True
-        cache = section.get("cache", True)
-        self._cache_enabled = cache if isinstance(cache, bool) else True
+        self._cfg = ctx.config(AutoReviewConfig)
 
     @hookimpl
     async def review_tool(
@@ -156,14 +162,14 @@ class AutoReview(Plugin):
         error propagates -- the loop turns either into the ``REVIEW``
         unavailable report and proceeds.
         """
-        if not self._enabled or tool.read_only:
+        if not self._cfg.enabled or tool.read_only:
             return None
         key = _cache_key(call.name, arguments)
-        if self._cache_enabled and key in self._cache:
+        if self._cfg.cache and key in self._cache:
             return self._cache[key]
         prompt = "\n\n".join(
             part
-            for part in (_INSTRUCTION, self._instructions, f"{tool.name} {json.dumps(arguments)}")
+            for part in (_INSTRUCTION, self._cfg.instructions, f"{tool.name} {json.dumps(arguments)}")
             if part
         )
         reply = await model.complete(
@@ -171,7 +177,7 @@ class AutoReview(Plugin):
             spec=_review_spec(spec),
         )
         verdict = _parse(reply.text)
-        if self._cache_enabled:
+        if self._cfg.cache:
             self._cache[key] = verdict
             if len(self._cache) > _CACHE_MAX:
                 self._cache.pop(next(iter(self._cache)))

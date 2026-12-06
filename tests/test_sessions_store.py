@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 import coco.sessions as sessions_module
 from coco.api.config import AppConfig
-from coco.api.errors import CocoError
+from coco.api.errors import CocoError, ConfigError
 from coco.api.models import ImagePart, Message, Session, TextPart, ToolCall
 from coco.api.sessions import Sessions
 from coco.sessions import SessionStore
@@ -453,16 +453,39 @@ async def test_project_scope_writes_beside_the_working_tree(tmp_path, monkeypatc
     assert stems == [session.id]
 
 
-async def test_an_unknown_location_falls_back_to_the_user_scope(data_home):
-    """A config value outside the two names is not a crash: it lands in the
-    default scope, same as omitting the key."""
-    store = await store_for({"location": "mars"})
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"location": "mars"}, "$.location"),
+        ({"keep": -1}, "$.keep"),
+        ({"keep": "many"}, "$.keep"),
+    ],
+    ids=["unknown-location", "negative-keep", "keep-as-word"],
+)
+async def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str):
+    """The section converts through ``SessionsConfig`` before any setup: a
+    location outside the two names or a keep that is not a non-negative
+    number names the plugin and the field -- where the store used to fall
+    back to the user scope, or to an unguarded ``int()``."""
+    with pytest.raises(ConfigError) as exc:
+        await store_for(section)
 
-    session = Session(id="cli")
-    write_session(store, session)
+    assert "plugin 'sessions' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
+
+
+async def test_a_numeric_string_keep_converts(data_home):
+    """``keep: "1"`` lands in the int field, as in every declared section:
+    the quoted value prunes exactly like the bare one."""
+    store = await store_for({"keep": "1"})
+
+    first = Session(id="cli")
+    write_session(store, first)
+    current = Session(id="cli")
+    write_session(store, current)
 
     stems = sorted(p.stem for p in (data_home / "sessions").glob("*.jsonl"))
-    assert stems == [session.id]
+    assert stems == [current.id]
 
 
 async def test_without_the_override_the_platform_names_the_directory(monkeypatch, tmp_path):

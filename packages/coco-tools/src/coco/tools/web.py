@@ -25,6 +25,7 @@ from typing import Any
 import anyio
 import trafilatura
 
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.api.tools import Tool, ToolPlugin
@@ -35,6 +36,9 @@ from coco.tools.views import WebViews
 #: shape, never enough to bury the model.
 _FALLBACK_CHARS = 2000
 _USER_AGENT = "coco-tools/0.1"
+#: The legacy environment lever for the Brave key, read only when neither
+#: the inline key nor the named credential supplies one.
+_BRAVE_ENV = "BRAVE_API_KEY"
 
 
 def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
@@ -142,15 +146,44 @@ class WebFetchTool:
         return _fallback(url, body, rendered)
 
 
+class WebFetchConfig(Section, frozen=True):
+    """The ``web-fetch`` section: where ``web_search`` finds its Brave key.
+
+    ``brave_key`` is a Brave Search API key (default ""), switching
+    ``web_search`` to the reliable backend; ``brave_secret`` names a
+    ``credentials.yaml`` entry holding that key (default ""), the way to
+    configure it without the secret in config. The inline key wins, then the
+    named credential, then the ``BRAVE_API_KEY`` environment variable -- a
+    legacy lever kept for existing deployments. With none of the three the
+    keyless DuckDuckGo backend takes over, best-effort against bot
+    challenges.
+    """
+
+    brave_key: str = ""
+    brave_secret: str = ""
+
+
+def _brave_key(cfg: WebFetchConfig, ctx: Context) -> str:
+    """The Brave key by precedence: the inline key, the named credential,
+    the legacy environment variable; empty when none is configured."""
+    if cfg.brave_key:
+        return cfg.brave_key
+    if cfg.brave_secret:
+        secret = ctx.secret(cfg.brave_secret)
+        if secret:
+            return secret
+    return os.environ.get(_BRAVE_ENV, "")
+
+
 class WebFetchPlugin(ToolPlugin):
     """Provides the web fetch and web search tools through the tools
     extension point.
 
-    Its ``web-fetch`` config section: ``brave_key`` -- a Brave Search API key
-    that switches ``web_search`` to the reliable backend; the ``BRAVE_API_KEY``
-    environment variable is the fallback, and with neither the keyless
-    DuckDuckGo backend takes over, best-effort against bot challenges.
+    Its ``web-fetch`` config section is ``WebFetchConfig``, whose docstring
+    says how the Brave key is found.
     """
+
+    config_spec = WebFetchConfig
 
     def __init__(self) -> None:
         self._tools: tuple[Tool, ...] | None = None
@@ -163,9 +196,7 @@ class WebFetchPlugin(ToolPlugin):
         ctx.register_hookspecs(UiSpec)
         await super().setup(ctx)
         ctx.register_hooks(WebViews())
-        section = ctx.config()
-        key = section.get("brave_key", os.environ.get("BRAVE_API_KEY", ""))
-        self._key = key if isinstance(key, str) else ""
+        self._key = _brave_key(ctx.config(WebFetchConfig), ctx)
         self._tools = None
 
     @hookimpl
@@ -247,7 +278,7 @@ def _lite_results(body: str, count: int) -> str:
     if "anomaly-modal" in body:
         raise ValueError(
             "web_search: the keyless DuckDuckGo backend hit a bot challenge -- "
-            "configure a Brave key (web-fetch.brave_key or BRAVE_API_KEY)"
+            f"configure a Brave key (web-fetch.brave_key, web-fetch.brave_secret or {_BRAVE_ENV})"
         )
     rows = re.findall(
         r'href="(https?://[^"]+)"[^>]*class=.result-link.[^>]*>([^<]+)</a>', body

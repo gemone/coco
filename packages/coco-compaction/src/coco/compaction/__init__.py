@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import contextlib
 import time
-from typing import TYPE_CHECKING
+from typing import Annotated, TYPE_CHECKING
+
+import msgspec
 
 from coco.api import tracing
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import SessionSpec, hookimpl
 from coco.api.models import Event, EventKind, Message, Provenance
@@ -29,10 +32,6 @@ from coco.api.provider import DeltaCoalescer
 
 if TYPE_CHECKING:
     from coco.api.provider import Model, ModelSpec
-
-#: User turns kept verbatim after the summary, when the config section says
-#: nothing. One turn is every message from one user message up to the next.
-_DEFAULT_KEEP_TURNS = 2
 
 #: The summary rides as a user-role message under this prefix, so the model
 #: reading the folded context treats it as conversation input.
@@ -47,17 +46,30 @@ _INSTRUCTION = (
 )
 
 
+class CompactionConfig(Section, frozen=True):
+    """The ``compaction`` section.
+
+    ``keep_turns`` is the number of user turns kept verbatim after the
+    summary (at least 0; default 2). A turn is every message from one user
+    message up to the next; a conversation holding at most ``keep_turns``
+    turns is never folded, and ``0`` folds the whole conversation, so the
+    summary alone precedes the reply.
+    """
+
+    keep_turns: Annotated[int, msgspec.Meta(ge=0)] = 2
+
+
 class Compaction(Plugin):
     """Provides the shipped compaction strategy for ``session_context``.
 
     Provides no capability: it contributes one ``@hookimpl`` and reads its one
     option, ``keep_turns`` -- the user turns kept verbatim after the summary.
-    Junk (non-numeric, negative) falls back to the default, like ``keep`` in
-    the session store: a misconfigured fold must not block the assembly.
     """
 
+    config_spec = CompactionConfig
+
     def __init__(self) -> None:
-        self._keep_turns = _DEFAULT_KEEP_TURNS
+        self._cfg = CompactionConfig()
         self._ctx: Context | None = None
 
     async def setup(self, ctx: Context) -> None:
@@ -66,12 +78,7 @@ class Compaction(Plugin):
         self._ctx = ctx
         ctx.register_hookspecs(SessionSpec)
         ctx.register_hooks(self)
-        section = ctx.config()
-        try:
-            keep = int(section.get("keep_turns", _DEFAULT_KEEP_TURNS))
-        except (TypeError, ValueError):
-            keep = _DEFAULT_KEEP_TURNS
-        self._keep_turns = keep if keep >= 0 else _DEFAULT_KEEP_TURNS
+        self._cfg = ctx.config(CompactionConfig)
 
     @hookimpl
     async def session_context(
@@ -109,11 +116,12 @@ class Compaction(Plugin):
         # closing finish race to the front.
         token = tracing.push(tracing.Trace("compact", "agent.compaction"))
         try:
+            keep = self._cfg.keep_turns
             starts = [i for i, m in enumerate(messages) if m.role == "user"]
-            if len(starts) <= self._keep_turns:
+            if len(starts) <= keep:
                 return None
             # keep_turns 0 means fold everything: every user turn is old.
-            cut = starts[-self._keep_turns] if self._keep_turns else len(messages)
+            cut = starts[-keep] if keep else len(messages)
             prompt = [
                 *messages[:cut],
                 Message(role="user", content=_INSTRUCTION, provenance=Provenance.AGENT),

@@ -13,6 +13,7 @@ import pytest
 from coco.api import ReviewGuard
 from coco.auto_review import AutoReview
 from coco.api.config import AppConfig
+from coco.api.errors import ConfigError
 from coco.api.hooks import ToolVerdict
 from coco.api.models import Message, Provenance, ToolCall
 from coco.api.provider import ModelSpec
@@ -276,43 +277,27 @@ async def test_the_reviewer_is_enabled_by_default():
     assert len(model.calls) == 1
 
 
-async def test_a_junk_enabled_value_falls_back_to_enabled():
-    """A non-boolean switch is junk: it falls back to the default, like junk
-    instructions do, so a misconfigured review never blocks the assembly."""
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"enabled": "no"}, "$.enabled"),
+        ({"instructions": 42}, "$.instructions"),
+        ({"cache": "maybe"}, "$.cache"),
+    ],
+    ids=["enabled-as-word", "instructions-as-number", "cache-as-word"],
+)
+async def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str) -> None:
+    """The section converts through ``AutoReviewConfig`` at plan time: a
+    non-boolean switch or a non-string instruction names the plugin and the
+    field, where the reviewer used to keep its default and assemble anyway."""
     found = {"auto-review": entry("auto-review", AutoReview)}
-    app = AppConfig(plugin_config={"auto-review": {"enabled": "no"}})
-    plan = solve(list(found), found, app, "p")
+    app = AppConfig(plugin_config={"auto-review": section})
 
-    async with assembly(plan, config=app) as (ctx, asm):
-        await asm.setup_all()
-        guard = ctx.try_select(ReviewGuard)
+    with pytest.raises(ConfigError) as exc:
+        solve(list(found), found, app, "p")
 
-    assert guard is not None
-    assert guard.enabled is True
-
-
-async def test_junk_instructions_fall_back_to_the_default():
-    """A non-string ``instructions`` is junk: it falls back to "" and the
-    prompt carries only the fixed instruction and the rendered call."""
-    found = {"auto-review": entry("auto-review", AutoReview)}
-    app = AppConfig(plugin_config={"auto-review": {"instructions": 42}})
-    plan = solve(list(found), found, app, "p")
-
-    async with assembly(plan, config=app) as (ctx, asm):
-        await asm.setup_all()
-        model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "no"}')
-        answers = ctx.hook.review_tool(
-            call=ToolCall(id="t1", name="write_thing"),
-            tool=WriteTool(),
-            arguments={},
-            model=model,
-            spec=ModelSpec(id="wire"),
-        )
-        [verdict] = [await answer for answer in answers]
-
-    assert verdict == ToolVerdict("deny", "no")
-    [prompt] = model.calls[0]
-    assert "42" not in prompt.text
+    assert "plugin 'auto-review' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
 
 
 async def test_identical_calls_keep_the_verdict_without_a_second_round_trip():

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from coco.api.config import AppConfig
+from coco.api.errors import ConfigError
 from coco.api.models import Event, EventKind
 from coco.core.bus import EventBus
 from coco.trace import Trace
@@ -79,16 +80,50 @@ async def test_every_event_lands_as_one_json_line(tmp_path):
 
 
 async def test_inert_without_a_usable_path():
-    """No section, or no string path, means no subscription and no file: a
-    context without a bus would refuse a subscription, so reaching the end
-    proves none was made."""
-    for section in ({}, {"path": ""}, {"path": 7}):
+    """No section, or an empty or blank ``path``, means no subscription and
+    no file: a context without a bus would refuse a subscription, so reaching
+    the end proves none was made."""
+    for section in ({}, {"path": ""}, {"path": "   "}):
         trace = Trace()
         ctx = real_ctx(Trace, config=AppConfig(plugin_config={"Trace": section}))
         with ctx.installing("Trace"):
             await trace.setup(ctx)
         assert trace._path is None
         assert trace._out is None
+        await trace.teardown()
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"path": 7}, "$.path"),
+        ({"path": "events.jsonl", "enabled": "off"}, "$.enabled"),
+    ],
+    ids=["path-as-number", "switch-as-word"],
+)
+def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str):
+    """The section converts through ``TraceConfig`` before any setup: a path
+    that is not text or a switch that is not a boolean names the plugin and
+    the field -- where the recorder used to go inert, or to coerce the
+    value, and assemble anyway."""
+    with pytest.raises(ConfigError) as exc:
+        real_ctx(Trace, config=AppConfig(plugin_config={"Trace": section}))
+
+    assert "plugin 'Trace' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
+
+
+async def test_a_blank_padded_path_is_stripped(tmp_path):
+    """The path is stripped before it becomes a file: the spaces around a
+    pasted value are not directory names."""
+    path = tmp_path / "events.jsonl"
+    trace = Trace()
+    config = AppConfig(plugin_config={"Trace": {"path": f"  {path}  "}})
+
+    async with assembly(plan_of(Trace), bus=EventBus(), config=config) as (ctx, _asm):
+        with ctx.installing("Trace"):
+            await trace.setup(ctx)
+        assert trace._path == path
         await trace.teardown()
 
 

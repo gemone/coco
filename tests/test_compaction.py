@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 
 import pytest
 from coco.api.config import AppConfig
+from coco.api.errors import ConfigError
 from coco.api.models import Event, EventKind, ImagePart, Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, ModelSpec
@@ -18,7 +19,7 @@ from coco.core.bus import EventBus
 
 import coco.compaction as compaction_module
 
-from conftest import assembly, plan_of
+from conftest import assembly, plan_of, real_ctx
 
 pytestmark = pytest.mark.anyio
 
@@ -241,22 +242,17 @@ async def test_keep_turns_one_folds_a_two_turn_chat() -> None:
     assert out[0].text.startswith("[conversation summary]")
 
 
-async def test_junk_keep_turns_falls_back_to_the_default() -> None:
-    """A non-numeric keep_turns is the default: decline at two, fold at three."""
-    junk = AppConfig(plugin_config={"Compaction": {"keep_turns": "many"}})
-    assert await _fold(_turns(2), RecordingModel(), junk) is None
-    out = await _fold(_turns(3), RecordingModel(), junk)
-    assert out is not None
-    assert len(out) == 3
+@pytest.mark.parametrize("keep_turns", ["many", -1], ids=["word", "negative"])
+def test_a_keep_turns_the_spec_refuses_is_a_configuration_error(keep_turns: object) -> None:
+    """The section converts through ``CompactionConfig`` before any setup: a
+    non-numeric or negative keep_turns names the plugin and the field, where
+    the fold used to keep its default and assemble anyway."""
+    junk = AppConfig(plugin_config={"Compaction": {"keep_turns": keep_turns}})
 
+    with pytest.raises(ConfigError, match=r"\$\.keep_turns") as exc:
+        real_ctx(Compaction, config=junk)
 
-async def test_negative_keep_turns_falls_back_to_the_default() -> None:
-    """A negative keep_turns is the default, not a degenerate fold."""
-    negative = AppConfig(plugin_config={"Compaction": {"keep_turns": -1}})
-    assert await _fold(_turns(2), RecordingModel(), negative) is None
-    out = await _fold(_turns(3), RecordingModel(), negative)
-    assert out is not None
-    assert len(out) == 3
+    assert "plugin 'Compaction' configuration failed validation" in str(exc.value)
 
 
 async def test_keep_turns_zero_folds_everything() -> None:

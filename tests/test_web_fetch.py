@@ -5,7 +5,10 @@ real on hand-written HTML.
 """
 
 import pytest
+from coco.api.config import AppConfig
 from coco.tools.web import WebFetchPlugin, WebFetchTool, WebSearchTool
+
+from conftest import real_ctx, write_credentials
 
 pytestmark = pytest.mark.anyio
 
@@ -125,3 +128,59 @@ async def test_a_lite_bot_challenge_is_a_configuration_error():
 async def test_the_plugin_toolset_carries_fetch_and_search():
     tools = {t.name for t in WebFetchPlugin().tools()}
     assert tools == {"web_fetch", "web_search"}
+
+
+# --- the Brave key's three sources ----------------------------------------------
+
+
+async def resolved_key(coco_home, section: dict, monkeypatch, env: str | None = None) -> str:
+    """The key the plugin hands ``web_search`` for one section, through the
+    real context: the credentials file is the fixture's config home's, and
+    the legacy environment lever holds ``env`` -- unset when it is None."""
+    if env is None:
+        monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("BRAVE_API_KEY", env)
+    config = AppConfig(plugin_config={"WebFetchPlugin": dict(section)})
+    ctx = real_ctx(WebFetchPlugin, config=config)
+    plugin = WebFetchPlugin()
+    with ctx.installing("WebFetchPlugin"):
+        await plugin.setup(ctx)
+    [search] = [tool for tool in plugin.tools() if isinstance(tool, WebSearchTool)]
+    return search._key
+
+
+async def test_the_named_credential_supplies_the_key(coco_home, monkeypatch):
+    """``brave_secret`` is a credentials.yaml name: the plugin reads it
+    through ``ctx.secret`` and hands the value to ``web_search``."""
+    write_credentials(coco_home, brave="from-credentials")
+
+    assert await resolved_key(coco_home, {"brave_secret": "brave"}, monkeypatch) == "from-credentials"
+
+
+async def test_a_missing_credential_leaves_the_key_empty(coco_home, monkeypatch):
+    """A name the credentials file does not carry is "not configured": the
+    keyless backend takes over, as with no section at all."""
+    write_credentials(coco_home, other="x")
+
+    assert await resolved_key(coco_home, {"brave_secret": "brave"}, monkeypatch) == ""
+
+
+@pytest.mark.parametrize(
+    ("section", "env", "expected"),
+    [
+        ({"brave_key": "inline", "brave_secret": "brave"}, "from-env", "inline"),
+        ({"brave_secret": "brave"}, "from-env", "from-credentials"),
+        ({}, "from-env", "from-env"),
+        ({"brave_key": ""}, "from-env", "from-env"),
+        ({}, "", ""),
+    ],
+    ids=["inline-wins", "credential-over-env", "env-alone", "empty-inline-yields", "nothing"],
+)
+async def test_the_key_precedence_inline_then_credential_then_env(coco_home, monkeypatch, section, env, expected):
+    """The inline key wins, then the named credential, then the legacy
+    ``BRAVE_API_KEY`` environment variable; an inline key left empty is no
+    key, so the next source still answers."""
+    write_credentials(coco_home, brave="from-credentials")
+
+    assert await resolved_key(coco_home, section, monkeypatch, env) == expected

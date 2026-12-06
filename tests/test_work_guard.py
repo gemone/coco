@@ -10,10 +10,11 @@ from typing import Any
 
 import pytest
 from coco.api.config import AppConfig
+from coco.api.errors import ConfigError
 from coco.api.hooks import ToolObservation, TurnSnapshot, TurnVerdict
 from coco.work_guard import WorkGuard
 
-from conftest import assembly, plan_of
+from conftest import assembly, plan_of, real_ctx
 
 
 def snapshot(**overrides: Any) -> TurnSnapshot:
@@ -161,19 +162,50 @@ async def test_disabled_config_declines_every_snapshot():
 
 
 @pytest.mark.anyio
-async def test_junk_configuration_falls_back_to_the_defaults():
-    """A non-number threshold and a non-bool flag keep the shipped values."""
-    result = await configured(
-        snapshot(no_progress_streak=2), no_progress_nudge="lots", enabled="yes"
-    )
+async def test_a_configured_threshold_replaces_the_default():
+    result = await configured(snapshot(no_progress_streak=2), no_progress_nudge=5)
 
-    assert result is not None
-    assert (result.action, result.reason) == ("nudge", "no_progress")
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"no_progress_nudge": "lots"}, "$.no_progress_nudge"),
+        ({"no_progress_nudge": 0}, "$.no_progress_nudge"),
+        ({"repeat_stop": True}, "$.repeat_stop"),
+        ({"enabled": "yes"}, "$.enabled"),
+        ({"soft_round_ratio": 1.5}, "$.soft_round_ratio"),
+        ({"soft_round_ratio": 0}, "$.soft_round_ratio"),
+        ({"wall_stop_seconds": -1}, "$.wall_stop_seconds"),
+    ],
+    ids=[
+        "threshold-as-word",
+        "threshold-under-one",
+        "bool-as-number",
+        "switch-as-word",
+        "ratio-above-one",
+        "ratio-zero",
+        "negative-seconds",
+    ],
+)
+def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str):
+    """The section converts through ``WorkGuardConfig`` before any setup: a
+    threshold below 1, a ratio outside (0, 1], a negative time or a value of
+    the wrong kind names the plugin and the field -- where the guard used to
+    keep its shipped value and assemble anyway."""
+    with pytest.raises(ConfigError) as exc:
+        real_ctx(WorkGuard, config=AppConfig(plugin_config={"WorkGuard": section}))
+
+    assert "plugin 'WorkGuard' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
 
 
 @pytest.mark.anyio
-async def test_a_configured_threshold_replaces_the_default():
-    result = await configured(snapshot(no_progress_streak=2), no_progress_nudge=5)
+async def test_a_numeric_string_lands_in_its_field():
+    """A numeric string converts, as in every declared section: the shipped
+    thresholds read the same from YAML and from a quoted value."""
+    result = await configured(snapshot(no_progress_streak=2), no_progress_nudge="5")
 
     assert result is None
 

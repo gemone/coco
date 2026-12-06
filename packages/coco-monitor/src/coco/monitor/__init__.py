@@ -30,10 +30,12 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Annotated, Any
 
+import msgspec
 from msgspec.structs import replace
 
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message
 from coco.api.provider import FacadePlugin, Model, ModelSpec
@@ -158,32 +160,47 @@ def _verdict(answer: str) -> str | None:
     return _clip(text, _DIRECTION_CHARS)
 
 
+class MonitorConfig(Section, frozen=True):
+    """The ``monitor`` section: the supervising call's route and budget.
+
+    ``enabled`` (default true) makes the adapter a pure passthrough when
+    false. ``inner`` is the adapter it wraps (default ``"openai"``), by its
+    registered name. ``model`` is the review's wire id (default "" -- the
+    turn's own); ``url`` and ``secret_name`` move the review to another
+    endpoint, the secret a ``credentials.yaml`` name (both default "").
+    ``params`` is a free mapping of extra request parameters for the review
+    (default empty), passed to the adapter as written. ``max_retries`` bounds
+    the consecutive reviews one turn gets (at least 0; default 2); a reply
+    carrying tool calls resets the count. ``lookback`` is how many tool
+    lines the review sees (at least 1; default 12) and ``max_tokens`` its
+    answer budget (at least 1; default 512).
+    """
+
+    enabled: bool = True
+    inner: str = "openai"
+    model: str = ""
+    url: str = ""
+    secret_name: str = ""
+    params: dict[str, Any] = msgspec.field(default_factory=dict)
+    max_retries: Annotated[int, msgspec.Meta(ge=0)] = 2
+    lookback: Annotated[int, msgspec.Meta(ge=1)] = 12
+    max_tokens: Annotated[int, msgspec.Meta(ge=1)] = _MONITOR_MAX_TOKENS
+
+
 class MonitorModel(FacadePlugin):
     """``Model`` adapter: the real one, with a supervising role in front of a
     give-up reply.
 
-    Its ``monitor`` config section: ``enabled`` (default true), ``inner`` (the
-    adapter it wraps, default ``openai``), ``model`` (the wire id the monitor
-    calls; empty keeps the turn's), ``url``/``secret_name`` (a different
-    endpoint, when the second opinion comes from elsewhere), ``params`` (extra
-    request parameters), ``max_retries`` (consecutive reviews per turn,
-    default 2), ``lookback`` (how many tool lines the monitor sees, default
-    12), and ``max_tokens`` (the monitor's answer budget, default 512).
+    Its ``monitor`` config section is ``MonitorConfig``, whose docstring says
+    what each field does.
     """
 
     provides = ((Model, "monitor"),)
+    config_spec = MonitorConfig
 
     def __init__(self) -> None:
         self._ctx: Context | None = None
-        self._inner_name = "openai"
-        self._enabled = True
-        self._model = ""
-        self._url = ""
-        self._secret_name = ""
-        self._params: dict[str, Any] = {}
-        self._max_retries = 2
-        self._lookback = 12
-        self._max_tokens = _MONITOR_MAX_TOKENS
+        self._cfg = MonitorConfig()
         #: Consecutive reviews with no progress between them; reset by any
         #: reply that carries tool calls.
         self._reviews = 0
@@ -191,33 +208,23 @@ class MonitorModel(FacadePlugin):
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
         self._ctx = ctx
-        section = ctx.config()
-        self._inner_name = _text(section, "inner", self._inner_name)
-        self._enabled = section.get("enabled", True) is not False
-        self._model = _text(section, "model", "")
-        self._url = _text(section, "url", "")
-        self._secret_name = _text(section, "secret_name", "")
-        params = section.get("params")
-        self._params = dict(params) if isinstance(params, dict) else {}
-        self._max_retries = _count(section, "max_retries", self._max_retries)
-        self._lookback = _count(section, "lookback", self._lookback, minimum=1)
-        self._max_tokens = _count(section, "max_tokens", self._max_tokens, minimum=1)
+        self._cfg = ctx.config(MonitorConfig)
 
     def _inner(self) -> Model:
         assert self._ctx is not None
-        return self._ctx.select(Model, self._inner_name)
+        return self._ctx.select(Model, self._cfg.inner)
 
     def _spec(self, spec: ModelSpec) -> ModelSpec:
         """The monitor's call: another role, another model if configured."""
-        params = {**spec.params, **self._params}
+        params = {**spec.params, **self._cfg.params}
         current = params.get("max_tokens")
-        cap = self._max_tokens
+        cap = self._cfg.max_tokens
         params["max_tokens"] = min(current, cap) if isinstance(current, int) else cap
         return replace(
             spec,
-            id=self._model or spec.id,
-            url=self._url or spec.url,
-            secret=self._secret_name or spec.secret,
+            id=self._cfg.model or spec.id,
+            url=self._cfg.url or spec.url,
+            secret=self._cfg.secret_name or spec.secret,
             system=_MONITOR_ROLE,
             params=params,
         )
@@ -248,15 +255,15 @@ class MonitorModel(FacadePlugin):
             # could only reword the last text, never act on it.
             return reply
         if (
-            not self._enabled
-            or self._reviews >= self._max_retries
+            not self._cfg.enabled
+            or self._reviews >= self._cfg.max_retries
             or not _is_give_up(reply)
         ):
             return reply
         self._reviews += 1
         try:
             answer = await self._inner().complete(
-                [Message.human(_review_prompt(messages, reply, self._lookback))],
+                [Message.human(_review_prompt(messages, reply, self._cfg.lookback))],
                 spec=self._spec(spec),
             )
             direction = _verdict(answer.text)
@@ -304,18 +311,4 @@ class MonitorModel(FacadePlugin):
             )
         except Exception:
             return reply
-
-
-def _text(section: Mapping[str, Any], key: str, default: str) -> str:
-    value = section.get(key, default)
-    return value.strip() if isinstance(value, str) else default
-
-
-def _count(
-    section: Mapping[str, Any], key: str, default: int, *, minimum: int = 0
-) -> int:
-    value = section.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        return default
-    return value
 

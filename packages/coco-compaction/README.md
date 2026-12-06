@@ -27,7 +27,8 @@ compaction:
 ```
 
 `keep_turns` is the number of user turns kept verbatim after the summary;
-the default is 2. Junk or negative values fall back to the default, and a
-conversation holding at most `keep_turns` turns is never folded.
+the default is 2, and the value is at least 0 (0 folds everything). A
+negative or non-numeric value is a configuration error naming the field, and
+a conversation holding at most `keep_turns` turns is never folded.
 
 Add `compaction` to a profile's plugin list to assemble it.

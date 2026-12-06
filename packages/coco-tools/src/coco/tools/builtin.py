@@ -23,10 +23,12 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import PIPE
-from typing import Any
+from typing import Annotated, Any
 
 import anyio
+import msgspec
 
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import CommandSpec, CommandVerdict, hookimpl
 from coco.api.tools import Tool, ToolPlugin
@@ -49,11 +51,28 @@ _GLOBS = 200
 #: ``run_command``'s default foreground timeout, in seconds.
 _DEFAULT_TIMEOUT = 60.0
 #: The longest foreground run ``run_command`` accepts; longer work belongs to
-#: a background task, where no turn waits on it.
+#: a background task, where no turn waits on it. The ``timeout_cap`` default.
 _FOREGROUND_CAP = 180.0
 #: How long ``run_command`` waits for its drains after the shell exits; a
 #: background child holding the pipe must not hold the result.
 _DRAIN_GRACE = 0.2
+
+
+class ToolsConfig(Section, frozen=True):
+    """The ``tools`` section: the built-in toolset's two knobs.
+
+    ``timeout_cap`` is the longest foreground run ``run_command`` accepts, in
+    seconds (greater than 0; default 180): a call's ``timeout`` is capped at
+    it with a note naming the cap, and longer work belongs to a background
+    task, which ignores it. ``intercept_commands`` (default true) keeps the
+    command policy on -- a simple read is served by the file tools, a simple
+    write or heredoc input is denied with the replacement named, and the
+    first ``command_policy`` verdict wins, so a deployment's own policy
+    outranks the built-in one; false turns every policy off.
+    """
+
+    timeout_cap: Annotated[float, msgspec.Meta(gt=0)] = _FOREGROUND_CAP
+    intercept_commands: bool = True
 
 
 #: Shell text whose effect cannot be read from the words alone: a pipeline, a
@@ -1113,7 +1132,13 @@ class Grep:
 
 
 class CodingTools(ToolPlugin):
-    """Provides the built-in toolset through the tools extension point."""
+    """Provides the built-in toolset through the tools extension point.
+
+    Its ``tools`` config section is ``ToolsConfig``, whose docstring says what
+    ``timeout_cap`` and ``intercept_commands`` do.
+    """
+
+    config_spec = ToolsConfig
 
     def __init__(self) -> None:
         self._timeout_cap = _FOREGROUND_CAP
@@ -1121,26 +1146,16 @@ class CodingTools(ToolPlugin):
         self._policy: Callable[[str], CommandVerdict | None] | None = None
 
     async def setup(self, ctx: Context) -> None:
-        """Register the extension points, then read the ``tools`` section: the
-        foreground timeout cap is ``timeout_cap`` (default 180 seconds); a
-        value that is not a positive number falls back to the default.
-        ``intercept_commands: false`` turns the command policy off."""
+        """Register the extension points, then read the ``tools`` section."""
         #: Declared before the base setup registers this plugin's hooks: the
         #: registration guard must know ``command_policy``'s spec by then.
         ctx.register_hookspecs(CommandSpec)
         ctx.register_hookspecs(UiSpec)
         await super().setup(ctx)
         ctx.register_hooks(ToolViews())
-        section = ctx.config()
-        cap = section.get("timeout_cap", _FOREGROUND_CAP)
-        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap <= 0:
-            cap = _FOREGROUND_CAP
-        self._timeout_cap = float(cap)
-        caller = (
-            getattr(ctx.hook, "command_policy", None)
-            if section.get("intercept_commands", True) is not False
-            else None
-        )
+        cfg = ctx.config(ToolsConfig)
+        self._timeout_cap = cfg.timeout_cap
+        caller = getattr(ctx.hook, "command_policy", None) if cfg.intercept_commands else None
         if caller is None:
             self._policy = None
         else:

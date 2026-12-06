@@ -41,7 +41,10 @@ work-guard:
   wall_stop_seconds: 900.0
 ```
 
-Junk values fall back to these defaults, so a misconfigured section never blocks
-the assembly. `enabled: false` makes the guard decline every snapshot.
+The section is declared as a struct (`WorkGuardConfig`, what `coco explain
+work-guard` prints): thresholds are at least 1, the ratio is greater than 0
+and at most 1, the times at least 0. A value that fails is a configuration
+error naming the field, so a misconfigured section is reported before the
+assembly. `enabled: false` makes the guard decline every snapshot.
 
 Install it by listing `work-guard` in a profile.

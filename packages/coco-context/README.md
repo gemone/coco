@@ -36,8 +36,10 @@ context:
 ```
 
 `instructions` is the place for deployment-specific rules that do not belong
-in a repository file. Junk values fall back to the defaults: a misconfigured
-context must not block the assembly.
+in a repository file. The section is declared as a struct (`ContextConfig`,
+what `coco explain context` prints): every file name is a non-empty string,
+`max_chars` is at least 0, and a value that fails is a configuration error
+naming the field. An empty `files` list reads no project file.
 
 The standing instructions include the working directory, so the model knows
 where it is running. They are deliberately short; the repository's files are

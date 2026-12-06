@@ -12,10 +12,11 @@ from pathlib import Path
 
 import pytest
 from coco.api.config import AppConfig
+from coco.api.errors import ConfigError
 from coco.api.models import Session
 from coco.context import SystemContext
 
-from conftest import assembly, plan_of
+from conftest import assembly, plan_of, real_ctx
 
 pytestmark = pytest.mark.anyio
 
@@ -130,9 +131,35 @@ async def test_extra_instructions_follow_the_base(tmp_path):
     assert fragment.index("You are coco") < fragment.index("Always answer in Chinese.")
 
 
-async def test_junk_configuration_falls_back_to_the_defaults(tmp_path):
-    """A bad section must not block the assembly: names that are not strings
-    and a budget that is not a number fall back, and the base still ships."""
-    fragment = await system(tmp_path, files=[""], max_chars="lots")
+async def test_an_empty_file_list_reads_no_project_file(tmp_path):
+    """``[]`` is a valid whole list: no name is looked for, so an AGENTS.md
+    in the working directory contributes nothing."""
+    (tmp_path / "AGENTS.md").write_text("NOT READ")
 
+    fragment = await system(tmp_path, files=[])
+
+    assert "NOT READ" not in fragment
     assert "You are coco, a coding agent." in fragment
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"files": [""]}, "$.files[0]"),
+        ({"files": "AGENTS.md"}, "$.files"),
+        ({"max_chars": "lots"}, "$.max_chars"),
+        ({"max_chars": -1}, "$.max_chars"),
+        ({"instructions": 7}, "$.instructions"),
+    ],
+    ids=["empty-name", "names-as-string", "budget-as-word", "negative-budget", "instructions-as-number"],
+)
+def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str):
+    """The section converts through ``ContextConfig`` before any setup: an
+    empty name, a budget that is not a non-negative number or a non-text
+    instruction names the plugin and the field -- where the context used to
+    keep its default and assemble anyway."""
+    with pytest.raises(ConfigError) as exc:
+        real_ctx(SystemContext, config=AppConfig(plugin_config={"SystemContext": section}))
+
+    assert "plugin 'SystemContext' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
