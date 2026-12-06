@@ -68,6 +68,18 @@ async def test_read_file_returns_the_file_text_with_its_digest(tmp_path, monkeyp
     )
 
 
+async def test_a_full_read_footer_names_the_sha256_of_the_file_bytes(tmp_path, monkeypatch):
+    """The protocol's token: the footer's digest is sha256 over the file's
+    UTF-8 bytes, truncated to 16 hex digits -- the only value write_file
+    accepts back."""
+    monkeypatch.chdir(tmp_path)
+    text = "alpha\nbeta\n"
+    (tmp_path / "f.txt").write_text(text)
+    out = await builtin.ReadFile().run({"path": "f.txt"})
+    expected = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    assert out.splitlines()[-1] == f"(sha256:{expected}, 2 lines, 11 bytes)"
+
+
 async def test_read_file_clips_at_the_line_cap_and_appends_the_note(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(builtin, "_READ_LINES", 3)
@@ -133,12 +145,13 @@ async def test_overwriting_an_existing_file_without_a_digest_is_refused(tmp_path
     )
 
 
-async def test_a_stale_overwrite_is_refused_with_the_actual_digest(tmp_path, monkeypatch):
+async def test_a_stale_overwrite_is_refused_without_naming_a_digest(tmp_path, monkeypatch):
     """The conflict scenario from the write-semantics evaluation: the model
     reads config.py, another writer changes it, the model writes the whole
-    file from its stale read. The refusal names both digests; the re-read
-    hands back the current one and the retry lands, its diff showing the
-    foreign change kept and the model's own made."""
+    file from its stale read. The refusal names no digest -- a value may only
+    come from a successful read -- so the model re-reads; that read hands
+    back the current one and the retry lands, its diff showing the foreign
+    change kept and the model's own made."""
     monkeypatch.chdir(tmp_path)
     seed = '"""Runtime configuration."""\n\nDEBUG = True\n'
     foreign = seed + "LOG_LEVEL = \"warning\"\n"
@@ -153,10 +166,10 @@ async def test_a_stale_overwrite_is_refused_with_the_actual_digest(tmp_path, mon
         )
 
     assert str(raised.value) == (
-        f"config.py changed since your read (expected sha256:{stale.removeprefix('sha256:')}, "
-        f"actual sha256:{hashlib.sha256(foreign.encode()).hexdigest()[:16]}); "
-        "read_file it again and retry with the current digest"
+        "config.py changed since your read; read_file config.py again, then "
+        "retry with the sha256 value from its last line"
     )
+    assert hashlib.sha256(foreign.encode()).hexdigest()[:16] not in str(raised.value)
     assert (tmp_path / "config.py").read_text() == foreign
 
     current = digest_of(await builtin.ReadFile().run({"path": "config.py"}))
@@ -169,6 +182,44 @@ async def test_a_stale_overwrite_is_refused_with_the_actual_digest(tmp_path, mon
         f"+DEBUG = False\n LOG_LEVEL = \"warning\"\n{footer(fresh)}"
     )
     assert (tmp_path / "config.py").read_text() == fresh
+
+
+async def test_a_vanished_target_is_created_without_a_digest(tmp_path, monkeypatch):
+    """Read, then the file disappears before the write: the overwrite
+    degrades to create semantics -- no digest is demanded and the write
+    lands."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("old\n")
+    assert "sha256:" in await builtin.ReadFile().run({"path": "f.txt"})
+    (tmp_path / "f.txt").unlink()
+
+    out = await builtin.WriteFile().run({"path": "f.txt", "content": "new\n"})
+
+    assert out == f"created f.txt (1 lines, 4 bytes)\n{footer('new\n')}"
+    assert (tmp_path / "f.txt").read_text() == "new\n"
+
+
+async def test_write_refusals_never_name_the_actual_digest(tmp_path, monkeypatch):
+    """The digest is a read token, not a hint: a refusal that printed the
+    target's actual value would let a model overwrite without ever reading
+    the file. Both refusals -- missing and stale -- keep it to themselves."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("old\n")
+    actual = hashlib.sha256(b"old\n").hexdigest()[:16]
+    with pytest.raises(ValueError) as missing:
+        await builtin.WriteFile().run({"path": "f.txt", "content": "new\n"})
+    assert actual not in str(missing.value)
+
+    stale = digest_of(await builtin.ReadFile().run({"path": "f.txt"}))
+    (tmp_path / "f.txt").write_text("foreign\n")
+    current = hashlib.sha256(b"foreign\n").hexdigest()[:16]
+    with pytest.raises(ValueError) as refused:
+        await builtin.WriteFile().run(
+            {"path": "f.txt", "content": "new\n", "expected_digest": stale}
+        )
+    assert current not in str(refused.value)
+    assert "sha256:" + current not in str(refused.value)
+    assert (tmp_path / "f.txt").read_text() == "foreign\n"
 
 
 @pytest.mark.parametrize("form", ["bare", "upper", "full"])
@@ -234,6 +285,25 @@ async def test_edit_file_reports_a_multi_line_replacement(tmp_path, monkeypatch)
         f"{footer('one\ntwo\nthree\n')}"
     )
     assert (tmp_path / "f.txt").read_text() == "one\ntwo\nthree\n"
+
+
+async def test_an_edit_footer_hashes_the_final_disk_bytes(tmp_path, monkeypatch):
+    """An edit's footer describes what landed, not what the model argued:
+    its digest is sha256 over the stored bytes, truncated to 16 hex digits,
+    so the next overwrite can be checked against it."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("alpha\nbeta\n")
+
+    out = await builtin.EditFile().run(
+        {"path": "f.txt", "old_string": "beta", "new_string": "gamma"}
+    )
+
+    landed = (tmp_path / "f.txt").read_text()
+    expected = hashlib.sha256(landed.encode("utf-8")).hexdigest()[:16]
+    assert landed == "alpha\ngamma\n"
+    assert out.splitlines()[-1] == (
+        f"(sha256:{expected}, 2 lines, {len(landed.encode('utf-8'))} bytes)"
+    )
 
 
 async def test_an_edit_shows_each_hunk_with_one_line_of_context(tmp_path, monkeypatch):
@@ -903,6 +973,16 @@ async def test_read_file_reads_a_line_range(tmp_path, monkeypatch):
         await builtin.ReadFile().run({"path": "notes.txt", "offset": 0})
 
 
+async def test_a_line_range_read_carries_no_digest(tmp_path, monkeypatch):
+    """A partial view is not the whole file, so it prints no digest footer:
+    the value cannot be consumed as expected_digest."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("1\n2\n3\n4\n5\n")
+    out = await builtin.ReadFile().run({"path": "f.txt", "offset": 2, "limit": 2})
+    assert out == "2\n3"
+    assert "sha256" not in out
+
+
 async def test_read_file_names_the_glob_hint_for_a_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "src").mkdir()
@@ -1432,6 +1512,21 @@ async def test_a_repeat_read_of_an_unchanged_file_returns_a_digest(tmp_path, mon
         "(unchanged since your earlier read of f.txt: 2 lines, 11 bytes, sha256:"
     )
     assert "force=true" in repeat
+
+
+async def test_a_repeat_read_reports_the_same_digest(tmp_path, monkeypatch):
+    """An unchanged file's repeat read answers with the digest line, and its
+    value is the one the full read printed -- the token stays stable, so a
+    write may use either read."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("alpha\nbeta\n")
+    tool = builtin.ReadFile()
+
+    first = await tool.run({"path": "f.txt"})
+    repeat = await tool.run({"path": "f.txt"})
+
+    assert digest_of(first) in repeat
+    assert digest_of(first) == "sha256:" + hashlib.sha256(b"alpha\nbeta\n").hexdigest()[:16]
 
 
 async def test_a_forced_or_changed_repeat_read_returns_the_text(tmp_path, monkeypatch):

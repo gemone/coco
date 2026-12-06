@@ -334,8 +334,10 @@ def _require_fresh(text: str, shown: str, raw: Any) -> None:
     current digest.
 
     A whole-file write composed from a read the model never made, or a stale
-    one, silently reverts what changed since. The refusal names the digest
-    the file actually has, so the next read can be checked against it.
+    one, silently reverts what changed since. Neither refusal prints the
+    digest the file actually has: a leaked value could be handed straight
+    back without a read, defeating the guard, so a valid digest can only come
+    from a successful ``read_file``.
     """
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         raise ValueError(
@@ -346,9 +348,8 @@ def _require_fresh(text: str, shown: str, raw: Any) -> None:
     actual = _digest(text)
     if actual != expected:
         raise ValueError(
-            f"{shown} changed since your read (expected sha256:{expected}, "
-            f"actual sha256:{actual}); read_file it again and retry with the "
-            "current digest"
+            f"{shown} changed since your read; read_file {shown} again, then "
+            "retry with the sha256 value from its last line"
         )
 
 
@@ -598,14 +599,16 @@ class WriteFile:
 
     Overwriting an existing file needs ``expected_digest`` -- the digest
     ``read_file`` printed on the last line of its latest full read -- so a
-    write composed from a stale read is refused with the file's actual digest
-    instead of silently reverting what changed since. Creating a file needs
-    none. The result carries the file's digest footer, and a unified diff
-    when it overwrote something. Same-path writes in one round are
-    serialized: the read-check-write runs under the path's lock, so two
-    calls on one file apply one after the other and both land. After the
-    write, success or failure, the ``after_write`` hook observes it, and a
-    note it returns joins the result.
+    write composed from a stale read is refused instead of silently reverting
+    what changed since; the refusal names no digest, because a valid value
+    may only come from a successful read. A target that vanished since the
+    read is created, with no digest demanded. Creating a file needs none. The
+    result carries the file's digest footer, and a unified diff when it
+    overwrote something. Same-path writes in one round are serialized: the
+    read-check-write runs under the path's lock, so two calls on one file
+    apply one after the other and both land. After the write, success or
+    failure, the ``after_write`` hook observes it, and a note it returns
+    joins the result.
     """
 
     def __init__(self, notify: AfterWrite | None = None) -> None:
@@ -614,8 +617,9 @@ class WriteFile:
             "Create or overwrite a text file, creating parent directories. An "
             "existing file is overwritten only with expected_digest, the "
             "sha256:… value on the last line of your latest read_file of it: "
-            "a file that changed since that read is refused with its current "
-            "digest -- read_file it again and retry. To change part of an "
+            "a file that changed since that read is refused -- read_file it "
+            "again and retry with the digest it prints. A file that no longer "
+            "exists is created, no digest needed. To change part of an "
             "existing file, use edit_file. The result carries a unified diff "
             "of what an overwrite changed and the file's new digest, line "
             "count and byte count, so you can check what landed without "
