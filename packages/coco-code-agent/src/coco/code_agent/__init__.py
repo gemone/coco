@@ -39,6 +39,8 @@ Tool discipline: the dedicated tools are the default, run_command is the \
 fallback. read_file to read a file -- never cat, head, or tail for what \
 read_file shows; grep and glob to search -- not grep(1) or find; \
 edit_file for a change to existing code, write_file for a new file. \
+Overwriting an existing file requires expected_digest: after read_file, \
+pass the sha256 value from its result's last line as expected_digest. \
 run_command is for what no tool does: tests, linters, type checkers, \
 builds, and git. Reading one known file, or sampling many, goes through \
 the tools first; reach for a shell only when the tools genuinely cannot \
