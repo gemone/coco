@@ -60,9 +60,13 @@ class CodePrompt(Plugin):
     configuration -- the persona is shipped content, and a deployment that
     wants different instructions configures the ``context`` plugin's
     ``instructions`` instead (which joins after this fragment).
+
+    The fragment is the code profile's persona: an assembly from another
+    profile that installs it fails at planning.
     """
 
     provides = ()
+    exclusive_profiles = ("code",)
 
     async def setup(self, ctx: Context) -> None:
         ctx.register_hookspecs(SystemSpec)

@@ -16,7 +16,7 @@ from coco.api.provider import ModelSpec
 from coco.code_agent import CodePrompt
 from coco.core import registry
 from coco.core.bus import EventBus
-from coco.core.config import load
+from coco.core.config import ConfigError, load
 from coco.core.plan import plan_for
 
 from conftest import assembly, plan_of
@@ -63,6 +63,18 @@ def test_the_code_profile_selects_sessions(coco_home):
     assert plan.selected[Loop] == "simple"
 
 
+def test_the_fragment_refuses_another_profile(coco_home):
+    """The persona is the code profile's: another profile that installs it
+    fails at planning, naming the plugin and both profiles."""
+    profiles = coco_home / "profiles"
+    profiles.mkdir(exist_ok=True)
+    (profiles / "stray.yaml").write_text("plugins: [code-prompt]\n")
+    with pytest.raises(ConfigError, match="exclusive to profile") as info:
+        plan_for(load(), profile="stray")
+    assert "code-prompt" in str(info.value)
+    assert "'code'" in str(info.value) and "'stray'" in str(info.value)
+
+
 async def test_a_turn_carries_the_base_prompt_and_the_coding_fragment(coco_home):
     """The profile assembles: ``context`` keeps its base prompt and project
     files, the code fragment rides beside it, and the loop hands the joined
@@ -88,9 +100,9 @@ async def test_a_turn_carries_the_base_prompt_and_the_coding_fragment(coco_home)
 
 
 async def test_the_fragment_stands_alone_when_context_is_absent():
-    """The fragment's own spec declaration is enough: a profile that lists
+    """The fragment's own spec declaration is enough: the code profile listing
     only this plugin still assembles -- it just loses the base prompt."""
-    async with assembly(plan_of(CodePrompt)) as (ctx, asm):
+    async with assembly(plan_of(CodePrompt, profile="code")) as (ctx, asm):
         await asm.setup_all()
 
         [fragment] = ctx.hook.system_context(root=Path.cwd(), session=Session(id="t"))
