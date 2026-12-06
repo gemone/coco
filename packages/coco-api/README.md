@@ -86,6 +86,24 @@ A field never reads an environment variable (the shipped legacy exceptions say
 so in their field prose), and unknown keys are refused: a typo in a section is
 a configuration error naming the field.
 
+## Declaring storage
+
+A plugin that keeps local files declares its slots on the class, beside
+`config_spec`, and the core grants the directory:
+
+```python
+class MyPlugin(Plugin):
+    stores = (StoreSlot("sessions"), StoreSlot("attachments", "data"))
+```
+
+`name` is the directory name under the plugin's namespace: the core grants
+`<state or data home>/<plugin key>/<name>/`, the slot's `kind` picks the home,
+and the core creates the directory. Declaring a slot is asking the core for
+storage -- a plugin that declares nothing gets none, and `ctx.store` for an
+undeclared name is a `ContractViolation` (the core stores nothing a plugin did
+not register). A plugin relocates a granted slot only through a path field it
+declares in its own section.
+
 Third-party plugins declare a dependency on this distribution:
 
 ```toml

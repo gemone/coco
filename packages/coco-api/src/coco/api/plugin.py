@@ -8,7 +8,8 @@ Lifecycle is runtime's job: the core only loads and organizes. ``setup`` and
 ``teardown`` are the two hooks runtime calls, in resolved order.
 """
 
-from typing import ClassVar
+from dataclasses import dataclass
+from typing import ClassVar, Literal
 
 from coco.api.config import Section
 from coco.api.context import Context
@@ -16,6 +17,16 @@ from coco.api.context import Context
 #: Capability type -> the implementation name this plugin provides, e.g.
 #: ``((ChatTransport, "echo"),)``.
 Provides = tuple[tuple[type, str], ...]
+
+
+@dataclass(frozen=True)
+class StoreSlot:
+    """A storage slot a plugin asks the core for: ``name`` is the directory name
+    under the plugin's namespace, ``kind`` picks the home (``state`` for small
+    local state, ``data`` for bulk data)."""
+
+    name: str
+    kind: Literal["state", "data"] = "state"
 
 
 class Plugin:
@@ -32,6 +43,12 @@ class Plugin:
     frozen instance. ``None`` -- the default -- keeps the raw ``[<plugin>]``
     table passing through verbatim, the third-party adoption path.
 
+    ``stores`` declares the storage slots the plugin asks the core for. A slot
+    is a request, not an address: the core grants
+    ``<state or data home>/<plugin key>/<name>/`` and creates it, so a plugin
+    that declares nothing gets no storage -- ``ctx.store`` refuses. A plugin
+    relocates a granted slot only through a path field of its own section.
+
     ``requires`` are hard dependencies and take part in ordering. ``wants`` are
     soft: they do not affect ordering, and the plugin handles their absence
     itself with ``ctx.try_select``.
@@ -39,6 +56,7 @@ class Plugin:
 
     provides: ClassVar[Provides] = ()
     config_spec: ClassVar[type[Section] | None] = None
+    stores: ClassVar[tuple[StoreSlot, ...]] = ()
     requires: ClassVar[tuple[type, ...]] = ()
     wants: ClassVar[tuple[type, ...]] = ()
 

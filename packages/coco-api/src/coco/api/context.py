@@ -192,6 +192,15 @@ class Context(Protocol):
         """
         ...
 
+    def store(self, name: str) -> Path:
+        """The plugin's declared storage slot: a directory the core owns and creates,
+        ``<state or data home>/<plugin key>/<name>/`` by the slot's kind. Declared in
+        ``Plugin.stores``; an undeclared name is a ``ContractViolation`` -- the core
+        stores nothing a plugin did not register. A plugin relocates a slot only
+        through a path field it declares in its own section. Setup-only, like ``config``.
+        """
+        ...
+
     def try_emit(self, event: Event) -> None:
         """Emit without consequence: a bus that is closed, overflowing or
         refusing drops the event instead of disturbing the caller. For a

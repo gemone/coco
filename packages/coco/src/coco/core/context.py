@@ -62,6 +62,9 @@ class RealContext(Context):
         self._caps: dict[tuple[type, str], tuple[str, object]] = {}
         self._caps_of: dict[str, list[tuple[type, str]]] = defaultdict(list)
         self._declared = {e.key: set(e.cls.provides) for e in plan.order}
+        self._stores: dict[str, set[str]] = {
+            e.key: {s.name for s in e.cls.stores} for e in plan.order
+        }
         self._hooks: dict[str, list[object]] = defaultdict(list)
         self._shutdown: dict[str, list[ShutdownCallback]] = defaultdict(list)
         self._subs: dict[str, list[Subscription]] = defaultdict(list)
@@ -103,6 +106,23 @@ class RealContext(Context):
         if self._current is None:
             raise ContractViolation("configuration is only available during plugin setup")
         return self._app_config.plugin_config.get(self._current, {})
+
+    def store(self, name: str) -> Path:
+        """The plugin's declared storage slot.
+
+        Setup-time, like ``config``: outside setup there is no plugin the slot
+        could belong to, so asking is a violation. The core serves no storage
+        yet -- a declared name is refused until the homes exist to grant it
+        into.
+        """
+        owner = self._owner_required()
+        if name not in self._stores.get(owner, ()):
+            raise ContractViolation(
+                f"plugin {owner!r} asked for store {name!r} but declares none"
+            )
+        raise ContractViolation(
+            f"plugin {owner!r} asked for store {name!r}; the core serves no storage yet"
+        )
 
     def _owner_required(self) -> str:
         if self._current is None:

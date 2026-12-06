@@ -52,7 +52,7 @@ from coco.api.models import (
     TextPart,
     ToolCall,
 )
-from coco.api.plugin import Plugin
+from coco.api.plugin import Plugin, StoreSlot
 from coco.api.provider import Delta, DeltaCoalescer, DeltaKind, DeltaSink, Model, ModelSpec
 from coco.api.tools import Tool, ToolPlugin, ToolsSpec
 from coco.api.ui import (
@@ -123,6 +123,7 @@ __all__ = [
     "SessionInfo",
     "Sessions",
     "ShutdownCallback",
+    "StoreSlot",
     "Subscription",
     "SystemSpec",
     "TextPart",
