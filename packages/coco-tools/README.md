@@ -23,8 +23,11 @@ a compaction dropped them.
 policy serves a simple read through the file tools -- `cat`, `head`, `ls`,
 `grep` over one file comes back as `[served by read_file]` / `[served by glob]`
 output -- and denies a simple write with the replacement named (`sed -i`,
-`tee`, a redirect from a plain writer); pipelines, chains, substitutions,
-globs, and redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is
+`tee`, a redirect from a plain writer), as it denies heredoc and here-string
+input (`cat << EOF > f`, `python3 << 'PY'`) with `write_file` named: the
+content goes into a file, then the file runs; pipelines, chains,
+substitutions, globs, and redirects into `/dev`, `/tmp`, `/proc` run as
+written. A policy is
 a `CommandSpec.command_policy` implementation (`coco.api.hooks`); the first
 verdict wins, so a deployment's own policy overrides the built-in rules.
 `intercept_commands: false` in the `tools` config section turns interception

@@ -503,6 +503,46 @@ def test_the_command_policy_denies_a_simple_write(command, replacement):
 @pytest.mark.parametrize(
     "command",
     [
+        "cat << EOF > f.txt",
+        "cat <<EOF > f.txt",
+        "cat <<-EOF > f.txt",
+        "python3 << 'PY'\nimport os\nprint(os.getcwd())\nPY",
+        "bash <<EOF",
+        'xargs <<< "hi"',
+    ],
+)
+def test_the_command_policy_denies_heredoc_input(command):
+    """A heredoc or a here-string feeds content into a command -- a file's
+    text, an interpreter's script -- and that is the dedicated tools' work:
+    the refusal names write_file."""
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None
+    assert verdict.action == "deny"
+    assert "write_file" in verdict.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $((1 << 3))",
+        "echo $(( x << 2 ))",
+        "echo $(( x << y ))",
+        "git log",
+        'git commit -m "a << b"',
+        "grep '<<' src",
+        "echo hi # a << b",
+    ],
+)
+def test_the_command_policy_stays_out_of_shifts_and_quoted_text(command):
+    """A left shift is an operator over numbers and a quoted ``<<`` is text:
+    neither feeds a command."""
+    assert builtin._command_policy(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "cat a.txt | head",
         "grep -r x .",
         "ls -la",
@@ -524,6 +564,7 @@ def test_the_command_policy_declines_on_a_non_bash_shell(monkeypatch: pytest.Mon
     reviewer still apply there."""
     monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "powershell")
     assert builtin._command_policy("cat notes.txt") is None
+    assert builtin._command_policy("cat << EOF > f.txt") is None
 
 
 async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
@@ -544,6 +585,16 @@ async def test_run_command_refuses_an_intercepted_write(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match=r"use edit_file on notes\.txt"):
         await tool.run({"command": "sed -i 's/x/y/' notes.txt"})
+
+
+async def test_run_command_refuses_heredoc_input(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tool = builtin.RunCommand(policy=builtin._command_policy)
+
+    with pytest.raises(ValueError, match=r"heredoc input is intercepted: .*write_file"):
+        await tool.run({"command": "cat << EOF\nhello\nEOF\n> f.txt"})
+
+    assert not (tmp_path / "f.txt").exists(), "the shell never ran"
 
 
 async def test_the_assembled_run_command_serves_a_simple_read(tmp_path, monkeypatch):

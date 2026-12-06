@@ -68,6 +68,12 @@ _REDIRECT_EXEMPT = ("/dev/", "/tmp/", "/proc/")
 #: Commands whose whole effect is writing their redirect target.
 _REDIRECT_WRITERS = frozenset({"echo", "printf", "cat", "nl", "sort", "uniq", "base64"})
 
+#: The heredoc and here-string operators feeding content into a command:
+#: ``<<``, ``<<-`` and ``<<<`` followed by a delimiter word. A left shift in
+#: arithmetic (``$(( x << 2 ))``) and a ``<<`` inside quotes are neither --
+#: ``_shell_syntax`` blanks both before the look.
+_HEREDOC = re.compile(r"(?:<<-|<<<|<<)\s*(?=[A-Za-z_\"'\\])")
+
 
 def _tokens(command: str) -> list[str] | None:
     """The command's words, with ``<``/``>`` split out; ``None`` when the
@@ -82,6 +88,63 @@ def _tokens(command: str) -> list[str] | None:
         return None
 
 
+def _shell_syntax(command: str) -> str:
+    """``command`` with what the shell takes as text -- quoted spans, the body
+    of an ``((...))`` arithmetic expansion, a comment -- blanked to spaces,
+    length preserved. What remains is the shell's own syntax."""
+    blanked = list(command)
+    index, size = 0, len(command)
+
+    def blank(start: int, stop: int) -> None:
+        blanked[start:stop] = " " * (stop - start)
+
+    while index < size:
+        char = command[index]
+        if char == "\\" and index + 1 < size:
+            index += 2
+            continue
+        if char in "'\"":
+            end = index + 1
+            while end < size:
+                here = command[end]
+                end += 1
+                if char == '"' and here == "\\" and end < size:
+                    end += 1
+                    continue
+                if here == char:
+                    break
+            blank(index, end)
+            index = end
+            continue
+        if char == "#" and (index == 0 or command[index - 1].isspace()):
+            end = command.find("\n", index)
+            end = size if end == -1 else end
+            blank(index, end)
+            index = end
+            continue
+        if command.startswith("((", index):
+            depth, end = 2, index + 2
+            while end < size and depth:
+                if command[end] == "(":
+                    depth += 1
+                elif command[end] == ")":
+                    depth -= 1
+                end += 1
+            blank(index, end)
+            index = end
+            continue
+        index += 1
+    return "".join(blanked)
+
+
+def _heredoc(command: str) -> bool:
+    """Whether ``command`` feeds content through a heredoc or a here-string
+    (``cat << EOF > f``, ``python3 << 'PY'``, ``xargs <<< "$text"``): the
+    operator in the shell's own syntax, followed by a delimiter word."""
+    syntax = _shell_syntax(command)
+    return any(syntax[match.start()] == "<" for match in _HEREDOC.finditer(command))
+
+
 def _command_policy(command: str) -> CommandVerdict | None:
     """The built-in verdict for one shell command.
 
@@ -90,11 +153,22 @@ def _command_policy(command: str) -> CommandVerdict | None:
     simple read -- ``cat``, ``head``, ``ls``, ``grep`` over one file -- is
     served by the file tools instead of a shell. A simple write -- ``sed -i``,
     ``tee``, a redirect from a plain writer -- is denied, and the reason
-    names the replacement. Everything else returns ``None``: the command runs
-    as written.
+    names the replacement. A heredoc or here-string is denied first: an
+    input-fed interpreter or writer is exactly the escape hatch the
+    dedicated tools exist to close -- the content goes into a file through
+    ``write_file``, the command then runs the file. Everything else returns
+    ``None``: the command runs as written.
     """
     if shell_name() != "bash":
         return None
+    if _heredoc(command):
+        return CommandVerdict(
+            "deny",
+            reason=(
+                "shell heredoc input is intercepted: write the content with "
+                "write_file, then run the file"
+            ),
+        )
     tokens = _tokens(command)
     if not tokens:
         return None
@@ -1083,7 +1157,8 @@ class CodingTools(ToolPlugin):
     @hookimpl
     def command_policy(self, command: str) -> CommandVerdict | None:
         """The built-in interception: simple reads are served by the file
-        tools, simple writes are denied with the replacement named."""
+        tools, simple writes and heredoc input are denied with the
+        replacement named."""
         return _command_policy(command)
 
     @hookimpl
