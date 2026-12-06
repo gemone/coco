@@ -3072,6 +3072,50 @@ async def test_builtin_rules_false_keeps_the_configured_allow():
     assert reviews == [{"call": "t1", "text": "allowed by rule cat:*"}]
 
 
+def _loop_plan(loop_config: Mapping[str, Any]) -> Any:
+    """The plan ``scripted_turn`` solves, unassembled: a section the spec
+    refuses fails here, before any setup runs."""
+    found = {"agent-loop": entry("agent-loop", AgentLoop)}
+    return solve(list(found), found, AppConfig(plugin_config={"agent-loop": dict(loop_config)}), "p")
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({"strict_final_answer": "yes"}, "$.strict_final_answer"),
+        ({"max_rounds": 0}, "$.max_rounds"),
+        ({"tool_result_chars": True}, "$.tool_result_chars"),
+        ({"permissions": {"x": "maybe"}}, "$.permissions"),
+        ({"allow": "ls:*"}, "$.allow"),
+        ({"allow": ["ok", 5]}, "$.allow[1]"),
+        ({"allow": [{"command": ""}]}, "$.allow[0].command"),
+        ({"deny": [{"command": "rm:*", "path": 7}]}, "$.deny[0].path"),
+        ({"unknown_key": 1}, "unknown_key"),
+    ],
+    ids=[
+        "bool-as-word",
+        "rounds-below-one",
+        "bool-as-number",
+        "policy-outside-the-three",
+        "rule-list-as-string",
+        "junk-rule-entry",
+        "empty-command",
+        "path-not-text",
+        "unknown-key",
+    ],
+)
+def test_a_loop_section_the_spec_refuses_is_a_configuration_error(section: dict, field: str) -> None:
+    """The section converts through ``LoopConfig`` at plan time: a value under
+    a constraint, a junk rule entry or an unknown key fails before any setup,
+    naming the plugin and the field -- where the old reader silently fell
+    back to its default, or dropped the rule."""
+    with pytest.raises(ConfigError) as exc:
+        _loop_plan(section)
+
+    assert "plugin 'agent-loop' configuration failed validation" in str(exc.value)
+    assert field in str(exc.value)
+
+
 class RuleHook(FacadePlugin):
     """A ``command_rule`` double: the scripted verdict answers every consult;
     ``None`` declines; ``failure`` raises like a broken plugin. Records the

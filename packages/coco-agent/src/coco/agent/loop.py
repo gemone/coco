@@ -13,12 +13,13 @@ from pathlib import Path
 
 import msgspec
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import anyio
 
 from coco.agent.capabilities import Gate, Loop
 from coco.api import tracing
+from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.hooks import (
@@ -220,13 +221,19 @@ def _ledger_result(text: str, limit: int) -> str:
 _QUOTES = ("'", '"')
 
 
-@dataclass(frozen=True)
-class _Rule:
-    """One command rule: the head it speaks for, the optional path scope --
-    ``None`` is every directory."""
+class CommandRule(Section, frozen=True):
+    """One shell-command rule, as ``allow`` and ``deny`` list them.
 
-    command: str
-    path: str | None = None
+    ``command`` is the head the rule speaks for, never empty: exact (``make``)
+    or an ``x:*`` prefix, which admits the bare head and the head with
+    arguments. ``path`` scopes the rule to one directory -- ``.`` is the
+    project subtree, ``~`` and ``$VAR`` expand, a relative path walks from
+    the project directory; empty, the default, is every directory. A bare
+    string in a rule list is this table with ``command`` alone.
+    """
+
+    command: Annotated[str, msgspec.Meta(min_length=1)]
+    path: str = ""
 
 
 #: The commands the loop approves without a reviewer or the operator: the
@@ -242,29 +249,39 @@ class _Rule:
 #: The PowerShell row names cmdlets, not aliases: alias tables are dynamic
 #: (``rm`` names ``Remove-Item``), so an alias allowance would approve what
 #: the rule never saw. PS aliases may still be configured by hand.
-_BUILTIN_ALLOWS: Mapping[str, tuple[_Rule, ...]] = {
+_BUILTIN_ALLOWS: Mapping[str, tuple[CommandRule, ...]] = {
     "bash": (
-        _Rule("ls:*"), _Rule("cat:*"), _Rule("head:*"), _Rule("tail:*"),
-        _Rule("grep:*"), _Rule("rg:*"), _Rule("wc:*"), _Rule("which:*"),
-        _Rule("diff:*"), _Rule("stat:*"), _Rule("du:*"), _Rule("pwd"),
-        _Rule("cd:*"), _Rule("echo:*"), _Rule("sed -n:*"),
-        _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
-        _Rule("git show:*"), _Rule("git blame:*"),
-        _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
-        _Rule("pyright:*"), _Rule("mypy:*"), _Rule("pylint:*"), _Rule("flake8:*"),
-        _Rule("uv run pyright:*"), _Rule("uv run mypy:*"),
-        _Rule("uv run pylint:*"), _Rule("uv run flake8:*"),
+        CommandRule(command="ls:*"), CommandRule(command="cat:*"), CommandRule(command="head:*"),
+        CommandRule(command="tail:*"),
+        CommandRule(command="grep:*"), CommandRule(command="rg:*"), CommandRule(command="wc:*"),
+        CommandRule(command="which:*"),
+        CommandRule(command="diff:*"), CommandRule(command="stat:*"), CommandRule(command="du:*"),
+        CommandRule(command="pwd"),
+        CommandRule(command="cd:*"), CommandRule(command="echo:*"), CommandRule(command="sed -n:*"),
+        CommandRule(command="git status:*"), CommandRule(command="git diff:*"),
+        CommandRule(command="git log:*"),
+        CommandRule(command="git show:*"), CommandRule(command="git blame:*"),
+        CommandRule(command="uv run pytest:*"), CommandRule(command="uv run ruff:*"),
+        CommandRule(command="pyright:*"), CommandRule(command="mypy:*"),
+        CommandRule(command="pylint:*"), CommandRule(command="flake8:*"),
+        CommandRule(command="uv run pyright:*"), CommandRule(command="uv run mypy:*"),
+        CommandRule(command="uv run pylint:*"), CommandRule(command="uv run flake8:*"),
     ),
     "powershell": (
-        _Rule("Get-Content:*"), _Rule("Get-ChildItem:*"), _Rule("Select-String:*"),
-        _Rule("Get-Item:*"), _Rule("Get-Process:*"), _Rule("Get-Location"),
-        _Rule("Test-Path:*"), _Rule("Measure-Object:*"), _Rule("Get-Command:*"),
-        _Rule("git status:*"), _Rule("git diff:*"), _Rule("git log:*"),
-        _Rule("git show:*"), _Rule("git blame:*"),
-        _Rule("uv run pytest:*"), _Rule("uv run ruff:*"),
-        _Rule("pyright:*"), _Rule("mypy:*"), _Rule("pylint:*"), _Rule("flake8:*"),
-        _Rule("uv run pyright:*"), _Rule("uv run mypy:*"),
-        _Rule("uv run pylint:*"), _Rule("uv run flake8:*"),
+        CommandRule(command="Get-Content:*"), CommandRule(command="Get-ChildItem:*"),
+        CommandRule(command="Select-String:*"),
+        CommandRule(command="Get-Item:*"), CommandRule(command="Get-Process:*"),
+        CommandRule(command="Get-Location"),
+        CommandRule(command="Test-Path:*"), CommandRule(command="Measure-Object:*"),
+        CommandRule(command="Get-Command:*"),
+        CommandRule(command="git status:*"), CommandRule(command="git diff:*"),
+        CommandRule(command="git log:*"),
+        CommandRule(command="git show:*"), CommandRule(command="git blame:*"),
+        CommandRule(command="uv run pytest:*"), CommandRule(command="uv run ruff:*"),
+        CommandRule(command="pyright:*"), CommandRule(command="mypy:*"),
+        CommandRule(command="pylint:*"), CommandRule(command="flake8:*"),
+        CommandRule(command="uv run pyright:*"), CommandRule(command="uv run mypy:*"),
+        CommandRule(command="uv run pylint:*"), CommandRule(command="uv run flake8:*"),
     ),
 }
 
@@ -375,24 +392,12 @@ def _rule_matches(rule: str, sub: str) -> bool:
     return sub == rule
 
 
-def _rules(raw: Any) -> tuple[_Rule, ...]:
-    """The configured rule list: a bare string is a global rule, a table is
-    ``command`` plus an optional ``path``; a junk entry drops -- a rule the
-    loop cannot read must not silently widen what runs."""
-    if not isinstance(raw, list):
-        return ()
-    rules: list[_Rule] = []
-    for entry in raw:
-        if isinstance(entry, str):
-            if entry.strip():
-                rules.append(_Rule(entry.strip()))
-        elif isinstance(entry, Mapping):
-            command = entry.get("command")
-            if isinstance(command, str) and command.strip():
-                path = entry.get("path")
-                scoped = path if isinstance(path, str) and path.strip() else None
-                rules.append(_Rule(command.strip(), scoped))
-    return tuple(rules)
+def _rules(rules: Sequence[str | CommandRule]) -> tuple[CommandRule, ...]:
+    """The configured rule list as the loop matches against: a bare string is
+    a global rule, a table carries its ``path`` scope. Nothing is dropped or
+    rewritten here -- the section's conversion already refused every entry
+    that does not read as a rule."""
+    return tuple(CommandRule(command=rule) if isinstance(rule, str) else rule for rule in rules)
 
 
 def _resolve(target: str, cwd: Path | None) -> Path | None:
@@ -765,6 +770,47 @@ class _Batch:
         self.results: dict[str, str] = {}
 
 
+class LoopConfig(Section, frozen=True):
+    """The ``agent-loop`` section: how far one turn runs, and what it may do unasked.
+
+    ``max_rounds`` bounds the tool rounds of one turn (default 40, at least
+    1); a reply that still wants tools at the limit gets one closing round
+    without them. ``permissions`` maps a tool name to ``"allow"``, ``"ask"``
+    or ``"deny"``: a tool with no entry behaves as ``"allow"`` when
+    read-only, as ``"ask"`` otherwise. ``allow`` and ``deny`` hold the
+    shell-command rules for tools that run one, each a bare string or a
+    ``command``/``path`` table (see ``CommandRule``): the compound command
+    splits on the shell's separator row, quote-aware, every subcommand must
+    match an allow rule in its own directory, and any deny match refuses --
+    deny first, even under an ``allow`` policy. ``builtin_rules`` (default
+    true) adds the built-in read-only inspection set to the allow side;
+    false leaves only the configured rules. The rules sit before the review
+    -- an allow rule is the approval, a deny refuses without a reviewer
+    round-trip -- and are convenience, not a security boundary: the built-in
+    set admits ``pylint --init-hook`` the way ``sed -n:*`` already could, so
+    the boundary is the review and the gate. ``strict_final_answer``
+    (default false) makes the loop ask once for a bare one-line answer when
+    the final reply arrives wrapped in prose or markdown.
+    ``tool_result_chars`` (default 16000, at least 0) clips one tool result
+    into the ledger, keeping its head and tail around a marker that names
+    the dropped count; ``0`` disables it. ``rate_limit_retries`` (default 4,
+    at least 0) bounds the waits one model call makes after a rate limit,
+    each a doubling delay that starts at ``rate_limit_base_seconds``
+    (default 2, at least 0) and never exceeds 60 seconds; ``0`` retries
+    disables the waits.
+    """
+
+    max_rounds: Annotated[int, msgspec.Meta(ge=1)] = 40
+    permissions: dict[str, Literal["allow", "ask", "deny"]] = msgspec.field(default_factory=dict)
+    allow: list[str | CommandRule] = msgspec.field(default_factory=list)
+    deny: list[str | CommandRule] = msgspec.field(default_factory=list)
+    builtin_rules: bool = True
+    strict_final_answer: bool = False
+    tool_result_chars: Annotated[int, msgspec.Meta(ge=0)] = _TOOL_RESULT_CHARS
+    rate_limit_retries: Annotated[int, msgspec.Meta(ge=0)] = _RATE_LIMIT_RETRIES
+    rate_limit_base_seconds: Annotated[float, msgspec.Meta(ge=0)] = _RATE_LIMIT_BASE_SECONDS
+
+
 class AgentLoop(Plugin, Loop):
     """Provides ``Loop`` as ``"simple"``: events, model calls, tool rounds.
 
@@ -776,33 +822,12 @@ class AgentLoop(Plugin, Loop):
     and the resolved ``ModelSpec`` to hand it, so a session can switch
     adapters without being reassembled. The loop stores neither.
 
-    Its ``agent-loop`` config section: ``max_rounds`` bounds the tool rounds
-    of one turn (default 40), ``permissions`` maps a tool name to
-    ``"allow"``, ``"ask"`` or ``"deny"`` -- a tool with no entry behaves as
-    ``"allow"`` when ``read_only``, as ``"ask"`` otherwise. ``allow`` and
-    ``deny`` hold shell-command rules for tools that run one: a rule names a
-    head -- exact or ``:*``-prefixed -- and an optional ``path`` scope; the
-    compound command splits on the shell's separator row (quote-aware, per
-    the table in this module), every subcommand must match an allow rule in
-    its own directory, and any deny match refuses -- deny first, even under
-    an ``allow`` policy. ``builtin_rules`` (default true) adds the built-in
-    read-only inspection set to the allow side; false leaves only the
-    configured rules. Rule hooks (``CommandRuleSpec``) answer between the
-    static rules and the review, for the commands a plugin knows. Rules sit
-    before review: an allow rule or hook is the approval (a REVIEW line
-    names it), a deny refuses without a reviewer round-trip; these rules are
-    convenience, not a security boundary -- the built-in inspection set
-    admits ``pylint --init-hook`` the way ``sed -n:*`` already could, so
-    the boundary is the review and the gate. And
-    ``strict_final_answer`` (default false) makes the loop ask once for a
-    bare one-line answer when the final reply arrives wrapped in prose or
-    markdown. ``tool_result_chars`` (default 16000) clips one tool result
-    into the ledger, keeping its head and tail around a marker that names
-    the dropped count; ``0`` disables it.
-    ``rate_limit_retries`` (default 4) bounds the waits one model call makes
-    after a rate limit, each a doubling delay that starts at
-    ``rate_limit_base_seconds`` (default 2) and never exceeds 60 seconds;
-    ``0`` retries disables the waits. When a
+    Its ``agent-loop`` section is ``LoopConfig``, whose docstring says what
+    each field does: the round budget, the per-tool permission policies, the
+    shell-command rules and their built-in inspection set, the strict final
+    answer, the ledger clip and the rate-limit waits. Rule hooks
+    (``CommandRuleSpec``) answer between the static rules and the review,
+    for the commands a plugin knows. When a
     ``review_tool`` implementation is assembled, every non-read-only call is
     reviewed before the gate: an ``allow`` verdict is the approval, so the
     operator prompt is skipped; a ``deny`` verdict becomes the call's result
@@ -814,12 +839,13 @@ class AgentLoop(Plugin, Loop):
     """
 
     provides = ((Loop, "simple"),)
+    config_spec = LoopConfig
 
     def __init__(self) -> None:
         self._max_rounds = 40
         self._permissions: dict[str, str] = {}
-        self._allows: tuple[_Rule, ...] = ()
-        self._denies: tuple[_Rule, ...] = ()
+        self._allows: tuple[CommandRule, ...] = ()
+        self._denies: tuple[CommandRule, ...] = ()
         self._builtin_rules = True
         self._strict_final_answer = False
         self._tool_result_chars = _TOOL_RESULT_CHARS
@@ -833,23 +859,17 @@ class AgentLoop(Plugin, Loop):
         # turn with no guard calls a hook with zero implementations.
         ctx.register_hookspecs(TurnSpec)
         ctx.register_hookspecs(CommandRuleSpec)
-        section = ctx.config()
-        self._max_rounds = section.get("max_rounds", self._max_rounds)
-        self._permissions = dict(section.get("permissions", {}))
+        cfg = ctx.config(LoopConfig)
+        self._max_rounds = cfg.max_rounds
+        self._permissions = dict(cfg.permissions)
         self._shell = shell_name()
-        self._allows = _rules(section.get("allow"))
-        self._denies = _rules(section.get("deny"))
-        self._builtin_rules = section.get("builtin_rules", True) is not False
-        self._strict_final_answer = section.get("strict_final_answer") is True
-        raw = section.get("tool_result_chars")
-        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
-            self._tool_result_chars = raw
-        raw = section.get("rate_limit_retries")
-        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
-            self._rate_limit_retries = raw
-        raw = section.get("rate_limit_base_seconds")
-        if isinstance(raw, float | int) and not isinstance(raw, bool) and raw >= 0:
-            self._rate_limit_base = float(raw)
+        self._allows = _rules(cfg.allow)
+        self._denies = _rules(cfg.deny)
+        self._builtin_rules = cfg.builtin_rules
+        self._strict_final_answer = cfg.strict_final_answer
+        self._tool_result_chars = cfg.tool_result_chars
+        self._rate_limit_retries = cfg.rate_limit_retries
+        self._rate_limit_base = cfg.rate_limit_base_seconds
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
@@ -1752,12 +1772,12 @@ class AgentLoop(Plugin, Loop):
             module = _module_form(sub)
             forms = (sub, module) if module != sub else (sub,)
             for rule in self._denies:
-                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path, cwd, home):
+                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path or None, cwd, home):
                     return "deny", rule.command
             if ">" in sub or "<" in sub or "$(" in sub or "`" in sub:
                 return None
             for rule in (*self._allows, *(_BUILTIN_ALLOWS[self._shell] if self._builtin_rules else ())):
-                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path, cwd, home):
+                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path or None, cwd, home):
                     first = first or rule.command
                     break
             else:
