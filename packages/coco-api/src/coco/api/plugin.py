@@ -58,6 +58,13 @@ class Plugin:
     frozen instance. ``None`` -- the default -- keeps the raw ``[<plugin>]``
     table passing through verbatim, the third-party adoption path.
 
+    ``exclusive_profiles`` names the profiles this plugin is meant for. Empty
+    -- the default -- installs it wherever a profile lists it; a non-empty
+    tuple binds it to those names, and an assembly from any other profile that
+    installs it fails at planning, naming the plugin and both profile names.
+    The binding is read off the class at planning, like ``provides``, so it is
+    checked before any setup runs.
+
     ``stores`` declares the storage slots the plugin asks the core for. A slot
     is a request, not an address: the core grants
     ``<state or data home>/<plugin key>/<name>/`` and creates it, so a plugin
@@ -71,6 +78,7 @@ class Plugin:
 
     provides: ClassVar[Provides] = ()
     config_spec: ClassVar[type[Section] | None] = None
+    exclusive_profiles: ClassVar[tuple[str, ...]] = ()
     stores: ClassVar[tuple[StoreSlot, ...]] = ()
     requires: ClassVar[tuple[type, ...]] = ()
     wants: ClassVar[tuple[type, ...]] = ()

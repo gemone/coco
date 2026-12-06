@@ -51,3 +51,15 @@ def test_config_spec_declares_the_section_on_the_class():
 
     assert Mine.config_spec is JournalConfig
     assert Plugin.config_spec is None, "the default stays undeclared"
+
+
+def test_exclusive_profiles_declares_the_binding_on_the_class():
+    """`exclusive_profiles` sits on the class like `provides`: empty by default,
+    so a plugin installs wherever a profile lists it, and a subclass binds
+    itself to the profiles it names."""
+    class CodeOnly(Plugin):
+        exclusive_profiles = ("code",)
+
+    assert Plugin.exclusive_profiles == (), "the default binds to no profile"
+    assert CodeOnly.exclusive_profiles == ("code",)
+    assert CodeOnly().exclusive_profiles == ("code",), "the attribute reads off the class"
