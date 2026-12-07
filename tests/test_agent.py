@@ -2268,7 +2268,7 @@ class CommandTool:
     rules key on the command argument, and its schema is ``run_command``'s
     own property names, so a key the model invents meets the schema check
     the real tool would give it; its run is recorded. Its alias table is the
-    real tool's too: ``workdir`` stands for ``work_path``."""
+    real tool's too: ``work_path``, ``workdir`` and ``pwd`` stand for ``cwd``."""
 
     name = "run_command"
     description = "runs one bash command"
@@ -2279,12 +2279,12 @@ class CommandTool:
                 "command": {"type": "string", "description": "the command line"},
                 "timeout": {"type": "number", "description": "seconds"},
                 "background": {"type": "boolean", "description": "run as a background task"},
-                "work_path": {"type": "string", "description": "the directory the command runs in"},
+                "cwd": {"type": "string", "description": "the directory the command runs in"},
             },
             "required": ["command"],
         }
     )
-    aliases: Mapping[str, str] = MappingProxyType({"workdir": "work_path"})
+    aliases: Mapping[str, str] = MappingProxyType({"work_path": "cwd", "workdir": "cwd", "pwd": "cwd"})
     read_only = False
     ran_with: ClassVar[list[dict[str, Any]]] = []
 
@@ -3855,11 +3855,11 @@ async def test_every_invented_key_is_named():
     assert StrictTool.ran_with == []
 
 
-async def test_run_command_takes_workdir_as_the_declared_alias_of_work_path():
+async def test_run_command_takes_the_prior_names_as_declared_aliases_of_cwd():
     """The live finding: a weak model sent ``workdir`` to ``run_command`` in
     14 of 15 probes, and the refusal that met it cost a round each time. The
-    tool declares the alias, the loop maps it onto ``work_path`` before the
-    schema check, and the tool runs with the canonical name -- the event
+    tool declares the aliases, the loop maps any of them onto ``cwd`` before
+    the schema check, and the tool runs with the canonical name -- the event
     still shows the call as the model sent it."""
     outcome = await scripted_turn(
         Message.agent(
@@ -3874,7 +3874,7 @@ async def test_run_command_takes_workdir_as_the_declared_alias_of_work_path():
 
     assert outcome.failure is None
     assert outcome.session.messages[2].content == "ran", "no refusal: the call ran"
-    assert CommandTool.ran_with == [{"command": "pwd", "work_path": "docs"}], (
+    assert CommandTool.ran_with == [{"command": "pwd", "cwd": "docs"}], (
         "run() reads the canonical name only"
     )
     started = next(e for e in outcome.events if e.kind is EventKind.TOOL_STARTED)
@@ -3887,8 +3887,8 @@ async def test_run_command_takes_workdir_as_the_declared_alias_of_work_path():
 @pytest.mark.parametrize(
     ("arguments", "expected"),
     [
-        ('{"command": "pwd", "work_path": "a", "workdir": "b"}', {"command": "pwd", "work_path": "a"}),
-        ('{"command": "pwd", "workdir": "b", "work_path": "a"}', {"command": "pwd", "work_path": "a"}),
+        ('{"command": "pwd", "cwd": "a", "workdir": "b"}', {"command": "pwd", "cwd": "a"}),
+        ('{"command": "pwd", "workdir": "b", "cwd": "a"}', {"command": "pwd", "cwd": "a"}),
     ],
 )
 async def test_the_canonical_name_wins_over_the_alias_whatever_the_order(

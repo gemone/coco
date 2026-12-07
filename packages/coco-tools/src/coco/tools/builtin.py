@@ -72,7 +72,7 @@ class ToolsConfig(Section, frozen=True):
     task, which ignores it. ``intercept_commands`` (default true) keeps the
     command policy on -- a read is served by the file tools, a write, a
     heredoc input, a ``curl`` or a directory change (``cd``, ``pushd``,
-    ``popd``: the directory is ``work_path``'s to declare) is refused with
+    ``popd``: the directory is ``cwd``'s to declare) is refused with
     the dedicated tool named, chains included, and the first
     ``command_policy`` verdict wins, so a deployment's own policy outranks
     the built-in one; false turns every policy off.
@@ -194,15 +194,15 @@ _WRITE_GUIDANCE = "write files with write_file"
 _EDIT_GUIDANCE = "edits belong to edit_file"
 _FETCH_GUIDANCE = "fetch pages with web_fetch"
 _UPLOAD_GUIDANCE = "fetch pages with web_fetch — uploads are not supported here"
-_WORK_PATH_GUIDANCE = "run_command runs in work_path — set it instead of cd"
+_CWD_GUIDANCE = "run_command runs in cwd — set it instead of cd"
 
 #: A directory change at the head of a segment: ``cd``, ``pushd``, ``popd``
 #: ending at a word boundary -- ``cd$IFS/tmp`` reads as ``cd``, ``cdrecord``
 #: does not. The working directory is declared per call (``run_command``'s
-#: ``work_path``) and validated there, so a change inside the line would
+#: ``cwd``) and validated there, so a change inside the line would
 #: move the shell somewhere the declaration never named; the segment is
 #: refused and work across directories is separate calls, each with its own
-#: ``work_path``. The look runs on the segment's text and on its command
+#: ``cwd``. The look runs on the segment's text and on its command
 #: word (``_command_word``) before the tokenizer, so a dynamic target
 #: (``cd $HOME``) is caught like a plain one.
 _DIRECTORY_CHANGE = re.compile(r"^(?:cd|pushd|popd)(?![A-Za-z0-9_])")
@@ -624,7 +624,7 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
 
     A directory change -- ``cd``, ``pushd``, ``popd``, behind ``VAR=``
     assignments, the ``builtin``/``command``/``exec``/``env`` prefixes or a
-    subshell's ``(`` -- is denied first: the directory is ``work_path``'s to
+    subshell's ``(`` -- is denied first: the directory is ``cwd``'s to
     declare, never the line's to move. The redirects come out of the words
     next: a write redirect (``>``, ``>>``, ``<>``, ``&>``, ``>|``) from a
     plain writer onto a path outside ``/dev``, ``/tmp`` and ``/proc`` is
@@ -643,7 +643,7 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     """
     word = _command_word(command)
     if _DIRECTORY_CHANGE.match(command) or _DIRECTORY_CHANGE.match(word):
-        return CommandVerdict("deny", reason=_WORK_PATH_GUIDANCE)
+        return CommandVerdict("deny", reason=_CWD_GUIDANCE)
     tokens = _tokens(command)
     if not tokens:
         return None
@@ -655,7 +655,7 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     if head in ("cd", "pushd", "popd"):
         # The name quoted or escaped (``"cd" /tmp``, ``c\\d /tmp``): the
         # shell runs the same builtin.
-        return CommandVerdict("deny", reason=_WORK_PATH_GUIDANCE)
+        return CommandVerdict("deny", reason=_CWD_GUIDANCE)
     if targets and (not words or head in _REDIRECT_WRITERS):
         written = next((target for target in targets if not _exempt(target)), None)
         if written is None:
@@ -855,7 +855,7 @@ def _command_policy(command: str, base: Path | None = None) -> CommandVerdict | 
     the content goes into a file through ``write_file``, the command then
     runs the file. The line is then split on the shell's separators and
     every segment judged (``_judge``): a directory change is denied with
-    ``work_path`` named, a read is served by the file tools or
+    ``cwd`` named, a read is served by the file tools or
     ``web_fetch`` instead of a shell, a write is denied with the
     replacement named. A line is refused when any segment is refused and
     served when every segment is served (``_chain``); any other line returns
@@ -1703,33 +1703,33 @@ def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
 
 
 def _work_dir(arguments: Mapping[str, Any]) -> Path:
-    """``run_command``'s resolved working directory: ``work_path`` stripped,
+    """``run_command``'s resolved working directory: ``cwd`` stripped,
     with ``~`` expanded and symlinks resolved -- the working tree itself when
     empty or blank. The path has to be an existing directory inside the
     working tree or the platform temp directory: the result names where the
     command ran, so the place is one the session already owns. A path that
     is no directory -- a ``~user`` the machine has no user for too -- or
-    outside both, is refused; a ``work_path`` of another type is refused
+    outside both, is refused; a ``cwd`` of another type is refused
     too.
     """
     root = Path.cwd().resolve()
-    raw = arguments.get("work_path", "")
+    raw = arguments.get("cwd", "")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return root
     if not isinstance(raw, str):
-        raise ValueError("work_path must be a directory path")
+        raise ValueError("cwd must be a directory path")
     shown = raw.strip()
     try:
         path = Path(shown).expanduser().resolve()
     except RuntimeError as exc:
         # ``~nosuchuser``: no home directory to expand to.
-        raise ValueError(f"work_path {shown!r} does not exist or is not a directory") from exc
+        raise ValueError(f"cwd {shown!r} does not exist or is not a directory") from exc
     if not path.is_dir():
-        raise ValueError(f"work_path {shown!r} does not exist or is not a directory")
+        raise ValueError(f"cwd {shown!r} does not exist or is not a directory")
     temp = Path(tempfile.gettempdir()).resolve()
     if not (path.is_relative_to(root) or path.is_relative_to(temp)):
         raise ValueError(
-            f"work_path {shown!r} is outside the working tree {root} and the temp directory {temp}"
+            f"cwd {shown!r} is outside the working tree {root} and the temp directory {temp}"
         )
     return path
 
@@ -1747,27 +1747,27 @@ class RunCommand:
     outlives the turn and is inspected through the ``task`` tool; a background
     task ignores ``timeout``.
 
-    ``work_path`` is the directory the command runs in: an existing directory
+    ``cwd`` is the directory the command runs in: an existing directory
     inside the working tree or the platform temp directory, ``~`` expanded;
     empty is the working tree itself (``_work_dir``). Every result names the
     directory it ran in -- ``(in <path>)`` closes the head line -- and the
     policy refuses ``cd``, ``pushd`` and ``popd``: a change inside the line
     would move the shell somewhere the declaration never named, so work
-    across directories is separate calls, each with its own ``work_path``.
+    across directories is separate calls, each with its own ``cwd``.
     The directory is resolved before the policy reads the line, and handed
     to it: a ``cp``/``mv`` target is judged where the shell will find it.
 
-    ``workdir`` is a declared alias of ``work_path`` (``aliases``, the
-    ``Tool`` contract): a weak free model sent ``workdir`` in 14 of 15
-    probes whatever the description said, and the refusal that met it cost
-    a round each time. The loop maps the alias onto ``work_path`` before
-    the call is checked, so ``run()`` reads ``work_path`` only and the
-    schema stays without the alias.
+    ``work_path``, ``workdir`` and ``pwd`` are declared aliases of ``cwd``
+    (``aliases``, the ``Tool`` contract): a weak free model sent ``workdir``
+    in 14 of 15 probes whatever the description said, and the refusal that
+    met it cost a round each time. The loop maps an alias onto ``cwd``
+    before the call is checked, so ``run()`` reads ``cwd`` only and the
+    schema stays without the aliases.
     """
 
     #: Declared argument aliases (``Tool``): the prior's name -> the
     #: canonical one. A proxy: the mapping is the class's constant.
-    aliases: Mapping[str, str] = MappingProxyType({"workdir": "work_path"})
+    aliases: Mapping[str, str] = MappingProxyType({"work_path": "cwd", "workdir": "cwd", "pwd": "cwd"})
 
     def __init__(
         self,
@@ -1788,9 +1788,9 @@ class RunCommand:
             "Run one command line with the platform's shell (bash; PowerShell "
             "on Windows) and return its exit code, stdout and stderr; a "
             "non-zero exit is data, not a failure. The command runs in "
-            "work_path -- a directory inside the working tree or the system "
+            "cwd -- a directory inside the working tree or the system "
             "temp directory, the working tree when omitted; to run inside a "
-            "subdirectory set work_path to it (work_path=\"src\" runs in "
+            "subdirectory set cwd to it (cwd=\"src\" runs in "
             "<tree>/src): a cd, pushd or popd segment is refused, and every "
             "result carries (in <path>). Foreground runs "
             "default to 60 s and cap at 180 s; a timeout kills the process "
@@ -1826,7 +1826,7 @@ class RunCommand:
                         "instead of waiting; read it with the task tool"
                     ),
                 },
-                "work_path": {
+                "cwd": {
                     "type": "string",
                     "description": (
                         "the directory the command runs in: an existing "
@@ -1834,7 +1834,7 @@ class RunCommand:
                         "directory (~ expanded); empty runs in the working "
                         "tree. Set it instead of cd -- a cd segment is "
                         "refused (\"src\" runs the command in <tree>/src); "
-                        "workdir is accepted as an alias"
+                        "work_path, workdir and pwd are accepted as aliases"
                     ),
                 },
             },
@@ -1951,7 +1951,7 @@ class RunCommand:
         written.
 
         The file tools resolve a relative path against the working tree, so
-        under a declared ``work_path`` a served read is handed the path under
+        under a declared ``cwd`` a served read is handed the path under
         that directory; a listing's glob is rooted at the tree and cannot be
         moved, so a listing is left to the shell, which runs it in ``cwd``."""
         serves = (verdict, *verdict.also)

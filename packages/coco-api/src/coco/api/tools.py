@@ -26,7 +26,7 @@ class Tool(Protocol):
 
     A tool may also declare ``aliases: Mapping[str, str]``, each accepted
     argument name mapped onto the canonical one it stands for
-    (``{"workdir": "work_path"}``). Aliases exist for models whose training
+    (``{"work_path": "cwd", "workdir": "cwd", "pwd": "cwd"}``). Aliases exist for models whose training
     prior uses a different name than the schema's: a weak free model sent
     ``workdir`` to ``run_command`` in 14 of 15 probes, whatever the
     description said, and every refusal cost a round. The loop maps a

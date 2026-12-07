@@ -292,7 +292,7 @@ def _run_command(
     headline, the exit line on the rail, the output sections as the folded
     body -- under a first line naming the directory the command ran in,
     ``(in <path>)``, which every result carries on its head since
-    ``work_path`` (results older than the shape fold without it). A non-zero
+    ``cwd`` (results older than the shape fold without it). A non-zero
     exit marks the row failed -- a deliberate behavior change from the old
     prefix heuristics, one line to turn back (``failed = code is None``) if
     an operator prefers their ``grep 1`` green.

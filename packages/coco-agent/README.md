@@ -240,8 +240,8 @@ the core never imports.
   write the content with write_file, then run the file`) -- content goes into
   a file first; arithmetic shifts and a quoted `<<` are not heredocs. A `cd`,
   `pushd` or `popd` segment is refused the same way (`run_command runs in
-  work_path — set it instead of cd`): the directory is declared per call
-  through `work_path`, validated against the working tree and the temp
+  cwd — set it instead of cd`): the directory is declared per call
+  through `cwd`, validated against the working tree and the temp
   directory, and every result names where it ran.
 
 `coco agent` opens the terminal front and `coco chat` runs the print front --

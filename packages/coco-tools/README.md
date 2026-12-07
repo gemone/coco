@@ -49,7 +49,7 @@ as a line slice. A plain `curl` of an `http(s)://` URL comes back as
 with the replacement named -- `sed -i`, `perl -pi`, `tee` behind a pipe too,
 a redirect from a plain writer (`echo`, `cat`, `:`, `true`) onto a path
 outside `/dev`, `/tmp`, `/proc` with `..` folded, `cp`/`mv` onto an existing
-path under `work_path`, `dd of=`, `sort -o`, interpreter code opening a file
+path under `cwd`, `dd of=`, `sort -o`, interpreter code opening a file
 to write -- and a line holding one refused segment is refused whole. A stream
 redirect (`2>&1`, `2>/dev/null`) and the `&>`/`&>>`/`>|` spellings of the
 write redirect hide nothing: the writer behind them is judged like the bare
@@ -59,10 +59,10 @@ a file, then the file runs; a `curl` that sends data or writes a file, and
 every `wget`, is denied with `web_fetch` named. A directory change --
 `cd`, `pushd`, `popd`, alone, as a segment anywhere in the line, behind
 `VAR=` assignments, the `builtin`/`command`/`exec`/`env` prefixes or a
-subshell's `(` -- is denied with `work_path` named: the directory is declared
+subshell's `(` -- is denied with `cwd` named: the directory is declared
 per call and validated, and a `cd` inside the line would move the shell
 somewhere the declaration never named, so work across directories is separate
-calls, each with its own `work_path` (`eval cd …` and `bash -c 'cd …'` are
+calls, each with its own `cwd` (`eval cd …` and `bash -c 'cd …'` are
 another shell's text: the loop's command rules and the gate see those). A
 segment the policy has no opinion on (`git`, a test run, `ls -la`, `pwd`), a
 substitution, a glob, an absolute or `~`-relative operand under a read, and
@@ -90,11 +90,12 @@ per-process temporary directory, one file per job. The toolset's `teardown`
 kills every remaining job process group and removes that directory when the
 session ends.
 
-`work_path` is the directory the command runs in: an existing directory
+`cwd` is the directory the command runs in: an existing directory
 inside the working tree or the platform temp directory, `~` expanded and
-symlinks resolved; empty (the default) is the working tree itself. `workdir`
-is accepted as an alias: a weak free model sent it in 14 of 15 probes
-whatever the description said, so the loop maps it onto `work_path` before
+symlinks resolved; empty (the default) is the working tree itself. `work_path`,
+`workdir` and `pwd` are accepted as aliases: a weak free model sent `workdir`
+in 14 of 15 probes whatever the description said, so the loop maps an alias
+onto `cwd` before
 the call is checked, and the call runs where the model meant instead of
 earning a refusal. A path
 that is no directory, or outside both scopes, is refused with the scopes
@@ -102,7 +103,7 @@ named, and the subprocess (a background task too) runs in the resolved
 directory. Every result states where it ran -- `(in <path>)` closes the head
 line, the exit line, the `[served by …]` line, the background start -- so
 the model can always confirm its location. A read the policy serves under a
-declared `work_path` is handed the path under that directory; a listing's
+declared `cwd` is handed the path under that directory; a listing's
 glob is rooted at the tree, so a listing is left to the shell there.
 
 A foreground command that returns while background children keep running names

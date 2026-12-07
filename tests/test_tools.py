@@ -452,19 +452,19 @@ async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch)
     assert out == f"exit 1 (in {tmp_path.resolve()})\nstderr:\nerr\n"
 
 
-async def test_run_command_refuses_a_work_path_that_is_no_directory(tmp_path, monkeypatch):
-    """``work_path`` has to be an existing directory: a missing path and a
+async def test_run_command_refuses_a_cwd_that_is_no_directory(tmp_path, monkeypatch):
+    """``cwd`` has to be an existing directory: a missing path and a
     file are refused before any shell starts, the refusal naming the path."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "file.txt").write_text("x")
 
-    with pytest.raises(ValueError, match="work_path 'nope' does not exist or is not a directory"):
-        await builtin.RunCommand().run({"command": "pwd", "work_path": "nope"})
-    with pytest.raises(ValueError, match=r"work_path 'file\.txt' does not exist or is not a directory"):
-        await builtin.RunCommand().run({"command": "pwd", "work_path": "file.txt"})
+    with pytest.raises(ValueError, match="cwd 'nope' does not exist or is not a directory"):
+        await builtin.RunCommand().run({"command": "pwd", "cwd": "nope"})
+    with pytest.raises(ValueError, match=r"cwd 'file\.txt' does not exist or is not a directory"):
+        await builtin.RunCommand().run({"command": "pwd", "cwd": "file.txt"})
 
 
-async def test_run_command_refuses_a_work_path_outside_the_tree_and_the_temp_dir(
+async def test_run_command_refuses_a_cwd_outside_the_tree_and_the_temp_dir(
     tmp_path, monkeypatch
 ):
     """The declared directory is inside the working tree or the platform
@@ -475,14 +475,14 @@ async def test_run_command_refuses_a_work_path_outside_the_tree_and_the_temp_dir
     temp = Path(tempfile.gettempdir()).resolve()
 
     with pytest.raises(ValueError) as raised:
-        await builtin.RunCommand().run({"command": "pwd", "work_path": "/"})
+        await builtin.RunCommand().run({"command": "pwd", "cwd": "/"})
     assert str(raised.value) == (
-        f"work_path '/' is outside the working tree {tmp_path.resolve()} "
+        f"cwd '/' is outside the working tree {tmp_path.resolve()} "
         f"and the temp directory {temp}"
     )
     (tmp_path / "escape").symlink_to("/", target_is_directory=True)
     with pytest.raises(ValueError, match="outside the working tree"):
-        await builtin.RunCommand().run({"command": "pwd", "work_path": "escape"})
+        await builtin.RunCommand().run({"command": "pwd", "cwd": "escape"})
 
 
 async def test_run_command_accepts_a_nested_directory_and_the_temp_dir(tmp_path, monkeypatch):
@@ -492,32 +492,32 @@ async def test_run_command_accepts_a_nested_directory_and_the_temp_dir(tmp_path,
     nested = tmp_path / "nested" / "deeper"
     nested.mkdir(parents=True)
 
-    out = await builtin.RunCommand().run({"command": "pwd", "work_path": "nested/deeper"})
+    out = await builtin.RunCommand().run({"command": "pwd", "cwd": "nested/deeper"})
     assert out == f"exit 0 (in {nested.resolve()})\nstdout:\n{nested.resolve()}\n"
 
     elsewhere = Path(tempfile.mkdtemp(prefix="coco-work-path-")).resolve()
     try:
-        out = await builtin.RunCommand().run({"command": "pwd", "work_path": str(elsewhere)})
+        out = await builtin.RunCommand().run({"command": "pwd", "cwd": str(elsewhere)})
     finally:
         elsewhere.rmdir()
     assert out == f"exit 0 (in {elsewhere})\nstdout:\n{elsewhere}\n"
 
 
-async def test_run_command_runs_in_the_declared_work_path(tmp_path, monkeypatch):
-    """The subprocess's cwd is the resolved ``work_path``: a relative write
+async def test_run_command_runs_in_the_declared_cwd(tmp_path, monkeypatch):
+    """The subprocess's cwd is the resolved ``cwd``: a relative write
     lands there -- not in the working tree -- and the result names the
     directory. A background task runs there too."""
     monkeypatch.chdir(tmp_path)
     work = tmp_path / "docs"
     work.mkdir()
 
-    out = await builtin.RunCommand().run({"command": "touch marker.txt", "work_path": "docs"})
+    out = await builtin.RunCommand().run({"command": "touch marker.txt", "cwd": "docs"})
     assert out == f"exit 0 (in {work.resolve()})"
     assert (work / "marker.txt").exists()
     assert not (tmp_path / "marker.txt").exists()
 
     out = await builtin.RunCommand().run(
-        {"command": "pwd > where.txt", "work_path": "docs", "background": True}
+        {"command": "pwd > where.txt", "cwd": "docs", "background": True}
     )
     task_id = out.split()[1]
     assert out.endswith(f": running (in {work.resolve()})")
@@ -528,21 +528,23 @@ async def test_run_command_runs_in_the_declared_work_path(tmp_path, monkeypatch)
     await builtin.Task().run({"action": "stop", "id": task_id})
 
 
-def test_run_command_declares_workdir_as_an_alias_outside_the_schema():
-    """The alias is declared on the tool and kept out of the schema: the loop
-    reads the declaration and maps the call, so the model is never asked to
-    learn a second name -- it already sends this one."""
+def test_run_command_declares_the_prior_names_as_aliases_outside_the_schema():
+    """The aliases are declared on the tool and kept out of the schema: the
+    loop reads the declaration and maps the call, so the model is never
+    asked to learn a second name -- it already sends one of these."""
     tool = builtin.RunCommand()
 
-    assert tool.aliases == {"workdir": "work_path"}
+    assert tool.aliases == {"work_path": "cwd", "workdir": "cwd", "pwd": "cwd"}
+    assert "work_path" not in tool.parameters["properties"]
     assert "workdir" not in tool.parameters["properties"]
-    assert "workdir is accepted as an alias" in (
-        tool.parameters["properties"]["work_path"]["description"]
+    assert "pwd" not in tool.parameters["properties"]
+    assert "work_path, workdir and pwd are accepted as aliases" in (
+        tool.parameters["properties"]["cwd"]["description"]
     )
 
 
 async def test_run_path_expands_the_home_tilde(tmp_path, monkeypatch):
-    """``~`` expands: with ``HOME`` inside the tree, ``work_path="~"`` runs
+    """``~`` expands: with ``HOME`` inside the tree, ``cwd="~"`` runs
     in it; with ``HOME`` outside both scopes it is refused like any other
     path."""
     home = tmp_path / "home"
@@ -550,16 +552,16 @@ async def test_run_path_expands_the_home_tilde(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(home))
 
-    out = await builtin.RunCommand().run({"command": "pwd", "work_path": "~"})
+    out = await builtin.RunCommand().run({"command": "pwd", "cwd": "~"})
     assert out == f"exit 0 (in {home.resolve()})\nstdout:\n{home.resolve()}\n"
 
     monkeypatch.setenv("HOME", "/")
     with pytest.raises(ValueError, match="outside the working tree"):
-        await builtin.RunCommand().run({"command": "pwd", "work_path": "~"})
+        await builtin.RunCommand().run({"command": "pwd", "cwd": "~"})
 
 
-async def test_a_served_read_runs_in_the_declared_work_path(tmp_path, monkeypatch):
-    """A read the policy serves under a declared ``work_path`` reads the
+async def test_a_served_read_runs_in_the_declared_cwd(tmp_path, monkeypatch):
+    """A read the policy serves under a declared ``cwd`` reads the
     file under that directory -- the file tools resolve against the working
     tree, so the served path is moved. A listing's glob is rooted at the
     tree and cannot be: the shell runs it in the declared directory."""
@@ -573,21 +575,21 @@ async def test_a_served_read_runs_in_the_declared_work_path(tmp_path, monkeypatc
         policy=builtin._command_policy,
     )
 
-    out = await tool.run({"command": "cat notes.txt", "work_path": "docs"})
+    out = await tool.run({"command": "cat notes.txt", "cwd": "docs"})
     assert out == f"[served by read_file] (in {docs})\nunder docs\n{footer('under docs\n')}"
 
-    out = await tool.run({"command": "ls", "work_path": "docs"})
+    out = await tool.run({"command": "ls", "cwd": "docs"})
     assert out == f"exit 0 (in {docs})\nstdout:\nnotes.txt\n"
 
 
 async def test_run_command_refuses_a_cd_segment_and_runs_a_bare_pwd(tmp_path, monkeypatch):
-    """A ``cd`` inside the command is refused with ``work_path`` named -- the
+    """A ``cd`` inside the command is refused with ``cwd`` named -- the
     directory is declared, never moved inside the line -- while a bare
     ``pwd`` runs and prints the directory it ran in."""
     monkeypatch.chdir(tmp_path)
     tool = builtin.RunCommand(policy=builtin._command_policy)
 
-    with pytest.raises(ValueError, match="run_command runs in work_path — set it instead of cd"):
+    with pytest.raises(ValueError, match="run_command runs in cwd — set it instead of cd"):
         await tool.run({"command": "cd /tmp && ls"})
     out = await tool.run({"command": "pwd"})
     assert out == f"exit 0 (in {tmp_path.resolve()})\nstdout:\n{tmp_path.resolve()}\n"
@@ -1164,11 +1166,11 @@ def test_the_command_policy_leaves_harmless_interpreter_code_to_the_shell(comman
 )
 def test_the_command_policy_refuses_a_directory_change_in_any_segment(command):
     """``cd``, ``pushd`` and ``popd`` are denied wherever they sit in the
-    line: the working directory is ``work_path``'s to declare, and a change
+    line: the working directory is ``cwd``'s to declare, and a change
     inside the line would move the shell past that declaration."""
     verdict = builtin._command_policy(command)
     assert verdict is not None and verdict.action == "deny", command
-    assert verdict.reason == "run_command runs in work_path — set it instead of cd", command
+    assert verdict.reason == "run_command runs in cwd — set it instead of cd", command
 
 
 @pytest.mark.parametrize(
@@ -1208,7 +1210,7 @@ async def test_the_command_policy_judges_a_copy_target_in_the_declared_directory
     tmp_path, monkeypatch
 ):
     """``cp``/``mv`` targets resolve where the shell will look for them -- the
-    declared ``work_path``, not the process's directory: under ``docs`` an
+    declared ``cwd``, not the process's directory: under ``docs`` an
     overwrite of ``docs/b`` is refused and a root ``c`` is not, and with no
     declaration the reverse."""
     monkeypatch.chdir(tmp_path)
@@ -1231,9 +1233,9 @@ async def test_the_command_policy_judges_a_copy_target_in_the_declared_directory
 
     tool = builtin.RunCommand(policy=builtin._command_policy)
     with pytest.raises(ValueError, match="write files with write_file"):
-        await tool.run({"command": "cp a b", "work_path": "docs"})
+        await tool.run({"command": "cp a b", "cwd": "docs"})
     assert (docs / "b").read_text() == "b\n", "the shell never ran"
-    out = await tool.run({"command": "cp a fresh.txt", "work_path": "docs"})
+    out = await tool.run({"command": "cp a fresh.txt", "cwd": "docs"})
     assert out.startswith("exit 0")
     assert (docs / "fresh.txt").read_text() == "under docs\n"
 
@@ -1335,10 +1337,10 @@ def test_the_command_policy_refuses_a_directory_change_behind_its_wrappers(comma
     """``cd``/``pushd``/``popd`` behind assignments, the ``builtin``/
     ``command``/``exec``/``env`` prefixes, a subshell's ``(`` or a group's
     ``{`` -- and one whose separator is an expansion -- is the same
-    directory change, refused with ``work_path`` named."""
+    directory change, refused with ``cwd`` named."""
     verdict = builtin._command_policy(command)
     assert verdict is not None and verdict.action == "deny", command
-    assert verdict.reason == "run_command runs in work_path — set it instead of cd", command
+    assert verdict.reason == "run_command runs in cwd — set it instead of cd", command
 
 
 @pytest.mark.parametrize("command", ["eval cd /tmp", "bash -c 'cd /tmp'", "sh -c 'cd /tmp && ls'"])
@@ -1449,7 +1451,7 @@ def test_the_command_policy_refuses_a_write_without_a_writer_word(command):
     assert builtin._command_policy("dd --help") is None
 
 
-async def test_run_command_strips_a_padded_work_path_and_refuses_an_unknown_home(
+async def test_run_command_strips_a_padded_cwd_and_refuses_an_unknown_home(
     tmp_path, monkeypatch
 ):
     """``" docs "`` is ``docs``; ``~nosuchuser`` has no home to expand to and
@@ -1457,11 +1459,11 @@ async def test_run_command_strips_a_padded_work_path_and_refuses_an_unknown_home
     monkeypatch.chdir(tmp_path)
     (tmp_path / "docs").mkdir()
 
-    out = await builtin.RunCommand().run({"command": "pwd", "work_path": "  docs \t"})
+    out = await builtin.RunCommand().run({"command": "pwd", "cwd": "  docs \t"})
     assert out == f"exit 0 (in {(tmp_path / 'docs').resolve()})\nstdout:\n{(tmp_path / 'docs').resolve()}\n"
 
-    with pytest.raises(ValueError, match="work_path '~nosuchuser' does not exist or is not a directory"):
-        await builtin.RunCommand().run({"command": "pwd", "work_path": "~nosuchuser"})
+    with pytest.raises(ValueError, match="cwd '~nosuchuser' does not exist or is not a directory"):
+        await builtin.RunCommand().run({"command": "pwd", "cwd": "~nosuchuser"})
 
 
 # --- curl and wget --------------------------------------------------------------

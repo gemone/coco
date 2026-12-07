@@ -603,7 +603,8 @@ def _with_aliases(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     canonical name, in call order.
 
     ``aliases`` (``Tool``) names the keys a model's prior sends instead of
-    the schema's: ``run_command`` takes ``workdir`` for ``work_path``. The
+    the schema's: ``run_command`` takes ``work_path``, ``workdir`` and
+    ``pwd`` for ``cwd``. The
     mapping runs before the schema checks, so an alias is neither an unknown
     key nor a second name the checks must know, and everything downstream --
     ``run()``, the rule hooks, the review, the gate preview -- reads the
