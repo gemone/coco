@@ -1151,12 +1151,15 @@ class ReadFile:
             return await anyio.to_thread.run_sync(
                 self._list, root, path, shown, arguments["glob"]
             )
+        if path.is_dir():
+            # Ahead of the pattern branch too: a pattern search of a directory
+            # would otherwise reach read_text and answer the raw
+            # ``[Errno 21] Is a directory``.
+            raise ValueError(f"{shown} is a directory — read_file reads files; glob lists directories")
         if "pattern" in arguments:
             return await anyio.to_thread.run_sync(
                 self._search, path, shown, arguments["pattern"]
             )
-        if path.is_dir():
-            raise ValueError(f"{shown} is a directory; pass glob=<pattern> to list it")
 
         def read() -> str:
             return path.read_text(encoding="utf-8", errors="replace")
@@ -2095,17 +2098,21 @@ class Glob:
 
 
 class Grep:
-    """``grep``: line hits across the tree, capped on hits, files and bytes."""
+    """``grep``: line hits across the tree, capped on hits, files and bytes.
+
+    A ``path`` that names one file searches that file alone, in the same
+    ``path:line: text`` shape: the model that reaches for ``grep`` with a
+    file used to get ``(no matches)``, since a file rglobs to nothing.
+    """
 
     def __init__(self) -> None:
         self.name = "grep"
         self.description = (
             "Search every file under a directory (default the working tree), "
-            "recursively, line by line for a regular expression, and return "
-            "the hits as path:line: text, at most 200 hits over the first "
-            "2000 files; files over 1 MB are skipped and counted in a "
-            "trailing note. For one file's lines, read_file with pattern "
-            "searches it directly."
+            "recursively, or the one file path names, line by line for a "
+            "regular expression, and return the hits as path:line: text, at "
+            "most 200 hits over the first 2000 files; files over 1 MB are "
+            "skipped and counted in a trailing note."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -2118,7 +2125,7 @@ class Grep:
                     "type": "string",
                     "description": (
                         "directory to search recursively, default the working "
-                        "directory (a single file: read_file with pattern)"
+                        "directory, or the one file to search"
                     ),
                 },
             },
@@ -2132,6 +2139,8 @@ class Grep:
         base = root / arguments.get("path", ".")
 
         def files() -> list[Path]:
+            if base.is_file():
+                return [base]
             return [p for p in sorted(base.rglob("*")) if p.is_file()]
 
         found = await anyio.to_thread.run_sync(files)

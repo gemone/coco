@@ -1762,12 +1762,36 @@ async def test_a_line_range_read_carries_no_digest(tmp_path, monkeypatch):
     assert "sha256" not in out
 
 
-async def test_read_file_names_the_glob_hint_for_a_directory(tmp_path, monkeypatch):
+async def test_read_file_refuses_a_directory_and_names_the_tools(tmp_path, monkeypatch):
+    """A directory is neither a file to read nor one to search: both calls
+    refuse in one line naming the tool that lists directories, instead of
+    the raw ``[Errno 21] Is a directory`` a pattern search used to surface.
+    The ``glob`` argument still lists it."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("alpha\n")
+    refusal = "src is a directory — read_file reads files; glob lists directories"
 
-    with pytest.raises(ValueError, match="pass glob="):
+    with pytest.raises(ValueError, match=refusal):
         await builtin.ReadFile().run({"path": "src"})
+    with pytest.raises(ValueError, match=refusal):
+        await builtin.ReadFile().run({"path": "src", "pattern": "alpha"})
+    assert await builtin.ReadFile().run({"path": "src", "glob": "*.py"}) == "src/a.py"
+
+
+async def test_grep_searches_the_one_file_its_path_names(tmp_path, monkeypatch):
+    """A ``path`` that is a file is searched directly, in the same
+    path:line: shape: a file rglobs to nothing, so the call used to answer
+    ``(no matches)`` for a pattern the file carries."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "notes.txt").write_text("alpha one\nbeta two\nalpha three\n")
+    (tmp_path / "src" / "other.txt").write_text("alpha elsewhere\n")
+
+    out = await builtin.Grep().run({"pattern": "alpha", "path": "notes.txt"})
+
+    assert out == "notes.txt:1: alpha one\nnotes.txt:3: alpha three"
+    assert await builtin.Grep().run({"pattern": "zebra", "path": "notes.txt"}) == "(no matches)"
 
 
 def test_tool_descriptions_state_their_hard_limits():
