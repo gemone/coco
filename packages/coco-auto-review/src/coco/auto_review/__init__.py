@@ -15,10 +15,14 @@ Before the judge sits a deterministic rule table: three configured tiers of
 regex rules -- ``allow``, ``deny``, ``need_review`` -- plus a shipped deny set
 of the same shape, active while ``default_rules`` is true. Matching is
 mechanical: the ``command`` argument is split on the shell's separators --
-``&&``, ``||``, ``;``, ``|``, ``&`` and a newline, quoted spans and comments
-blanked first so a separator inside quotes is text -- and every pattern is
-``re.search`` over each segment; a rule hits when its pattern matches ANY
-segment, so ``cd /tmp && git push --force`` denies like the bare push would.
+``&&``, ``||``, ``;``, ``|``, ``&`` and a newline, quoted spans, comments and
+stream redirects (``2>&1``) blanked first so a separator inside quotes or a
+redirect cuts nothing -- and every pattern is ``re.search`` over each
+segment. A deny, need_review or shipped rule hits when its pattern matches
+ANY segment, so ``cd /tmp && git push --force`` denies like the bare push
+would; an allow rule settles the call only when EVERY segment matches an
+allow rule, so ``uv run pytest -q && git push --force`` under a pytest allow
+is no allowed chain -- it falls past the allow tier to the shipped deny.
 ``^`` and ``$`` anchor the segment (a heredoc body line is a segment too), and
 no shell is involved. A deny or allow hit settles the verdict with
 zero model round-trips -- deny wins over allow -- a need_review hit sends the
@@ -114,12 +118,21 @@ def _cache_key(name: str, arguments: dict) -> str:
 #: ``&&`` is never two ``&`` and ``||`` never two ``|``.
 _SEPARATORS = ("&&", "||", "|&", ";", "|", "&", "\n")
 
+#: What the shell spells in more ways than one, read alike -- the coco-tools
+#: command policy's own look, mirrored here because this package cannot
+#: import it: a stream-only redirect (``2>&1``, ``2>&-``, anything onto
+#: ``/dev/null``) blanks whole, and the ``&`` of ``&>``/``&>>`` and the
+#: ``|`` of ``>|`` drop, leaving the ``>``/``>>`` they spell. So ``git push
+#: 2>&1 --force`` is one segment and the push rule reads it like the bare
+#: push.
+_ALIKE = re.compile(r"[0-9]?(?:>&|<&)[0-9-]|[0-9&]?>>?[ \t]?/dev/null|&(?=>)|(?<=>)\|")
 
-def _blanked(command: str) -> str:
-    """``command`` with what the shell takes as text -- a quoted span, a
-    comment -- blanked to spaces, length preserved: the view the separators
-    are read off, so ``echo "a && b"`` is one segment and a ``;`` inside a
-    comment cuts nothing. A backslash steps over the character it quotes."""
+
+def _scanned(command: str, quotes: bool) -> list[str]:
+    """``command``'s characters with what the shell takes as text -- a quoted
+    span (while ``quotes`` is set), a comment -- replaced by spaces. A
+    backslash steps over the character it quotes; a quote outside ``quotes``
+    still holds its span together."""
     view = list(command)
     index, size = 0, len(command)
     while index < size:
@@ -137,7 +150,8 @@ def _blanked(command: str) -> str:
                     continue
                 if here == char:
                     break
-            view[index:end] = " " * (end - index)
+            if quotes:
+                view[index:end] = " " * (end - index)
             index = end
             continue
         if char == "#" and (index == 0 or command[index - 1].isspace()):
@@ -147,6 +161,22 @@ def _blanked(command: str) -> str:
             index = end
             continue
         index += 1
+    return view
+
+
+def _blanked(command: str, quotes: bool = True) -> str:
+    """``command`` with what the shell takes as text -- a quoted span, a
+    comment -- blanked to spaces, length preserved, and the look-alikes made
+    alike (``_ALIKE``, read off the view with the quotes blanked, so a
+    quoted ``2>&1`` stays text): the view the separators are read off, so
+    ``echo "a && b"`` is one segment, a ``;`` inside a comment cuts nothing
+    and ``git push 2>&1 --force`` is not cut at its ``&``. With ``quotes``
+    false the quoted spans stay in place: that is the text the segments are
+    cut from, the patterns reading the words as written."""
+    view = _scanned(command, quotes)
+    for match in _ALIKE.finditer("".join(view if quotes else _scanned(command, True))):
+        start, stop = match.span()
+        view[start:stop] = " " * (stop - start)
     return "".join(view)
 
 
@@ -155,15 +185,16 @@ def _segments(command: str) -> tuple[str, ...]:
     the table matches against, one search per piece.
 
     The separators are read off ``_blanked``'s view and each segment is cut
-    out of the original text, stripped; empty segments drop. A one-segment
-    command is matched exactly as a bare command always was -- the shipped
-    ``^`` anchors bind the segment, which is what makes a ``cd x &&`` prefix
-    stop shielding the command after it. A newline is a separator, so a
-    heredoc body's lines are segments like any other. Substitutions,
-    arithmetic and escapes are not interpreted: the table stays convenience,
-    not a security boundary.
+    out of the same text with the quotes kept, stripped; empty segments
+    drop. A one-segment command is matched exactly as a bare command always
+    was -- the shipped ``^`` anchors bind the segment, which is what makes a
+    ``cd x &&`` prefix stop shielding the command after it. A newline is a
+    separator, so a heredoc body's lines are segments like any other.
+    Substitutions, arithmetic and escapes are not interpreted: the table
+    stays convenience, not a security boundary.
     """
     view = _blanked(command)
+    text = _blanked(command, quotes=False)
     segments: list[str] = []
     start, index = 0, 0
     while index < len(view):
@@ -174,12 +205,12 @@ def _segments(command: str) -> tuple[str, ...]:
         if separator is None:
             index += 1
             continue
-        piece = command[start:index].strip()
+        piece = text[start:index].strip()
         if piece:
             segments.append(piece)
         index += len(separator)
         start = index
-    piece = command[start:].strip()
+    piece = text[start:].strip()
     if piece:
         segments.append(piece)
     return tuple(segments)
@@ -194,9 +225,10 @@ def _hits(pattern: re.Pattern[str], segments: tuple[str, ...]) -> bool:
 #: shell-agnostic tuple of REGEXES -- the destructive families the table
 #: settles without a judge round-trip. Each ships with the standard reason
 #: below. The configured tiers sit before it (see ``_bind``), so a user
-#: allow or need_review rule carves exceptions out of this set while
-#: configured deny rules extend it. The rules are convenience, not a
-#: security boundary -- the review and the gate remain the security story.
+#: allow covering every segment, or a need_review rule hitting any one,
+#: carves exceptions out of this set while configured deny rules extend it.
+#: The rules are convenience, not a security boundary -- the review and the
+#: gate remain the security story.
 _DEFAULT_DENY: tuple[str, ...] = (
     r"^git\s+push\b[^|;&]*\s(--force\b|-f\b)",  # remote history rewrite
     r"^git\s+filter-branch\b",  # local history rewrite
@@ -286,6 +318,10 @@ class ReviewRules(Section, frozen=True):
     allow hit settles it as allowed -- both with zero model round-trips,
     deny wins conflicts -- and a need_review hit hands the call to the judge
     with a hint line naming the rule, so the judge re-weighs it explicitly.
+    A deny or need_review rule hits on any segment of the command; an allow
+    rule settles the call only when every segment matches one, so an
+    allowed command chained with anything else still meets the other tiers
+    and the judge.
     """
 
     allow: list[str | ReviewRule] = msgspec.field(default_factory=list)
@@ -311,21 +347,26 @@ class AutoReviewConfig(Section, frozen=True):
     -- matched against the raw ``command`` argument text mechanically, no
     shell involved: the text is split on ``&&``, ``||``, ``;``, ``|``, ``&``
     and newlines (a separator inside quotes or a comment is text, not a
-    cut), and every pattern is ``re.search`` over each segment; a rule hits
-    when its pattern matches any one segment, so ``cd /tmp && git push
-    --force`` hits like the bare push and a ``cd`` prefix hides nothing.
-    ``^`` and ``$`` anchor the segment. The tiers read in the verdict order:
-    a deny hit settles the call as denied, an allow hit settles it as
-    allowed (the entry's ``reason``, or ``allowed by auto-review rule
-    <pattern>`` when the entry is a bare string), a need_review hit sends
-    the call to the judge with the prompt carrying one line -- ``a
-    NEED_REVIEW rule matched (<pattern>): give this call your explicit
-    attention`` -- plus ``reason: <reason>`` when the rule carries one, and
-    only a miss through all three gets exactly the judge the section's other
-    fields configure. Deny wins: the deny tier reads first, so the same
-    pattern in ``deny`` and ``allow`` denies. Only tools carrying a
-    ``command`` argument meet the table; any other tool goes to the judge
-    untouched.
+    cut, and a stream redirect such as ``2>&1`` is blanked, so ``git push
+    2>&1 --force`` is one segment), and every pattern is ``re.search`` over
+    each segment. A deny or need_review rule hits when its pattern matches
+    any one segment, so ``cd /tmp && git push --force`` hits like the bare
+    push and a ``cd`` prefix hides nothing; an allow rule settles the call
+    only when every segment matches an allow rule -- ``uv run pytest -q &&
+    git push --force`` under a pytest allow is not an allowed chain: it
+    falls past the allow tier, here to the shipped deny. ``^`` and ``$``
+    anchor the segment. The tiers read in the verdict order: a deny hit
+    settles the call as denied, an allow hit settles it as allowed (the
+    entry's ``reason``, or ``allowed by auto-review rule <pattern>`` when
+    the entry is a bare string; a chain covered by several rules names each),
+    a need_review hit sends the call to the judge with the prompt carrying
+    one line -- ``a NEED_REVIEW rule matched (<pattern>): give this call
+    your explicit attention`` -- plus ``reason: <reason>`` when the rule
+    carries one, and only a miss through all three gets exactly the judge
+    the section's other fields configure. Deny wins: the deny tier reads
+    first, so the same pattern in ``deny`` and ``allow`` denies. Only tools
+    carrying a ``command`` argument meet the table; any other tool goes to
+    the judge untouched.
 
     ``default_rules`` (default true) ships the destructive-family deny set,
     one flat shell-agnostic tuple of regexes: ``^git\\s+push\\b[^|;&]*\\s(--force\\b|-f\\b)``
@@ -338,9 +379,10 @@ class AutoReviewConfig(Section, frozen=True):
     any flag order); each ``^`` anchors a segment, so the rule hits wherever
     the command sits in the line. Each denied as "destructive
     beyond the working tree; ask the human". The configured tiers sit
-    before this set, so a user allow or need_review rule carves exceptions
-    out of it (a need_review ``dd\\s+if=.*\\.iso`` turns the shipped ``dd``
-    deny into a judged call) and configured deny rules extend it; false
+    before this set, so a user allow covering every segment, or a
+    need_review rule hitting any one, carves exceptions out of it (a
+    need_review ``dd\\s+if=.*\\.iso`` turns the shipped ``dd`` deny into a
+    judged call) and configured deny rules extend it; false
     leaves only the configured rules, and the shipped allow set is empty on
     purpose: widening what runs without the judge is the operator's
     decision, never a default. The table is convenience, not a security
@@ -385,8 +427,9 @@ class AutoReview(Plugin):
         compiles here, in setup: an un-compilable pattern is a loud
         ``ConfigError`` naming the pattern, never a silent half-table. The
         shipped deny set joins only while ``default_rules`` is true, and it
-        sits last: the configured tiers read first, so a user allow or
-        need_review rule carves exceptions out of the defaults.
+        sits last: the configured tiers read first, so a user allow
+        covering every segment, or a need_review rule hitting any one,
+        carves exceptions out of the defaults.
         """
         self._denies = tuple((pattern, reason or _DENY_REASON) for pattern, reason in _compile(cfg.rules.deny))
         self._allows = _compile(cfg.rules.allow)
@@ -399,27 +442,37 @@ class AutoReview(Plugin):
         """The table against one command; ``None`` is a miss.
 
         The command is split on the shell's separators first (``_segments``)
-        and every pattern is searched over each segment: a rule hits when its
-        pattern matches any one of them, so ``cd /tmp && git push --force``
-        meets the shipped push rule exactly as the bare push does -- a
-        prefix hides nothing. The tiers read in the verdict order --
-        configured deny, configured allow, configured need_review, the
-        shipped deny set -- and the first hit settles the outcome: a deny or
-        allow hit is the verdict itself, a need_review hit is the hint the
-        judge's prompt carries, and only a miss through all four reaches
-        ``None``. Deny wins conflicts between tiers by construction: the
-        deny tier reads first. Matching is mechanical -- no shell
-        involvement: quoting, comments and substitutions read as literal
-        characters, which is why the table is convenience, not a security
-        boundary.
+        and every pattern is searched over each segment: a deny, need_review
+        or shipped rule hits when its pattern matches any one of them, so
+        ``cd /tmp && git push --force`` meets the shipped push rule exactly
+        as the bare push does -- a prefix hides nothing. An allow rule
+        settles the call only when every segment is covered (``_allowing``):
+        ``uv run pytest -q && git push --force`` is not an allowed chain
+        because its second segment is no allowed command. The tiers read in
+        the verdict order -- configured deny, configured allow, configured
+        need_review, the shipped deny set -- and the first hit settles the
+        outcome: a deny or allow hit is the verdict itself, a need_review
+        hit is the hint the judge's prompt carries, and only a miss through
+        all four reaches ``None``. So the unallowed chain above falls past
+        the allow tier to the shipped deny and is denied. Deny wins
+        conflicts between tiers by construction: the deny tier reads first.
+        Matching is mechanical -- no shell involvement: quoting, comments
+        and substitutions read as literal characters, which is why the
+        table is convenience, not a security boundary.
         """
         segments = _segments(command)
         for pattern, reason in self._denies:
             if _hits(pattern, segments):
                 return ToolVerdict("deny", reason)
-        for pattern, reason in self._allows:
-            if _hits(pattern, segments):
-                return ToolVerdict("allow", reason or f"allowed by auto-review rule {pattern.pattern}")
+        allowing = self._allowing(segments)
+        if allowing is not None:
+            return ToolVerdict(
+                "allow",
+                "; ".join(
+                    reason or f"allowed by auto-review rule {pattern.pattern}"
+                    for pattern, reason in allowing
+                ),
+            )
         for pattern, reason in self._needs:
             if _hits(pattern, segments):
                 return _Hint(pattern.pattern, reason)
@@ -427,6 +480,21 @@ class AutoReview(Plugin):
             if _hits(pattern, segments):
                 return ToolVerdict("deny", reason)
         return None
+
+    def _allowing(self, segments: tuple[str, ...]) -> list[tuple[re.Pattern[str], str]] | None:
+        """The allow rules that together cover every segment -- the first
+        rule matching each one, repeats dropped, in configured order -- or
+        ``None`` when some segment matches none (an empty command matches
+        none either): one unallowed segment takes the whole call past the
+        allow tier."""
+        covering: list[tuple[re.Pattern[str], str]] = []
+        for segment in segments:
+            rule = next((pair for pair in self._allows if pair[0].search(segment)), None)
+            if rule is None:
+                return None
+            if rule not in covering:
+                covering.append(rule)
+        return covering or None
 
     @property
     def enabled(self) -> bool:

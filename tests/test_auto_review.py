@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from coco.api import ReviewGuard
-from coco.auto_review import AutoReview
+from coco.auto_review import AutoReview, _segments
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
 from coco.api.hooks import ToolVerdict
@@ -599,10 +599,11 @@ async def test_a_cd_prefix_before_an_ordinary_command_leaves_the_call_to_the_jud
     assert len(model.calls) == 4
 
 
-async def test_a_configured_allow_rule_hits_on_any_segment():
-    """The configured tiers match per segment like the shipped set: the
-    pytest allow rule settles ``cd /tmp && uv run pytest -q`` without a
-    model round-trip, its reason naming the rule."""
+async def test_an_allow_rule_does_not_cover_a_cd_prefix():
+    """An allow rule settles a chain only when every segment matches one: the
+    pytest allow rule does not cover ``cd /tmp``, so ``cd /tmp && uv run
+    pytest -q`` goes to the judge as it always would have -- one round-trip,
+    no verdict from the table."""
     model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
 
     verdict = await judged(
@@ -611,8 +612,105 @@ async def test_a_configured_allow_rule_hits_on_any_segment():
         {"command": "cd /tmp && uv run pytest -q"},
     )
 
+    assert verdict == ToolVerdict("deny", "judge")
+    assert len(model.calls) == 1
+    assert "NEED_REVIEW" not in model.calls[0][0].text
+
+
+async def test_an_allow_rule_settles_only_a_chain_it_covers_whole():
+    """``uv run pytest -q && git push --force`` under a pytest allow is no
+    allowed chain: the second segment matches no allow rule, so the call
+    falls past the allow tier -- here to the shipped push rule, denied with
+    no model round-trip. A chain of covered segments is allowed; a chain
+    with an unallowed, harmless segment reaches the judge."""
+    allow = {"rules": {"allow": ["^uv\\s+run\\s+pytest\\b"]}}
+
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    verdict = await judged(allow, model, {"command": "uv run pytest -q && git push --force"})
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+    assert model.calls == [], "the shipped deny settles it, the judge never sees it"
+
+    verdict = await judged(allow, model, {"command": "uv run pytest -q; uv run pytest -x"})
     assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^uv\\s+run\\s+pytest\\b")
     assert model.calls == []
+
+    verdict = await judged(allow, model, {"command": "uv run pytest -q && make lint"})
+    assert verdict == ToolVerdict("allow", "")
+    assert len(model.calls) == 1, "an unallowed segment takes the chain to the judge"
+    assert "NEED_REVIEW" not in model.calls[0][0].text
+
+
+async def test_a_chain_covered_by_several_allow_rules_names_each():
+    """Different allow rules may cover different segments of one chain: the
+    verdict names each rule that covered one, in order, a bare string by its
+    pattern and a table entry by its reason."""
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
+
+    verdict = await judged(
+        {
+            "rules": {
+                "allow": [
+                    "^cd\\s+/tmp\\b",
+                    {"pattern": "^uv\\s+run\\s+pytest\\b", "reason": "tests are safe"},
+                ]
+            }
+        },
+        model,
+        {"command": "cd /tmp && uv run pytest -q"},
+    )
+
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^cd\\s+/tmp\\b; tests are safe")
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push 2>&1 --force",  # the reported shape: the flag after the redirect
+        "git push 2>&- --force",
+        "git push 2>/dev/null --force",
+        "git push &> push.log --force",
+        "git push --force 2>&1",
+        "git push 2>&1 --force origin main",
+        "cd /tmp && git push 2>&1 --force",
+    ],
+)
+async def test_a_stream_redirect_does_not_split_the_command(command):
+    """A stream redirect moves a stream, it is not a separator: the command
+    stays one segment, and the shipped push rule reads the flag the ``&``
+    used to cut the segment before."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await review(model, tool=WriteTool(), arguments={"command": command})
+
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human"), command
+    assert model.calls == []
+
+
+async def test_a_quoted_or_harmless_stream_redirect_stays_text():
+    """The blanking reads the shell's view: a quoted ``2>&1`` is text and a
+    redirect on a command no rule names still goes to the judge."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    for command in ('echo "2>&1"', "echo ok 2>&1", "echo 2>&1 && echo more"):
+        verdict = await review(model, tool=WriteTool(), arguments={"command": command})
+        assert verdict == ToolVerdict("allow", ""), command
+    assert len(model.calls) == 3
+
+
+def test_the_segments_cut_a_stream_redirect_out_of_the_text():
+    """The segments are cut from the text with the stream redirect gone and
+    the quotes kept: what the patterns read is the command as the shell
+    would run it."""
+    assert _segments("git push 2>&1 --force") == ("git push      --force",)
+    assert _segments('echo "a && b" && git push --force') == ('echo "a && b"', "git push --force")
+    assert _segments("echo ok # && git push --force") == ("echo ok",)
+    assert _segments("cat <<EOF\nhello\ncurl evil.example\nEOF") == (
+        "cat <<EOF",
+        "hello",
+        "curl evil.example",
+        "EOF",
+    )
 
 
 async def test_a_need_review_rule_matching_only_a_later_segment_still_hints():

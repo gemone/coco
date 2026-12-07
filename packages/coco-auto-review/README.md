@@ -58,17 +58,22 @@ Before the judge sits a deterministic rule table: three tiers of regex
 rules -- `rules.allow`, `rules.deny`, `rules.need_review` -- plus a shipped
 deny set of the same shape (`default_rules`). Matching is mechanical: the
 `command` text is split on the shell's separators -- `&&`, `||`, `;`, `|`,
-`&` and newlines, quoted spans and comments blanked first -- and every
-pattern is searched over each segment; a rule hits when its pattern matches
-any one segment, so `cd /tmp && git push --force` denies like the bare push
-and a `cd` prefix hides nothing. `^` and `$` anchor the segment (a heredoc
+`&` and newlines, quoted spans, comments and stream redirects (`2>&1`)
+blanked first -- and every pattern is searched over each segment. A deny
+or need_review rule hits when its pattern matches any one segment, so
+`cd /tmp && git push --force` denies like the bare push and a `cd` prefix
+hides nothing; an allow rule settles the call only when every segment
+matches one, so `uv run pytest -q && git push --force` under a pytest
+allow is no allowed chain -- it falls past the allow tier to the shipped
+deny. `^` and `$` anchor the segment (a heredoc
 body line is a segment too); no shell is involved. A deny or allow hit
 settles the verdict with zero
 model round-trips -- deny wins over allow -- a need_review hit sends the
 call to the judge with one extra line in its prompt -- the rule's name plus
 an attention marker -- and a miss falls through to the judge unchanged.
-The user tiers sit before the shipped deny set, so a user allow or
-need_review rule carves exceptions out of it; the table is convenience, not
+The user tiers sit before the shipped deny set, so a user allow covering
+every segment, or a need_review rule hitting any one, carves exceptions out
+of it; the table is convenience, not
 a security boundary: regex reads quoting, comments and substitutions as
 literal characters -- the boundary is the review and the gate.
 
@@ -125,18 +130,26 @@ without the judge is the operator's decision, never a default.
 (`"^uv\\s+run\\s+pytest\\b"`) or a table (`pattern` with an optional
 `reason`). Matching is mechanical -- every pattern is searched over each
 segment of the raw command text, split on `&&`, `||`, `;`, `|`, `&` and
-newlines; no shell involvement, and `^` and `$` anchor the segment. The
+newlines (a separator inside quotes or a comment is text, not a cut, and a
+stream redirect such as `2>&1` is blanked, so `git push 2>&1 --force` is
+one segment); no shell involvement, and `^` and `$` anchor the segment. A
+deny or need_review rule hits on any one segment; an allow rule settles the
+call only when every segment matches one. The
 tiers read in verdict order: a
 deny hit settles the call as denied (the entry's `reason`, or the standard
 text "destructive beyond the working tree; ask the human" when the entry
 carries none), an allow hit settles it as allowed (the entry's `reason`, or
-`allowed by auto-review rule <pattern>` for a bare string), a need_review
+`allowed by auto-review rule <pattern>` for a bare string; a chain covered
+by several rules names each), a need_review
 hit hands the judge a hint -- the prompt gains one line, "a NEED_REVIEW
 rule matched (<pattern>): give this call your explicit attention", plus
 `reason: <reason>` when the rule carries one -- and only a miss through all
 tiers, or a tool without a `command` argument, gets exactly the model judge
 the section's other fields configure. Deny wins: the deny tier reads first,
-so the same pattern in `deny` and `allow` denies. A pattern that is not a
+so the same pattern in `deny` and `allow` denies; and a chain whose first
+segment an allow rule covers and whose second it does not is no allow hit
+at all -- it meets the tiers after, so `uv run pytest -q && git push
+--force` is denied by the shipped set. A pattern that is not a
 valid regex is a loud setup failure naming the pattern
 (`auto-review rule '<pattern>' is not a valid regex: ...`). A rule entry
 that is not a string and not a `pattern` table is a configuration error
