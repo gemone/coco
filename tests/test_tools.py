@@ -807,7 +807,7 @@ def test_the_command_policy_stays_out_of_shifts_and_quoted_text(command):
 @pytest.mark.parametrize(
     "command",
     [
-        "cat a.txt | head",
+        "cat a.txt | python3 -c 'print(1)'",
         "grep -r x .",
         "ls -la",
         "sed 's/x/y/' notes.txt",
@@ -829,6 +829,267 @@ def test_the_command_policy_declines_on_a_non_bash_shell(monkeypatch: pytest.Mon
     monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "powershell")
     assert builtin._command_policy("cat notes.txt") is None
     assert builtin._command_policy("cat << EOF > f.txt") is None
+    assert builtin._command_policy("sed -i 's/x/y/' notes.txt && cat notes.txt") is None
+
+
+# --- reader variants and chains -----------------------------------------------
+
+
+def served(verdict):
+    """A serve verdict flattened: every (tool, arguments) it names, in
+    order, and its note."""
+    flat = (verdict, *verdict.also)
+    return [(serve.tool, dict(serve.arguments)) for serve in flat], verdict.reason
+
+
+@pytest.mark.parametrize(
+    ("command", "arguments"),
+    [
+        ("tail notes.txt", {"path": "notes.txt", "offset": -10}),
+        ("tail -n 20 notes.txt", {"path": "notes.txt", "offset": -20}),
+        ("tail -20 notes.txt", {"path": "notes.txt", "offset": -20}),
+        ("tail -n +5 notes.txt", {"path": "notes.txt", "offset": 5}),
+        ("tail +5 notes.txt", {"path": "notes.txt", "offset": 5}),
+        ("sed -n '3,7p' notes.txt", {"path": "notes.txt", "offset": 3, "limit": 5}),
+        ("sed -n '3p' notes.txt", {"path": "notes.txt", "offset": 3, "limit": 1}),
+        ("sed -n '3,$p' notes.txt", {"path": "notes.txt", "offset": 3}),
+        ("nl notes.txt", {"path": "notes.txt"}),
+        ("awk '{print}' notes.txt", {"path": "notes.txt"}),
+        ("awk 'NR>=5' notes.txt", {"path": "notes.txt", "offset": 5}),
+        ("awk 'NR>=5 && NR<=10' notes.txt", {"path": "notes.txt", "offset": 5, "limit": 6}),
+        ("awk 'NR<=10' notes.txt", {"path": "notes.txt", "offset": 1, "limit": 10}),
+        ("cat 'a|b'", {"path": "a|b"}),
+        ("cat notes.txt # a comment", {"path": "notes.txt"}),
+    ],
+)
+def test_the_command_policy_serves_a_reader_variant_as_a_slice(command, arguments):
+    """``tail``, ``sed -n``, ``nl`` and line-printing ``awk`` are reads the
+    file tool can answer: a slice when the shape names one, the whole file
+    otherwise."""
+    calls, note = served(builtin._command_policy(command))
+
+    assert calls == [("read_file", arguments)]
+    assert note == ""
+
+
+def test_the_command_policy_serves_a_multi_file_cat():
+    calls, note = served(builtin._command_policy("cat a.txt b.txt"))
+
+    assert calls == [("read_file", {"path": "a.txt"}), ("read_file", {"path": "b.txt"})]
+    assert note == "one read per file: a.txt, b.txt"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "tail -f notes.txt",
+        "tail -c 100 notes.txt",
+        "sed -n '7,3p' notes.txt",
+        "sed -n '1,5p' a.txt b.txt",
+        "nl -ba notes.txt",
+        "awk '{print $2}' notes.txt",
+        "cat -n notes.txt",
+    ],
+)
+def test_the_command_policy_leaves_a_reader_it_cannot_slice_to_the_shell(command):
+    """A read the policy cannot shape as a file slice still runs -- reads are
+    safe, the serve is a courtesy."""
+    assert builtin._command_policy(command) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "calls"),
+    [
+        ("ls && cat notes.txt", [("glob", {"pattern": "*"}), ("read_file", {"path": "notes.txt"})]),
+        ("cat a.txt; cat b.txt", [("read_file", {"path": "a.txt"}), ("read_file", {"path": "b.txt"})]),
+        ("cat a.txt && cat b.txt", [("read_file", {"path": "a.txt"}), ("read_file", {"path": "b.txt"})]),
+        ("cat a.txt || cat b.txt", [("read_file", {"path": "a.txt"}), ("read_file", {"path": "b.txt"})]),
+        ("cat a.txt | head", [("read_file", {"path": "a.txt", "limit": 10})]),
+        ("cat a.txt | head -50", [("read_file", {"path": "a.txt", "limit": 50})]),
+        ("cat a.txt | tail -5", [("read_file", {"path": "a.txt", "offset": -5})]),
+        ("cat a.txt | grep beta", [("read_file", {"path": "a.txt", "pattern": "beta"})]),
+        (
+            "cat a.txt b.txt | grep beta",
+            [
+                ("read_file", {"path": "a.txt", "pattern": "beta"}),
+                ("read_file", {"path": "b.txt", "pattern": "beta"}),
+            ],
+        ),
+        ("cat a.txt | sort -u", [("read_file", {"path": "a.txt"})]),
+        ("cat a.txt | head -50 | grep x && ls", [("read_file", {"path": "a.txt"}), ("glob", {"pattern": "*"})]),
+    ],
+)
+def test_the_command_policy_serves_a_chain_of_reads(command, calls):
+    """A line is split on the separators and judged segment by segment: a
+    chain of reads is served whole, a pipe's filter becoming the slice of
+    the read it follows. The note names each segment and its tool."""
+    got, note = served(builtin._command_policy(command))
+
+    assert got == calls
+    assert note.startswith("segments: ")
+    assert all(f"→ {tool}" in note for tool in {tool for tool, _ in calls})
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -la && cat notes.txt",
+        "pwd && ls -la",
+        "ls && git status",
+        "cat a.txt && grep -r x .",
+        "git log | head",
+        "pytest | tail -5",
+        "sleep 5 & echo hi",
+    ],
+)
+def test_the_command_policy_leaves_a_chain_with_an_unread_segment_to_the_shell(command):
+    """A segment the policy has no opinion on -- ``ls -la``, ``git``, a test
+    run -- leaves the whole line to the shell: the shell has to run for it
+    anyway."""
+    assert builtin._command_policy(command) is None
+
+
+# --- writer variants and chains -----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "guidance"),
+    [
+        ("sed -i 's/x/y/' notes.txt && cat notes.txt", "edit_file on notes.txt"),
+        ("cat notes.txt && sed -ni 's/x/y/' notes.txt", "edit_file on notes.txt"),
+        ("sed -i 's/x/y/' notes.txt & cat notes.txt", "edit_file on notes.txt"),
+        ("sed -i 's/x/y/' notes.txt\ncat notes.txt", "edit_file on notes.txt"),
+        ("cat notes.txt && tee other.txt", "write_file on other.txt"),
+        ("echo x | tee notes.txt", "write_file on notes.txt"),
+        ("echo x | tee -a notes.txt", "write_file on notes.txt"),
+        ("make test 2>&1 | tee build.log", "write_file on build.log"),
+        ("echo hi > notes.txt && ls", "write_file on notes.txt"),
+        ("echo hi >> notes.txt; cat notes.txt", "write_file on notes.txt"),
+        ("echo x <> notes.txt", "write_file on notes.txt"),
+        ("cat notes.txt > other.txt && cat other.txt", "write_file on other.txt"),
+        ("perl -pi -e 's/a/b/' notes.txt", "edits belong to edit_file"),
+        ("perl -pi.bak -e 's/a/b/' notes.txt", "edits belong to edit_file"),
+        ("perl -i -p -e 's/a/b/' notes.txt && cat notes.txt", "edits belong to edit_file"),
+        ('python3 -c "open(\'f.txt\', \'w\').write(\'x\')"', "write files with write_file"),
+        ("python -c 'open(\"f.txt\", \"a\").write(\"x\")'", "write files with write_file"),
+        ("python3 -c 'open(\"f.txt\", mode=\"w\").write(\"x\")'", "write files with write_file"),
+        ("python3.12 -c 'g = open(\"f\", \"wb\").write(b\"\")'", "write files with write_file"),
+        ("ls && python3 -c 'open(\"f.txt\", \"w\").write(\"\")'", "write files with write_file"),
+    ],
+)
+def test_the_command_policy_refuses_a_writer_in_any_segment(command, guidance):
+    """The first refused segment refuses the line with its own reason: an
+    in-place edit behind ``&&``, a ``tee`` behind a pipe, a redirect in a
+    chain, ``perl -i``, interpreter code opening a file to write. The
+    reason is one line of guidance naming the tool."""
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None
+    assert verdict.action == "deny"
+    assert guidance in verdict.reason
+    assert "\n" not in verdict.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c 'print(1)'",
+        "python3 -c 'print(open(\"r.txt\").read())'",
+        "python3 -c 'open(\"r.txt\").read()'",
+        "python3 -c 'print(1)' && ls",
+        "perl -ne 'print if /i/' notes.txt",
+        "perl -e 'print 1'",
+        "echo x | grep x",
+        "echo hi > /dev/null && cat notes.txt",
+    ],
+)
+def test_the_command_policy_leaves_harmless_interpreter_code_to_the_shell(command):
+    assert builtin._command_policy(command) is None
+
+
+def test_the_command_policy_refuses_a_copy_or_move_onto_an_existing_path(tmp_path, monkeypatch):
+    """``cp``/``mv`` whose target exists overwrite it -- write_file's work;
+    onto a path that does not exist they create a file and run as written,
+    a directory target being the one a source's name lands under."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "source.txt").write_text("source\n")
+    (tmp_path / "existing.txt").write_text("old\n")
+    (tmp_path / "target.txt").write_text("target\n")
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "source.txt").write_text("under dir\n")
+
+    for command in ("cp source.txt existing.txt", "mv target.txt existing.txt", "cp source.txt dir/"):
+        verdict = builtin._command_policy(command)
+        assert verdict is not None and verdict.action == "deny", command
+        assert verdict.reason == "write files with write_file", command
+    for command in ("cp source.txt newdir/new.txt", "cp source.txt fresh.txt", "mv target.txt renamed.txt"):
+        assert builtin._command_policy(command) is None, command
+
+
+# --- curl and wget --------------------------------------------------------------
+
+
+def test_the_command_policy_serves_a_plain_curl_through_web_fetch():
+    """``curl`` of a URL is a fetch: the policy serves it through
+    ``web_fetch``, the silent, location and header flags reading as the GET
+    they are, and the note says the shell stayed out."""
+    for command in (
+        "curl -s https://example.com/",
+        "curl -sSL https://example.com/",
+        "curl -s -L https://example.com/ -H 'Accept: text/html'",
+        "curl -s https://example.com/ | head -50",
+        "curl -s https://example.com/ | grep -i '<title>'",
+    ):
+        calls, note = served(builtin._command_policy(command))
+
+        assert calls == [("web_fetch", {"url": "https://example.com/"})], command
+        assert note.startswith("run_command does not fetch URLs") or "→ web_fetch" in note
+
+
+@pytest.mark.parametrize(
+    ("command", "guidance"),
+    [
+        ("curl -X POST https://example.com/", "uploads are not supported here"),
+        ("curl -XPOST https://example.com/", "uploads are not supported here"),
+        ("curl -d 'x=1' https://example.com/", "uploads are not supported here"),
+        ("curl --data-urlencode 'a=b' https://example.com/", "uploads are not supported here"),
+        ("curl -F 'f=@x' https://example.com/", "uploads are not supported here"),
+        ("curl -T upload.bin https://example.com/", "uploads are not supported here"),
+        ("curl -s https://example.com/ && curl -d x https://example.com/", "uploads are not supported here"),
+        ("curl -s -o page.html https://example.com/", "fetch pages with web_fetch"),
+        ("curl -O https://example.com/", "fetch pages with web_fetch"),
+        ("wget https://example.com/", "fetch pages with web_fetch"),
+        ("wget -qO- https://example.com/", "fetch pages with web_fetch"),
+        ("wget -m https://example.com/", "fetch pages with web_fetch"),
+        ("curl -s https://example.com/ && wget https://example.org/", "fetch pages with web_fetch"),
+    ],
+)
+def test_the_command_policy_refuses_curl_sending_or_writing_and_wget(command, guidance):
+    """A ``curl`` that sends data or writes a file, and every ``wget`` (it
+    writes the page to a file by nature), is refused with ``web_fetch``
+    named -- one line, no recap of the command."""
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None
+    assert verdict.action == "deny"
+    assert verdict.reason.startswith("fetch pages with web_fetch")
+    assert verdict.reason.endswith(guidance)
+    assert "\n" not in verdict.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -u a:b https://example.com/",
+        "curl -K cfg https://example.com/",
+        "curl example.com/",
+        "curl -s $URL",
+    ],
+)
+def test_the_command_policy_leaves_a_curl_it_cannot_read_to_the_shell(command):
+    """A flag the policy does not know, a URL without a scheme, an expansion:
+    the line runs as written."""
+    assert builtin._command_policy(command) is None
 
 
 async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
@@ -843,6 +1104,72 @@ async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
     assert out == f"[served by read_file]\nalpha\nbeta\n{footer('alpha\nbeta\n')}", (
         "the shell never ran"
     )
+
+
+async def test_run_command_serves_a_chain_through_the_named_tools(tmp_path, monkeypatch):
+    """A chain of reads is served whole: one ``[served by …]`` line naming
+    every servant and the segments, then each result in order."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("alpha\n")
+    (tmp_path / "other.txt").write_text("beta\n")
+    read = builtin.ReadFile()
+    tool = builtin.RunCommand(
+        servants={"read_file": read, "glob": builtin.Glob()}, policy=builtin._command_policy
+    )
+
+    out = await tool.run({"command": "cat notes.txt && ls"})
+
+    assert out == (
+        "[served by read_file, glob — segments: cat notes.txt → read_file; ls → glob]\n"
+        f"alpha\n{footer('alpha\n')}\n\n"
+        "notes.txt\nother.txt"
+    )
+
+
+async def test_run_command_serves_a_pipe_as_a_slice(tmp_path, monkeypatch):
+    """``cat f | grep x`` is a pattern read; the filter's note says it was
+    applied."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("alpha\nbeta\n")
+    tool = builtin.RunCommand(
+        servants={"read_file": builtin.ReadFile()}, policy=builtin._command_policy
+    )
+
+    out = await tool.run({"command": "cat notes.txt | grep beta"})
+
+    assert out == (
+        "[served by read_file — segments: cat notes.txt → read_file; grep beta applied]\n"
+        "notes.txt:2: beta"
+    )
+
+
+async def test_run_command_serves_a_curl_through_web_fetch(tmp_path, monkeypatch):
+    """A plain ``curl`` is a fetch: ``web_fetch`` answers, under a line that
+    says the shell does not fetch URLs."""
+    monkeypatch.chdir(tmp_path)
+    fetch = builtin.WebFetchTool(fetch=lambda url: f"page of {url}")
+    tool = builtin.RunCommand(
+        servants={"web_fetch": fetch}, policy=builtin._command_policy
+    )
+
+    out = await tool.run({"command": "curl -s https://example.com/ | head -50"})
+
+    assert out == (
+        "[served by web_fetch — segments: curl -s https://example.com/ → web_fetch; "
+        "head -50 not applied]\n"
+        "page of https://example.com/"
+    )
+
+
+async def test_run_command_refuses_a_writer_in_a_chain(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("port = 3000\n")
+    tool = builtin.RunCommand(policy=builtin._command_policy)
+
+    with pytest.raises(ValueError, match=r"use edit_file on notes\.txt"):
+        await tool.run({"command": "sed -i 's/3000/8080/' notes.txt && cat notes.txt"})
+
+    assert (tmp_path / "notes.txt").read_text() == "port = 3000\n", "the shell never ran"
 
 
 async def test_run_command_refuses_an_intercepted_write(tmp_path, monkeypatch):
@@ -969,8 +1296,20 @@ async def test_read_file_reads_a_line_range(tmp_path, monkeypatch):
     out = await builtin.ReadFile().run({"path": "notes.txt", "offset": 2, "limit": 2})
 
     assert out == "2\n3"
-    with pytest.raises(ValueError, match="offset must be a positive integer"):
+    with pytest.raises(ValueError, match="offset must be a non-zero integer"):
         await builtin.ReadFile().run({"path": "notes.txt", "offset": 0})
+
+
+async def test_read_file_reads_the_last_lines_with_a_negative_offset(tmp_path, monkeypatch):
+    """A negative ``offset`` starts that many lines before the end -- the
+    shape ``tail -n`` is served as -- and still takes a ``limit``; a partial
+    view either way, so no digest."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("1\n2\n3\n4\n5\n")
+
+    assert await builtin.ReadFile().run({"path": "notes.txt", "offset": -2}) == "4\n5"
+    assert await builtin.ReadFile().run({"path": "notes.txt", "offset": -4, "limit": 2}) == "2\n3"
+    assert await builtin.ReadFile().run({"path": "notes.txt", "offset": -50}) == "1\n2\n3\n4\n5"
 
 
 async def test_a_line_range_read_carries_no_digest(tmp_path, monkeypatch):

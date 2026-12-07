@@ -106,7 +106,7 @@ def _read_file(
         if offset is not None:
             headline = f"{path}:{offset}"
             limit = arguments.get("limit")
-            if limit is not None:
+            if limit is not None and int(offset) > 0:
                 headline += f"-{int(offset) + int(limit) - 1}"
     early = _convention(headline, result, duration)
     if early is not None:
@@ -338,9 +338,10 @@ def _run_command(
     return ToolView(headline=_clip(headline, _HEADLINE_CHARS), duration=duration)
 
 
-#: The result shapes ``run_command`` answers with.
+#: The result shapes ``run_command`` answers with. A served line names the
+#: servants in order and may carry the policy's note after an em dash.
 _EXIT = re.compile(r"^exit (-?\d+)$")
-_SERVED = re.compile(r"^\[served by (\w+)\]$")
+_SERVED = re.compile(r"^\[served by (\w+(?:, \w+)*)(?: — [^\]]*)?\]$")
 _TIMED_OUT = re.compile(r"\(timed out after ([\d.]+)s")
 
 

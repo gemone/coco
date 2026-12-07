@@ -183,13 +183,18 @@ class CommandVerdict:
     ``action`` is ``"serve"`` -- do not start a shell; call ``tool`` with
     ``arguments`` instead, and prefix the result with ``[served by <tool>]``
     -- or ``"deny"``, whose ``reason`` becomes the call's error text.
-    ``None`` (no verdict) means the command runs as written.
+    ``None`` (no verdict) means the command runs as written. A line served
+    whole (``cat a && cat b``) names its further serves in ``also``: the
+    caller runs each after the first, and one result carries them all. On a
+    serve, ``reason`` is a note joined to the ``[served by …]`` line -- what
+    the shell would have run, segment by segment.
     """
 
     action: str
     tool: str = ""
     arguments: Mapping[str, Any] = field(default_factory=dict)
     reason: str = ""
+    also: tuple[CommandVerdict, ...] = ()
 
 
 class CommandSpec:
@@ -199,13 +204,14 @@ class CommandSpec:
     implementation the command text and takes the first non-``None`` verdict,
     in the order pluggy delivers the implementations -- the latest registered
     wins, so a deployment's own policy can override the built-in rules. The
-    built-in implementation reads only the command's shape and stays out of
-    anything it cannot read whole: pipelines, redirection chains, dynamic
-    words and globs run as written. ``serve`` never runs the shell: the
-    named tool produces the result, so a read becomes structured output with
-    the tool's own caps. ``deny`` is guidance, not security policy -- the
-    reason names the tool that does the job. A hook with no implementations
-    means every command runs as written.
+    built-in implementation reads only the command's shape -- a chain is
+    split on the separators and judged segment by segment -- and stays out
+    of anything it cannot read whole: dynamic words and globs run as
+    written. ``serve`` never runs the shell: the named tool produces the
+    result, so a read becomes structured output with the tool's own caps.
+    ``deny`` is guidance, not security policy -- the reason names the tool
+    that does the job. A hook with no implementations means every command
+    runs as written.
     """
 
     @hookspec

@@ -291,6 +291,20 @@ def test_run_command_served_background_and_timeout():
         "run_command", {"command": "cat notes.txt"}, "[served by read_file]\nalpha\nbeta", 0.1
     )
     assert (served.meta, served.body) == ("→ read_file", "alpha\nbeta")
+    chained = view(
+        "run_command",
+        {"command": "cat a.txt && ls"},
+        "[served by read_file, glob — segments: cat a.txt → read_file; ls → glob]\n\na.txt",
+        0.1,
+    )
+    assert (chained.meta, chained.body) == ("→ read_file, glob", "\na.txt")
+    fetched = view(
+        "run_command",
+        {"command": "curl -s https://example.com/"},
+        "[served by web_fetch — run_command does not fetch URLs]\n<title>t</title>",
+        0.1,
+    )
+    assert (fetched.meta, fetched.body) == ("→ web_fetch", "<title>t</title>")
     background = view("run_command", {"command": "sleep 30"}, "task abc123 (pid 4242): running", 0.1)
     assert (background.meta, background.body) == ("task abc123 (pid 4242): running", None)
     timed = view(

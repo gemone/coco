@@ -35,6 +35,7 @@ from coco.api.tools import Tool, ToolPlugin
 from coco.api.shells import invocation, shell_name
 from coco.api.ui import UiSpec
 from coco.tools.views import ToolViews
+from coco.tools.web import WebFetchTool
 
 #: ``run_command`` head-clips each output stream to this many characters.
 _OUTPUT_LIMIT = 30_000
@@ -68,18 +69,21 @@ class ToolsConfig(Section, frozen=True):
     seconds (greater than 0; default 180): a call's ``timeout`` is capped at
     it with a note naming the cap, and longer work belongs to a background
     task, which ignores it. ``intercept_commands`` (default true) keeps the
-    command policy on -- a simple read is served by the file tools, a simple
-    write or heredoc input is denied with the replacement named, and the
-    first ``command_policy`` verdict wins, so a deployment's own policy
-    outranks the built-in one; false turns every policy off.
+    command policy on -- a read is served by the file tools, a write, a
+    heredoc input or a ``curl`` is refused or served with the dedicated tool
+    named, chains included, and the first ``command_policy`` verdict wins,
+    so a deployment's own policy outranks the built-in one; false turns
+    every policy off.
     """
 
     timeout_cap: Annotated[float, msgspec.Meta(gt=0)] = _FOREGROUND_CAP
     intercept_commands: bool = True
 
 
-#: Shell text whose effect cannot be read from the words alone: a pipeline, a
-#: chain, a substitution, or a glob. The command policy stays out of these --
+#: Shell syntax whose effect cannot be read from the words alone: a
+#: substitution or a glob (pipes and chains are split before this look, see
+#: ``_segments``). Quoted text is the shell's text, not its syntax, so the
+#: look runs on ``_shell_syntax``'s view. The policy stays out of these --
 #: they run as written.
 _SHELL_DYNAMIC = frozenset("|&;$`*?[]{}()\n")
 
@@ -96,11 +100,99 @@ _REDIRECT_WRITERS = frozenset({"echo", "printf", "cat", "nl", "sort", "uniq", "b
 #: ``_shell_syntax`` blanks both before the look.
 _HEREDOC = re.compile(r"(?:<<-|<<<|<<)\s*(?=[A-Za-z_\"'\\])")
 
+#: The separators a line is split on before it is judged: the bash row of
+#: ``coco.api.shells.SEPARATORS``, ``&`` and a newline included, so a
+#: backgrounded writer or a second line is judged like the first.
+_SEPARATORS = ("&&", "||", "|&", ";", "|", "&", "\n")
+
+#: Redirects that only move a stream out of the way (``2>&1``,
+#: ``2>/dev/null``): blanked in the split's view so their ``&`` and ``>``
+#: do not cut the line.
+_STREAM_REDIRECTS = re.compile(
+    r"(?:2>&1|2>[ \t]?/dev/null|&>[ \t]?/dev/null|>[ \t]?/dev/null)(?=\s|$)"
+)
+
+#: Readers that take what the previous segment printed when they name no
+#: file of their own -- a pipe's filters. A served source makes them drop
+#: off the serve: the model gets the whole text instead of a view of it.
+_FILTERS = frozenset(
+    {"cat", "head", "tail", "grep", "sed", "awk", "nl", "wc", "cut", "sort", "uniq", "tr"}
+)
+
+#: ``python``, ``python3``, ``python3.12``: the interpreter whose ``-c`` code
+#: the policy reads for a file opened to write.
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?")
+
+#: ``open(..., 'w')`` in interpreter code: a write mode as the second
+#: argument or through ``mode=``, whatever the first argument holds.
+_OPEN_WRITE = re.compile(
+    r"""open\(.{0,200}?,\s*(?:mode\s*=\s*)?['"][wax][b+]*['"]\s*[,)]""", re.DOTALL
+)
+
+#: The in-place editing flag of ``sed`` and ``perl``: alone or clustered as
+#: ``-i``, ``-ni``, ``-pi``, suffixed as ``-i.bak``; ``--in-place`` apart.
+_INPLACE = re.compile(r"-[a-zA-Z]*i[a-zA-Z0-9.]*")
+
+#: ``sed -n 'N,Mp'``: a line range, ``$`` as the last line.
+_SED_RANGE = re.compile(r"(\d+)(?:,(\$|\d+))?p")
+
+#: ``awk`` programs that print whole lines: ``{print}``, ``$0``, ``1``.
+_AWK_WHOLE = re.compile(r"\{?\s*(?:print(?:\s+\$0)?|\$0)\s*\}?")
+
+#: ``awk`` programs that select lines by number.
+_AWK_RANGE = re.compile(r"NR\s*(>=|<=|==)\s*(\d+)(?:\s*&&\s*NR\s*<=\s*(\d+))?")
+
+#: ``curl`` flags that send more than a GET -- data, forms, uploads, a
+#: method -- and the ones that write a file. Each is refused with
+#: ``web_fetch`` named.
+_CURL_UPLOAD = frozenset(
+    {
+        "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+        "-F", "--form", "--form-string", "-T", "--upload-file", "-X", "--request", "--json",
+    }
+)
+_CURL_WRITES = frozenset(
+    {
+        "-o", "--output", "-O", "--remote-name", "-J", "--remote-header-name",
+        "-D", "--dump-header", "-c", "--cookie-jar",
+    }
+)
+#: The flags of a plain GET: silent, show-error, location, insecure, fail,
+#: compressed, globoff, verbose, disable; and the ones that take a value (a
+#: header, a user agent, a time limit, a referer). A flag in neither set
+#: leaves the line alone.
+_CURL_PLAIN = frozenset(
+    {
+        "-s", "--silent", "-S", "--show-error", "-L", "--location", "-k", "--insecure",
+        "-f", "--fail", "--compressed", "-g", "--globoff", "-v", "--verbose", "-q", "--disable",
+    }
+)
+_CURL_VALUED = frozenset(
+    {
+        "-H", "--header", "-A", "--user-agent", "-m", "--max-time", "-e", "--referer",
+        "--connect-timeout",
+    }
+)
+
+#: The refusal texts, one line of guidance each: the tool that does the job,
+#: never a recap of the command.
+_WRITE_GUIDANCE = "write files with write_file"
+_EDIT_GUIDANCE = "edits belong to edit_file"
+_FETCH_GUIDANCE = "fetch pages with web_fetch"
+_UPLOAD_GUIDANCE = "fetch pages with web_fetch — uploads are not supported here"
+
 
 def _tokens(command: str) -> list[str] | None:
     """The command's words, with ``<``/``>`` split out; ``None`` when the
-    command carries anything the policy cannot read whole."""
-    if any(ch in command for ch in _SHELL_DYNAMIC):
+    command carries anything the policy cannot read whole.
+
+    The look for shell syntax runs on ``_shell_syntax``'s view, so a quoted
+    separator or brace is text (``cat "a|b"`` names a file) and a comment
+    drops off as the shell drops it. An expansion -- ``$`` or a backtick
+    outside single quotes, which are literal -- still disqualifies."""
+    if any(ch in _shell_syntax(command) for ch in _SHELL_DYNAMIC):
+        return None
+    if any(ch in _shell_syntax(command, "'") for ch in "$`"):
         return None
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars="<>")
@@ -110,10 +202,12 @@ def _tokens(command: str) -> list[str] | None:
         return None
 
 
-def _shell_syntax(command: str) -> str:
+def _shell_syntax(command: str, quotes: str = "'\"") -> str:
     """``command`` with what the shell takes as text -- quoted spans, the body
     of an ``((...))`` arithmetic expansion, a comment -- blanked to spaces,
-    length preserved. What remains is the shell's own syntax."""
+    length preserved. What remains is the shell's own syntax. ``quotes``
+    names the quote characters read as text; a quote outside it still holds
+    its span together (a ``'`` inside ``"…"`` opens nothing)."""
     blanked = list(command)
     index, size = 0, len(command)
 
@@ -135,7 +229,8 @@ def _shell_syntax(command: str) -> str:
                     continue
                 if here == char:
                     break
-            blank(index, end)
+            if char in quotes:
+                blank(index, end)
             index = end
             continue
         if char == "#" and (index == 0 or command[index - 1].isspace()):
@@ -167,35 +262,233 @@ def _heredoc(command: str) -> bool:
     return any(syntax[match.start()] == "<" for match in _HEREDOC.finditer(command))
 
 
-def _command_policy(command: str) -> CommandVerdict | None:
-    """The built-in verdict for one shell command.
+@dataclass(frozen=True)
+class _Segment:
+    """One segment of a split line; ``piped`` when a pipe feeds it the
+    previous segment's output."""
 
-    The policy is a bash tokenizer (``shlex``), so on any other shell it
-    declines everything -- the loop's rules and the reviewer still apply. A
-    simple read -- ``cat``, ``head``, ``ls``, ``grep`` over one file -- is
-    served by the file tools instead of a shell. A simple write -- ``sed -i``,
-    ``tee``, a redirect from a plain writer -- is denied, and the reason
-    names the replacement. A heredoc or here-string is denied first: an
-    input-fed interpreter or writer is exactly the escape hatch the
-    dedicated tools exist to close -- the content goes into a file through
-    ``write_file``, the command then runs the file. Everything else returns
-    ``None``: the command runs as written.
+    text: str
+    piped: bool
+
+
+def _segments(command: str) -> list[_Segment]:
+    """The line split on the shell's separators, quote-aware: a separator
+    inside quotes is text.
+
+    The separators are read off ``_shell_syntax``'s view -- quoted spans,
+    arithmetic and comments blanked, length preserved -- and each segment is
+    cut out of the original. Empty segments drop. A line with one segment
+    is a single command; the policy judges it exactly as before.
     """
-    if shell_name() != "bash":
-        return None
-    if _heredoc(command):
-        return CommandVerdict(
-            "deny",
-            reason=(
-                "shell heredoc input is intercepted: write the content with "
-                "write_file, then run the file"
-            ),
+    view = _STREAM_REDIRECTS.sub(
+        lambda match: " " * len(match[0]), _shell_syntax(command)
+    )
+    segments: list[_Segment] = []
+    start, index, piped = 0, 0, False
+    while index < len(view):
+        separator = next(
+            (candidate for candidate in _SEPARATORS if view.startswith(candidate, index)),
+            None,
         )
+        if separator is None:
+            index += 1
+            continue
+        text = command[start:index].strip()
+        if text:
+            segments.append(_Segment(text, piped))
+        piped = separator in ("|", "|&")
+        index += len(separator)
+        start = index
+    text = command[start:].strip()
+    if text:
+        segments.append(_Segment(text, piped))
+    return segments
+
+
+def _operands(words: list[str]) -> list[str]:
+    """The words that are not flags: the files, paths or URLs of a segment."""
+    return [word for word in words if not word.startswith("-")]
+
+
+def _reads(files: list[str]) -> CommandVerdict:
+    """One ``read_file`` serve per file: the first as the serve, the rest in
+    ``also``, with a note saying so when there are several."""
+    serves = [CommandVerdict("serve", "read_file", {"path": path}) for path in files]
+    note = f"one read per file: {', '.join(files)}" if len(serves) > 1 else ""
+    return CommandVerdict(
+        "serve", "read_file", serves[0].arguments, reason=note, also=tuple(serves[1:])
+    )
+
+
+def _tail_count(words: list[str]) -> tuple[int, list[str]] | None:
+    """``tail``'s line count and the words after it: the last ``-N`` lines
+    (``-N``, ``-n N``, the default ten) or from line ``+N`` on (``+N``,
+    ``-n +N``); ``None`` for a count of zero."""
+    args = list(words)
+    count = "-10"
+    if args[:1] == ["-n"] and len(args) > 1 and re.fullmatch(r"\+?\d+", args[1]):
+        count = ("+" if args[1].startswith("+") else "-") + args[1].lstrip("+")
+        args = args[2:]
+    elif args and re.fullmatch(r"[+-]\d+", args[0]):
+        count, args = args[0], args[1:]
+    start = int(count)
+    return (start, args) if start else None
+
+
+def _tail_slice(words: list[str]) -> CommandVerdict | None:
+    """``tail f``, ``tail -n N f``, ``tail -N f``, ``tail -n +N f`` and
+    ``tail +N f`` as a ``read_file`` slice: a negative offset reads the last
+    lines, a positive one starts at that line. Other flags are not read."""
+    parsed = _tail_count(words)
+    if parsed is None or len(parsed[1]) != 1 or parsed[1][0].startswith("-"):
+        return None
+    start, (path,) = parsed
+    return CommandVerdict("serve", "read_file", {"path": path, "offset": start})
+
+
+def _sed_range(script: str, path: str) -> CommandVerdict | None:
+    """``sed -n 'N,Mp' f``, ``'Np'``, ``'N,$p'`` as a ``read_file`` slice."""
+    match = _SED_RANGE.fullmatch(script)
+    if match is None or path.startswith("-") or match[1] == "0":
+        return None
+    start = int(match[1])
+    arguments: dict[str, Any] = {"path": path, "offset": start}
+    if match[2] is None:
+        arguments["limit"] = 1
+    elif match[2] != "$":
+        end = int(match[2])
+        if end < start:
+            return None
+        arguments["limit"] = end - start + 1
+    return CommandVerdict("serve", "read_file", arguments)
+
+
+def _awk(program: str, path: str) -> CommandVerdict | None:
+    """``awk`` printing whole lines, or selecting them by number, as a
+    ``read_file`` slice; a program of any other shape is left alone."""
+    if program == "1" or _AWK_WHOLE.fullmatch(program):
+        return CommandVerdict("serve", "read_file", {"path": path})
+    match = _AWK_RANGE.fullmatch(program)
+    if match is None or match[2] == "0":
+        return None
+    start = int(match[2])
+    arguments: dict[str, Any] = {"path": path}
+    if match[1] == "<=":
+        arguments.update(offset=1, limit=start)
+    elif match[1] == "==":
+        arguments.update(offset=start, limit=1)
+    else:
+        arguments["offset"] = start
+        if match[3]:
+            if int(match[3]) < start:
+                return None
+            arguments["limit"] = int(match[3]) - start + 1
+    return CommandVerdict("serve", "read_file", arguments)
+
+
+def _curl(words: list[str]) -> CommandVerdict | None:
+    """``curl`` of plain GETs as ``web_fetch`` serves, one per URL: the
+    silent, location and header flags read as a GET; a data, form, upload,
+    method or output flag is refused with ``web_fetch`` named; a flag in
+    neither family, or a URL without ``http(s)://``, leaves the line alone."""
+    urls: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.startswith("--"):
+            name = word.partition("=")[0]
+            if name in _CURL_UPLOAD:
+                return CommandVerdict("deny", reason=_UPLOAD_GUIDANCE)
+            if name in _CURL_WRITES:
+                return CommandVerdict("deny", reason=_FETCH_GUIDANCE)
+            if name not in _CURL_PLAIN and name not in _CURL_VALUED:
+                return None
+            index += 1 if name in _CURL_PLAIN or "=" in word else 2
+            continue
+        if word.startswith("-") and len(word) > 1:
+            letters = word[1:]
+            for position, letter in enumerate(letters):
+                flag = f"-{letter}"
+                if flag in _CURL_UPLOAD:
+                    return CommandVerdict("deny", reason=_UPLOAD_GUIDANCE)
+                if flag in _CURL_WRITES:
+                    return CommandVerdict("deny", reason=_FETCH_GUIDANCE)
+                if flag in _CURL_VALUED:
+                    # The value is the rest of the cluster, or the next word.
+                    index += 1 if position < len(letters) - 1 else 2
+                    break
+                if flag not in _CURL_PLAIN:
+                    return None
+            else:
+                index += 1
+            continue
+        urls.append(word)
+        index += 1
+    if not urls or not all(url.startswith(("http://", "https://")) for url in urls):
+        return None
+    serves = [CommandVerdict("serve", "web_fetch", {"url": url}) for url in urls]
+    return CommandVerdict(
+        "serve",
+        "web_fetch",
+        serves[0].arguments,
+        reason="run_command does not fetch URLs",
+        also=tuple(serves[1:]),
+    )
+
+
+def _grep_filter(text: str) -> str | None:
+    """The pattern of a pipe's ``grep [-n] PATTERN`` with no file of its
+    own, or ``None`` for any other segment."""
+    tokens = _tokens(text)
+    if tokens and tokens[0] == "grep":
+        rest = tokens[2:] if tokens[1:2] == ["-n"] else tokens[1:]
+        if len(rest) == 1 and not rest[0].startswith("-"):
+            return rest[0]
+    return None
+
+
+def _filter_view(text: str) -> dict[str, Any]:
+    """What one pipe's filter does to the text it reads, as ``read_file``
+    arguments a read can carry -- ``head -50`` a line limit, ``tail -n 5``
+    an offset from the end, ``grep x`` a pattern -- and empty when it cannot
+    (``sort -u``, ``wc -l``, ``head -c``): the serve then hands over the
+    whole text."""
+    tokens = _tokens(text) or []
+    head, rest = (tokens[0], tokens[1:]) if tokens else ("", [])
+    if head == "head":
+        if not rest:
+            return {"limit": 10}
+        if len(rest) == 1 and re.fullmatch(r"-\d+", rest[0]):
+            return {"limit": int(rest[0][1:])}
+        if len(rest) == 2 and rest[0] == "-n" and rest[1].isdigit():
+            return {"limit": int(rest[1])}
+    if head == "tail":
+        parsed = _tail_count(rest)
+        if parsed is not None and not parsed[1]:
+            return {"offset": parsed[0]}
+    if head == "grep" and (pattern := _grep_filter(text)) is not None:
+        return {"pattern": pattern}
+    return {}
+
+
+def _judge(command: str, piped: bool) -> CommandVerdict | None:
+    """The verdict for one segment of a line: served, denied, or ``None``
+    when the policy has no opinion and the shell should run it.
+
+    A read -- ``cat``, ``head``, ``tail``, ``sed -n``, ``awk``, ``nl``,
+    ``ls``, ``grep`` over one file, ``curl`` of a URL -- is served by the
+    dedicated tool. A write -- ``sed -i``, ``tee``, ``perl -pi``, a redirect
+    from a plain writer, ``cp``/``mv`` onto an existing path, interpreter
+    code opening a file to write -- is denied with the replacement named.
+    ``piped`` marks a segment reading the previous one's output: a reader
+    naming no file of its own is then a filter, not a read. ``cp``/``mv``
+    onto a path that does not exist creates it and runs as written.
+    """
     tokens = _tokens(command)
     if not tokens:
         return None
     head, rest = tokens[0], tokens[1:]
-    for operator in (">>", ">"):
+    for operator in (">>", ">", "<>"):
         if operator in rest:
             index = rest.index(operator) + 1
             target = rest[index] if index < len(rest) else ""
@@ -209,16 +502,23 @@ def _command_policy(command: str) -> CommandVerdict | None:
             )
     if "<" in rest or "<<" in rest:
         return None
-    if head == "cat" and len(rest) == 1:
-        return CommandVerdict("serve", "read_file", {"path": rest[0]})
+    operands = _operands(rest)
+    if piped and not operands:
+        return None
+    if head == "cat" and len(operands) == len(rest) and operands:
+        return _reads(operands)
     if head == "head":
-        if len(rest) == 1:
+        if len(rest) == 1 and not rest[0].startswith("-"):
             return CommandVerdict("serve", "read_file", {"path": rest[0], "limit": 10})
-        if rest[0] == "-n" and len(rest) == 3 and rest[1].isdigit():
+        if rest[:1] == ["-n"] and len(rest) == 3 and rest[1].isdigit():
             return CommandVerdict(
                 "serve", "read_file", {"path": rest[2], "limit": int(rest[1])}
             )
         return None
+    if head == "tail":
+        return _tail_slice(rest)
+    if head == "nl" and len(rest) == 1:
+        return CommandVerdict("serve", "read_file", {"path": rest[0]})
     if head == "ls":
         if not rest:
             return CommandVerdict("serve", "glob", {"pattern": "*"})
@@ -234,26 +534,158 @@ def _command_policy(command: str) -> CommandVerdict | None:
                 "serve", "read_file", {"path": args[1], "pattern": args[0]}
             )
         return None
-    if head == "sed" and any(arg == "-i" or arg.startswith("-i") for arg in rest):
-        plain = [arg for arg in rest if not arg.startswith("-")]
-        if len(plain) >= 2:
+    if head == "sed":
+        if any(arg.startswith("--in-place") or _INPLACE.fullmatch(arg) for arg in rest):
+            if len(operands) >= 2:
+                return CommandVerdict(
+                    "deny",
+                    reason=(
+                        "shell editing is intercepted: use edit_file on "
+                        f"{operands[-1]} for an exact-match replacement"
+                    ),
+                )
+            return None
+        if rest[:1] == ["-n"] and len(rest) == 3:
+            return _sed_range(rest[1], rest[2])
+        return None
+    if head == "awk" and len(rest) == 2 and not rest[1].startswith("-"):
+        return _awk(rest[0], rest[1])
+    if head == "tee":
+        if operands:
             return CommandVerdict(
                 "deny",
                 reason=(
-                    "shell editing is intercepted: use edit_file on "
-                    f"{plain[-1]} for an exact-match replacement"
+                    "shell file writes are intercepted: use write_file on "
+                    + ", ".join(operands)
                 ),
             )
         return None
-    if head == "tee":
-        plain = [arg for arg in rest if not arg.startswith("-")]
-        if len(plain) == 1:
-            return CommandVerdict(
-                "deny",
-                reason=f"shell file writes are intercepted: use write_file on {plain[0]}",
-            )
+    if head == "perl" and any(
+        arg.startswith("--in-place") or _INPLACE.fullmatch(arg) for arg in rest
+    ):
+        return CommandVerdict("deny", reason=_EDIT_GUIDANCE)
+    if head in ("cp", "mv") and len(operands) >= 2:
+        target = Path(operands[-1])
+        if target.is_dir():
+            target = target / Path(operands[-2]).name
+        if target.exists():
+            return CommandVerdict("deny", reason=_WRITE_GUIDANCE)
         return None
+    if _PYTHON.fullmatch(head) and "-c" in rest:
+        code = rest[rest.index("-c") + 1 : rest.index("-c") + 2]
+        if code and _OPEN_WRITE.search(code[0]):
+            return CommandVerdict("deny", reason=_WRITE_GUIDANCE)
+        return None
+    if head == "curl":
+        return _curl(rest)
+    if head == "wget":
+        # wget writes the page to a file by nature: web_fetch hands it over.
+        return CommandVerdict("deny", reason=_FETCH_GUIDANCE)
     return None
+
+
+def _chain(segments: list[_Segment]) -> CommandVerdict | None:
+    """The verdict for a line of several segments, each judged on its own.
+
+    The first refusal refuses the line with its own reason. A line whose
+    every segment is served is served whole, the pipe's filters after a
+    served source either carried by the reads (``cat f | head -50`` as a
+    line limit, ``cat f | grep x`` as a pattern) or dropped off the serve
+    (``curl -s URL | sort -u`` serves the fetch). Any other segment -- a
+    command the policy has no opinion on -- leaves the whole line to the
+    shell. The serve's note names each segment and its tool.
+    """
+    verdicts = [_judge(segment.text, segment.piped) for segment in segments]
+    refusal = next(
+        (verdict for verdict in verdicts if verdict is not None and verdict.action == "deny"),
+        None,
+    )
+    if refusal is not None:
+        return refusal
+    served = [
+        (index, segment, verdict)
+        for index, (segment, verdict) in enumerate(zip(segments, verdicts, strict=True))
+        if verdict is not None
+    ]
+    if not served:
+        return None
+    dropped = [
+        (index, segment)
+        for index, (segment, verdict) in enumerate(zip(segments, verdicts, strict=True))
+        if verdict is None
+    ]
+    for _, segment in dropped:
+        tokens = _tokens(segment.text)
+        if not segment.piped or not tokens or tokens[0] not in _FILTERS:
+            return None
+    flat = [
+        (index, serve)
+        for index, _, verdict in served
+        for serve in (verdict, *verdict.also)
+    ]
+    # One filter whose view a read can carry (``head -50``, ``tail -n 5``,
+    # ``grep x``) becomes the slice of every read the pipe hands it -- the
+    # segments before it, never the ones a ``&&`` starts after it.
+    merged = False
+    if len(dropped) == 1:
+        cut, filter_ = dropped[0]
+        view = _filter_view(filter_.text)
+        before = [serve for index, serve in flat if index < cut]
+        merged = bool(view) and bool(before) and all(
+            serve.tool == "read_file" and not view.keys() & serve.arguments.keys()
+            for serve in before
+        )
+        if merged:
+            flat = [
+                (
+                    index,
+                    CommandVerdict("serve", "read_file", {**serve.arguments, **view})
+                    if index < cut
+                    else serve,
+                )
+                for index, serve in flat
+            ]
+    serves = [serve for _, serve in flat]
+    note = "segments: " + "; ".join(
+        f"{segment.text} → {verdict.tool}" for _, segment, verdict in served
+    )
+    if dropped:
+        fate = "applied" if merged else "not applied"
+        note += "; " + "; ".join(f"{segment.text} {fate}" for _, segment in dropped)
+    return CommandVerdict(
+        "serve", serves[0].tool, serves[0].arguments, reason=note, also=tuple(serves[1:])
+    )
+
+
+def _command_policy(command: str) -> CommandVerdict | None:
+    """The built-in verdict for one shell command.
+
+    The policy is a bash tokenizer (``shlex``), so on any other shell it
+    declines everything -- the loop's rules and the reviewer still apply. A
+    heredoc or here-string is denied first: an input-fed interpreter or
+    writer is exactly the escape hatch the dedicated tools exist to close --
+    the content goes into a file through ``write_file``, the command then
+    runs the file. The line is then split on the shell's separators and
+    every segment judged (``_judge``): a read is served by the file tools
+    or ``web_fetch`` instead of a shell, a write is denied with the
+    replacement named. A line is refused when any segment is refused and
+    served when every segment is served (``_chain``); any other line returns
+    ``None`` and runs as written.
+    """
+    if shell_name() != "bash":
+        return None
+    if _heredoc(command):
+        return CommandVerdict(
+            "deny",
+            reason=(
+                "shell heredoc input is intercepted: write the content with "
+                "write_file, then run the file"
+            ),
+        )
+    segments = _segments(command)
+    if len(segments) < 2:
+        return _judge(segments[0].text, segments[0].piped) if segments else None
+    return _chain(segments)
 
 
 def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
@@ -453,7 +885,9 @@ class ReadFile:
     A full read ends with the file's digest line -- sha256 prefix, line count,
     byte count -- the value ``write_file`` demands as ``expected_digest``
     before it overwrites the file. A pattern, glob or line-range read is a
-    partial view and carries none.
+    partial view and carries none. A line range starts at ``offset`` (1-based)
+    or, for a negative ``offset``, that many lines before the end -- the
+    shape ``tail -n`` is served as.
     """
 
     def __init__(self) -> None:
@@ -488,7 +922,10 @@ class ReadFile:
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "1-based line to start reading at",
+                    "description": (
+                        "1-based line to start reading at; negative counts from "
+                        "the end (-20 starts 20 lines before the last line)"
+                    ),
                 },
                 "limit": {
                     "type": "integer",
@@ -546,11 +983,12 @@ class ReadFile:
 
     @staticmethod
     def _slice(lines: list[str], arguments: Mapping[str, Any]) -> list[str]:
-        """The requested line range: ``offset`` 1-based, ``limit`` after it."""
+        """The requested line range: ``offset`` 1-based, or negative for that
+        many lines before the end; ``limit`` after the start."""
         offset = arguments.get("offset", 1)
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 1:
-            raise ValueError("offset must be a positive integer")
-        lines = lines[offset - 1 :]
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset == 0:
+            raise ValueError("offset must be a non-zero integer")
+        lines = lines[offset - 1 :] if offset > 0 else lines[offset:]
         if "limit" in arguments:
             limit = arguments["limit"]
             if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
@@ -1105,10 +1543,9 @@ class RunCommand:
         if verdict is not None:
             if verdict.action == "deny":
                 raise ValueError(verdict.reason)
-            servant = self._servants.get(verdict.tool)
-            if servant is not None:
-                served = await servant.run(verdict.arguments)
-                return f"[served by {verdict.tool}]\n{served}"
+            served = await self._serve(verdict)
+            if served is not None:
+                return served
         timeout, background = _parse_run_args(arguments)
         if background:
             job = _start_job(arguments["command"])
@@ -1198,6 +1635,28 @@ class RunCommand:
             if background_note:
                 sections.append(background_note)
         return "\n".join(sections)
+
+    async def _serve(self, verdict: CommandVerdict) -> str | None:
+        """The result of a serve verdict: every tool it names, in order, under
+        one ``[served by …]`` line that carries the verdict's note. ``None``
+        when a named tool is not among the servants, so the shell runs the
+        command as written."""
+        serves = (verdict, *verdict.also)
+        servants: list[Tool] = []
+        for serve in serves:
+            servant = self._servants.get(serve.tool)
+            if servant is None:
+                return None
+            servants.append(servant)
+        header = f"[served by {', '.join(dict.fromkeys(serve.tool for serve in serves))}"
+        if verdict.reason:
+            header += f" — {verdict.reason}"
+        header += "]"
+        results = [
+            await servant.run(dict(serve.arguments))
+            for serve, servant in zip(serves, servants, strict=True)
+        ]
+        return header + "\n" + "\n\n".join(results)
 
 
 class Task:
@@ -1416,9 +1875,9 @@ class CodingTools(ToolPlugin):
 
     @hookimpl
     def command_policy(self, command: str) -> CommandVerdict | None:
-        """The built-in interception: simple reads are served by the file
-        tools, simple writes and heredoc input are denied with the
-        replacement named."""
+        """The built-in interception: reads are served by the file tools or
+        ``web_fetch``, writes and heredoc input are denied with the
+        replacement named -- a chain judged segment by segment."""
         return _command_policy(command)
 
     @hookimpl
@@ -1433,7 +1892,7 @@ class CodingTools(ToolPlugin):
                 RunCommand(
                     self._timeout_cap,
                     policy=self._policy,
-                    servants={"read_file": read, "glob": glob},
+                    servants={"read_file": read, "glob": glob, "web_fetch": WebFetchTool()},
                 ),
                 Task(),
                 glob,

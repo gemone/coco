@@ -37,14 +37,23 @@ stands. The toolset declares the spec; a consumer registers its
 implementation.
 
 `run_command` consults a command policy before a shell starts. The built-in
-policy serves a simple read through the file tools -- `cat`, `head`, `ls`,
-`grep` over one file comes back as `[served by read_file]` / `[served by glob]`
-output -- and denies a simple write with the replacement named (`sed -i`,
-`tee`, a redirect from a plain writer), as it denies heredoc and here-string
-input (`cat << EOF > f`, `python3 << 'PY'`) with `write_file` named: the
-content goes into a file, then the file runs; pipelines, chains,
-substitutions, globs, and redirects into `/dev`, `/tmp`, `/proc` run as
-written. A policy is
+policy splits the line on the shell's separators and judges every segment. A
+read -- `cat` (several files too), `head`, `tail`, `sed -n`, `nl`, a
+line-printing `awk`, `ls`, `grep` over one file -- comes back as
+`[served by read_file]` / `[served by glob]` output, a line range or the last
+lines as a `read_file` slice, a chain of reads as one result whose first line
+names every segment, `cat f | grep x` as a pattern read and `cat f | head -50`
+as a line slice. A plain `curl` of an `http(s)://` URL comes back as
+`[served by web_fetch — run_command does not fetch URLs]`. A write is denied
+with the replacement named -- `sed -i`, `perl -pi`, `tee` behind a pipe too,
+a redirect from a plain writer, `cp`/`mv` onto an existing path, interpreter
+code opening a file to write -- and a line holding one refused segment is
+refused whole; heredoc and here-string input (`cat << EOF > f`,
+`python3 << 'PY'`) is denied first with `write_file` named: the content goes
+into a file, then the file runs; a `curl` that sends data or writes a file,
+and every `wget`, is denied with `web_fetch` named. A segment the policy has
+no opinion on (`git`, a test run, `ls -la`), a substitution, a glob, and
+redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is
 a `CommandSpec.command_policy` implementation (`coco.api.hooks`); the first
 verdict wins, so a deployment's own policy overrides the built-in rules.
 `intercept_commands: false` in the `tools` config section turns interception
