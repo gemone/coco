@@ -273,12 +273,15 @@ class ToolObservation:
     arguments, an unknown tool, an error, or a refusal -- it deliberately does
     not consider repeats, which ``duplicate_result`` judges. ``neutral`` says
     the result is a tool-side rejection or failure -- invalid arguments, an
-    unknown tool, a tool error -- that carries no new information but is no
-    evidence of a loop either: a round of only neutral results neither grows
-    nor resets the no-progress streak, while its repeats and duplicate results
-    still count. ``ok`` is false for a repeat, a duplicate result, a no-info
-    result, a neutral result, and a command that exited non-zero with no
-    output beyond its exit line.
+    unknown tool, a tool error -- so a guard can tell a model stuck on the
+    tool surface from one repeating itself; the loop counts such a round as
+    no progress all the same, a model refused round after round is stuck
+    whatever the reason. ``unchanged`` says the result is the
+    unchanged-digest line of a repeat read -- the tool charged nothing for it
+    -- and a round of only unchanged reads neither grows nor resets the
+    no-progress streak: re-orienting is not a stall. ``ok`` is false for a
+    repeat, a duplicate result, a no-info result, a neutral result, and a
+    command that exited non-zero with no output beyond its exit line.
     """
 
     tool: str
@@ -290,6 +293,7 @@ class ToolObservation:
     no_info: bool
     ok: bool
     neutral: bool = False
+    unchanged: bool = False
 
 
 @dataclass(frozen=True)

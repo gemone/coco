@@ -43,7 +43,16 @@ from coco.provider_anthropic.convert import (
 )
 from coco.provider_openai.convert import ChatStreamAccumulator, from_chat_completion
 from coco.provider_openai.convert_responses import ResponsesStreamAccumulator
-from test_agent import RecordingGuard, ScriptedModel, Streamed, ThingTool, scripted_turn
+from coco.work_guard import _NUDGE_TEXT, WorkGuard
+from test_agent import (
+    RecordingGuard,
+    ScriptedModel,
+    Streamed,
+    StrictTool,
+    StrictTools,
+    ThingTool,
+    scripted_turn,
+)
 from test_sessions_store import _lines, store_dir, store_for
 
 pytestmark = pytest.mark.anyio
@@ -1338,10 +1347,11 @@ async def test_a_failed_exit_without_output_is_no_progress():
     assert StreakGuard.snapshots[0].observations[-1].ok is False
 
 
-async def test_tool_rejections_are_neutral_and_leave_the_streak():
-    """A round of invalid arguments is neither progress nor a loop: the streak
-    holds, even when the same bad call repeats. A following no-output round
-    then counts as one."""
+async def test_tool_rejections_count_as_no_progress():
+    """A round of invalid arguments is no progress: the streak grows, the
+    same bad call repeated grows it further, and the guard nudges at two.
+    The observation still reads as neutral -- stuck on the tool surface,
+    not repeating an answer -- and never as an unchanged read."""
     VaryingTool.results = {
         "a": "(invalid arguments: bad json)",
         "b": "(no output)",
@@ -1357,10 +1367,119 @@ async def test_tool_rejections_are_neutral_and_leave_the_streak():
     )
 
     assert outcome.failure is None
-    assert [s.no_progress_streak for s in StreakGuard.snapshots] == [0, 0, 1]
+    assert [s.no_progress_streak for s in StreakGuard.snapshots] == [1, 2, 3]
     assert StreakGuard.snapshots[0].observations[-1].neutral is True
+    assert StreakGuard.snapshots[0].observations[-1].unchanged is False
     assert StreakGuard.snapshots[1].observations[-1].repeat is True
     assert StreakGuard.snapshots[1].observations[-1].neutral is True
+    assert ScriptedModel.messages_seen[2][-1].text == _GUARD_NUDGE, "the nudge rode the call after the second"
+
+
+async def test_a_round_mixing_a_real_result_with_refusals_still_progresses():
+    """One productive call in a round is progress, whatever its siblings
+    returned: the streak resets. The same round again has no fresh result
+    left, and counts as no progress."""
+    VaryingTool.results = {"a": "fresh content", "b": "(error: boom)"}
+    VaryingTool.ran_with = []
+
+    def both(n: int) -> Message:
+        """One round carrying a productive call and a refused-to-fail one."""
+        return Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id=f"t{n}", name="vary_thing", arguments=json.dumps({"k": "a"})),
+                ToolCall(id=f"t{n + 1}", name="vary_thing", arguments=json.dumps({"k": "b"})),
+            ),
+        )
+
+    outcome = await scripted_turn(
+        both(1),
+        both(3),
+        Message.agent("done"),
+        guard=StreakGuard,
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.no_progress_streak for s in StreakGuard.snapshots] == [0, 1]
+    first, second = StreakGuard.snapshots
+    assert [(o.ok, o.neutral) for o in first.observations] == [(True, False), (False, True)]
+    assert all(not o.ok for o in second.observations), "nothing fresh the second time"
+    assert not [e for e in outcome.events if e.kind is EventKind.GUARD]
+
+
+REFUSED = '{"path": "f.txt", "new_string": "x", "workdir": "docs"}'
+REFUSAL = "(error: strict_thing does not take workdir — its schema lists the arguments)"
+PLAIN = '{"path": "f.txt", "new_string": "x"}'
+
+
+def sent(n: int, arguments: str) -> Message:
+    """One round of one ``strict_thing`` call with ``arguments``."""
+    return Message.agent("", tool_calls=(ToolCall(id=f"t{n}", name="strict_thing", arguments=arguments),))
+
+
+async def test_refusal_only_rounds_reach_the_shipped_guard():
+    """The live finding, end to end: a weak model answered the loop's refusal
+    of its phantom ``workdir`` with the same call, round after round. Each
+    refusal-only round is no progress, so the shipped guard nudges after the
+    second and stops after the third -- one capilogue lands the turn."""
+    outcome = await scripted_turn(
+        sent(1, REFUSED),
+        sent(2, REFUSED),
+        sent(3, REFUSED),
+        Message.agent("landed"),
+        guard=SilentGuard,
+        system_plugins=[WorkGuard],
+        tool_plugin=StrictTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.no_progress_streak for s in SilentGuard.snapshots] == [1, 2, 3]
+    assert [m.content for m in outcome.session.messages[2:-1:2]] == [REFUSAL] * 3
+    assert StrictTool.ran_with == [], "the refused calls never reached the tool"
+    assert len(ScriptedModel.messages_seen) == 4, "three main calls and the capilogue"
+    assert ScriptedModel.messages_seen[2][-1].text == _NUDGE_TEXT, "the nudge rode the third call"
+    assert all(m.role != "human" for m in ScriptedModel.messages_seen[1]), "not before the streak"
+    assert ScriptedModel.tools_seen[3] == (), "the capilogue carries no tools"
+    guards = [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert [(e.detail or {})["action"] for e in guards] == ["nudge", "stop"]
+    assert [(e.detail or {})["reason"] for e in guards] == ["no_progress", "no_progress_stop"]
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": _NUDGE_TEXT, "reason": "work_guard_nudge"},
+        {"text": _CAPILOGUE_PROMPT, "reason": "work_guard_stop"},
+    ]
+    assert outcome.session.messages[-1].content == "landed"
+    assert _NUDGE_TEXT not in [m.content for m in outcome.session.messages], "never landed"
+
+
+async def test_a_productive_round_between_refusals_resets_the_streak():
+    """A round with fresh output resets the streak: after the nudge, one good
+    round sends the count back to zero, and the stop needs three more
+    refusal-only rounds. The nudge is sent once per turn either way."""
+    outcome = await scripted_turn(
+        sent(1, REFUSED),
+        sent(2, REFUSED),
+        sent(3, PLAIN),
+        sent(4, REFUSED),
+        sent(5, REFUSED),
+        sent(6, REFUSED),
+        Message.agent("landed"),
+        guard=SilentGuard,
+        system_plugins=[WorkGuard],
+        tool_plugin=StrictTools,
+    )
+
+    assert outcome.failure is None
+    assert [s.no_progress_streak for s in SilentGuard.snapshots] == [1, 2, 0, 1, 2, 3]
+    assert [s.nudged for s in SilentGuard.snapshots] == [False, False, True, True, True, True]
+    assert StrictTool.ran_with == [{"path": "f.txt", "new_string": "x"}]
+    assert len(ScriptedModel.messages_seen) == 7, "six main calls and the capilogue"
+    nudges = [i for i, seen in enumerate(ScriptedModel.messages_seen) if seen[-1].text == _NUDGE_TEXT]
+    assert nudges == [2], "only the call after the second refusal carried the nudge"
+    guards = [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert [(e.detail or {})["action"] for e in guards] == ["nudge", "stop"]
+    assert outcome.session.messages[-1].content == "landed"
 
 
 async def test_a_long_tool_result_keeps_its_head_and_tail():

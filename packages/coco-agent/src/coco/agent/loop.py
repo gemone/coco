@@ -636,9 +636,11 @@ _NO_INFO_PREFIXES = (
 #: Whole results that carry no information: no matches or no output at all.
 _NO_INFO_RESULTS = ("(no matches)", "(no output)")
 
-#: Tool-side rejections and failures: no new information, but no evidence of a
-#: loop either. A model that misnames a tool or sends bad arguments is stuck
-#: on the tool surface, not repeating itself, so these leave the streak alone.
+#: Tool-side rejections and failures: no new information. A model that
+#: misnames a tool or sends bad arguments is stuck on the tool surface, and
+#: the loop counts a round of only these as no progress like any other
+#: empty round: a free model answered one refusal with five identical ones,
+#: and the guard never saw a streak.
 _NEUTRAL_PREFIXES = ("(invalid arguments", "(unknown tool", "(error:")
 
 #: The digest line a repeat read answers with: the call cost nothing and
@@ -1321,10 +1323,11 @@ class AgentLoop(Plugin, Loop):
                             o.ok for o in batch_observations
                         ):
                             streak = 0
-                        elif not all(o.neutral for o in batch_observations):
-                            # A round of only tool rejections is stuck on the
-                            # tool surface, not repeating itself: the streak
-                            # holds instead of growing.
+                        elif not all(o.unchanged for o in batch_observations):
+                            # A round of only unchanged re-reads is a model
+                            # re-orienting, not a stall: the streak holds
+                            # instead of growing. Every other round that
+                            # made no progress grows it, refusals included.
                             streak += 1
                     snapshot = TurnSnapshot(
                         rounds=rounds,
@@ -1713,6 +1716,7 @@ class AgentLoop(Plugin, Loop):
                     no_info=no_info,
                     ok=ok,
                     neutral=neutral,
+                    unchanged=unchanged,
                 )
             )
         return observations
