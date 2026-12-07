@@ -332,6 +332,41 @@ def test_run_command_refusals_take_the_shared_branch():
     assert (v.failed, v.meta, v.body) == (True, "denied: run_command by rule echo:*", None)
 
 
+def test_run_command_views_name_the_directory_the_command_ran_in():
+    """Every result carries ``(in <path>)`` on its head line: the view keeps
+    the exit code on the rail and opens the fold with the directory -- a
+    served call, a background start, a timeout and a capped notice alike."""
+    ran = view("run_command", {"command": "pwd"}, "exit 0 (in /tmp/work)\nstdout:\n/tmp/work\n", 0.1)
+    assert (ran.meta, ran.failed, ran.body) == ("exit 0", False, "(in /tmp/work)\nstdout:\n/tmp/work")
+    served = view(
+        "run_command", {"command": "cat f"}, "[served by read_file] (in /tmp/work)\nalpha", 0.1
+    )
+    assert (served.meta, served.body) == ("→ read_file", "(in /tmp/work)\nalpha")
+    background = view(
+        "run_command", {"command": "sleep 30"}, "task abc123 (pid 4242): running (in /tmp/work)", 0.1
+    )
+    assert (background.meta, background.body) == (
+        "task abc123 (pid 4242): running",
+        "(in /tmp/work)",
+    )
+    timed = view(
+        "run_command",
+        {"command": "x"},
+        "exit -9 (in /tmp/work)\nstdout:\npartial-out\n\n"
+        "(timed out after 0.2s; partial output above; "
+        "re-run with background=true for longer work)",
+        0.2,
+    )
+    assert (timed.meta, timed.failed, timed.body) == (
+        "timed out after 0.2s",
+        True,
+        "(in /tmp/work)\nstdout:\npartial-out",
+    )
+    notice = "(timeout capped at 180s of the requested 300s; use background=true for longer runs)"
+    capped = view("run_command", {"command": "true", "timeout": 300}, f"{notice}\nexit 0 (in /tmp/work)", 0.1)
+    assert (capped.meta, capped.body) == ("exit 0", f"(in /tmp/work)\n{notice}")
+
+
 def test_task_status_and_stop_views():
     running = view("task", {"action": "status", "id": "abc123"}, "task abc123: running (pid 4242, 12s)")
     assert (running.headline, running.meta) == ("status abc123", "running · 12s")

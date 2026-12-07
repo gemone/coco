@@ -12,6 +12,7 @@ checked against what was asked for. No model, no loop.
 """
 
 import hashlib
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -368,12 +369,12 @@ async def test_edit_file_with_ambiguous_matches_raises_naming_the_count(tmp_path
 async def test_run_command_reports_the_exit_and_stdout(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "echo coco-tools"})
-    assert out == "exit 0\nstdout:\ncoco-tools\n"
+    assert out == f"exit 0 (in {tmp_path.resolve()})\nstdout:\ncoco-tools\n"
 
 
 async def test_run_command_reports_a_nonzero_exit_as_data(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert await builtin.RunCommand().run({"command": "false"}) == "exit 1"
+    assert await builtin.RunCommand().run({"command": "false"}) == f"exit 1 (in {tmp_path.resolve()})"
 
 
 async def test_run_command_times_out_and_returns_the_note(tmp_path, monkeypatch):
@@ -424,7 +425,7 @@ async def test_a_background_command_ignores_the_foreground_cap(tmp_path, monkeyp
         {"command": "sleep 30", "timeout": 300, "background": True}
     )
     assert out.startswith("task ")
-    assert out.endswith(": running")
+    assert out.endswith(f": running (in {tmp_path.resolve()})")
     task_id = out.split()[1]
 
     stopped = await builtin.Task().run({"action": "stop", "id": task_id})
@@ -448,7 +449,135 @@ async def test_coding_tools_reads_the_timeout_cap_from_its_config_section():
 async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "echo err 1>&2; false"})
-    assert out == "exit 1\nstderr:\nerr\n"
+    assert out == f"exit 1 (in {tmp_path.resolve()})\nstderr:\nerr\n"
+
+
+async def test_run_command_refuses_a_work_path_that_is_no_directory(tmp_path, monkeypatch):
+    """``work_path`` has to be an existing directory: a missing path and a
+    file are refused before any shell starts, the refusal naming the path."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "file.txt").write_text("x")
+
+    with pytest.raises(ValueError, match="work_path 'nope' does not exist or is not a directory"):
+        await builtin.RunCommand().run({"command": "pwd", "work_path": "nope"})
+    with pytest.raises(ValueError, match=r"work_path 'file\.txt' does not exist or is not a directory"):
+        await builtin.RunCommand().run({"command": "pwd", "work_path": "file.txt"})
+
+
+async def test_run_command_refuses_a_work_path_outside_the_tree_and_the_temp_dir(
+    tmp_path, monkeypatch
+):
+    """The declared directory is inside the working tree or the platform
+    temp directory, nothing else: ``/`` is neither, and the refusal names
+    both scopes. A symlink inside the tree resolves to its target and is
+    refused the same way."""
+    monkeypatch.chdir(tmp_path)
+    temp = Path(tempfile.gettempdir()).resolve()
+
+    with pytest.raises(ValueError) as raised:
+        await builtin.RunCommand().run({"command": "pwd", "work_path": "/"})
+    assert str(raised.value) == (
+        f"work_path '/' is outside the working tree {tmp_path.resolve()} "
+        f"and the temp directory {temp}"
+    )
+    (tmp_path / "escape").symlink_to("/", target_is_directory=True)
+    with pytest.raises(ValueError, match="outside the working tree"):
+        await builtin.RunCommand().run({"command": "pwd", "work_path": "escape"})
+
+
+async def test_run_command_accepts_a_nested_directory_and_the_temp_dir(tmp_path, monkeypatch):
+    """A directory nested in the working tree and the temp directory itself
+    are both in scope: the command runs there and the result says so."""
+    monkeypatch.chdir(tmp_path)
+    nested = tmp_path / "nested" / "deeper"
+    nested.mkdir(parents=True)
+
+    out = await builtin.RunCommand().run({"command": "pwd", "work_path": "nested/deeper"})
+    assert out == f"exit 0 (in {nested.resolve()})\nstdout:\n{nested.resolve()}\n"
+
+    elsewhere = Path(tempfile.mkdtemp(prefix="coco-work-path-")).resolve()
+    try:
+        out = await builtin.RunCommand().run({"command": "pwd", "work_path": str(elsewhere)})
+    finally:
+        elsewhere.rmdir()
+    assert out == f"exit 0 (in {elsewhere})\nstdout:\n{elsewhere}\n"
+
+
+async def test_run_command_runs_in_the_declared_work_path(tmp_path, monkeypatch):
+    """The subprocess's cwd is the resolved ``work_path``: a relative write
+    lands there -- not in the working tree -- and the result names the
+    directory. A background task runs there too."""
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "docs"
+    work.mkdir()
+
+    out = await builtin.RunCommand().run({"command": "touch marker.txt", "work_path": "docs"})
+    assert out == f"exit 0 (in {work.resolve()})"
+    assert (work / "marker.txt").exists()
+    assert not (tmp_path / "marker.txt").exists()
+
+    out = await builtin.RunCommand().run(
+        {"command": "pwd > where.txt", "work_path": "docs", "background": True}
+    )
+    task_id = out.split()[1]
+    assert out.endswith(f": running (in {work.resolve()})")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (work / "where.txt").exists():
+        await anyio.sleep(0.02)
+    assert (work / "where.txt").read_text().strip() == str(work.resolve())
+    await builtin.Task().run({"action": "stop", "id": task_id})
+
+
+async def test_run_path_expands_the_home_tilde(tmp_path, monkeypatch):
+    """``~`` expands: with ``HOME`` inside the tree, ``work_path="~"`` runs
+    in it; with ``HOME`` outside both scopes it is refused like any other
+    path."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+
+    out = await builtin.RunCommand().run({"command": "pwd", "work_path": "~"})
+    assert out == f"exit 0 (in {home.resolve()})\nstdout:\n{home.resolve()}\n"
+
+    monkeypatch.setenv("HOME", "/")
+    with pytest.raises(ValueError, match="outside the working tree"):
+        await builtin.RunCommand().run({"command": "pwd", "work_path": "~"})
+
+
+async def test_a_served_read_runs_in_the_declared_work_path(tmp_path, monkeypatch):
+    """A read the policy serves under a declared ``work_path`` reads the
+    file under that directory -- the file tools resolve against the working
+    tree, so the served path is moved. A listing's glob is rooted at the
+    tree and cannot be: the shell runs it in the declared directory."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "notes.txt").write_text("under docs\n")
+    (tmp_path / "notes.txt").write_text("at the root\n")
+    docs = (tmp_path / "docs").resolve()
+    tool = builtin.RunCommand(
+        servants={"read_file": builtin.ReadFile(), "glob": builtin.Glob()},
+        policy=builtin._command_policy,
+    )
+
+    out = await tool.run({"command": "cat notes.txt", "work_path": "docs"})
+    assert out == f"[served by read_file] (in {docs})\nunder docs\n{footer('under docs\n')}"
+
+    out = await tool.run({"command": "ls", "work_path": "docs"})
+    assert out == f"exit 0 (in {docs})\nstdout:\nnotes.txt\n"
+
+
+async def test_run_command_refuses_a_cd_segment_and_runs_a_bare_pwd(tmp_path, monkeypatch):
+    """A ``cd`` inside the command is refused with ``work_path`` named -- the
+    directory is declared, never moved inside the line -- while a bare
+    ``pwd`` runs and prints the directory it ran in."""
+    monkeypatch.chdir(tmp_path)
+    tool = builtin.RunCommand(policy=builtin._command_policy)
+
+    with pytest.raises(ValueError, match="run_command runs in work_path — set it instead of cd"):
+        await tool.run({"command": "cd /tmp && ls"})
+    out = await tool.run({"command": "pwd"})
+    assert out == f"exit 0 (in {tmp_path.resolve()})\nstdout:\n{tmp_path.resolve()}\n"
 
 
 async def test_glob_lists_files_relative_to_the_working_tree(tmp_path, monkeypatch):
@@ -604,7 +733,7 @@ async def test_a_background_command_reports_running_and_stops(tmp_path, monkeypa
         {"command": "echo bg-up; sleep 30", "background": True}
     )
     assert out.startswith("task ")
-    assert out.endswith(": running")
+    assert out.endswith(f": running (in {tmp_path.resolve()})")
     task_id = out.split()[1]
     task = builtin.Task()
 
@@ -1007,6 +1136,42 @@ def test_the_command_policy_leaves_harmless_interpreter_code_to_the_shell(comman
     assert builtin._command_policy(command) is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /tmp",  # alone
+        "cd /tmp && ls",  # the evasion: a prefix before an allowed command
+        "cd $HOME && rm -rf build",  # a dynamic target, before the tokenizer
+        "ls && pushd /tmp",  # any position in the line
+        "popd",
+        "cd",  # bare: home is a directory change too
+        "cd /tmp; cat notes.txt",
+        '"cd" /tmp',  # the name quoted: the shell runs the same builtin
+    ],
+)
+def test_the_command_policy_refuses_a_directory_change_in_any_segment(command):
+    """``cd``, ``pushd`` and ``popd`` are denied wherever they sit in the
+    line: the working directory is ``work_path``'s to declare, and a change
+    inside the line would move the shell past that declaration."""
+    verdict = builtin._command_policy(command)
+    assert verdict is not None and verdict.action == "deny", command
+    assert verdict.reason == "run_command runs in work_path — set it instead of cd", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pwd",  # prints the directory: read-only, and useful
+        "echo cd /tmp",  # the word as text
+        "mkdir cd",  # a path named cd
+        "cdrecord -v",  # a longer name
+        "echo 'cd /tmp' && ls",  # quoted, before an allowed command
+    ],
+)
+def test_the_command_policy_leaves_the_words_cd_pushd_popd_as_text(command):
+    assert builtin._command_policy(command) is None, command
+
+
 def test_the_command_policy_refuses_a_copy_or_move_onto_an_existing_path(tmp_path, monkeypatch):
     """``cp``/``mv`` whose target exists overwrite it -- write_file's work;
     onto a path that does not exist they create a file and run as written,
@@ -1101,9 +1266,9 @@ async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
 
     out = await tool.run({"command": "cat notes.txt"})
 
-    assert out == f"[served by read_file]\nalpha\nbeta\n{footer('alpha\nbeta\n')}", (
-        "the shell never ran"
-    )
+    assert out == (
+        f"[served by read_file] (in {tmp_path.resolve()})\nalpha\nbeta\n{footer('alpha\nbeta\n')}"
+    ), "the shell never ran"
 
 
 async def test_run_command_serves_a_chain_through_the_named_tools(tmp_path, monkeypatch):
@@ -1120,7 +1285,8 @@ async def test_run_command_serves_a_chain_through_the_named_tools(tmp_path, monk
     out = await tool.run({"command": "cat notes.txt && ls"})
 
     assert out == (
-        "[served by read_file, glob — segments: cat notes.txt → read_file; ls → glob]\n"
+        "[served by read_file, glob — segments: cat notes.txt → read_file; ls → glob] "
+        f"(in {tmp_path.resolve()})\n"
         f"alpha\n{footer('alpha\n')}\n\n"
         "notes.txt\nother.txt"
     )
@@ -1138,7 +1304,8 @@ async def test_run_command_serves_a_pipe_as_a_slice(tmp_path, monkeypatch):
     out = await tool.run({"command": "cat notes.txt | grep beta"})
 
     assert out == (
-        "[served by read_file — segments: cat notes.txt → read_file; grep beta applied]\n"
+        "[served by read_file — segments: cat notes.txt → read_file; grep beta applied] "
+        f"(in {tmp_path.resolve()})\n"
         "notes.txt:2: beta"
     )
 
@@ -1156,7 +1323,7 @@ async def test_run_command_serves_a_curl_through_web_fetch(tmp_path, monkeypatch
 
     assert out == (
         "[served by web_fetch — segments: curl -s https://example.com/ → web_fetch; "
-        "head -50 not applied]\n"
+        f"head -50 not applied] (in {tmp_path.resolve()})\n"
         "page of https://example.com/"
     )
 
@@ -1203,7 +1370,7 @@ async def test_the_assembled_run_command_serves_a_simple_read(tmp_path, monkeypa
         command = next(tool for tool in tools if tool.name == "run_command")
         out = await command.run({"command": "cat notes.txt"})
 
-    assert out == f"[served by read_file]\nalpha\n{footer('alpha\n')}"
+    assert out == f"[served by read_file] (in {tmp_path.resolve()})\nalpha\n{footer('alpha\n')}"
 
 
 async def test_intercept_commands_false_turns_the_policy_off(tmp_path, monkeypatch):

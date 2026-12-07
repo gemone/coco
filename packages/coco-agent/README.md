@@ -238,7 +238,11 @@ the core never imports.
   third-party toolset joins the same way. `run_command` refuses heredoc-fed
   content before anything else runs (`shell heredoc input is intercepted:
   write the content with write_file, then run the file`) -- content goes into
-  a file first; arithmetic shifts and a quoted `<<` are not heredocs.
+  a file first; arithmetic shifts and a quoted `<<` are not heredocs. A `cd`,
+  `pushd` or `popd` segment is refused the same way (`run_command runs in
+  work_path — set it instead of cd`): the directory is declared per call
+  through `work_path`, validated against the working tree and the temp
+  directory, and every result names where it ran.
 
 `coco agent` opens the terminal front and `coco chat` runs the print front --
 one `coco.commands` entry point the core CLI discovers at startup registers

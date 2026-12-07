@@ -51,9 +51,14 @@ code opening a file to write -- and a line holding one refused segment is
 refused whole; heredoc and here-string input (`cat << EOF > f`,
 `python3 << 'PY'`) is denied first with `write_file` named: the content goes
 into a file, then the file runs; a `curl` that sends data or writes a file,
-and every `wget`, is denied with `web_fetch` named. A segment the policy has
-no opinion on (`git`, a test run, `ls -la`), a substitution, a glob, and
-redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is
+and every `wget`, is denied with `web_fetch` named. A directory change --
+`cd`, `pushd`, `popd`, alone or as a segment anywhere in the line -- is
+denied with `work_path` named: the directory is declared per call and
+validated, and a `cd` inside the line would move the shell somewhere the
+declaration never named, so work across directories is separate calls, each
+with its own `work_path`. A segment the policy has
+no opinion on (`git`, a test run, `ls -la`, `pwd`), a substitution, a glob,
+and redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is
 a `CommandSpec.command_policy` implementation (`coco.api.hooks`); the first
 verdict wins, so a deployment's own policy overrides the built-in rules.
 `intercept_commands: false` in the `tools` config section turns interception
@@ -75,6 +80,17 @@ tool inspects it with `status`, `logs`, `stop` and `list`; logs live in a
 per-process temporary directory, one file per job. The toolset's `teardown`
 kills every remaining job process group and removes that directory when the
 session ends.
+
+`work_path` is the directory the command runs in: an existing directory
+inside the working tree or the platform temp directory, `~` expanded and
+symlinks resolved; empty (the default) is the working tree itself. A path
+that is no directory, or outside both scopes, is refused with the scopes
+named, and the subprocess (a background task too) runs in the resolved
+directory. Every result states where it ran -- `(in <path>)` closes the head
+line, the exit line, the `[served by …]` line, the background start -- so
+the model can always confirm its location. A read the policy serves under a
+declared `work_path` is handed the path under that directory; a listing's
+glob is rooted at the tree, so a listing is left to the shell there.
 
 A foreground command that returns while background children keep running names
 them in its result (`background: N process(es) still running`); teardown kills
@@ -100,7 +116,9 @@ body size, and names the `render=true` retry on a no-content page;
 
 `run_command`'s view lifts the exit line onto the rail: the collapsed command
 line as the headline, `exit 0` as the status with the call's duration the
-host formats after it, the output sections folded beneath. A non-zero exit
+host formats after it, the output sections folded beneath, the fold opening
+with the `(in <path>)` line the result's head carries -- where it ran stays
+visible, not clipped away. A non-zero exit
 marks the row failed -- `exit 1` reads as a failure on the rail, a
 deliberate change from the old prefix heuristics. Served calls name the
 servant tool, a background start names the task, a timeout carries its

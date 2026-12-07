@@ -70,10 +70,11 @@ class ToolsConfig(Section, frozen=True):
     it with a note naming the cap, and longer work belongs to a background
     task, which ignores it. ``intercept_commands`` (default true) keeps the
     command policy on -- a read is served by the file tools, a write, a
-    heredoc input or a ``curl`` is refused or served with the dedicated tool
-    named, chains included, and the first ``command_policy`` verdict wins,
-    so a deployment's own policy outranks the built-in one; false turns
-    every policy off.
+    heredoc input, a ``curl`` or a directory change (``cd``, ``pushd``,
+    ``popd``: the directory is ``work_path``'s to declare) is refused with
+    the dedicated tool named, chains included, and the first
+    ``command_policy`` verdict wins, so a deployment's own policy outranks
+    the built-in one; false turns every policy off.
     """
 
     timeout_cap: Annotated[float, msgspec.Meta(gt=0)] = _FOREGROUND_CAP
@@ -180,6 +181,16 @@ _WRITE_GUIDANCE = "write files with write_file"
 _EDIT_GUIDANCE = "edits belong to edit_file"
 _FETCH_GUIDANCE = "fetch pages with web_fetch"
 _UPLOAD_GUIDANCE = "fetch pages with web_fetch — uploads are not supported here"
+_WORK_PATH_GUIDANCE = "run_command runs in work_path — set it instead of cd"
+
+#: A directory change at the head of a segment: ``cd``, ``pushd``, ``popd``.
+#: The working directory is declared per call (``run_command``'s
+#: ``work_path``) and validated there, so a change inside the line would move
+#: the shell somewhere the declaration never named; the segment is refused
+#: and work across directories is separate calls, each with its own
+#: ``work_path``. The look runs on the segment's text before the tokenizer,
+#: so a dynamic target (``cd $HOME``) is caught like a plain one.
+_DIRECTORY_CHANGE = re.compile(r"^(?:cd|pushd|popd)(?=\s|$)")
 
 
 def _tokens(command: str) -> list[str] | None:
@@ -475,6 +486,8 @@ def _judge(command: str, piped: bool) -> CommandVerdict | None:
     """The verdict for one segment of a line: served, denied, or ``None``
     when the policy has no opinion and the shell should run it.
 
+    A directory change -- ``cd``, ``pushd``, ``popd`` -- is denied first:
+    the directory is ``work_path``'s to declare, never the line's to move.
     A read -- ``cat``, ``head``, ``tail``, ``sed -n``, ``awk``, ``nl``,
     ``ls``, ``grep`` over one file, ``curl`` of a URL -- is served by the
     dedicated tool. A write -- ``sed -i``, ``tee``, ``perl -pi``, a redirect
@@ -484,10 +497,16 @@ def _judge(command: str, piped: bool) -> CommandVerdict | None:
     naming no file of its own is then a filter, not a read. ``cp``/``mv``
     onto a path that does not exist creates it and runs as written.
     """
+    if _DIRECTORY_CHANGE.match(command):
+        return CommandVerdict("deny", reason=_WORK_PATH_GUIDANCE)
     tokens = _tokens(command)
     if not tokens:
         return None
     head, rest = tokens[0], tokens[1:]
+    if head in ("cd", "pushd", "popd"):
+        # The name quoted or escaped (``"cd" /tmp``, ``c\\d /tmp``): the
+        # shell runs the same builtin.
+        return CommandVerdict("deny", reason=_WORK_PATH_GUIDANCE)
     for operator in (">>", ">", "<>"):
         if operator in rest:
             index = rest.index(operator) + 1
@@ -666,8 +685,9 @@ def _command_policy(command: str) -> CommandVerdict | None:
     writer is exactly the escape hatch the dedicated tools exist to close --
     the content goes into a file through ``write_file``, the command then
     runs the file. The line is then split on the shell's separators and
-    every segment judged (``_judge``): a read is served by the file tools
-    or ``web_fetch`` instead of a shell, a write is denied with the
+    every segment judged (``_judge``): a directory change is denied with
+    ``work_path`` named, a read is served by the file tools or
+    ``web_fetch`` instead of a shell, a write is denied with the
     replacement named. A line is refused when any segment is refused and
     served when every segment is served (``_chain``); any other line returns
     ``None`` and runs as written.
@@ -1369,8 +1389,9 @@ def _live_jobs() -> list[_Job]:
         return [job for job in _jobs.values() if _job_running(job)]
 
 
-def _start_job(command: str) -> _Job:
-    """Start ``command`` in its own session, its output going to a job log.
+def _start_job(command: str, cwd: Path) -> _Job:
+    """Start ``command`` in its own session, its output going to a job log,
+    in the directory the call declared.
 
     The registry drops finished jobs before it refuses a new one: the cap
     bounds live tasks, not a session's cumulative history.
@@ -1391,6 +1412,7 @@ def _start_job(command: str) -> _Job:
         with log_path.open("wb") as log:
             proc = subprocess.Popen(
                 ["bash", "-c", command],
+                cwd=cwd,
                 start_new_session=True,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -1478,6 +1500,32 @@ def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
     return float(raw_timeout), background
 
 
+def _work_dir(arguments: Mapping[str, Any]) -> Path:
+    """``run_command``'s resolved working directory: ``work_path`` with ``~``
+    expanded and symlinks resolved -- the working tree itself when empty or
+    blank. The path has to be an existing directory inside the working tree
+    or the platform temp directory: the result names where the command ran,
+    so the place is one the session already owns. A path that is no
+    directory, or outside both, is refused; a ``work_path`` of another type
+    is refused too.
+    """
+    root = Path.cwd().resolve()
+    raw = arguments.get("work_path", "")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return root
+    if not isinstance(raw, str):
+        raise ValueError("work_path must be a directory path")
+    path = Path(raw).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"work_path {raw!r} does not exist or is not a directory")
+    temp = Path(tempfile.gettempdir()).resolve()
+    if not (path.is_relative_to(root) or path.is_relative_to(temp)):
+        raise ValueError(
+            f"work_path {raw!r} is outside the working tree {root} and the temp directory {temp}"
+        )
+    return path
+
+
 class RunCommand:
     """``run_command``: one command in the platform's shell; a non-zero exit
     is data, not failure.
@@ -1490,6 +1538,14 @@ class RunCommand:
     ``background=true`` starts the command as a task instead, so longer work
     outlives the turn and is inspected through the ``task`` tool; a background
     task ignores ``timeout``.
+
+    ``work_path`` is the directory the command runs in: an existing directory
+    inside the working tree or the platform temp directory, ``~`` expanded;
+    empty is the working tree itself (``_work_dir``). Every result names the
+    directory it ran in -- ``(in <path>)`` closes the head line -- and the
+    policy refuses ``cd``, ``pushd`` and ``popd``: a change inside the line
+    would move the shell somewhere the declaration never named, so work
+    across directories is separate calls, each with its own ``work_path``.
     """
 
     def __init__(
@@ -1511,7 +1567,10 @@ class RunCommand:
             "PowerShell on Windows) and return its exit code and "
             "output; foreground runs default to 60 s, cap at 180 s, and a "
             "timeout kills the process group, so use background=true for "
-            "longer work. Change files with the file tools, not the shell."
+            "longer work. The command runs in work_path (default the "
+            "working tree) and every result names that directory; a cd "
+            "inside the command is refused -- set work_path instead. "
+            "Change files with the file tools, not the shell."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -1531,6 +1590,15 @@ class RunCommand:
                         "instead of waiting"
                     ),
                 },
+                "work_path": {
+                    "type": "string",
+                    "description": (
+                        "the directory the command runs in: an existing "
+                        "directory inside the working tree or the system temp "
+                        "directory (~ expanded); empty runs in the working "
+                        "tree. Set it instead of cd -- a cd segment is refused"
+                    ),
+                },
             },
             "required": ["command"],
         }
@@ -1540,16 +1608,17 @@ class RunCommand:
         verdict = (
             self._policy(arguments["command"]) if self._policy is not None else None
         )
+        if verdict is not None and verdict.action == "deny":
+            raise ValueError(verdict.reason)
+        cwd = _work_dir(arguments)
         if verdict is not None:
-            if verdict.action == "deny":
-                raise ValueError(verdict.reason)
-            served = await self._serve(verdict)
+            served = await self._serve(verdict, cwd)
             if served is not None:
                 return served
         timeout, background = _parse_run_args(arguments)
         if background:
-            job = _start_job(arguments["command"])
-            return f"task {job.id} (pid {job.proc.pid}): running"
+            job = _start_job(arguments["command"], cwd)
+            return f"task {job.id} (pid {job.proc.pid}): running (in {cwd})"
         notice = ""
         if timeout > self._timeout_cap:
             if timeout >= 1000.0:
@@ -1571,7 +1640,7 @@ class RunCommand:
             command,
             stdout=PIPE,
             stderr=PIPE,
-            cwd=Path.cwd(),
+            cwd=cwd,
             start_new_session=True,
         )
         # The pid is the session leader and therefore the process-group id.
@@ -1616,11 +1685,13 @@ class RunCommand:
                 await proc.aclose()
         out_text = bytes(out).decode("utf-8", errors="replace")
         err_text = bytes(err).decode("utf-8", errors="replace")
+        # Where it ran rides the head line: the model can always confirm its
+        # location, and a kill that left no exit code still names it.
+        where = f"(in {cwd})"
         sections = []
         if notice:
             sections.append(notice)
-        if proc.returncode is not None:
-            sections.append(f"exit {proc.returncode}")
+        sections.append(f"exit {proc.returncode} {where}" if proc.returncode is not None else where)
         if out_text:
             sections += ["stdout:", _head(out_text)]
         if err_text:
@@ -1636,25 +1707,37 @@ class RunCommand:
                 sections.append(background_note)
         return "\n".join(sections)
 
-    async def _serve(self, verdict: CommandVerdict) -> str | None:
+    async def _serve(self, verdict: CommandVerdict, cwd: Path) -> str | None:
         """The result of a serve verdict: every tool it names, in order, under
-        one ``[served by …]`` line that carries the verdict's note. ``None``
-        when a named tool is not among the servants, so the shell runs the
-        command as written."""
+        one ``[served by …]`` line that carries the verdict's note and, like
+        every result, the directory the call declared. ``None`` when a named
+        tool is not among the servants, so the shell runs the command as
+        written.
+
+        The file tools resolve a relative path against the working tree, so
+        under a declared ``work_path`` a served read is handed the path under
+        that directory; a listing's glob is rooted at the tree and cannot be
+        moved, so a listing is left to the shell, which runs it in ``cwd``."""
         serves = (verdict, *verdict.also)
+        declared = cwd != Path.cwd().resolve()
         servants: list[Tool] = []
+        calls: list[dict[str, Any]] = []
         for serve in serves:
             servant = self._servants.get(serve.tool)
-            if servant is None:
+            if servant is None or (declared and serve.tool == "glob"):
                 return None
+            arguments = dict(serve.arguments)
+            path = str(arguments.get("path", ""))
+            if declared and path and not Path(path).is_absolute():
+                arguments["path"] = str(cwd / path)
             servants.append(servant)
+            calls.append(arguments)
         header = f"[served by {', '.join(dict.fromkeys(serve.tool for serve in serves))}"
         if verdict.reason:
             header += f" — {verdict.reason}"
-        header += "]"
+        header += f"] (in {cwd})"
         results = [
-            await servant.run(dict(serve.arguments))
-            for serve, servant in zip(serves, servants, strict=True)
+            await servant.run(arguments) for servant, arguments in zip(servants, calls, strict=True)
         ]
         return header + "\n" + "\n\n".join(results)
 

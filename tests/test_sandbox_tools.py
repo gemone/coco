@@ -29,6 +29,7 @@ def test_run_command_schema_matches_the_builtin():
         "command",
         "timeout",
         "background",
+        "work_path",
     }
     assert ours.parameters["required"] == ["command"]
     assert ours._timeout_cap == builtin._FOREGROUND_CAP

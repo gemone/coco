@@ -290,10 +290,12 @@ def _run_command(
 ) -> ToolView:
     """The rail row for ``run_command``: the collapsed command line as
     headline, the exit line on the rail, the output sections as the folded
-    body. A non-zero exit marks the row failed -- a deliberate behavior
-    change from the old prefix heuristics, one line to turn back
-    (``failed = code is None``) if an operator prefers their ``grep 1``
-    green.
+    body -- under a first line naming the directory the command ran in,
+    ``(in <path>)``, which every result carries on its head since
+    ``work_path`` (results older than the shape fold without it). A non-zero
+    exit marks the row failed -- a deliberate behavior change from the old
+    prefix heuristics, one line to turn back (``failed = code is None``) if
+    an operator prefers their ``grep 1`` green.
 
     A served call answers with the servant tool's name, a background start
     with the task line, a timeout with its seconds; a refusal wrapper never
@@ -304,34 +306,43 @@ def _run_command(
         return early
     assert isinstance(result, str)
     first, _, tail = result.partition("\n")
+    where = ""
+    ran = _RAN_IN.fullmatch(first)
+    if ran is not None:
+        # The head line: its directory comes off, what remains is the line
+        # the shapes below read.
+        where = ran[2]
+        first = ran[1] or ""
     if (served := _SERVED.fullmatch(first)) is not None:
         return ToolView(
             headline=_clip(headline, _HEADLINE_CHARS),
             meta=f"→ {served[1]}",
-            body=tail or None,
+            body=_ran_in(where, tail or None),
             duration=duration,
         )
-    if result.startswith("task ") and result.endswith(": running"):
+    if first.startswith("task ") and first.endswith(": running"):
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS), meta=result, duration=duration
+            headline=_clip(headline, _HEADLINE_CHARS),
+            meta=first,
+            body=_ran_in(where, None),
+            duration=duration,
         )
     lines = result.splitlines()
     if (timed_out := _TIMED_OUT.search(result)) is not None:
         return ToolView(
             headline=_clip(headline, _HEADLINE_CHARS),
             meta=f"timed out after {timed_out[1]}s",
-            body=_command_body(lines),
+            body=_ran_in(where, _command_body(lines)),
             failed=True,
             duration=duration,
         )
-    code = next(
-        (int(match[1]) for line in lines if (match := _EXIT.match(line))), None
-    )
-    if code is not None:
+    exit_line = next((match for line in lines if (match := _EXIT.match(line))), None)
+    if exit_line is not None:
+        code = int(exit_line[1])
         return ToolView(
             headline=_clip(headline, _HEADLINE_CHARS),
             meta=f"exit {code}",
-            body=_command_body(lines),
+            body=_ran_in(where or exit_line[2] or "", _command_body(lines)),
             failed=code != 0,
             duration=duration,
         )
@@ -339,10 +350,24 @@ def _run_command(
 
 
 #: The result shapes ``run_command`` answers with. A served line names the
-#: servants in order and may carry the policy's note after an em dash.
-_EXIT = re.compile(r"^exit (-?\d+)$")
+#: servants in order and may carry the policy's note after an em dash; the
+#: exit line may carry the directory after the code.
+_EXIT = re.compile(r"^exit (-?\d+)(?: \(in (.*)\))?$")
 _SERVED = re.compile(r"^\[served by (\w+(?:, \w+)*)(?: — [^\]]*)?\]$")
 _TIMED_OUT = re.compile(r"\(timed out after ([\d.]+)s")
+
+#: The directory a result's head line ends with: `` (in <path>)`` after the
+#: head, or the whole line when no exit code preceded it. The head is the
+#: line before it -- empty for the bare form.
+_RAN_IN = re.compile(r"^(?:(.*) )?\(in (.+)\)$")
+
+
+def _ran_in(where: str, body: str | None) -> str | None:
+    """The fold body under its ``(in <path>)`` line; the body as it was when
+    the result names no directory."""
+    if not where:
+        return body
+    return f"(in {where})\n{body}" if body else f"(in {where})"
 
 
 def _command_body(lines: list[str]) -> str | None:
