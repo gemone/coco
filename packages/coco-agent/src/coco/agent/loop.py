@@ -577,6 +577,26 @@ def _missing_arguments(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
     return f"(error: {tool.name} needs {' and '.join(named)})"
 
 
+def _unknown_argument(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
+    """Why the loop refuses a call carrying an argument outside the tool's
+    schema, or ``None`` when every key is one of its ``properties``.
+
+    A tool reads the keys it knows and ignores the rest, so a key the model
+    invented -- ``workdir`` for ``run_command``'s ``work_path`` -- ran the
+    command in the wrong directory and said nothing. The refusal names the
+    key; the schema is already in the model's context, so it is the fix and
+    no list of the real arguments rides along. A schema without
+    ``properties`` names nothing to check against and the call goes on as
+    it did."""
+    properties = tool.parameters.get("properties")
+    if not isinstance(properties, Mapping):
+        return None
+    unknown = [name for name in arguments if name not in properties]
+    if not unknown:
+        return None
+    return f"(error: {tool.name} does not take {' and '.join(unknown)} — its schema lists the arguments)"
+
+
 #: Result prefixes that carry no information for a turn guard: a refusal, a
 #: malformed call, a tool failure, or an empty output.
 _NO_INFO_PREFIXES = (
@@ -1814,8 +1834,9 @@ class AgentLoop(Plugin, Loop):
         self, ctx: Context, call: ToolCall, tools: Sequence[Tool], model: Model, spec: ModelSpec
     ) -> str | _Plan:
         """One call through policy, review and gate, without running anything
-        -- the serial phase of a batch. Every refusal -- unknown name, bad or
-        missing arguments, policy deny, ``ask`` with no gate, the operator's
+        -- the serial phase of a batch. Every refusal -- unknown name, bad,
+        missing or unknown arguments, policy deny, ``ask`` with no gate, the
+        operator's
         no, a ``deny`` review, an ``ask`` review refused or escalated with no gate
         -- comes back as the final result text. A reviewer's pass is the
         approval: it short-circuits the gate, so an ``ask``-policy call runs
@@ -1832,7 +1853,7 @@ class AgentLoop(Plugin, Loop):
             return f"(invalid arguments: {exc})"
         if not isinstance(arguments, dict):
             return "(invalid arguments: the arguments must be a JSON object)"
-        refusal = _missing_arguments(tool, arguments)
+        refusal = _missing_arguments(tool, arguments) or _unknown_argument(tool, arguments)
         if refusal is not None:
             return refusal
         policy = self._permissions.get(call.name)

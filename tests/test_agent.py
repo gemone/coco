@@ -2261,11 +2261,24 @@ class StrictTools(ToolPlugin):
 
 class CommandTool:
     """A shell-command stub in ``run_command``'s shape -- the loop's command
-    rules key on the command argument; its run is recorded."""
+    rules key on the command argument, and its schema is ``run_command``'s
+    own property names, so a key the model invents meets the schema check
+    the real tool would give it; its run is recorded."""
 
     name = "run_command"
     description = "runs one bash command"
-    parameters: Mapping[str, Any] = MappingProxyType({})
+    parameters: Mapping[str, Any] = MappingProxyType(
+        {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "the command line"},
+                "timeout": {"type": "number", "description": "seconds"},
+                "background": {"type": "boolean", "description": "run as a background task"},
+                "work_path": {"type": "string", "description": "the directory the command runs in"},
+            },
+            "required": ["command"],
+        }
+    )
     read_only = False
     ran_with: ClassVar[list[dict[str, Any]]] = []
 
@@ -3768,6 +3781,117 @@ async def test_a_schema_without_a_required_list_checks_nothing():
     )
 
     assert ThingTool.ran_with == [{}]
+    assert outcome.session.messages[2].content == "the content"
+    assert outcome.failure is None
+
+
+async def test_an_argument_outside_the_schema_refuses_and_names_the_key():
+    """A tool reads the keys it knows and ignores the rest, so a key the model
+    invented -- ``workdir`` for a schema that declares ``path`` and
+    ``new_string`` -- used to run the call as if it had not been sent. The
+    loop checks the call's keys against the schema's ``properties`` before
+    invoking: the refusal names the key, the schema already in the model's
+    context is the fix, the tool never runs, and the started/finished pair
+    still fires so the next call can be correct."""
+    refusal = "(error: strict_thing does not take workdir — its schema lists the arguments)"
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(
+                    id="t1",
+                    name="strict_thing",
+                    arguments='{"path": "f.txt", "new_string": "x", "workdir": "docs"}',
+                ),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=StrictTools,
+    )
+
+    assert outcome.session.messages[2].content == refusal
+    assert StrictTool.ran_with == [], "the refused call never reached the tool"
+    assert [(e.kind, settled(e.detail)) for e in outcome.events][2:4] == [
+        (
+            EventKind.TOOL_STARTED,
+            {
+                "call": "t1",
+                "tool": "strict_thing",
+                "args": '{"path": "f.txt", "new_string": "x", "workdir": "docs"}',
+            },
+        ),
+        (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "strict_thing", "result": refusal}),
+    ]
+    assert len(ScriptedModel.tools_seen) == 2, "the loop carried on"
+    assert outcome.session.messages[-1].content == "done"
+    assert outcome.failure is None
+
+
+async def test_every_invented_key_is_named():
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(
+                    id="t1",
+                    name="strict_thing",
+                    arguments='{"path": "f.txt", "new_string": "x", "workdir": "docs", "dry_run": true}',
+                ),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=StrictTools,
+    )
+
+    assert outcome.session.messages[2].content == (
+        "(error: strict_thing does not take workdir and dry_run — its schema lists the arguments)"
+    )
+    assert StrictTool.ran_with == []
+
+
+async def test_run_command_refuses_the_invented_workdir_and_keeps_work_path():
+    """The live finding: a model sending ``workdir`` to ``run_command`` had
+    the key ignored and the command run in the working tree. The refusal
+    names the key; the declared ``work_path`` passes as before."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id="t1", name="run_command", arguments='{"command": "pwd", "workdir": "docs"}'),
+            ),
+        ),
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id="t2", name="run_command", arguments='{"command": "pwd", "work_path": "docs"}'),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+    )
+
+    assert outcome.session.messages[2].content == (
+        "(error: run_command does not take workdir — its schema lists the arguments)"
+    )
+    assert CommandTool.ran_with == [{"command": "pwd", "work_path": "docs"}], "only the declared call ran"
+    assert outcome.failure is None
+
+
+async def test_a_schema_without_properties_checks_nothing():
+    """``parameters`` without ``properties`` declares nothing to check
+    against: a call carrying a key the stub never named still reaches the
+    tool -- today's behavior, kept."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id="t1", name="read_thing", arguments='{"workdir": "docs"}'),
+            ),
+        ),
+        Message.agent("done"),
+    )
+
+    assert ThingTool.ran_with == [{"workdir": "docs"}]
     assert outcome.session.messages[2].content == "the content"
     assert outcome.failure is None
 
