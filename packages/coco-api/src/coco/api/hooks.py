@@ -201,21 +201,23 @@ class CommandSpec:
     """Extension point: a policy over the ``run_command`` tool's command line.
 
     The caller is the tool: before a shell starts, it hands every registered
-    implementation the command text and takes the first non-``None`` verdict,
-    in the order pluggy delivers the implementations -- the latest registered
-    wins, so a deployment's own policy can override the built-in rules. The
-    built-in implementation reads only the command's shape -- a chain is
-    split on the separators and judged segment by segment -- and stays out
-    of anything it cannot read whole: dynamic words and globs run as
-    written. ``serve`` never runs the shell: the named tool produces the
-    result, so a read becomes structured output with the tool's own caps.
-    ``deny`` is guidance, not security policy -- the reason names the tool
-    that does the job. A hook with no implementations means every command
-    runs as written.
+    implementation the command text and ``cwd`` -- the resolved directory
+    the command would run in -- and takes the first non-``None`` verdict, in
+    the order pluggy delivers the implementations -- the latest registered
+    wins, so a deployment's own policy can override the built-in rules. An
+    implementation may take ``command`` alone: pluggy hands each one only the
+    arguments it declares. The built-in implementation reads only the
+    command's shape -- a chain is split on the separators and judged segment
+    by segment -- and stays out of anything it cannot read whole: dynamic
+    words and globs run as written. ``serve`` never runs the shell: the named
+    tool produces the result, so a read becomes structured output with the
+    tool's own caps. ``deny`` is guidance, not security policy -- the reason
+    names the tool that does the job. A hook with no implementations means
+    every command runs as written.
     """
 
     @hookspec
-    def command_policy(self, command: str) -> CommandVerdict | None:
+    def command_policy(self, command: str, cwd: Path) -> CommandVerdict | None:
         ...
 
 

@@ -1191,6 +1191,266 @@ def test_the_command_policy_refuses_a_copy_or_move_onto_an_existing_path(tmp_pat
         assert builtin._command_policy(command) is None, command
 
 
+async def test_the_command_policy_judges_a_copy_target_in_the_declared_directory(
+    tmp_path, monkeypatch
+):
+    """``cp``/``mv`` targets resolve where the shell will look for them -- the
+    declared ``work_path``, not the process's directory: under ``docs`` an
+    overwrite of ``docs/b`` is refused and a root ``c`` is not, and with no
+    declaration the reverse."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a").write_text("a\n")
+    (tmp_path / "c").write_text("c\n")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a").write_text("under docs\n")
+    (docs / "b").write_text("b\n")
+
+    def verdict(command: str, base: Path | None = None):
+        got = builtin._command_policy(command, base)
+        assert got is not None and got.action == "deny", command
+        return got
+
+    assert verdict("cp a b", docs).reason == "write files with write_file"
+    assert builtin._command_policy("cp a c", docs) is None, "docs/c does not exist: the copy creates it"
+    assert builtin._command_policy("cp a b") is None, "no b at the root: the copy creates it"
+    assert verdict("cp a c").reason == "write files with write_file"
+
+    tool = builtin.RunCommand(policy=builtin._command_policy)
+    with pytest.raises(ValueError, match="write files with write_file"):
+        await tool.run({"command": "cp a b", "work_path": "docs"})
+    assert (docs / "b").read_text() == "b\n", "the shell never ran"
+    out = await tool.run({"command": "cp a fresh.txt", "work_path": "docs"})
+    assert out.startswith("exit 0")
+    assert (docs / "fresh.txt").read_text() == "under docs\n"
+
+
+def test_the_command_policy_judges_the_head_behind_a_stream_redirect(tmp_path, monkeypatch):
+    """A stream redirect moves a stream, it does not hide the command: the
+    writer behind ``2>/dev/null``/``2>&1`` is judged like the bare one, with
+    the redirect out of the words -- ``sed -i`` names the file it edits, not
+    ``/dev/null``."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f").write_text("x\n")
+    (tmp_path / "a").write_text("a\n")
+    (tmp_path / "b").write_text("b\n")
+
+    for command, guidance in [
+        ("sed -i 's/x/y/' f 2>/dev/null", "use edit_file on f for an exact-match replacement"),
+        ("echo x | tee f 2>/dev/null", "use write_file on f"),
+        ("cp a b 2>/dev/null", "write files with write_file"),
+        ('python3 -c "open(\'f\',\'w\')" 2>&1', "write files with write_file"),
+        ("curl -d x https://example.com/ 2>/dev/null", "uploads are not supported here"),
+        ("wget https://example.com/ > f", "fetch pages with web_fetch"),
+    ]:
+        verdict = builtin._command_policy(command)
+        assert verdict is not None and verdict.action == "deny", command
+        assert guidance in verdict.reason, command
+
+
+def test_the_command_policy_reads_every_write_redirect_spelling(tmp_path, monkeypatch):
+    """``2>&1``, ``>|``, ``&>`` and ``&>>`` are the write redirect with a
+    stream moved along or the clobber forced: the line is not cut at their
+    ``&``/``|``, and the file is refused as ``>`` would be."""
+    for command in ("echo hi > f 2>&1", "echo hi >| f", "echo hi &> f", "echo hi &>> f"):
+        verdict = builtin._command_policy(command)
+        assert verdict is not None and verdict.action == "deny", command
+        assert verdict.reason == "shell file writes are intercepted: use write_file on f", command
+    verdict = builtin._command_policy("cat a | tee f 2>&1 | cat")
+    assert verdict is not None and verdict.action == "deny"
+    assert verdict.reason == "shell file writes are intercepted: use write_file on f"
+
+
+def test_the_command_policy_serves_a_read_with_its_stream_moved_along():
+    """The other side of the stream redirect: a read that only silences its
+    stderr is still the read, served plain -- and piped into a filter, the
+    filter's view still rides it."""
+    calls, _ = served(builtin._command_policy("cat notes.txt 2>/dev/null"))
+    assert calls == [("read_file", {"path": "notes.txt"})]
+    calls, _ = served(builtin._command_policy("cat notes.txt 2>&1 | grep beta"))
+    assert calls == [("read_file", {"path": "notes.txt", "pattern": "beta"})]
+
+
+def test_the_command_policy_filters_only_the_pipeline_feeding_it():
+    """A filter's view rides the reads its pipe feeds it -- the contiguous
+    pipeline, never a segment a ``&&`` started before: ``cat a && cat b |
+    grep x`` reads a plain and b with the pattern."""
+    calls, note = served(builtin._command_policy("cat a.txt && cat b.txt | grep beta"))
+
+    assert calls == [("read_file", {"path": "a.txt"}), ("read_file", {"path": "b.txt", "pattern": "beta"})]
+    assert note == "segments: cat a.txt → read_file; cat b.txt → read_file; grep beta applied"
+    calls, _ = served(builtin._command_policy("cat a.txt | cat b.txt | grep beta"))
+    assert calls == [
+        ("read_file", {"path": "a.txt", "pattern": "beta"}),
+        ("read_file", {"path": "b.txt", "pattern": "beta"}),
+    ], "the whole pipeline feeds the filter"
+
+
+def test_the_command_policy_reads_a_hash_without_a_space_as_part_of_the_name():
+    """``#`` opens a comment after whitespace only: ``notes.txt#backup`` is
+    one name, served as that file -- the tokenizer no longer cuts it at the
+    ``#`` and serves a file the shell would not have read."""
+    calls, note = served(builtin._command_policy("cat notes.txt#backup"))
+
+    assert calls == [("read_file", {"path": "notes.txt#backup"})]
+    assert note == ""
+    calls, _ = served(builtin._command_policy("cat notes.txt # the backup"))
+    assert calls == [("read_file", {"path": "notes.txt"})]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "FOO=1 cd /tmp && ls",  # an assignment before it
+        'FOO="a b" cd /tmp',  # a quoted value
+        "A=1 B=2 cd /tmp",
+        "builtin cd /tmp",
+        "command cd /tmp",
+        "exec cd /tmp",
+        "env cd /tmp",
+        "env -i cd /tmp",
+        "env -u FOO cd /tmp",
+        "env FOO=1 cd /tmp",
+        "command env FOO=1 cd /tmp",
+        "(cd /tmp && ls)",  # a subshell
+        "{ cd /tmp; }",  # a group
+        "cd$IFS/tmp",  # the separator expanded
+        "ls && FOO=1 pushd /tmp",
+    ],
+)
+def test_the_command_policy_refuses_a_directory_change_behind_its_wrappers(command):
+    """``cd``/``pushd``/``popd`` behind assignments, the ``builtin``/
+    ``command``/``exec``/``env`` prefixes, a subshell's ``(`` or a group's
+    ``{`` -- and one whose separator is an expansion -- is the same
+    directory change, refused with ``work_path`` named."""
+    verdict = builtin._command_policy(command)
+    assert verdict is not None and verdict.action == "deny", command
+    assert verdict.reason == "run_command runs in work_path — set it instead of cd", command
+
+
+@pytest.mark.parametrize("command", ["eval cd /tmp", "bash -c 'cd /tmp'", "sh -c 'cd /tmp && ls'"])
+def test_the_command_policy_leaves_a_wrapped_cd_to_the_loop_rules(command):
+    """``eval`` and a nested ``bash -c`` hand their text to another shell:
+    the policy reads this line's words, not that shell's, and the loop's
+    command rules and the gate are what see the call."""
+    assert builtin._command_policy(command) is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo cd /tmp",  # the word as text
+        "FOO=1 echo cd /tmp",  # an assignment before an allowed command
+        "env echo cd",  # env before an allowed command
+        "env -i FOO=1 ls",  # env's options and assignments, then a listing
+        "echo '(cd /tmp)'",  # the subshell quoted
+        "cdrecord -v",  # a longer name
+        "FOO=1 cdrecord -v",
+        "FOO=1 mkdir cd",
+    ],
+)
+def test_the_command_policy_leaves_the_wrapped_non_change_alone(command):
+    assert builtin._command_policy(command) is None, command
+
+
+def test_the_command_policy_folds_dotdots_before_the_exempt_check():
+    """The exempt prefixes read after ``..`` is folded: ``/tmp/../etc/passwd``
+    is ``/etc/passwd``, refused; ``/tmp/log`` and ``/dev/null`` stay exempt."""
+    verdict = builtin._command_policy("echo x > /tmp/../etc/passwd")
+    assert verdict is not None and verdict.action == "deny"
+    assert verdict.reason == "shell file writes are intercepted: use write_file on /tmp/../etc/passwd"
+    assert builtin._command_policy("echo x > /tmp/log") is None
+    assert builtin._command_policy("echo x > /dev/null") is None
+    assert builtin._command_policy("echo x 2> /dev/null") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls /",
+        "ls /tmp",
+        "ls ~",
+        "cat ~/x",
+        "cat /etc/hosts",
+        "head /etc/hosts",
+        "tail -n 5 /etc/hosts",
+        "grep root /etc/passwd",
+        "sed -n '1,3p' /etc/hosts",
+        "awk '{print}' ~/x",
+        "nl /etc/hosts",
+        "ls && cat ~/x",
+    ],
+)
+def test_the_command_policy_leaves_absolute_and_home_operands_to_the_shell(command):
+    """The file tools resolve against the working tree: an absolute or
+    ``~``-relative operand would be served from the wrong place or raise.
+    Serving is a courtesy -- the shell runs the command as written."""
+    assert builtin._command_policy(command) is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<$EOF > f\nhello\nEOF",
+        "cat <<${EOF} > f\nhello\nEOF",
+        "cat <<2 > f\nhello\n2",
+        "cat f <<< $var",
+        "xargs <<< ${items}",
+    ],
+)
+def test_the_command_policy_denies_a_heredoc_with_a_variable_delimiter(command):
+    """The delimiter may be ``$NAME``, ``${NAME}`` or a digit: the operator
+    still feeds content, and the refusal names ``write_file``."""
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None and verdict.action == "deny", command
+    assert "write_file" in verdict.reason, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ": > f",  # truncation, the idiom
+        "true > f",
+        "false > f",
+        "> f",  # the redirect alone
+        "dd if=a of=f",
+        "sort a -o f",
+        "sort -o f a",
+        "sort --output f a",
+        "sort --output=f a",
+        "dd if=a of=f 2>/dev/null",
+    ],
+)
+def test_the_command_policy_refuses_a_write_without_a_writer_word(command):
+    """A redirect from a command that writes nothing else (``: > f``) and a
+    file named by an operand (``dd of=``, ``sort -o``) are writes like any
+    other, refused with ``write_file`` named; a target under the exempt
+    prefixes stays the shell's."""
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None and verdict.action == "deny", command
+    assert verdict.reason == "shell file writes are intercepted: use write_file on f", command
+    assert builtin._command_policy("dd if=a of=/dev/null") is None
+    assert builtin._command_policy("sort --help") is None
+    assert builtin._command_policy("dd --help") is None
+
+
+async def test_run_command_strips_a_padded_work_path_and_refuses_an_unknown_home(
+    tmp_path, monkeypatch
+):
+    """``" docs "`` is ``docs``; ``~nosuchuser`` has no home to expand to and
+    is refused like any path that is no directory, not a traceback."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "docs").mkdir()
+
+    out = await builtin.RunCommand().run({"command": "pwd", "work_path": "  docs \t"})
+    assert out == f"exit 0 (in {(tmp_path / 'docs').resolve()})\nstdout:\n{(tmp_path / 'docs').resolve()}\n"
+
+    with pytest.raises(ValueError, match="work_path '~nosuchuser' does not exist or is not a directory"):
+        await builtin.RunCommand().run({"command": "pwd", "work_path": "~nosuchuser"})
+
+
 # --- curl and wget --------------------------------------------------------------
 
 

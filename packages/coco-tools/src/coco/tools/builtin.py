@@ -92,26 +92,32 @@ _SHELL_DYNAMIC = frozenset("|&;$`*?[]{}()\n")
 #: not a file edit the file tools should own.
 _REDIRECT_EXEMPT = ("/dev/", "/tmp/", "/proc/")
 
-#: Commands whose whole effect is writing their redirect target.
-_REDIRECT_WRITERS = frozenset({"echo", "printf", "cat", "nl", "sort", "uniq", "base64"})
+#: Commands whose whole effect is writing their redirect target: ``:`` and
+#: ``true`` write nothing else, ``echo``/``printf`` their text, ``cat``/
+#: ``nl``/``sort``/``uniq``/``base64`` their input or files.
+_REDIRECT_WRITERS = frozenset(
+    {":", "true", "false", "echo", "printf", "cat", "nl", "sort", "uniq", "base64"}
+)
+
+#: What the shell spells in more ways than one, read alike (``_shell_syntax``):
+#: a stream-only redirect -- ``2>&1``, ``2>&-``, ``>&2``, ``<&-``, anything
+#: onto ``/dev/null`` -- moves a stream without writing a file and blanks
+#: whole, so neither its ``&`` nor its ``>`` cuts the line or trips the
+#: dynamic look; the ``&`` of ``&>``/``&>>`` and the ``|`` of ``>|`` drop,
+#: leaving the write operator they spell.
+_ALIKE = re.compile(r"[0-9]?(?:>&|<&)[0-9-]|[0-9&]?>>?[ \t]?/dev/null|&(?=>)|(?<=>)\|")
 
 #: The heredoc and here-string operators feeding content into a command:
-#: ``<<``, ``<<-`` and ``<<<`` followed by a delimiter word. A left shift in
+#: ``<<``, ``<<-`` and ``<<<`` followed by a delimiter word -- a name, a
+#: quoted name, ``$NAME`` or ``${NAME}`` for a variable one. A left shift in
 #: arithmetic (``$(( x << 2 ))``) and a ``<<`` inside quotes are neither --
 #: ``_shell_syntax`` blanks both before the look.
-_HEREDOC = re.compile(r"(?:<<-|<<<|<<)\s*(?=[A-Za-z_\"'\\])")
+_HEREDOC = re.compile(r"(?:<<-|<<<|<<)\s*(?=[A-Za-z0-9_$\"'\\])")
 
 #: The separators a line is split on before it is judged: the bash row of
 #: ``coco.api.shells.SEPARATORS``, ``&`` and a newline included, so a
 #: backgrounded writer or a second line is judged like the first.
 _SEPARATORS = ("&&", "||", "|&", ";", "|", "&", "\n")
-
-#: Redirects that only move a stream out of the way (``2>&1``,
-#: ``2>/dev/null``): blanked in the split's view so their ``&`` and ``>``
-#: do not cut the line.
-_STREAM_REDIRECTS = re.compile(
-    r"(?:2>&1|2>[ \t]?/dev/null|&>[ \t]?/dev/null|>[ \t]?/dev/null)(?=\s|$)"
-)
 
 #: Readers that take what the previous segment printed when they name no
 #: file of their own -- a pipe's filters. A served source makes them drop
@@ -119,6 +125,12 @@ _STREAM_REDIRECTS = re.compile(
 _FILTERS = frozenset(
     {"cat", "head", "tail", "grep", "sed", "awk", "nl", "wc", "cut", "sort", "uniq", "tr"}
 )
+
+#: The heads whose file operands the policy serves through the file tools.
+#: An absolute or ``~``-relative operand under them is left to the shell:
+#: the file tools resolve against the working tree, so the serve would
+#: read elsewhere or fail.
+_READERS = frozenset({"cat", "head", "tail", "nl", "ls", "grep", "awk"})
 
 #: ``python``, ``python3``, ``python3.12``: the interpreter whose ``-c`` code
 #: the policy reads for a file opened to write.
@@ -183,14 +195,39 @@ _FETCH_GUIDANCE = "fetch pages with web_fetch"
 _UPLOAD_GUIDANCE = "fetch pages with web_fetch — uploads are not supported here"
 _WORK_PATH_GUIDANCE = "run_command runs in work_path — set it instead of cd"
 
-#: A directory change at the head of a segment: ``cd``, ``pushd``, ``popd``.
-#: The working directory is declared per call (``run_command``'s
-#: ``work_path``) and validated there, so a change inside the line would move
-#: the shell somewhere the declaration never named; the segment is refused
-#: and work across directories is separate calls, each with its own
-#: ``work_path``. The look runs on the segment's text before the tokenizer,
-#: so a dynamic target (``cd $HOME``) is caught like a plain one.
-_DIRECTORY_CHANGE = re.compile(r"^(?:cd|pushd|popd)(?=\s|$)")
+#: A directory change at the head of a segment: ``cd``, ``pushd``, ``popd``
+#: ending at a word boundary -- ``cd$IFS/tmp`` reads as ``cd``, ``cdrecord``
+#: does not. The working directory is declared per call (``run_command``'s
+#: ``work_path``) and validated there, so a change inside the line would
+#: move the shell somewhere the declaration never named; the segment is
+#: refused and work across directories is separate calls, each with its own
+#: ``work_path``. The look runs on the segment's text and on its command
+#: word (``_command_word``) before the tokenizer, so a dynamic target
+#: (``cd $HOME``) is caught like a plain one.
+_DIRECTORY_CHANGE = re.compile(r"^(?:cd|pushd|popd)(?![A-Za-z0-9_])")
+
+#: What may stand before a segment's command word and mean nothing to the
+#: policy: an assignment's ``NAME=``, the ``builtin``/``command``/``exec``
+#: builtins and ``env`` -- whose options skip too, the valued ones (``-u
+#: NAME``) taking their value along -- and the ``(``/``{`` that opens a
+#: subshell or a group.
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_PREFIXES = frozenset({"builtin", "command", "exec", "env"})
+_VALUED = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+
+
+def _words(text: str, punctuation: str = "<>") -> list[str] | None:
+    """``text`` split into the shell's words, ``punctuation`` split out as
+    words of their own; ``None`` when a quote does not close. A ``#`` is
+    never a comment here: the comment (when there is one) was blanked
+    before, and ``cat notes.txt#backup`` names that file."""
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=punctuation)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        return list(lexer)
+    except ValueError:
+        return None
 
 
 def _tokens(command: str) -> list[str] | None:
@@ -198,27 +235,24 @@ def _tokens(command: str) -> list[str] | None:
     command carries anything the policy cannot read whole.
 
     The look for shell syntax runs on ``_shell_syntax``'s view, so a quoted
-    separator or brace is text (``cat "a|b"`` names a file) and a comment
-    drops off as the shell drops it. An expansion -- ``$`` or a backtick
-    outside single quotes, which are literal -- still disqualifies."""
+    separator or brace is text (``cat "a|b"`` names a file), a comment
+    drops off as the shell drops it and a stream redirect is neither a
+    separator nor a write. An expansion -- ``$`` or a backtick outside
+    single quotes, which are literal -- still disqualifies. The words come
+    off the same text with the quotes kept (``_shell_text``)."""
     if any(ch in _shell_syntax(command) for ch in _SHELL_DYNAMIC):
         return None
     if any(ch in _shell_syntax(command, "'") for ch in "$`"):
         return None
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars="<>")
-        lexer.whitespace_split = True
-        return list(lexer)
-    except ValueError:
-        return None
+    return _words(_shell_text(command))
 
 
-def _shell_syntax(command: str, quotes: str = "'\"") -> str:
-    """``command`` with what the shell takes as text -- quoted spans, the body
-    of an ``((...))`` arithmetic expansion, a comment -- blanked to spaces,
-    length preserved. What remains is the shell's own syntax. ``quotes``
-    names the quote characters read as text; a quote outside it still holds
-    its span together (a ``'`` inside ``"…"`` opens nothing)."""
+def _blanked(command: str, quotes: str) -> list[str]:
+    """``command``'s characters with what the shell takes as text -- the
+    spans ``quotes`` opens, the body of an ``((...))`` arithmetic expansion,
+    a comment -- replaced by spaces. ``quotes`` names the quote characters
+    read as text; a quote outside it still holds its span together (a ``'``
+    inside ``"…"`` opens nothing)."""
     blanked = list(command)
     index, size = 0, len(command)
 
@@ -262,7 +296,56 @@ def _shell_syntax(command: str, quotes: str = "'\"") -> str:
             index = end
             continue
         index += 1
-    return "".join(blanked)
+    return blanked
+
+
+def _shell_syntax(command: str, quotes: str = "'\"") -> str:
+    """``command`` with what the shell takes as text -- quoted spans, the body
+    of an ``((...))`` arithmetic expansion, a comment -- blanked to spaces,
+    and the shell's look-alikes made alike (``_ALIKE``, read off the view
+    with every quote blanked, so a quoted ``2>&1`` stays text): length
+    preserved, what remains is the shell's own syntax. ``quotes`` names the
+    quote characters read as text; a quote outside it still holds its span
+    together (a ``'`` inside ``"…"`` opens nothing)."""
+    chars = _blanked(command, quotes)
+    full = chars if quotes == "'\"" else _blanked(command, "'\"")
+    for match in _ALIKE.finditer("".join(full)):
+        start, stop = match.span()
+        chars[start:stop] = " " * (stop - start)
+    return "".join(chars)
+
+
+def _shell_text(command: str) -> str:
+    """``command`` as the tokenizer reads it: ``_shell_syntax``'s blanking
+    and likening with the quotes kept in place, so the words come out as
+    the shell splits them and a comment or a stream redirect is gone."""
+    return _shell_syntax(command, "")
+
+
+def _command_word(text: str) -> str:
+    """The word the shell runs in a segment: past ``VAR=value`` assignments,
+    the ``builtin``/``command``/``exec``/``env`` prefixes (options included)
+    and an opening ``(``/``{`` -- ``FOO=1 cd /tmp``, ``env -i cd /tmp``,
+    ``(cd /tmp && ls)`` all read as ``cd``. The words come off the
+    tokenizer's text (``_shell_text``), so a quoted value holds together; a
+    quoting that does not close answers ``""``, the raw look before it
+    having had its own."""
+    words = _words(_shell_text(text), "()")
+    if not words:
+        return ""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        prefixed = any(before in _PREFIXES for before in words[:index])
+        if word in ("(", "{") or word in _PREFIXES or _ASSIGNMENT.match(word):
+            index += 1
+        elif prefixed and word in _VALUED:
+            index += 2
+        elif prefixed and word.startswith("-"):
+            index += 1
+        else:
+            break
+    return words[index] if index < len(words) else ""
 
 
 def _heredoc(command: str) -> bool:
@@ -287,13 +370,14 @@ def _segments(command: str) -> list[_Segment]:
     inside quotes is text.
 
     The separators are read off ``_shell_syntax``'s view -- quoted spans,
-    arithmetic and comments blanked, length preserved -- and each segment is
-    cut out of the original. Empty segments drop. A line with one segment
-    is a single command; the policy judges it exactly as before.
+    arithmetic and comments blanked, stream redirects and the write-redirect
+    spellings likened, length preserved -- and each segment is cut out of the
+    text with the quotes kept (``_shell_text``). Empty segments drop. A line
+    with one segment is a single command; the policy judges it exactly as
+    before.
     """
-    view = _STREAM_REDIRECTS.sub(
-        lambda match: " " * len(match[0]), _shell_syntax(command)
-    )
+    view = _shell_syntax(command)
+    text = _shell_text(command)
     segments: list[_Segment] = []
     start, index, piped = 0, 0, False
     while index < len(view):
@@ -304,15 +388,15 @@ def _segments(command: str) -> list[_Segment]:
         if separator is None:
             index += 1
             continue
-        text = command[start:index].strip()
-        if text:
-            segments.append(_Segment(text, piped))
+        piece = text[start:index].strip()
+        if piece:
+            segments.append(_Segment(piece, piped))
         piped = separator in ("|", "|&")
         index += len(separator)
         start = index
-    text = command[start:].strip()
-    if text:
-        segments.append(_Segment(text, piped))
+    piece = text[start:].strip()
+    if piece:
+        segments.append(_Segment(piece, piped))
     return segments
 
 
@@ -482,47 +566,109 @@ def _filter_view(text: str) -> dict[str, Any]:
     return {}
 
 
-def _judge(command: str, piped: bool) -> CommandVerdict | None:
+#: The redirect operators over the token stream: ``>``/``>>``/``<>`` write
+#: their target, ``<`` feeds input. ``<<``/``<<<`` reaching here means no
+#: delimiter followed (``_heredoc`` denies the fed ones first): the shell
+#: is left to its own complaint.
+_WRITES = (">>", ">", "<>")
+_FEEDS = ("<", "<<", "<<<")
+
+
+def _redirects(words: list[str]) -> tuple[list[str], list[str], bool] | None:
+    """``words`` with their redirects taken out: the words that remain, the
+    targets the write redirects name (a stream number before the operator
+    -- ``2> f`` -- is the operator's), and whether an input redirect feeds
+    the command. ``None`` when a write redirect names no target."""
+    args: list[str] = []
+    targets: list[str] = []
+    fed = False
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.isdigit() and index + 1 < len(words) and words[index + 1] in (*_WRITES, *_FEEDS):
+            index += 1
+            word = words[index]
+        if word in _FEEDS:
+            fed = True
+            index += 2
+            continue
+        if word not in _WRITES:
+            args.append(word)
+            index += 1
+            continue
+        if index + 1 >= len(words) or words[index + 1] in (*_WRITES, *_FEEDS):
+            return None
+        targets.append(words[index + 1])
+        index += 2
+    return args, targets, fed
+
+
+def _exempt(target: str) -> bool:
+    """Whether a redirect target serves the machine, not the work
+    (``_REDIRECT_EXEMPT``), read with ``..`` folded: ``/tmp/../etc/passwd``
+    is not under ``/tmp``."""
+    return os.path.normpath(target).startswith(_REDIRECT_EXEMPT)
+
+
+def _write_denied(target: str) -> CommandVerdict:
+    """The refusal for a shell write onto ``target``: ``write_file`` named."""
+    return CommandVerdict(
+        "deny", reason=f"shell file writes are intercepted: use write_file on {target}"
+    )
+
+
+def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdict | None:
     """The verdict for one segment of a line: served, denied, or ``None``
     when the policy has no opinion and the shell should run it.
 
-    A directory change -- ``cd``, ``pushd``, ``popd`` -- is denied first:
-    the directory is ``work_path``'s to declare, never the line's to move.
-    A read -- ``cat``, ``head``, ``tail``, ``sed -n``, ``awk``, ``nl``,
-    ``ls``, ``grep`` over one file, ``curl`` of a URL -- is served by the
-    dedicated tool. A write -- ``sed -i``, ``tee``, ``perl -pi``, a redirect
-    from a plain writer, ``cp``/``mv`` onto an existing path, interpreter
-    code opening a file to write -- is denied with the replacement named.
+    A directory change -- ``cd``, ``pushd``, ``popd``, behind ``VAR=``
+    assignments, the ``builtin``/``command``/``exec``/``env`` prefixes or a
+    subshell's ``(`` -- is denied first: the directory is ``work_path``'s to
+    declare, never the line's to move. The redirects come out of the words
+    next: a write redirect (``>``, ``>>``, ``<>``, ``&>``, ``>|``) from a
+    plain writer onto a path outside ``/dev``, ``/tmp`` and ``/proc`` is
+    denied with ``write_file`` named; behind any other command the redirect
+    is the shell's business and the head is judged on what is left -- ``sed
+    -i … 2>/dev/null`` is still an edit. A read -- ``cat``, ``head``,
+    ``tail``, ``sed -n``, ``awk``, ``nl``, ``ls``, ``grep`` over one file,
+    ``curl`` of a URL -- is served by the dedicated tool, an absolute or
+    ``~``-relative operand aside. A write -- ``sed -i``, ``tee``,
+    ``perl -pi``, ``cp``/``mv`` onto an existing path under ``base`` (the
+    directory the command runs in), interpreter code opening a file to
+    write, ``dd of=``, ``sort -o`` -- is denied with the replacement named.
     ``piped`` marks a segment reading the previous one's output: a reader
     naming no file of its own is then a filter, not a read. ``cp``/``mv``
     onto a path that does not exist creates it and runs as written.
     """
-    if _DIRECTORY_CHANGE.match(command):
+    word = _command_word(command)
+    if _DIRECTORY_CHANGE.match(command) or _DIRECTORY_CHANGE.match(word):
         return CommandVerdict("deny", reason=_WORK_PATH_GUIDANCE)
     tokens = _tokens(command)
     if not tokens:
         return None
-    head, rest = tokens[0], tokens[1:]
+    parsed = _redirects(tokens)
+    if parsed is None:
+        return None
+    words, targets, fed = parsed
+    head, rest = (words[0], words[1:]) if words else ("", [])
     if head in ("cd", "pushd", "popd"):
         # The name quoted or escaped (``"cd" /tmp``, ``c\\d /tmp``): the
         # shell runs the same builtin.
         return CommandVerdict("deny", reason=_WORK_PATH_GUIDANCE)
-    for operator in (">>", ">", "<>"):
-        if operator in rest:
-            index = rest.index(operator) + 1
-            target = rest[index] if index < len(rest) else ""
-            if head not in _REDIRECT_WRITERS or not target:
-                return None
-            if target.startswith(_REDIRECT_EXEMPT):
-                return None
-            return CommandVerdict(
-                "deny",
-                reason=f"shell file writes are intercepted: use write_file on {target}",
-            )
-    if "<" in rest or "<<" in rest:
+    if targets and (not words or head in _REDIRECT_WRITERS):
+        written = next((target for target in targets if not _exempt(target)), None)
+        if written is None:
+            return None
+        return _write_denied(written)
+    if fed:
         return None
     operands = _operands(rest)
     if piped and not operands:
+        return None
+    plain = not any(operand.startswith(("/", "~")) for operand in operands)
+    if not plain and head in _READERS:
+        # The file tools resolve against the working tree: the serve would
+        # read elsewhere or fail -- the shell runs the command as written.
         return None
     if head == "cat" and len(operands) == len(rest) and operands:
         return _reads(operands)
@@ -564,10 +710,10 @@ def _judge(command: str, piped: bool) -> CommandVerdict | None:
                     ),
                 )
             return None
-        if rest[:1] == ["-n"] and len(rest) == 3:
+        if plain and rest[:1] == ["-n"] and len(rest) == 3:
             return _sed_range(rest[1], rest[2])
         return None
-    if head == "awk" and len(rest) == 2 and not rest[1].startswith("-"):
+    if head == "awk" and plain and len(rest) == 2 and not rest[1].startswith("-"):
         return _awk(rest[0], rest[1])
     if head == "tee":
         if operands:
@@ -584,7 +730,7 @@ def _judge(command: str, piped: bool) -> CommandVerdict | None:
     ):
         return CommandVerdict("deny", reason=_EDIT_GUIDANCE)
     if head in ("cp", "mv") and len(operands) >= 2:
-        target = Path(operands[-1])
+        target = (base or Path.cwd()) / Path(operands[-1])
         if target.is_dir():
             target = target / Path(operands[-2]).name
         if target.exists():
@@ -600,10 +746,24 @@ def _judge(command: str, piped: bool) -> CommandVerdict | None:
     if head == "wget":
         # wget writes the page to a file by nature: web_fetch hands it over.
         return CommandVerdict("deny", reason=_FETCH_GUIDANCE)
+    if head == "dd":
+        outputs = [operand[3:] for operand in operands if operand.startswith("of=")]
+        if outputs and not _exempt(outputs[0]):
+            return _write_denied(outputs[0])
+        return None
+    if head == "sort":
+        # ``-o f``/``--output f``/``--output=f``: the file the sort writes.
+        target = next(
+            (rest[index + 1] for index in range(len(rest) - 1) if rest[index] in ("-o", "--output")),
+            None,
+        ) or next((arg.partition("=")[2] for arg in rest if arg.startswith("--output=")), None)
+        if target and not _exempt(target):
+            return _write_denied(target)
+        return None
     return None
 
 
-def _chain(segments: list[_Segment]) -> CommandVerdict | None:
+def _chain(segments: list[_Segment], base: Path | None = None) -> CommandVerdict | None:
     """The verdict for a line of several segments, each judged on its own.
 
     The first refusal refuses the line with its own reason. A line whose
@@ -614,7 +774,7 @@ def _chain(segments: list[_Segment]) -> CommandVerdict | None:
     command the policy has no opinion on -- leaves the whole line to the
     shell. The serve's note names each segment and its tool.
     """
-    verdicts = [_judge(segment.text, segment.piped) for segment in segments]
+    verdicts = [_judge(segment.text, segment.piped, base) for segment in segments]
     refusal = next(
         (verdict for verdict in verdicts if verdict is not None and verdict.action == "deny"),
         None,
@@ -644,12 +804,18 @@ def _chain(segments: list[_Segment]) -> CommandVerdict | None:
     ]
     # One filter whose view a read can carry (``head -50``, ``tail -n 5``,
     # ``grep x``) becomes the slice of every read the pipe hands it -- the
-    # segments before it, never the ones a ``&&`` starts after it.
+    # pipeline feeding it and nothing before a ``&&``: ``cat a && cat b | grep
+    # x`` filters b alone.
     merged = False
     if len(dropped) == 1:
         cut, filter_ = dropped[0]
         view = _filter_view(filter_.text)
-        before = [serve for index, serve in flat if index < cut]
+        feeding = {cut - 1}
+        index = cut - 2
+        while index >= 0 and segments[index + 1].piped:
+            feeding.add(index)
+            index -= 1
+        before = [serve for index, serve in flat if index in feeding]
         merged = bool(view) and bool(before) and all(
             serve.tool == "read_file" and not view.keys() & serve.arguments.keys()
             for serve in before
@@ -659,7 +825,7 @@ def _chain(segments: list[_Segment]) -> CommandVerdict | None:
                 (
                     index,
                     CommandVerdict("serve", "read_file", {**serve.arguments, **view})
-                    if index < cut
+                    if index in feeding
                     else serve,
                 )
                 for index, serve in flat
@@ -676,8 +842,10 @@ def _chain(segments: list[_Segment]) -> CommandVerdict | None:
     )
 
 
-def _command_policy(command: str) -> CommandVerdict | None:
-    """The built-in verdict for one shell command.
+def _command_policy(command: str, base: Path | None = None) -> CommandVerdict | None:
+    """The built-in verdict for one shell command, judged as the shell would
+    run it in ``base`` (the working tree when ``None``): a ``cp``/``mv``
+    target resolves there, as the subprocess will.
 
     The policy is a bash tokenizer (``shlex``), so on any other shell it
     declines everything -- the loop's rules and the reviewer still apply. A
@@ -690,7 +858,10 @@ def _command_policy(command: str) -> CommandVerdict | None:
     ``web_fetch`` instead of a shell, a write is denied with the
     replacement named. A line is refused when any segment is refused and
     served when every segment is served (``_chain``); any other line returns
-    ``None`` and runs as written.
+    ``None`` and runs as written. A directory change wrapped for another
+    shell to read -- ``eval cd …``, ``bash -c 'cd …'`` -- is that shell's
+    text, not this line's: the policy has no opinion, the loop's command
+    rules and the gate see the call.
     """
     if shell_name() != "bash":
         return None
@@ -704,8 +875,8 @@ def _command_policy(command: str) -> CommandVerdict | None:
         )
     segments = _segments(command)
     if len(segments) < 2:
-        return _judge(segments[0].text, segments[0].piped) if segments else None
-    return _chain(segments)
+        return _judge(segments[0].text, segments[0].piped, base) if segments else None
+    return _chain(segments, base)
 
 
 def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
@@ -1501,13 +1672,14 @@ def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
 
 
 def _work_dir(arguments: Mapping[str, Any]) -> Path:
-    """``run_command``'s resolved working directory: ``work_path`` with ``~``
-    expanded and symlinks resolved -- the working tree itself when empty or
-    blank. The path has to be an existing directory inside the working tree
-    or the platform temp directory: the result names where the command ran,
-    so the place is one the session already owns. A path that is no
-    directory, or outside both, is refused; a ``work_path`` of another type
-    is refused too.
+    """``run_command``'s resolved working directory: ``work_path`` stripped,
+    with ``~`` expanded and symlinks resolved -- the working tree itself when
+    empty or blank. The path has to be an existing directory inside the
+    working tree or the platform temp directory: the result names where the
+    command ran, so the place is one the session already owns. A path that
+    is no directory -- a ``~user`` the machine has no user for too -- or
+    outside both, is refused; a ``work_path`` of another type is refused
+    too.
     """
     root = Path.cwd().resolve()
     raw = arguments.get("work_path", "")
@@ -1515,13 +1687,18 @@ def _work_dir(arguments: Mapping[str, Any]) -> Path:
         return root
     if not isinstance(raw, str):
         raise ValueError("work_path must be a directory path")
-    path = Path(raw).expanduser().resolve()
+    shown = raw.strip()
+    try:
+        path = Path(shown).expanduser().resolve()
+    except RuntimeError as exc:
+        # ``~nosuchuser``: no home directory to expand to.
+        raise ValueError(f"work_path {shown!r} does not exist or is not a directory") from exc
     if not path.is_dir():
-        raise ValueError(f"work_path {raw!r} does not exist or is not a directory")
+        raise ValueError(f"work_path {shown!r} does not exist or is not a directory")
     temp = Path(tempfile.gettempdir()).resolve()
     if not (path.is_relative_to(root) or path.is_relative_to(temp)):
         raise ValueError(
-            f"work_path {raw!r} is outside the working tree {root} and the temp directory {temp}"
+            f"work_path {shown!r} is outside the working tree {root} and the temp directory {temp}"
         )
     return path
 
@@ -1546,19 +1723,22 @@ class RunCommand:
     policy refuses ``cd``, ``pushd`` and ``popd``: a change inside the line
     would move the shell somewhere the declaration never named, so work
     across directories is separate calls, each with its own ``work_path``.
+    The directory is resolved before the policy reads the line, and handed
+    to it: a ``cp``/``mv`` target is judged where the shell will find it.
     """
 
     def __init__(
         self,
         timeout_cap: float = _FOREGROUND_CAP,
         *,
-        policy: Callable[[str], CommandVerdict | None] | None = None,
+        policy: Callable[[str, Path], CommandVerdict | None] | None = None,
         servants: Mapping[str, Tool] | None = None,
     ) -> None:
         self._timeout_cap = timeout_cap
-        #: The command policy consults before a shell ever starts: ``serve``
-        #: replies with a file tool's own result, ``deny`` refuses with the
-        #: replacement's name. ``None`` runs every command as written.
+        #: The command policy consults before a shell ever starts, with the
+        #: command and the directory it would run in: ``serve`` replies with
+        #: a file tool's own result, ``deny`` refuses with the replacement's
+        #: name. ``None`` runs every command as written.
         self._policy = policy
         self._servants = dict(servants or {})
         self.name = "run_command"
@@ -1605,12 +1785,10 @@ class RunCommand:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        verdict = (
-            self._policy(arguments["command"]) if self._policy is not None else None
-        )
+        cwd = _work_dir(arguments)
+        verdict = self._policy(arguments["command"], cwd) if self._policy is not None else None
         if verdict is not None and verdict.action == "deny":
             raise ValueError(verdict.reason)
-        cwd = _work_dir(arguments)
         if verdict is not None:
             served = await self._serve(verdict, cwd)
             if served is not None:
@@ -1925,7 +2103,7 @@ class CodingTools(ToolPlugin):
     def __init__(self) -> None:
         self._timeout_cap = _FOREGROUND_CAP
         self._tools: tuple[Tool, ...] | None = None
-        self._policy: Callable[[str], CommandVerdict | None] | None = None
+        self._policy: Callable[[str, Path], CommandVerdict | None] | None = None
         self._after_write: AfterWrite | None = None
 
     async def setup(self, ctx: Context) -> None:
@@ -1944,8 +2122,8 @@ class CodingTools(ToolPlugin):
             self._policy = None
         else:
 
-            def consult(command: str) -> CommandVerdict | None:
-                for verdict in caller(command=command):
+            def consult(command: str, cwd: Path) -> CommandVerdict | None:
+                for verdict in caller(command=command, cwd=cwd):
                     if verdict is not None:
                         return verdict
                 return None
@@ -1957,11 +2135,12 @@ class CodingTools(ToolPlugin):
         self._tools = None
 
     @hookimpl
-    def command_policy(self, command: str) -> CommandVerdict | None:
+    def command_policy(self, command: str, cwd: Path) -> CommandVerdict | None:
         """The built-in interception: reads are served by the file tools or
         ``web_fetch``, writes and heredoc input are denied with the
-        replacement named -- a chain judged segment by segment."""
-        return _command_policy(command)
+        replacement named -- a chain judged segment by segment, in the
+        directory the command would run in."""
+        return _command_policy(command, cwd)
 
     @hookimpl
     def tools(self) -> Iterable[Tool]:

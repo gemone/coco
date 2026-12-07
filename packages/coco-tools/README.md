@@ -46,21 +46,29 @@ names every segment, `cat f | grep x` as a pattern read and `cat f | head -50`
 as a line slice. A plain `curl` of an `http(s)://` URL comes back as
 `[served by web_fetch — run_command does not fetch URLs]`. A write is denied
 with the replacement named -- `sed -i`, `perl -pi`, `tee` behind a pipe too,
-a redirect from a plain writer, `cp`/`mv` onto an existing path, interpreter
-code opening a file to write -- and a line holding one refused segment is
-refused whole; heredoc and here-string input (`cat << EOF > f`,
-`python3 << 'PY'`) is denied first with `write_file` named: the content goes
-into a file, then the file runs; a `curl` that sends data or writes a file,
-and every `wget`, is denied with `web_fetch` named. A directory change --
-`cd`, `pushd`, `popd`, alone or as a segment anywhere in the line -- is
-denied with `work_path` named: the directory is declared per call and
-validated, and a `cd` inside the line would move the shell somewhere the
-declaration never named, so work across directories is separate calls, each
-with its own `work_path`. A segment the policy has
-no opinion on (`git`, a test run, `ls -la`, `pwd`), a substitution, a glob,
-and redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is
-a `CommandSpec.command_policy` implementation (`coco.api.hooks`); the first
-verdict wins, so a deployment's own policy overrides the built-in rules.
+a redirect from a plain writer (`echo`, `cat`, `:`, `true`) onto a path
+outside `/dev`, `/tmp`, `/proc` with `..` folded, `cp`/`mv` onto an existing
+path under `work_path`, `dd of=`, `sort -o`, interpreter code opening a file
+to write -- and a line holding one refused segment is refused whole. A stream
+redirect (`2>&1`, `2>/dev/null`) and the `&>`/`&>>`/`>|` spellings of the
+write redirect hide nothing: the writer behind them is judged like the bare
+one. Heredoc and here-string input (`cat << EOF > f`, `python3 << 'PY'`,
+`cat <<$EOF`) is denied first with `write_file` named: the content goes into
+a file, then the file runs; a `curl` that sends data or writes a file, and
+every `wget`, is denied with `web_fetch` named. A directory change --
+`cd`, `pushd`, `popd`, alone, as a segment anywhere in the line, behind
+`VAR=` assignments, the `builtin`/`command`/`exec`/`env` prefixes or a
+subshell's `(` -- is denied with `work_path` named: the directory is declared
+per call and validated, and a `cd` inside the line would move the shell
+somewhere the declaration never named, so work across directories is separate
+calls, each with its own `work_path` (`eval cd …` and `bash -c 'cd …'` are
+another shell's text: the loop's command rules and the gate see those). A
+segment the policy has no opinion on (`git`, a test run, `ls -la`, `pwd`), a
+substitution, a glob, an absolute or `~`-relative operand under a read, and
+redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is a
+`CommandSpec.command_policy` implementation (`coco.api.hooks`), handed the
+command and the directory it will run in; the first verdict wins, so a
+deployment's own policy overrides the built-in rules.
 `intercept_commands: false` in the `tools` config section turns interception
 off. The policy is a bash tokenizer, so on
 another shell it declines everything: the platform's shell is the
