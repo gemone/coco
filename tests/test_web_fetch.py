@@ -31,9 +31,34 @@ def tool() -> WebFetchTool:
 async def test_the_page_lands_as_markdown():
     out = await tool().run({"url": "https://example.com/a"})
 
+    assert out.startswith("<title>t</title>\n"), "the title leads the body"
     assert "# Heading One" in out
     assert "- alpha" in out or "* alpha" in out, "lists render as Markdown"
     assert "<h1>" not in out, "raw tags do not survive"
+
+
+async def test_the_title_is_decoded_and_folded_to_one_line():
+    """The extractor drops the head with the title in it; the tool reads the
+    title off the raw HTML -- case, attributes, entities and line breaks
+    aside -- and puts it first, so a model asked for a page's title does not
+    go to the shell for it."""
+    page = (
+        "<!doctype html><html><head><TITLE class='x'>\n  Example &amp; Co\n"
+        "  <b>Ltd</b>\n</TITLE></head><body><p>Text.</p></body></html>"
+    )
+
+    out = await WebFetchTool(fetch=lambda url: page).run({"url": "https://example.com/a"})
+
+    assert out.splitlines()[0] == "<title>Example & Co <b>Ltd</b></title>"
+
+
+async def test_a_page_without_a_title_gets_no_title_line():
+    page = "<html><head></head><body><article><p>Only text.</p></article></body></html>"
+
+    out = await WebFetchTool(fetch=lambda url: page).run({"url": "https://example.com/a"})
+
+    assert "Only text." in out
+    assert "<title>" not in out, "no title is invented"
 
 
 async def test_a_shell_page_takes_the_fallback_with_the_render_pointer():

@@ -2,7 +2,7 @@
 
 Depends on the contract (coco-api) and trafilatura -- never on the
 application or the core. The tool fetches a URL over HTTP(S) and hands the
-model the page as Markdown
+model the page as Markdown, under its title line,
 instead of raw HTML: trafilatura pulls the main content out and renders it in
 Markdown shape, so a 260k-character tag soup turns into a few thousand
 characters the model can actually read. Pages whose content only exists after
@@ -13,6 +13,7 @@ default, a clear error names the two commands that enable it.
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -39,6 +40,8 @@ _USER_AGENT = "coco-tools/0.1"
 #: The legacy environment lever for the Brave key, read only when neither
 #: the inline key nor the named credential supplies one.
 _BRAVE_ENV = "BRAVE_API_KEY"
+#: The page's ``title`` element, attributes and case aside, across lines.
+_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 
 def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
@@ -79,6 +82,15 @@ def _markdown(body: str) -> str | None:
     return extracted if extracted and extracted.strip() else None
 
 
+def _title(body: str) -> str:
+    """The page's title as one line, entities decoded and whitespace folded;
+    empty when the page has none."""
+    match = _TITLE.search(body)
+    if match is None:
+        return ""
+    return " ".join(html.unescape(match[1]).split())
+
+
 def _playwright_html(url: str) -> str:
     """The page after JavaScript runs; the error names how to enable it."""
     try:
@@ -109,7 +121,14 @@ def _fallback(url: str, html: str, rendered: bool) -> str:
 
 
 class WebFetchTool:
-    """``web_fetch``: one HTTP(S) GET, the page's main content as Markdown."""
+    """``web_fetch``: one HTTP(S) GET, the page's main content as Markdown
+    under its title line.
+
+    The extractor drops the ``title`` element with the rest of the head, and
+    a model asked for a page's title went to the shell for it: the title is
+    read off the raw HTML and prepended as ``<title>…</title>`` whenever the
+    page has one. A page without one gets no line -- nothing is invented.
+    """
 
     def __init__(self, fetch=None, render=None) -> None:
         self._fetch = fetch or _http_get
@@ -117,7 +136,8 @@ class WebFetchTool:
         self.name = "web_fetch"
         self.description = (
             "Fetch a URL over HTTP(S) and return the page's main content as "
-            "Markdown. Set render=true for pages whose text only appears "
+            "Markdown, under a <title>…</title> first line when the page has "
+            "one. Set render=true for pages whose text only appears "
             "after JavaScript runs (needs the render extra)."
         )
         self.parameters: Mapping[str, Any] = {
@@ -142,7 +162,8 @@ class WebFetchTool:
             return body
         markdown = _markdown(body)
         if markdown is not None:
-            return markdown
+            title = _title(body)
+            return f"<title>{title}</title>\n{markdown}" if title else markdown
         return _fallback(url, body, rendered)
 
 

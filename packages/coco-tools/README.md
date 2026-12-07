@@ -111,10 +111,12 @@ seconds and reads failed.
 `web_fetch(url, render=false)` -- a read-only GET. trafilatura extracts the
 page's main content and renders it as Markdown, so what lands in the model's
 context is a few thousand readable characters instead of a 260k-character tag
-soup. When the page yields no main content -- a single-page application shell,
+soup; the page's `<title>` leads the result as a `<title>…</title>` line when
+the page has one (a page without one gets no line). When the page yields no
+main content -- a single-page application shell,
 an empty body, a non-HTML format -- the tool says so and keeps a 2000-character
 head of the raw HTML, with a pointer to `render=true` for JavaScript-rendered
-pages.
+pages. `run_command` serves a plain `curl` of a URL through this tool.
 
 `web_search(query, count=8)` -- a web search, the results as title-url lines.
 A Brave Search API key switches to the reliable backend, found by precedence:
