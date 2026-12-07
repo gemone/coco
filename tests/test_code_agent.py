@@ -92,7 +92,9 @@ async def test_a_turn_carries_the_base_prompt_and_the_coding_fragment(coco_home)
     assert "You are coco, a coding agent" in system
     assert "You are coco's code agent" in system
     assert "read_file" in system and "run_command" in system
-    assert "heredoc" in system, "the tool discipline names the heredoc rule"
+    assert "never curl or wget" in system, "the tool discipline routes fetches to web_fetch"
+    assert "heredoc" not in system, "the heredoc rule is the command policy's, not the persona's"
+    assert "say why" not in system, "no model ever wrote the one-line reason"
     assert "expected_digest" in system, "the tool discipline teaches the overwrite digest protocol"
     # The profile lists ``context`` after the fragment, and pluggy delivers
     # implementations last-registered-first, so the base prompt leads and the

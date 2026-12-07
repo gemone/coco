@@ -15,8 +15,8 @@ to the base prompt and project files that `coco-context` already supplies:
 - tool discipline (the dedicated tools are the default: `read_file` instead
   of `cat`/`head`/`tail`, `glob` / `grep` instead of `find`/`grep(1)`;
   `run_command` is the fallback for what no tool does -- tests, linters,
-  builds, git; a heredoc never feeds file content or code into a command:
-  `write_file` the file, then run it; read-only commands in the working
+  builds, git; fetching a URL is `web_fetch`, never `curl` or `wget` in the
+  shell; read-only commands in the working
   directory and /tmp pass the command rules);
 - stop and ask on ambiguity and before anything destructive; no commit, push,
   or pull request unless the human asks.

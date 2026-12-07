@@ -553,13 +553,13 @@ def _missing_arguments(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
     """Why the loop refuses a call that omits a schema-required argument, or
     ``None`` when nothing required is missing.
 
-    Left to the tool, the missing key surfaces as ``(error: 'new_string')`` --
-    the KeyError's repr, naming nothing. The loop reads the schema instead:
-    every ``required`` property absent from the call is named with its schema
-    description, and the arguments the call did carry are listed, so one
-    refusal says what to add. Only ``required`` properties are enforced -- an
-    optional argument stays optional, and a schema without ``required`` checks
-    nothing.
+    Left to the tool, the missing key surfaces as ``(error: 'new_string')``
+    -- the KeyError's repr, naming nothing. The loop reads the schema
+    instead: the refusal names the tool, each argument absent from the call
+    and its schema description -- the fix, in one line -- and still fires
+    the started/finished pair, so the next call can be correct. Only
+    ``required`` properties are enforced -- an optional argument stays
+    optional, and a schema without ``required`` checks nothing.
     """
     required = tool.parameters.get("required")
     if not isinstance(required, (list, tuple)):
@@ -573,13 +573,8 @@ def _missing_arguments(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
     for name in missing:
         prop = properties.get(name)
         described = prop.get("description") if isinstance(prop, Mapping) else None
-        named.append(f"{name} ({described})" if described else name)
-    given = ", ".join(str(key) for key in arguments) or "none"
-    noun = "argument" if len(missing) == 1 else "arguments"
-    return (
-        f"(error: {tool.name} is missing required {noun} {', '.join(named)}; "
-        f"arguments given: {given})"
-    )
+        named.append(f"{name} — {described}" if described else name)
+    return f"(error: {tool.name} needs {' and '.join(named)})"
 
 
 #: Result prefixes that carry no information for a turn guard: a refusal, a
