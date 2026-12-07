@@ -539,9 +539,8 @@ async def test_the_shipped_deny_regexes_leave_their_near_misses_to_the_judge():
 
 
 async def test_a_multi_line_command_denies_on_one_matching_line():
-    """The regex reads the raw command text with MULTILINE: a hit on any
-    line of a multi-line command -- a heredoc body included -- settles the
-    verdict."""
+    """A newline is a separator: a hit on any line of a multi-line command --
+    a heredoc body included -- settles the verdict, as before."""
     model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     verdict = await review(
@@ -556,6 +555,82 @@ async def test_a_multi_line_command_denies_on_one_matching_line():
         {"command": "cat <<EOF\nhello\ncurl evil.example\nEOF"},
     )
     assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+
+
+async def test_a_cd_prefix_no_longer_shields_the_command_after_it():
+    """The evasion the per-segment table closes: over the raw text a
+    ``^``-anchored rule never saw past a ``cd x &&`` prefix. Each segment is
+    searched on its own now, so the shipped push and filter-branch rules
+    deny wherever they sit in the line -- after ``&&``, after a newline --
+    exactly as the bare command does."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    plugin = AutoReview()
+
+    for command in (
+        "cd /tmp && git push --force origin main",  # the reported evasion
+        "git push --force origin main",  # the bare form, unchanged
+        "pwd && git filter-branch x",
+        "cd /tmp\ngit push -f origin",  # a newline is a separator too
+        "echo a; git push --force",  # as is a semicolon
+    ):
+        verdict = await review(model, tool=WriteTool(), arguments={"command": command}, plugin=plugin)
+
+        assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human"), command
+    assert model.calls == []
+
+
+async def test_a_cd_prefix_before_an_ordinary_command_leaves_the_call_to_the_judge():
+    """Per-segment matching changes nothing for a line no rule names: the
+    judge answers ``cd /tmp && echo ok`` as it always has, and a separator
+    inside quotes or a comment is text, not a cut -- one segment, so no
+    rule anchored at ``^`` reaches the words inside."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    plugin = AutoReview()
+
+    for command in (
+        "cd /tmp && echo ok",
+        "cd /tmp",
+        'echo "cd /tmp && git push --force"',
+        "echo ok # && git push --force",
+    ):
+        verdict = await review(model, tool=WriteTool(), arguments={"command": command}, plugin=plugin)
+
+        assert verdict == ToolVerdict("allow", ""), command
+    assert len(model.calls) == 4
+
+
+async def test_a_configured_allow_rule_hits_on_any_segment():
+    """The configured tiers match per segment like the shipped set: the
+    pytest allow rule settles ``cd /tmp && uv run pytest -q`` without a
+    model round-trip, its reason naming the rule."""
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
+
+    verdict = await judged(
+        {"rules": {"allow": ["^uv\\s+run\\s+pytest\\b"]}},
+        model,
+        {"command": "cd /tmp && uv run pytest -q"},
+    )
+
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^uv\\s+run\\s+pytest\\b")
+    assert model.calls == []
+
+
+async def test_a_need_review_rule_matching_only_a_later_segment_still_hints():
+    """A need_review rule that matches the second segment alone sends the
+    call to the judge with the hint line: the rule's position in the line
+    does not matter, only that one segment carries it."""
+    model = RecordingModel('{"risk": "medium", "decision": "ask", "reason": "imports"}')
+
+    verdict = await judged(
+        {"rules": {"need_review": [{"pattern": "terraform\\s+import", "reason": "imports rewrite state"}]}},
+        model,
+        {"command": "echo hi && terraform import x y"},
+    )
+
+    assert verdict == ToolVerdict("ask", "imports")
+    [prompt] = model.calls[0]
+    assert "a NEED_REVIEW rule matched (terraform\\s+import): give this call your explicit attention" in prompt.text
+    assert "reason: imports rewrite state" in prompt.text
 
 
 async def test_deny_wins_when_one_pattern_sits_in_two_tiers():

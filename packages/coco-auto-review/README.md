@@ -56,11 +56,14 @@ implementation of the same hook.
 
 Before the judge sits a deterministic rule table: three tiers of regex
 rules -- `rules.allow`, `rules.deny`, `rules.need_review` -- plus a shipped
-deny set of the same shape (`default_rules`). Matching is mechanical: every
-pattern is a regex searched against the raw `command` argument text with
-MULTILINE -- no shell involvement; `^` and `$` anchor the lines of a
-multi-line command (a heredoc body included), and a pattern may span lines
-with an explicit `\n`. A deny or allow hit settles the verdict with zero
+deny set of the same shape (`default_rules`). Matching is mechanical: the
+`command` text is split on the shell's separators -- `&&`, `||`, `;`, `|`,
+`&` and newlines, quoted spans and comments blanked first -- and every
+pattern is searched over each segment; a rule hits when its pattern matches
+any one segment, so `cd /tmp && git push --force` denies like the bare push
+and a `cd` prefix hides nothing. `^` and `$` anchor the segment (a heredoc
+body line is a segment too); no shell is involved. A deny or allow hit
+settles the verdict with zero
 model round-trips -- deny wins over allow -- a need_review hit sends the
 call to the judge with one extra line in its prompt -- the rule's name plus
 an attention marker -- and a miss falls through to the judge unchanged.
@@ -120,9 +123,10 @@ without the judge is the operator's decision, never a default.
 `rules` is the deterministic table consulted before the judge: `allow`,
 `deny` and `need_review` hold regex rules, each entry a bare string
 (`"^uv\\s+run\\s+pytest\\b"`) or a table (`pattern` with an optional
-`reason`). Matching is mechanical -- every pattern is searched against the
-raw command text with MULTILINE, no shell involvement; `^` and `$` anchor
-lines and an explicit `\n` spans them. The tiers read in verdict order: a
+`reason`). Matching is mechanical -- every pattern is searched over each
+segment of the raw command text, split on `&&`, `||`, `;`, `|`, `&` and
+newlines; no shell involvement, and `^` and `$` anchor the segment. The
+tiers read in verdict order: a
 deny hit settles the call as denied (the entry's `reason`, or the standard
 text "destructive beyond the working tree; ask the human" when the entry
 carries none), an allow hit settles it as allowed (the entry's `reason`, or

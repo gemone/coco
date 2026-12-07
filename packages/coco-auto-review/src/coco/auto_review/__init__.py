@@ -14,10 +14,13 @@ reason riding the question.
 Before the judge sits a deterministic rule table: three configured tiers of
 regex rules -- ``allow``, ``deny``, ``need_review`` -- plus a shipped deny set
 of the same shape, active while ``default_rules`` is true. Matching is
-mechanical: every pattern is ``re.search`` over the raw ``command`` argument
-text with ``re.MULTILINE`` -- no shell involvement; ``^`` and ``$`` anchor the
-lines of a multi-line command (a heredoc body included), and a pattern may span
-lines with an explicit ``\\n``. A deny or allow hit settles the verdict with
+mechanical: the ``command`` argument is split on the shell's separators --
+``&&``, ``||``, ``;``, ``|``, ``&`` and a newline, quoted spans and comments
+blanked first so a separator inside quotes is text -- and every pattern is
+``re.search`` over each segment; a rule hits when its pattern matches ANY
+segment, so ``cd /tmp && git push --force`` denies like the bare push would.
+``^`` and ``$`` anchor the segment (a heredoc body line is a segment too), and
+no shell is involved. A deny or allow hit settles the verdict with
 zero model round-trips -- deny wins over allow -- a need_review hit sends the
 call to the judge with a one-line hint riding the prompt, and a miss falls
 through to the judge unchanged. The table is convenience, not a security
@@ -106,6 +109,87 @@ def _cache_key(name: str, arguments: dict) -> str:
     return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
 
 
+#: The separators a command is split on before the table reads it: the
+#: shell's chain, pipe, background and newline operators, longest first so
+#: ``&&`` is never two ``&`` and ``||`` never two ``|``.
+_SEPARATORS = ("&&", "||", "|&", ";", "|", "&", "\n")
+
+
+def _blanked(command: str) -> str:
+    """``command`` with what the shell takes as text -- a quoted span, a
+    comment -- blanked to spaces, length preserved: the view the separators
+    are read off, so ``echo "a && b"`` is one segment and a ``;`` inside a
+    comment cuts nothing. A backslash steps over the character it quotes."""
+    view = list(command)
+    index, size = 0, len(command)
+    while index < size:
+        char = command[index]
+        if char == "\\" and index + 1 < size:
+            index += 2
+            continue
+        if char in "'\"":
+            end = index + 1
+            while end < size:
+                here = command[end]
+                end += 1
+                if char == '"' and here == "\\" and end < size:
+                    end += 1
+                    continue
+                if here == char:
+                    break
+            view[index:end] = " " * (end - index)
+            index = end
+            continue
+        if char == "#" and (index == 0 or command[index - 1].isspace()):
+            end = command.find("\n", index)
+            end = size if end == -1 else end
+            view[index:end] = " " * (end - index)
+            index = end
+            continue
+        index += 1
+    return "".join(view)
+
+
+def _segments(command: str) -> tuple[str, ...]:
+    """The command split on the shell's separators, quote-aware: the pieces
+    the table matches against, one search per piece.
+
+    The separators are read off ``_blanked``'s view and each segment is cut
+    out of the original text, stripped; empty segments drop. A one-segment
+    command is matched exactly as a bare command always was -- the shipped
+    ``^`` anchors bind the segment, which is what makes a ``cd x &&`` prefix
+    stop shielding the command after it. A newline is a separator, so a
+    heredoc body's lines are segments like any other. Substitutions,
+    arithmetic and escapes are not interpreted: the table stays convenience,
+    not a security boundary.
+    """
+    view = _blanked(command)
+    segments: list[str] = []
+    start, index = 0, 0
+    while index < len(view):
+        separator = next(
+            (candidate for candidate in _SEPARATORS if view.startswith(candidate, index)),
+            None,
+        )
+        if separator is None:
+            index += 1
+            continue
+        piece = command[start:index].strip()
+        if piece:
+            segments.append(piece)
+        index += len(separator)
+        start = index
+    piece = command[start:].strip()
+    if piece:
+        segments.append(piece)
+    return tuple(segments)
+
+
+def _hits(pattern: re.Pattern[str], segments: tuple[str, ...]) -> bool:
+    """Whether ``pattern`` matches any one of the command's segments."""
+    return any(pattern.search(segment) for segment in segments)
+
+
 #: The shipped deny table, active while ``default_rules`` is true: a flat,
 #: shell-agnostic tuple of REGEXES -- the destructive families the table
 #: settles without a judge round-trip. Each ships with the standard reason
@@ -146,15 +230,16 @@ def _compile(entries: Iterable[str | ReviewRule]) -> tuple[tuple[re.Pattern[str]
     """The rule entries as ``(compiled pattern, reason)`` pairs, compiled once.
 
     A bare string is a pattern with no reason; a table entry brings its own.
-    Every pattern compiles with ``re.MULTILINE`` -- ``^`` and ``$`` anchor
-    the lines of a multi-line command -- and an un-compilable pattern is a
-    loud setup failure naming the pattern and the regex engine's complaint.
+    Every pattern compiles plain -- it is searched over one segment at a
+    time (``_segments``), so ``^`` and ``$`` anchor that segment -- and an
+    un-compilable pattern is a loud setup failure naming the pattern and the
+    regex engine's complaint.
     """
     pairs: list[tuple[re.Pattern[str], str]] = []
     for entry in entries:
         pattern, reason = (entry, "") if isinstance(entry, str) else (entry.pattern, entry.reason)
         try:
-            compiled = re.compile(pattern, re.MULTILINE)
+            compiled = re.compile(pattern)
         except re.error as exc:
             raise ConfigError(f"auto-review rule {pattern!r} is not a valid regex: {exc}") from exc
         pairs.append((compiled, reason))
@@ -178,12 +263,13 @@ def _hint_line(hint: _Hint | None) -> str:
 class ReviewRule(Section, frozen=True):
     """One table entry in table shape: ``pattern`` with an optional ``reason``.
 
-    ``pattern`` is a REGEX, never empty: ``re.search`` over the raw command
-    text, the source as written (``mkfs``, ``dd\\s+(if=|of=)``, ``^curl``);
-    an un-compilable pattern is a loud setup failure naming the pattern.
-    ``reason`` rides the verdict the hit produces; a deny without one takes
-    the standard text. A bare string in a rule list is this table with
-    ``pattern`` alone.
+    ``pattern`` is a REGEX, never empty: ``re.search`` over each segment of
+    the ``command`` text -- split on ``&&``, ``||``, ``;``, ``|``, ``&`` and
+    newlines -- with ``^`` and ``$`` anchoring the segment, the source as
+    written (``mkfs``, ``dd\\s+(if=|of=)``, ``^curl``); an un-compilable
+    pattern is a loud setup failure naming the pattern. ``reason`` rides the
+    verdict the hit produces; a deny without one takes the standard text. A
+    bare string in a rule list is this table with ``pattern`` alone.
     """
 
     pattern: Annotated[str, msgspec.Meta(min_length=1)]
@@ -222,20 +308,24 @@ class AutoReviewConfig(Section, frozen=True):
     ``rules`` is the deterministic rule table consulted before the judge:
     ``allow``, ``deny`` and ``need_review`` hold REGEX rules -- each a bare
     string (``"^uv\\s+run\\s+pytest\\b"``) or a ``pattern``/``reason`` table
-    -- whose pattern is ``re.search`` over the raw ``command`` argument text
-    with ``re.MULTILINE``: no shell involvement, ``^`` and ``$`` anchor the
-    lines of a multi-line command, an explicit ``\\n`` in a pattern spans
-    lines. The tiers read in the verdict order: a deny hit settles the call
-    as denied, an allow hit settles it as allowed (the entry's ``reason``,
-    or ``allowed by auto-review rule <pattern>`` when the entry is a bare
-    string), a need_review hit sends the call to the judge with the prompt
-    carrying one line -- ``a NEED_REVIEW rule matched (<pattern>): give
-    this call your explicit attention`` -- plus ``reason: <reason>`` when
-    the rule carries one, and only a miss through all three gets exactly
-    the judge the section's other fields configure. Deny wins: the deny
-    tier reads first, so the same pattern in ``deny`` and ``allow`` denies.
-    Only tools carrying a ``command`` argument meet the table; any other
-    tool goes to the judge untouched.
+    -- matched against the raw ``command`` argument text mechanically, no
+    shell involved: the text is split on ``&&``, ``||``, ``;``, ``|``, ``&``
+    and newlines (a separator inside quotes or a comment is text, not a
+    cut), and every pattern is ``re.search`` over each segment; a rule hits
+    when its pattern matches any one segment, so ``cd /tmp && git push
+    --force`` hits like the bare push and a ``cd`` prefix hides nothing.
+    ``^`` and ``$`` anchor the segment. The tiers read in the verdict order:
+    a deny hit settles the call as denied, an allow hit settles it as
+    allowed (the entry's ``reason``, or ``allowed by auto-review rule
+    <pattern>`` when the entry is a bare string), a need_review hit sends
+    the call to the judge with the prompt carrying one line -- ``a
+    NEED_REVIEW rule matched (<pattern>): give this call your explicit
+    attention`` -- plus ``reason: <reason>`` when the rule carries one, and
+    only a miss through all three gets exactly the judge the section's other
+    fields configure. Deny wins: the deny tier reads first, so the same
+    pattern in ``deny`` and ``allow`` denies. Only tools carrying a
+    ``command`` argument meet the table; any other tool goes to the judge
+    untouched.
 
     ``default_rules`` (default true) ships the destructive-family deny set,
     one flat shell-agnostic tuple of regexes: ``^git\\s+push\\b[^|;&]*\\s(--force\\b|-f\\b)``
@@ -245,7 +335,8 @@ class AutoReviewConfig(Section, frozen=True):
     ``\\bdd\\s+(if=|of=)`` (raw device writes), ``^Format-Volume\\b``,
     ``^Clear-Disk\\b``, ``^Initialize-Disk\\b`` (whole destructive cmdlet
     families) and ``^Remove-Item\\b[^|;&]*-Recurse`` (recursive deletes,
-    any flag order). Each denied as "destructive
+    any flag order); each ``^`` anchors a segment, so the rule hits wherever
+    the command sits in the line. Each denied as "destructive
     beyond the working tree; ask the human". The configured tiers sit
     before this set, so a user allow or need_review rule carves exceptions
     out of it (a need_review ``dd\\s+if=.*\\.iso`` turns the shipped ``dd``
@@ -307,28 +398,33 @@ class AutoReview(Plugin):
     def _table(self, command: str) -> ToolVerdict | _Hint | None:
         """The table against one command; ``None`` is a miss.
 
-        The tiers read in the verdict order -- configured deny, configured
-        allow, configured need_review, the shipped deny set -- and the first
-        search hit over the raw command text settles the outcome: a deny or
+        The command is split on the shell's separators first (``_segments``)
+        and every pattern is searched over each segment: a rule hits when its
+        pattern matches any one of them, so ``cd /tmp && git push --force``
+        meets the shipped push rule exactly as the bare push does -- a
+        prefix hides nothing. The tiers read in the verdict order --
+        configured deny, configured allow, configured need_review, the
+        shipped deny set -- and the first hit settles the outcome: a deny or
         allow hit is the verdict itself, a need_review hit is the hint the
         judge's prompt carries, and only a miss through all four reaches
         ``None``. Deny wins conflicts between tiers by construction: the
         deny tier reads first. Matching is mechanical -- no shell
-        involvement, no subcommand splitting: quoting, comments and
-        substitutions read as literal characters, which is why the table is
-        convenience, not a security boundary.
+        involvement: quoting, comments and substitutions read as literal
+        characters, which is why the table is convenience, not a security
+        boundary.
         """
+        segments = _segments(command)
         for pattern, reason in self._denies:
-            if pattern.search(command):
+            if _hits(pattern, segments):
                 return ToolVerdict("deny", reason)
         for pattern, reason in self._allows:
-            if pattern.search(command):
+            if _hits(pattern, segments):
                 return ToolVerdict("allow", reason or f"allowed by auto-review rule {pattern.pattern}")
         for pattern, reason in self._needs:
-            if pattern.search(command):
+            if _hits(pattern, segments):
                 return _Hint(pattern.pattern, reason)
         for pattern, reason in self._shipped:
-            if pattern.search(command):
+            if _hits(pattern, segments):
                 return ToolVerdict("deny", reason)
         return None
 
