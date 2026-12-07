@@ -23,6 +23,20 @@ class Tool(Protocol):
     A result goes back to the model as ``Message.tool``; a tool reports
     failure by raising, and the loop turns the exception into the result
     text.
+
+    A tool may also declare ``aliases: Mapping[str, str]``, each accepted
+    argument name mapped onto the canonical one it stands for
+    (``{"workdir": "work_path"}``). Aliases exist for models whose training
+    prior uses a different name than the schema's: a weak free model sent
+    ``workdir`` to ``run_command`` in 14 of 15 probes, whatever the
+    description said, and every refusal cost a round. The loop maps a
+    declared alias onto the canonical name before it checks the call, so the
+    call runs and ``run()`` reads one name only; the alias stays out of the
+    schema, since the model is not asked to learn it. A hit is silent, and
+    given both the alias and the canonical name the canonical one wins. The
+    attribute is read with ``getattr`` rather than declared here: a protocol
+    member with a default is still required of every structural match, and
+    declaring it would break every tool that aliases nothing.
     """
 
     name: str

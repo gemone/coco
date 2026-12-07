@@ -92,7 +92,11 @@ session ends.
 
 `work_path` is the directory the command runs in: an existing directory
 inside the working tree or the platform temp directory, `~` expanded and
-symlinks resolved; empty (the default) is the working tree itself. A path
+symlinks resolved; empty (the default) is the working tree itself. `workdir`
+is accepted as an alias: a weak free model sent it in 14 of 15 probes
+whatever the description said, so the loop maps it onto `work_path` before
+the call is checked, and the call runs where the model meant instead of
+earning a refusal. A path
 that is no directory, or outside both scopes, is refused with the scopes
 named, and the subprocess (a background task too) runs in the resolved
 directory. Every result states where it ran -- `(in <path>)` closes the head

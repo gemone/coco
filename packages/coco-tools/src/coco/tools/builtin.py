@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import PIPE
+from types import MappingProxyType
 from typing import Annotated, Any
 
 import anyio
@@ -1752,7 +1753,18 @@ class RunCommand:
     across directories is separate calls, each with its own ``work_path``.
     The directory is resolved before the policy reads the line, and handed
     to it: a ``cp``/``mv`` target is judged where the shell will find it.
+
+    ``workdir`` is a declared alias of ``work_path`` (``aliases``, the
+    ``Tool`` contract): a weak free model sent ``workdir`` in 14 of 15
+    probes whatever the description said, and the refusal that met it cost
+    a round each time. The loop maps the alias onto ``work_path`` before
+    the call is checked, so ``run()`` reads ``work_path`` only and the
+    schema stays without the alias.
     """
+
+    #: Declared argument aliases (``Tool``): the prior's name -> the
+    #: canonical one. A proxy: the mapping is the class's constant.
+    aliases: Mapping[str, str] = MappingProxyType({"workdir": "work_path"})
 
     def __init__(
         self,
@@ -1818,7 +1830,8 @@ class RunCommand:
                         "directory inside the working tree or the system temp "
                         "directory (~ expanded); empty runs in the working "
                         "tree. Set it instead of cd -- a cd segment is "
-                        "refused (\"src\" runs the command in <tree>/src)"
+                        "refused (\"src\" runs the command in <tree>/src); "
+                        "workdir is accepted as an alias"
                     ),
                 },
             },

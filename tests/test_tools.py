@@ -528,6 +528,19 @@ async def test_run_command_runs_in_the_declared_work_path(tmp_path, monkeypatch)
     await builtin.Task().run({"action": "stop", "id": task_id})
 
 
+def test_run_command_declares_workdir_as_an_alias_outside_the_schema():
+    """The alias is declared on the tool and kept out of the schema: the loop
+    reads the declaration and maps the call, so the model is never asked to
+    learn a second name -- it already sends this one."""
+    tool = builtin.RunCommand()
+
+    assert tool.aliases == {"workdir": "work_path"}
+    assert "workdir" not in tool.parameters["properties"]
+    assert "workdir is accepted as an alias" in (
+        tool.parameters["properties"]["work_path"]["description"]
+    )
+
+
 async def test_run_path_expands_the_home_tilde(tmp_path, monkeypatch):
     """``~`` expands: with ``HOME`` inside the tree, ``work_path="~"`` runs
     in it; with ``HOME`` outside both scopes it is refused like any other

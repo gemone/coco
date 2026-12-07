@@ -582,12 +582,13 @@ def _unknown_argument(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
     schema, or ``None`` when every key is one of its ``properties``.
 
     A tool reads the keys it knows and ignores the rest, so a key the model
-    invented -- ``workdir`` for ``run_command``'s ``work_path`` -- ran the
-    command in the wrong directory and said nothing. The refusal names the
-    key; the schema is already in the model's context, so it is the fix and
-    no list of the real arguments rides along. A schema without
-    ``properties`` names nothing to check against and the call goes on as
-    it did."""
+    invented -- ``dry_run`` for ``run_command`` -- ran the call as if it had
+    not been sent. A declared alias was mapped onto its canonical name
+    first (``_with_aliases``), so it never reaches this check as an invented
+    key. The refusal names the key; the schema is already in the model's
+    context, so it is the fix and no list of the real arguments rides along.
+    A schema without ``properties`` names nothing to check against and the
+    call goes on as it did."""
     properties = tool.parameters.get("properties")
     if not isinstance(properties, Mapping):
         return None
@@ -595,6 +596,30 @@ def _unknown_argument(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
     if not unknown:
         return None
     return f"(error: {tool.name} does not take {' and '.join(unknown)} — its schema lists the arguments)"
+
+
+def _with_aliases(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
+    """``arguments`` with every alias the tool declares mapped onto its
+    canonical name, in call order.
+
+    ``aliases`` (``Tool``) names the keys a model's prior sends instead of
+    the schema's: ``run_command`` takes ``workdir`` for ``work_path``. The
+    mapping runs before the schema checks, so an alias is neither an unknown
+    key nor a second name the checks must know, and everything downstream --
+    ``run()``, the rule hooks, the review, the gate preview -- reads the
+    canonical name. Given both names, the canonical value wins and the alias
+    is dropped. A tool that declares nothing, or whose call carries none of
+    its aliases, gets its dictionary back untouched."""
+    aliases = getattr(tool, "aliases", {})
+    if not aliases or not any(name in aliases for name in arguments):
+        return arguments
+    resolved: dict[str, Any] = {}
+    for name, value in arguments.items():
+        canonical = aliases.get(name, name)
+        if canonical in resolved and canonical != name:
+            continue
+        resolved[canonical] = value
+    return resolved
 
 
 #: Result prefixes that carry no information for a turn guard: a refusal, a
@@ -1838,7 +1863,10 @@ class AgentLoop(Plugin, Loop):
         missing or unknown arguments, policy deny, ``ask`` with no gate, the
         operator's
         no, a ``deny`` review, an ``ask`` review refused or escalated with no gate
-        -- comes back as the final result text. A reviewer's pass is the
+        -- comes back as the final result text. An alias the tool declares is
+        mapped onto its canonical name before the argument checks, so a call
+        a model sent under the prior's name runs like the canonical one. A
+        reviewer's pass is the
         approval: it short-circuits the gate, so an ``ask``-policy call runs
         with no operator prompt. Anything short of a pass -- no reviewer, a
         failing one -- falls through to the gate. A call that passes
@@ -1853,6 +1881,7 @@ class AgentLoop(Plugin, Loop):
             return f"(invalid arguments: {exc})"
         if not isinstance(arguments, dict):
             return "(invalid arguments: the arguments must be a JSON object)"
+        arguments = _with_aliases(tool, arguments)
         refusal = _missing_arguments(tool, arguments) or _unknown_argument(tool, arguments)
         if refusal is not None:
             return refusal

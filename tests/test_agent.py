@@ -2232,7 +2232,9 @@ class ThingTools(ToolPlugin):
 
 class StrictTool(ThingTool):
     """A stub with a real schema: the loop's missing-argument refusal reads
-    its ``required`` list and its properties' descriptions."""
+    its ``required`` list and its properties' descriptions. It declares one
+    alias, ``file`` for the required ``path``, so an aliased call satisfies
+    the required list under the canonical name."""
 
     name = "strict_thing"
     description = "demands its arguments"
@@ -2246,6 +2248,8 @@ class StrictTool(ThingTool):
             "required": ["path", "new_string"],
         }
     )
+    #: A proxy, like the schema: the mapping is the class's constant.
+    aliases: Mapping[str, str] = MappingProxyType({"file": "path"})
     ran_with: ClassVar[list[dict[str, Any]]] = []
 
 
@@ -2263,7 +2267,8 @@ class CommandTool:
     """A shell-command stub in ``run_command``'s shape -- the loop's command
     rules key on the command argument, and its schema is ``run_command``'s
     own property names, so a key the model invents meets the schema check
-    the real tool would give it; its run is recorded."""
+    the real tool would give it; its run is recorded. Its alias table is the
+    real tool's too: ``workdir`` stands for ``work_path``."""
 
     name = "run_command"
     description = "runs one bash command"
@@ -2279,6 +2284,7 @@ class CommandTool:
             "required": ["command"],
         }
     )
+    aliases: Mapping[str, str] = MappingProxyType({"workdir": "work_path"})
     read_only = False
     ran_with: ClassVar[list[dict[str, Any]]] = []
 
@@ -3849,10 +3855,12 @@ async def test_every_invented_key_is_named():
     assert StrictTool.ran_with == []
 
 
-async def test_run_command_refuses_the_invented_workdir_and_keeps_work_path():
-    """The live finding: a model sending ``workdir`` to ``run_command`` had
-    the key ignored and the command run in the working tree. The refusal
-    names the key; the declared ``work_path`` passes as before."""
+async def test_run_command_takes_workdir_as_the_declared_alias_of_work_path():
+    """The live finding: a weak model sent ``workdir`` to ``run_command`` in
+    14 of 15 probes, and the refusal that met it cost a round each time. The
+    tool declares the alias, the loop maps it onto ``work_path`` before the
+    schema check, and the tool runs with the canonical name -- the event
+    still shows the call as the model sent it."""
     outcome = await scripted_turn(
         Message.agent(
             "",
@@ -3860,21 +3868,70 @@ async def test_run_command_refuses_the_invented_workdir_and_keeps_work_path():
                 ToolCall(id="t1", name="run_command", arguments='{"command": "pwd", "workdir": "docs"}'),
             ),
         ),
-        Message.agent(
-            "",
-            tool_calls=(
-                ToolCall(id="t2", name="run_command", arguments='{"command": "pwd", "work_path": "docs"}'),
-            ),
-        ),
         Message.agent("done"),
         tool_plugin=CommandTools,
     )
 
-    assert outcome.session.messages[2].content == (
-        "(error: run_command does not take workdir — its schema lists the arguments)"
-    )
-    assert CommandTool.ran_with == [{"command": "pwd", "work_path": "docs"}], "only the declared call ran"
     assert outcome.failure is None
+    assert outcome.session.messages[2].content == "ran", "no refusal: the call ran"
+    assert CommandTool.ran_with == [{"command": "pwd", "work_path": "docs"}], (
+        "run() reads the canonical name only"
+    )
+    started = next(e for e in outcome.events if e.kind is EventKind.TOOL_STARTED)
+    assert (started.detail or {})["args"] == '{"command": "pwd", "workdir": "docs"}', (
+        "the event carries the call as sent"
+    )
+    assert outcome.session.messages[-1].content == "done"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ('{"command": "pwd", "work_path": "a", "workdir": "b"}', {"command": "pwd", "work_path": "a"}),
+        ('{"command": "pwd", "workdir": "b", "work_path": "a"}', {"command": "pwd", "work_path": "a"}),
+    ],
+)
+async def test_the_canonical_name_wins_over_the_alias_whatever_the_order(
+    arguments: str, expected: dict[str, Any]
+):
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments=arguments),)),
+        Message.agent("done"),
+        tool_plugin=CommandTools,
+    )
+
+    assert outcome.failure is None
+    assert CommandTool.ran_with == [expected]
+    assert outcome.session.messages[2].content == "ran"
+
+
+async def test_an_alias_fills_a_required_argument_under_its_canonical_name():
+    """A second alias on another tool: ``strict_thing`` declares ``file`` for
+    its required ``path``, so a call carrying ``file`` passes the required
+    check and the tool sees ``path`` -- while a key that is nobody's alias
+    is still named as invented."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id="t1", name="strict_thing", arguments='{"file": "f.txt", "new_string": "x"}'),
+                ToolCall(
+                    id="t2",
+                    name="strict_thing",
+                    arguments='{"file": "g.txt", "new_string": "y", "workdir": "docs"}',
+                ),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=StrictTools,
+    )
+
+    assert outcome.failure is None
+    assert StrictTool.ran_with == [{"path": "f.txt", "new_string": "x"}]
+    assert outcome.session.messages[2].content == "the content"
+    assert outcome.session.messages[3].content == (
+        "(error: strict_thing does not take workdir — its schema lists the arguments)"
+    )
 
 
 async def test_a_schema_without_properties_checks_nothing():
