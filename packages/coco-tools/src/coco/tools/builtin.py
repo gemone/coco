@@ -1084,32 +1084,43 @@ class ReadFile:
     def __init__(self) -> None:
         self.name = "read_file"
         self.description = (
-            "Read a text file from the working directory, search it for a "
-            "pattern, list a directory, or read a line range. Output is "
-            "clipped past 2000 lines or 256 KB; pattern and glob return at "
-            "most 200 matches. Every full read ends with a line carrying the "
-            "file's sha256 digest, line count and byte count -- pass that "
-            "digest as write_file's expected_digest to overwrite it. A repeat "
-            "read of an unchanged file returns a one-line digest instead of "
-            "the text."
+            "Read one text file under the working tree, or use the same call "
+            "to search it for a regular expression (pattern), list a directory "
+            "(glob), or read a line range (offset/limit). A full read ends with "
+            "the file's digest line -- (sha256:…, N lines, M bytes) -- the value "
+            "write_file demands as expected_digest to overwrite it; a partial "
+            "read (offset or limit), a pattern search and a listing carry none, "
+            "so read the whole file before an overwrite. Output is clipped past "
+            "2000 lines or 256 KB; a pattern search returns at most 200 "
+            "matches, a listing at most 200 entries. A repeat read of an "
+            "unchanged file returns only its digest line: pass force=true for "
+            "the text again."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "path relative to the working directory",
+                    "description": (
+                        "file path relative to the working tree (absolute "
+                        "allowed); the directory to list with glob; the file "
+                        "to search with pattern"
+                    ),
                 },
                 "pattern": {
                     "type": "string",
                     "description": (
-                        "regular expression; return matching lines as "
-                        "path:line: text instead of the file"
+                        "regular expression; return the matching lines as "
+                        "path:line: text instead of the file (at most 200 "
+                        "matches)"
                     ),
                 },
                 "glob": {
                     "type": "string",
-                    "description": "list files under path matching this glob instead of reading",
+                    "description": (
+                        "list the files under path (a directory) matching this "
+                        "glob instead of reading it (at most 200 entries)"
+                    ),
                 },
                 "offset": {
                     "type": "integer",
@@ -1243,23 +1254,30 @@ class WriteFile:
     def __init__(self, notify: AfterWrite | None = None) -> None:
         self.name = "write_file"
         self.description = (
-            "Create or overwrite a text file, creating parent directories. An "
-            "existing file is overwritten only with expected_digest, the "
-            "sha256:… value on the last line of your latest read_file of it: "
-            "a file that changed since that read is refused -- read_file it "
-            "again and retry with the digest it prints. A file that no longer "
-            "exists is created, no digest needed. To change part of an "
-            "existing file, use edit_file. The result carries a unified diff "
-            "of what an overwrite changed and the file's new digest, line "
-            "count and byte count, so you can check what landed without "
-            "reading the file again."
+            "Create or overwrite one text file, creating parent directories. "
+            "Overwriting an existing file needs expected_digest: the sha256:… "
+            "value on the last line of your latest full read_file of that file "
+            "(a read with offset or limit prints none, and a repeat read "
+            "prints only the digest line). Without it, or when the file "
+            "changed since that read, the write is refused and the refusal "
+            "names no digest -- read_file the file again and retry with the "
+            "value it prints. A file that no longer exists is created, no "
+            "digest needed. To change part of a file, use edit_file. The "
+            "result's first line says created or overwrote; a unified diff of "
+            "what an overwrite changed follows, then the file's new digest "
+            "line -- the expected_digest for your next overwrite, no re-read "
+            "needed."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "relative path; an existing file is overwritten",
+                    "description": (
+                        "file path relative to the working tree; an existing "
+                        "file is overwritten, missing parent directories are "
+                        "created"
+                    ),
                 },
                 "content": {
                     "type": "string",
@@ -1268,8 +1286,9 @@ class WriteFile:
                 "expected_digest": {
                     "type": "string",
                     "description": (
-                        "sha256:… digest from the last line of read_file; "
-                        "required when the file exists"
+                        "sha256:… digest from the last line of your latest "
+                        "full read_file of the file; required when the file "
+                        "exists, omitted for a new file"
                     ),
                 },
             },
@@ -1378,25 +1397,33 @@ class EditFile:
     def __init__(self, notify: AfterWrite | None = None) -> None:
         self.name = "edit_file"
         self.description = (
-            "Replace one exact occurrence of old_string in a file, or every "
-            "occurrence with replace_all=true. old_string must match the file "
-            "byte for byte, whitespace included; without replace_all it must "
-            "occur exactly once. The result carries a unified diff of the "
-            "change and the file's new digest, line count and byte count, so "
-            "you can check what landed without reading the file again. "
-            "Several edits to one file in one round land one after the other."
+            "Replace an exact occurrence of old_string in a file with "
+            "new_string -- every occurrence with replace_all=true, which the "
+            "result counts; without it old_string must occur exactly once. "
+            "old_string must match the file byte for byte, whitespace "
+            "included: copy it from read_file's output; on a miss the error "
+            "names the lines that match modulo whitespace, or the closest "
+            "line. new_string may be empty, to delete. No digest and no prior "
+            "read are needed. The result's first line says edited; a unified "
+            "diff of the change follows, then the file's new digest line -- "
+            "no re-read needed. Several edits to one file in one round apply "
+            "one after the other."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "relative path"},
+                "path": {"type": "string", "description": "file path relative to the working tree"},
                 "old_string": {
                     "type": "string",
-                    "description": "exact text to replace; must occur exactly once in the file",
+                    "description": (
+                        "exact text to replace, copied byte for byte from "
+                        "read_file's output; must occur exactly once unless "
+                        "replace_all=true"
+                    ),
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "replacement text",
+                    "description": "replacement text; empty deletes old_string",
                 },
                 "replace_all": {
                     "type": "boolean",
@@ -1743,31 +1770,45 @@ class RunCommand:
         self._servants = dict(servants or {})
         self.name = "run_command"
         self.description = (
-            "Run a shell command with the platform's shell (bash, "
-            "PowerShell on Windows) and return its exit code and "
-            "output; foreground runs default to 60 s, cap at 180 s, and a "
-            "timeout kills the process group, so use background=true for "
-            "longer work. The command runs in work_path (default the "
-            "working tree) and every result names that directory; a cd "
-            "inside the command is refused -- set work_path instead. "
-            "Change files with the file tools, not the shell."
+            "Run one command line with the platform's shell (bash; PowerShell "
+            "on Windows) and return its exit code, stdout and stderr; a "
+            "non-zero exit is data, not a failure. The command runs in "
+            "work_path -- a directory inside the working tree or the system "
+            "temp directory, the working tree when omitted; to run inside a "
+            "subdirectory set work_path to it (work_path=\"src\" runs in "
+            "<tree>/src): a cd, pushd or popd segment is refused, and every "
+            "result carries (in <path>). Foreground runs "
+            "default to 60 s and cap at 180 s; a timeout kills the process "
+            "group and keeps the partial output -- for longer work pass "
+            "background=true and read the task with the task tool. The "
+            "dedicated tools answer the rest: cat, head, tail and grep over "
+            "files are served through read_file, ls through glob, a plain "
+            "curl through web_fetch; shell file writes (>, >>, tee, sed -i, "
+            "open(..., 'w')) and heredoc input are refused -- write the "
+            "content with write_file, edit with edit_file, then run the "
+            "file. Each output stream is clipped past 30000 characters."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "the command line for the platform shell",
+                    "description": "one command line for the platform shell",
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "seconds",
+                    "description": (
+                        "seconds a foreground run may take before it is "
+                        "killed, partial output kept; default 60, capped at "
+                        "the configured cap (180 by default); a background "
+                        "task ignores it"
+                    ),
                 },
                 "background": {
                     "type": "boolean",
                     "description": (
                         "run as a background task and return its task id "
-                        "instead of waiting"
+                        "instead of waiting; read it with the task tool"
                     ),
                 },
                 "work_path": {
@@ -1776,7 +1817,8 @@ class RunCommand:
                         "the directory the command runs in: an existing "
                         "directory inside the working tree or the system temp "
                         "directory (~ expanded); empty runs in the working "
-                        "tree. Set it instead of cd -- a cd segment is refused"
+                        "tree. Set it instead of cd -- a cd segment is "
+                        "refused (\"src\" runs the command in <tree>/src)"
                     ),
                 },
             },
@@ -1925,22 +1967,36 @@ class Task:
 
     def __init__(self) -> None:
         self.name = "task"
-        self.description = "Inspect, read or stop a background task started by run_command."
+        self.description = (
+            "Inspect, read or stop a background task started by run_command "
+            "with background=true. action=list lists every task and needs no "
+            "id; status, logs and stop need the task id run_command returned. "
+            "status reports running or the exit code; logs returns the last "
+            "lines of the task's output (default 200, at most 1000); stop "
+            "kills the task's process group and reports its exit code."
+        )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ["status", "logs", "stop", "list"],
-                    "description": "which task operation to run",
+                    "description": (
+                        "list: every task, no id needed; status: running or "
+                        "the exit code; logs: the last lines of output; stop: "
+                        "kill the task's process group"
+                    ),
                 },
                 "id": {
                     "type": "string",
-                    "description": "task id, as returned by run_command",
+                    "description": (
+                        "task id, as returned by run_command with "
+                        "background=true; required for status, logs and stop"
+                    ),
                 },
                 "lines": {
                     "type": "integer",
-                    "description": "log lines to read, for action=logs",
+                    "description": "log lines to read, for action=logs (default 200, at most 1000)",
                 },
             },
             "required": ["action"],
@@ -1989,13 +2045,18 @@ class Glob:
 
     def __init__(self) -> None:
         self.name = "glob"
-        self.description = "List files matching a glob pattern, at most 200 entries."
+        self.description = (
+            "List the files (never directories) under the working tree that "
+            "match a glob pattern, sorted, one per line, at most 200 entries; "
+            "** searches recursively (**/*.py finds every Python file). Find "
+            "files by name here, by content with grep."
+        )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "glob pattern, relative to the working directory",
+                    "description": "glob pattern relative to the working tree; ** searches recursively",
                 }
             },
             "required": ["pattern"],
@@ -2026,8 +2087,12 @@ class Grep:
     def __init__(self) -> None:
         self.name = "grep"
         self.description = (
-            "Search files line by line for a regular expression, at most 200 "
-            "hits; files over 1 MB are skipped."
+            "Search every file under a directory (default the working tree), "
+            "recursively, line by line for a regular expression, and return "
+            "the hits as path:line: text, at most 200 hits over the first "
+            "2000 files; files over 1 MB are skipped and counted in a "
+            "trailing note. For one file's lines, read_file with pattern "
+            "searches it directly."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -2038,7 +2103,10 @@ class Grep:
                 },
                 "path": {
                     "type": "string",
-                    "description": "file or directory to search, default the working directory",
+                    "description": (
+                        "directory to search recursively, default the working "
+                        "directory (a single file: read_file with pattern)"
+                    ),
                 },
             },
             "required": ["pattern"],

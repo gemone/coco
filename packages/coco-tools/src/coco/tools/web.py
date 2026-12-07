@@ -135,16 +135,28 @@ class WebFetchTool:
         self._render = render or _playwright_html
         self.name = "web_fetch"
         self.description = (
-            "Fetch a URL over HTTP(S) and return the page's main content as "
+            "Fetch one URL over HTTP(S) and return the page's main content as "
             "Markdown, under a <title>…</title> first line when the page has "
-            "one. Set render=true for pages whose text only appears "
-            "after JavaScript runs (needs the render extra)."
+            "one. Plain text (a raw file, a JSON document) comes back "
+            "verbatim. A page with no extractable content answers with a note "
+            "and a 2000-character head of the raw HTML: retry with "
+            "render=true when the text only appears after JavaScript runs "
+            "(needs the render extra; without it the error names how to "
+            "enable it). An HTTP error names the URL and the status. Fetching "
+            "belongs here, never to curl or wget in run_command."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
-                "url": {"type": "string"},
-                "render": {"type": "boolean", "description": "run JavaScript first"},
+                "url": {"type": "string", "description": "the http:// or https:// address to fetch"},
+                "render": {
+                    "type": "boolean",
+                    "description": (
+                        "run JavaScript before extraction, for pages whose "
+                        "text only appears after it (needs the render extra); "
+                        "default false"
+                    ),
+                },
             },
             "required": ["url"],
         }
@@ -240,12 +252,15 @@ class WebSearchTool:
         self._get = get or _http_get
         self.name = "web_search"
         self.description = (
-            "Search the web and return the top results as 'title — url' lines."
+            "Search the web and return the top results as 'title — url' "
+            "lines -- titles and addresses only, no page text: web_fetch a "
+            "result to read it. Without a Brave key configured the keyless "
+            "backend is best-effort, and its error names what to configure."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
+                "query": {"type": "string", "description": "the search query"},
                 "count": {"type": "integer", "description": "results, default 8"},
             },
             "required": ["query"],

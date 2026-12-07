@@ -22,8 +22,9 @@ again, which is the way back after a compaction dropped them.
 
 `write_file` creates a file or overwrites one, and an overwrite needs
 `expected_digest`: the `sha256:…` value on the last line of the latest
-`read_file` of that file. A write composed from a stale read is refused with
-the digest the file actually has; a new file needs none. `edit_file` replaces
+`read_file` of that file. A write composed from a stale read is refused
+with no digest named -- the value can only come from a fresh read; a new
+file, or one that vanished since the read, needs none. `edit_file` replaces
 one exact occurrence of `old_string` (every occurrence with
 `replace_all=true`, counted in the result). Every write result carries a
 unified diff of what changed (one line of context, capped at 30 lines) and
