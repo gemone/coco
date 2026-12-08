@@ -218,6 +218,16 @@ class Context(Protocol):
         """
         ...
 
+    def config_home(self) -> Path:
+        """The user's configuration root, with the relocation lever honored
+        (``COCO_CONFIG_HOME``, then the platform's; the config has no say, as
+        the file that would declare it is the one found through it). The one
+        root a plugin reads the operator's deployed files from -- global
+        guidance, say -- so they sit where the core's own config.yaml does; a
+        plugin's own state files build on ``state_home()`` instead.
+        """
+        ...
+
     def secret(self, name: str) -> str | None:
         """Read a secret; plugins do not touch credential files or ``os.environ``.
 

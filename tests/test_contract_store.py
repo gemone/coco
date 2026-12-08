@@ -10,6 +10,7 @@ from coco.api.config import AppConfig, CoreConfig, PathsConfig
 from coco.api.context import Context
 from coco.api.errors import ContractViolation
 from coco.api.plugin import Plugin, StoreSlot
+from coco.core import paths
 from coco.core.yaml import write_yaml
 
 from conftest import real_ctx
@@ -171,3 +172,41 @@ def test_a_reload_that_moves_the_home_moves_the_next_grant(coco_home, monkeypatc
         ctx.reload()
         with ctx.installing("Storing"):
             assert ctx.store("history") == coco_home / name / "Storing" / "history"
+
+
+# --- the config home ----------------------------------------------------------
+
+
+def test_the_config_home_door_is_on_the_protocol():
+    """`ctx.config_home` is a Context door like `state_home`: declared on the
+    protocol so the contract is checkable before the core's implementation
+    lands."""
+    assert callable(getattr(Context, "config_home", None))
+
+
+def test_the_config_home_is_the_root_the_core_reads_its_own_config_from(coco_home):
+    """Under the fixture's ``COCO_CONFIG_HOME`` the door answers that root --
+    the same resolution the core's own ``config.yaml`` is found through, so a
+    plugin's deployed files sit beside the core's."""
+    ctx = real_ctx(Storing)
+
+    assert ctx.config_home() == coco_home
+    assert ctx.config_home() == paths.config_home() == paths.config_file().parent
+
+
+def test_the_config_home_ranks_environment_then_platform(tmp_path, monkeypatch):
+    """Two tiers, first match wins: ``COCO_CONFIG_HOME``, then the platform's
+    directory. ``core.paths`` has no say -- it declares the state and data
+    homes, and the file that would declare a config home is the one found
+    through it -- so a declared state home moves that door alone, and a
+    ``COCO_CONFIG_HOME`` set after construction moves the next call's answer."""
+    for var in LEVERS:
+        monkeypatch.delenv(var, raising=False)
+    declared = PathsConfig(state=str(tmp_path / "s"), data=str(tmp_path / "d"))
+    ctx = real_ctx(Storing, config=AppConfig(core=CoreConfig(paths=declared)))
+
+    assert ctx.config_home() == paths.config_home(), "the platform's directory"
+    assert ctx.state_home() == tmp_path / "s", "while the state home follows the config"
+
+    monkeypatch.setenv("COCO_CONFIG_HOME", str(tmp_path / "env"))
+    assert ctx.config_home() == tmp_path / "env", "the environment wins, read per call"

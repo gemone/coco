@@ -352,6 +352,15 @@ class RealContext(Context):
         next caller's answer too."""
         return paths.state_home(self._app_config.core.paths)
 
+    def config_home(self) -> Path:
+        """The user's configuration root, with the relocation lever honored:
+        ``COCO_CONFIG_HOME``, then the platform's. No config tier -- the file
+        that would declare it is the one found through it. The one root a
+        plugin reads the operator's deployed files from, so they sit where the
+        core's own configuration does; read per call, like ``state_home``, so
+        a relocated environment moves the next caller's answer too."""
+        return paths.config_home()
+
     def reload(self) -> None:
         """Re-read the data the assembly reads, without re-solving it.
 
