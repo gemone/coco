@@ -294,12 +294,14 @@ source = { editable = "packages/coco-api" }
 dependencies = [
     { name = "msgspec" },
     { name = "pluggy" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "msgspec", specifier = ">=0.22.0" },
     { name = "pluggy", specifier = ">=1.6.0" },
+    { name = "pyyaml", specifier = ">=6.0.3" },
 ]
 
 [[package]]
@@ -392,14 +394,12 @@ source = { editable = "packages/coco-history" }
 dependencies = [
     { name = "coco-api" },
     { name = "platformdirs" },
-    { name = "pyyaml" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "platformdirs", specifier = ">=4.13" },
-    { name = "pyyaml", specifier = ">=6.0.3" },
 ]
 
 [[package]]
@@ -409,14 +409,12 @@ source = { editable = "packages/coco-instruction" }
 dependencies = [
     { name = "coco-api" },
     { name = "msgspec" },
-    { name = "pyyaml" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "msgspec", specifier = ">=0.22.0" },
-    { name = "pyyaml", specifier = ">=6.0.3" },
 ]
 
 [[package]]

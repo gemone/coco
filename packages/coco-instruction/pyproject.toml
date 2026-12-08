@@ -14,7 +14,6 @@ requires-python = ">=3.14"
 dependencies = [
     "coco-api",
     "msgspec>=0.22.0",
-    "pyyaml>=6.0.3",
 ]
 
 [project.entry-points."coco.plugins"]

@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import msgspec
-import yaml
 
 from coco.api.config import Section
 from coco.api.context import Context
@@ -37,6 +36,7 @@ from coco.api.hooks import RoundCall, SystemSpec, TurnNotesSpec, hookimpl
 from coco.api.models import Event, EventKind, Session
 from coco.api.plugin import Plugin
 from coco.api.provider import ModelSpec
+from coco.api.yaml import YAMLTextError, loads
 
 #: What precedes the files, so the model knows how to read them.
 _PREAMBLE = (
@@ -268,27 +268,24 @@ def _triggers(value: object) -> _Triggers:
 def _frontmatter(block: str) -> tuple[_Triggers | None, str, bool]:
     """The validated block: ``(triggers, target, once)``.
 
-    Only ``on``, ``target`` and ``once`` are allowed at the top level. YAML
-    1.1 reads a bare ``on:`` key as the boolean ``true``, so that key is read
-    back as ``on``.
+    Only ``on``, ``target`` and ``once`` are allowed at the top level. The
+    shared reader's YAML 1.2 rules keep a bare ``on`` key a string, so the
+    block's keys arrive as written.
     """
     try:
-        data = yaml.safe_load(block)
-    except yaml.YAMLError as exc:
+        data = loads(block)
+    except YAMLTextError as exc:
         raise _Invalid(f"frontmatter is not YAML: {exc}") from exc
     if not isinstance(data, dict):
         raise _Invalid("frontmatter must be a mapping")
-    meta: dict[str, Any] = {}
-    for key, item in data.items():
-        name = "on" if key is True else key
-        if name not in _META_KEYS:
+    for key in data:
+        if key not in _META_KEYS:
             raise _Invalid(f"unknown frontmatter key {key!r}")
-        meta[name] = item
-    triggers = _triggers(meta["on"]) if "on" in meta else None
-    target = meta.get("target", "")
+    triggers = _triggers(data["on"]) if "on" in data else None
+    target = data.get("target", "")
     if not isinstance(target, str):
         raise _Invalid("target must be a string")
-    once = meta.get("once", False)
+    once = data.get("once", False)
     if not isinstance(once, bool):
         raise _Invalid("once must be a boolean")
     return triggers, target, once

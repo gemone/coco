@@ -18,12 +18,12 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import yaml
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.history import PromptHistory
 from coco.api.models import Event
 from coco.api.plugin import Plugin, StoreSlot
+from coco.api.yaml import YAMLTextError, dumps, loads
 
 #: The producer-side names this plugin consumes: the sessions store's own
 #: vocabulary, namespaced by its entry-point key (documented there). They
@@ -164,8 +164,8 @@ class History(Plugin):
     def _read_file(self) -> dict[str, Any]:
         """The rings' mapping, or an empty one when it cannot be read."""
         try:
-            raw = yaml.safe_load(self._file.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
+            raw = loads(self._file.read_text(encoding="utf-8"))
+        except (OSError, YAMLTextError):
             return {}
         return raw if isinstance(raw, dict) else {}
 
@@ -183,7 +183,7 @@ class History(Plugin):
         raw[session_id] = kept
         while len(raw) > _MAX_SESSIONS:
             raw.pop(next(iter(raw)))
-        text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False, default_style='"')
+        text = dumps(raw)
         try:
             self._file.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
