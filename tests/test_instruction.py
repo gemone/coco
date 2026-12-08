@@ -64,9 +64,11 @@ async def plugin(*, bus: EventBus | None = None, **section: object) -> AsyncIter
         yield ctx
 
 
-def fragment(ctx: RealContext, root: Path, session: Session = SESSION) -> str | None:
+def fragment(
+    ctx: RealContext, root: Path, session: Session = SESSION, spec: ModelSpec = SPEC
+) -> str | None:
     """One turn's system fragment, asked for as the loop asks."""
-    results = ctx.hook.system_context(root=root, session=session)
+    results = ctx.hook.system_context(root=root, session=session, spec=spec)
     return results[0] if results else None
 
 
@@ -334,8 +336,6 @@ async def test_frontmatter_without_on_is_standing(tmp_path):
         ('on:\n  command: "pytest"', [call("run_command", '{"command": "ls"}')], "scripted", False),
         ('on:\n  error: "exit 2"', [call("run_command", "{}", result="exit 2")], "scripted", True),
         ('on:\n  error: "exit 2"', [call("run_command", "{}", result="all good")], "scripted", False),
-        ("on:\n  model: glm", [], "glm-4", True),
-        ("on:\n  model: glm", [], "scripted", False),
     ],
     ids=[
         "tool-hit",
@@ -348,16 +348,14 @@ async def test_frontmatter_without_on_is_standing(tmp_path):
         "command-regex-miss",
         "error-regex-hit",
         "error-regex-miss",
-        "model-hit",
-        "model-miss",
     ],
 )
 async def test_each_trigger_key_matches_its_own_evidence(
     tmp_path, block: str, calls: list, spec_id: str, matched: bool
 ):
     """A ``once`` file makes the match visible: its text rides the call when
-    the key matches, and nothing rides when it does not. The model key is the
-    one that can fire on a turn's first call, where the round is empty."""
+    the key matches, and nothing rides when it does not. The model key is
+    answered at assembly, not here, and has its own tests below."""
     write(directory(tmp_path) / "t.md", frontmatter(f"{block}\nonce: true", "TRIGGERED"))
 
     async with plugin() as ctx:
@@ -365,6 +363,63 @@ async def test_each_trigger_key_matches_its_own_evidence(
         got = notes(ctx, calls, spec=ModelSpec(id=spec_id))
 
     assert got == ("[instruction t]\n\nTRIGGERED" if matched else None)
+
+
+async def test_the_model_key_matches_at_assembly(tmp_path):
+    """A pure-``model`` trigger is answered when the fragment is assembled,
+    where the turn's model is already known: the matching model's very first
+    turn carries it and a different model's turn does not; ``once`` spends it
+    at its first fragment, and another session starts fresh."""
+    write(directory(tmp_path) / "t.md", frontmatter("on:\n  model: glm\nonce: true", "MODEL"))
+
+    async with plugin() as ctx:
+        miss = fragment(ctx, tmp_path, spec=ModelSpec(id="scripted"))
+        assert miss is None, "another model's turn carries nothing"
+
+        hit = fragment(ctx, tmp_path, spec=ModelSpec(id="glm-4"))
+        assert hit is not None and "MODEL" in hit
+
+        spent = fragment(ctx, tmp_path, spec=ModelSpec(id="glm-4"))
+        assert spent is None, "once: one turn's fragment and it is gone"
+
+        fresh = fragment(ctx, tmp_path, session=Session(id="other"), spec=ModelSpec(id="glm-4"))
+        assert fresh is not None and "MODEL" in fresh, "another session starts fresh"
+
+
+async def test_a_model_scoped_instruction_stands_while_the_model_matches(tmp_path):
+    """Without ``once`` the model-scoped file is in every matching turn's
+    fragment and drops out when the turn runs another model -- the model key
+    is re-checked per turn, not armed once per session."""
+    write(directory(tmp_path) / "t.md", frontmatter("on:\n  model: glm", "MODEL"))
+
+    async with plugin() as ctx:
+        on = fragment(ctx, tmp_path, spec=ModelSpec(id="glm-4"))
+        assert on is not None and "MODEL" in on
+
+        off = fragment(ctx, tmp_path, spec=ModelSpec(id="scripted"))
+        assert off is None, "no standing source and the model no longer matches"
+
+        back = fragment(ctx, tmp_path, spec=ModelSpec(id="glm-4.5"))
+        assert back is not None and "MODEL" in back
+
+
+async def test_a_mixed_trigger_with_a_model_key_rides_the_round(tmp_path):
+    """A trigger carrying ``model`` beside a round key is not answered at
+    assembly -- the round key has nothing to match there; it fires on the
+    round that satisfies both keys, and one matching key alone does not."""
+    write(
+        directory(tmp_path) / "t.md",
+        frontmatter("on:\n  tool: read_file\n  model: glm\nonce: true", "MIXED"),
+    )
+    glm = ModelSpec(id="glm-4")
+
+    async with plugin() as ctx:
+        assert fragment(ctx, tmp_path, spec=glm) is None, "not an assembly-time file"
+        assert notes(ctx, [call("grep")], spec=glm) is None, "the tool key misses"
+        assert notes(ctx, [call("read_file")], spec=ModelSpec(id="scripted")) is None, (
+            "the model key misses"
+        )
+        assert notes(ctx, [call("read_file")], spec=glm) == "[instruction t]\n\nMIXED"
 
 
 async def test_keys_combine_with_and(tmp_path):

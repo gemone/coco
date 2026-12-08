@@ -121,6 +121,17 @@ class _Triggers:
     error: tuple[re.Pattern[str], ...] = ()
     model: tuple[re.Pattern[str], ...] = ()
 
+    @property
+    def model_only(self) -> bool:
+        """Whether ``model`` is the only key.
+
+        Such a trigger needs nothing from a round: the turn's model is known
+        when the fragment is assembled, so it is answered there, from the
+        first call onward, instead of per round like the other keys."""
+        return bool(self.model) and not (
+            self.tool or self.path or self.command or self.error
+        )
+
     def matches(self, spec: ModelSpec, calls: Sequence[RoundCall]) -> bool:
         """Whether this block fires for the spec and the previous round."""
         if self.tool and not any(call.call.name in self.tool for call in calls):
@@ -350,17 +361,22 @@ class Instructions(Plugin):
         self._config_dir = ctx.config_home()
 
     @hookimpl
-    def system_context(self, root: Path, session: Session) -> str | None:
+    def system_context(self, root: Path, session: Session, spec: ModelSpec) -> str | None:
         """The turn's fragment: every source found this turn, in reading
         order -- global files, project files (outer directories first), the
-        instruction directories' standing files, then the instructions armed
-        for this session.
+        instruction directories' standing files, the instructions armed for
+        this session, then the model-scoped ones the turn's model matches.
+
+        ``spec`` is the model the turn will run with; an instruction whose
+        only trigger is ``model`` is answered here, so model-scoped guidance
+        is in force from the first call -- re-checked every turn, so a model
+        switch drops it, and a ``once`` one is spent by its first fragment.
 
         ``None`` when nothing was found: the plugin declines rather than
-        contributing a preamble alone. The trigger files found are kept for
-        the session's next ``turn_notes``.
+        contributing a preamble alone. The round-trigger files found are kept
+        for the session's next ``turn_notes``.
         """
-        sections = self._collect(root, session)
+        sections = self._collect(root, session, spec)
         if not sections:
             return None
         return "\n\n".join([_PREAMBLE, self._render(sections)])
@@ -369,11 +385,13 @@ class Instructions(Plugin):
     def turn_notes(self, session: Session, spec: ModelSpec, calls: Sequence[RoundCall]) -> str | None:
         """The one-shot guidance for the call about to be made, or ``None``.
 
-        Every trigger file the turn's ``system_context`` collected is matched
-        against the previous round: a plain trigger that hits arms its file
-        for the session's later fragments and says nothing here; a ``once``
-        trigger that hits and was never spent hands its text over, at most
-        ``max_notes`` per call, and is spent -- never again in this session.
+        Every round-trigger file the turn's ``system_context`` collected is
+        matched against the previous round: a plain trigger that hits arms its
+        file for the session's later fragments and says nothing here; a
+        ``once`` trigger that hits and was never spent hands its text over, at
+        most ``max_notes`` per call, and is spent -- never again in this
+        session. A pure-``model`` trigger was already answered at assembly,
+        where the turn's model was known.
         """
         spent = self._spent.get(session.id, ())
         notes: list[_Instruction] = []
@@ -391,15 +409,16 @@ class Instructions(Plugin):
         self._spent.setdefault(session.id, set()).update(item.stem for item in notes)
         return "\n\n".join(_note(item) for item in notes)
 
-    def _collect(self, root: Path, session: Session) -> list[_Section]:
+    def _collect(self, root: Path, session: Session, spec: ModelSpec) -> list[_Section]:
         """Every entry of this turn's fragment, in reading order, with the
-        trigger files recorded for the session's ``turn_notes``.
+        round-trigger files recorded for the session's ``turn_notes``.
 
         Global files first, then the project files from the outermost
         directory down to ``root``, then the instruction directories -- the
-        global one, the project's -- and last the instructions armed for the
-        session, so what became relevant most recently sits nearest the
-        conversation. A path already read is never read twice.
+        global one, the project's -- then the instructions armed for the
+        session, and last the model-scoped ones ``spec`` matches, so what
+        became relevant most recently sits nearest the conversation. A path
+        already read is never read twice.
         """
         sections: list[_Section] = []
         seen: set[Path] = set()
@@ -415,7 +434,11 @@ class Instructions(Plugin):
             instructions.extend(self._scan(self._home() / self._cfg.global_dir))
         if self._cfg.project_dir:
             instructions.extend(self._scan(root / self._cfg.project_dir))
-        self._turn[session.id] = tuple(item for item in instructions if item.triggers is not None)
+        self._turn[session.id] = tuple(
+            item
+            for item in instructions
+            if item.triggers is not None and not item.triggers.model_only
+        )
         sections.extend(
             _Section(item.path, item.text, item.target) for item in instructions if item.triggers is None
         )
@@ -425,6 +448,20 @@ class Instructions(Plugin):
             for item in instructions
             if item.triggers is not None and item.stem in armed
         )
+        # A pure-model trigger is answered here, where the turn's model is
+        # known: in force from the first call, re-checked every turn, and a
+        # ``once`` one spent by its first fragment.
+        spent = self._spent.setdefault(session.id, set())
+        scoped = [
+            item
+            for item in instructions
+            if item.triggers is not None
+            and item.triggers.model_only
+            and item.triggers.matches(spec, ())
+            and not (item.once and item.stem in spent)
+        ]
+        sections.extend(_Section(item.path, item.text, item.target) for item in scoped)
+        spent.update(item.stem for item in scoped if item.once)
         return sections
 
     @staticmethod
