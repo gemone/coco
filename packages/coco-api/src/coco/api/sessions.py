@@ -41,7 +41,15 @@ class Sessions(Protocol):
 
     def begin(self, session: Session) -> None: ...
 
-    def turn_done(self, session: Session) -> None: ...
+    def turn_done(self, session: Session, *, compact: bool = False) -> None:
+        """Land the session's messages at the end of a turn.
+
+        ``compact=True`` declares that this landing replaces the whole list --
+        a compaction or trim pass rewrote ``session.messages`` -- so it lands as
+        a compact line that resets accumulation. The default lands only what
+        the turn added as a turn line.
+        """
+        ...
 
     def fork(self, source: Session) -> Session: ...
 

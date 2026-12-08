@@ -606,9 +606,9 @@ def test_a_store_before_setup_has_no_directory():
 
 
 async def test_a_folded_conversation_lands_as_a_compact_line(data_home):
-    """Handing ``turn_done`` a conversation no longer than what is already on
-    disk is a fold: one compact line resets accumulation, later turns append
-    after it, and a load reads the folded list as the whole history."""
+    """Declaring the landing a fold writes one compact line: the payload
+    resets accumulation, later turns append after it, and a load reads the
+    folded list as the whole history."""
     store = await store_for()
 
     session = Session(id="cli")
@@ -618,7 +618,7 @@ async def test_a_folded_conversation_lands_as_a_compact_line(data_home):
     store.turn_done(session)
 
     session.messages[:] = [session.messages[0]]
-    store.turn_done(session)
+    store.turn_done(session, compact=True)
 
     session.append(Message.human("after"))
     store.turn_done(session)
@@ -643,7 +643,7 @@ async def test_a_restarted_store_appends_after_the_compact_line(data_home):
     session.append(Message.agent("reply"))
     store.turn_done(session)
     session.messages[:] = [session.messages[0]]
-    store.turn_done(session)
+    store.turn_done(session, compact=True)
 
     resumed = await store_for()
     loaded = resumed.load(session.id)
@@ -656,6 +656,51 @@ async def test_a_restarted_store_appends_after_the_compact_line(data_home):
     assert [m["content"] for m in lines[3]["messages"]] == ["after"]
     again = resumed.load(session.id)
     assert [m.content for m in again.messages] == ["first", "after"]
+
+
+async def test_a_declared_fold_lands_compact_even_when_no_shorter(data_home):
+    """A rewritten list as long as what is already on disk lands as a compact
+    line when the caller declares the fold, and a load reads it once."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    session.append(Message.agent("reply"))
+    store.turn_done(session)
+
+    session.messages[:] = [Message.human("rewritten"), Message.agent("summary")]
+    store.turn_done(session, compact=True)
+
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
+    assert [line["kind"] for line in lines] == ["begin", "turn", "compact"]
+    loaded = store.load(session.id)
+    assert [m.content for m in loaded.messages] == ["rewritten", "summary"]
+
+
+async def test_a_shortened_list_lands_compact_even_undeclared(data_home):
+    """A list shorter than the disk cursor without ``compact=True`` can only
+    be a rewrite, so it lands compact as a fallback: the cursor resets and the
+    next turn appends only what it added instead of replaying the list."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    session.append(Message.agent("reply"))
+    session.append(Message.human("third"))
+    store.turn_done(session)
+
+    session.messages[:] = [session.messages[0]]
+    store.turn_done(session)
+    session.append(Message.human("after"))
+    store.turn_done(session)
+
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
+    assert [line["kind"] for line in lines] == ["begin", "turn", "compact", "turn"]
+    assert [m["content"] for m in lines[3]["messages"]] == ["after"], "the cursor did not replay"
+    loaded = store.load(session.id)
+    assert [m.content for m in loaded.messages] == ["first", "after"]
 
 
 async def test_a_torn_tail_line_is_ignored(data_home):
@@ -854,7 +899,7 @@ async def test_a_compact_landing_splits_reasoning_too(data_home):
         id=session.id,
         messages=[Message.human("hi"), replace(Message.agent("summary"), reasoning="folded")],
     )
-    store.turn_done(folded)
+    store.turn_done(folded, compact=True)
 
     lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
     assert lines[-1]["kind"] == "compact"

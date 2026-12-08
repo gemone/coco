@@ -498,11 +498,11 @@ class SessionStore(Plugin):
 
     Each session is one ``{id}.jsonl``: a begin line reserves the id, every
     landing appends one line -- a turn line carrying the messages the turn
-    added, or a compact line carrying the whole folded list when the caller
-    hands back a conversation no longer than what is already on disk (the
-    output of a compaction pass). ``updated`` stamps every landing and is what
-    the listing and ``latest`` sort by; ``created`` is the begin line's stamp,
-    written once.
+    added, or a compact line carrying the whole list when the caller declares
+    the landing a fold (``turn_done(..., compact=True)``, the output of a
+    compaction or trim pass; a shortened list lands compact even undeclared).
+    ``updated`` stamps every landing and is what the listing and ``latest``
+    sort by; ``created`` is the begin line's stamp, written once.
 
     Its ``sessions`` config section is ``SessionsConfig``, whose docstring
     says what ``location`` and ``keep`` do. The store writes only where the
@@ -588,16 +588,19 @@ class SessionStore(Plugin):
         if self._ctx is not None:
             self._ctx.try_emit(Event(kind=kind, detail={"id": session_id}))
 
-    def turn_done(self, session: Session) -> None:
+    def turn_done(self, session: Session, *, compact: bool = False) -> None:
         """Land the session: one line, one write, appended.
 
-        The messages added since the landings before it go out as a turn line,
-        so a turn costs what it adds, never a rewrite. A conversation no
-        longer than what is already on disk is a fold -- a compaction pass
-        replaced ``session.messages`` -- and lands as a compact line whose
-        payload resets accumulation, so what loads later reads the folded
-        list as the whole history. A session the store has not seen is folded
-        once from its file to find the boundary. Write errors reach the
+        ``compact=True`` declares the landing a fold -- a compaction or trim
+        pass replaced ``session.messages`` -- so the whole list goes out as a
+        compact line whose payload resets accumulation, and what loads later
+        reads it as the whole history. The default lands only the messages
+        added since the landings before it as a turn line, so a turn costs what
+        it adds, never a rewrite. A list shorter than what is already on disk,
+        with no fold declared, can only be a rewrite; it lands compact too,
+        because resetting accumulation is the one safe way to keep the cursor
+        from replaying the shortened list. A session the store has not seen is
+        folded once from its file to find the boundary. Write errors reach the
         caller, like ``write_selection``'s: a finished turn that cannot be
         remembered still happened.
 
@@ -610,7 +613,10 @@ class SessionStore(Plugin):
         _segment(session.id)
         live = self._live(session.id)
         now = time.strftime(_UPDATED_FORMAT)
-        folded = len(session.messages) <= live.messages
+        # The declaration is the contract. The length check is the fallback:
+        # a list that shrank without one can only be a rewrite, and resetting
+        # accumulation is the one landing that cannot corrupt the cursor.
+        folded = compact or len(session.messages) < live.messages
         assets_dir = self._dir / "assets" / session.id
         reasoning_path = self._dir / f"{session.id}.reasoning.jsonl"
         # An id is one segment, and the per-session directory must resolve to

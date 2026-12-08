@@ -589,7 +589,7 @@ async def _drive(
                 before = len(session.messages)
                 session.messages[:] = folded
                 try:
-                    store.turn_done(session)
+                    store.turn_done(session, compact=True)
                 except (CocoError, OSError) as exc:
                     # A fold that cannot land is a report, never a dead drive:
                     # the in-memory session stays folded either way.
