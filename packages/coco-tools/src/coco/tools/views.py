@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from coco.api.hooks import hookimpl
+from coco.api.text import clip
 from coco.api.ui import ToolView
 
 #: A headline clips at this many characters; a front may clip again to its
@@ -35,11 +36,6 @@ _ERROR_PREFIXES = (
     "(unknown task: ",
     "(denied",
 )
-
-
-def _clip(text: str, width: int) -> str:
-    """Clip text to ``width`` characters, marking the cut with an ellipsis."""
-    return text if len(text) <= width else text[: width - 1] + "…"
 
 
 def _collapse(command: str) -> str:
@@ -126,7 +122,7 @@ def _read_file(
         if "… (clipped at" in text:
             detail = f"{len(text.splitlines())} lines · clipped"
     return ToolView(
-        headline=_clip(headline, _HEADLINE_CHARS), meta=meta, body=body, detail=detail
+        headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=body, detail=detail
     )
 
 
@@ -167,7 +163,7 @@ def _write_file(
     if (written := _WRITE_RESULT.fullmatch(head)) is not None:
         meta = f"{written[1]} ({written[2]} lines, {written[3]} bytes)"
     body, meta = _fold(rest, meta)
-    return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta=meta, body=body)
+    return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=body)
 
 
 #: The first line of the results ``write_file`` and ``edit_file`` answer
@@ -220,7 +216,7 @@ def _edit_file(
                 )
             )
         body = body or None
-    return ToolView(headline=_clip(path, _HEADLINE_CHARS), meta=meta, body=body)
+    return ToolView(headline=clip(path, _HEADLINE_CHARS), meta=meta, body=body)
 
 
 def _glob(
@@ -234,16 +230,16 @@ def _glob(
         return early
     assert isinstance(result, str)
     if result == "(no matches)":
-        return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta="no matches")
+        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no matches")
     lines = result.splitlines()
     if (stopped := _STOPPED_ENTRIES.search(result)) is not None:
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=f"{stopped[1]}+ files",
             body="\n".join(lines[:-1]) or None,
         )
     return ToolView(
-        headline=_clip(headline, _HEADLINE_CHARS), meta=f"{len(lines)} files", body=result
+        headline=clip(headline, _HEADLINE_CHARS), meta=f"{len(lines)} files", body=result
     )
 
 
@@ -269,7 +265,7 @@ def _grep(
         return early
     assert isinstance(result, str)
     if result == "(no matches)":
-        return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta="no hits")
+        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no hits")
     hits = [line for line in result.splitlines() if not line.startswith("(")]
     stopped = _STOPPED_HITS.search(result)
     files = {line.split(":", 1)[0] for line in hits}
@@ -279,7 +275,7 @@ def _grep(
     if (skipped := _SKIPPED.search(result)) is not None:
         meta += f" · skipped {skipped[1]} oversized"
     return ToolView(
-        headline=_clip(headline, _HEADLINE_CHARS),
+        headline=clip(headline, _HEADLINE_CHARS),
         meta=meta,
         body="\n".join(hits) or None,
     )
@@ -315,14 +311,14 @@ def _run_command(
         first = ran[1] or ""
     if (served := _SERVED.fullmatch(first)) is not None:
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=f"→ {served[1]}",
             body=_ran_in(where, tail or None),
             duration=duration,
         )
     if first.startswith("task ") and first.endswith(": running"):
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=first,
             body=_ran_in(where, None),
             duration=duration,
@@ -330,7 +326,7 @@ def _run_command(
     lines = result.splitlines()
     if (timed_out := _TIMED_OUT.search(result)) is not None:
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=f"timed out after {timed_out[1]}s",
             body=_ran_in(where, _command_body(lines)),
             failed=True,
@@ -340,13 +336,13 @@ def _run_command(
     if exit_line is not None:
         code = int(exit_line[1])
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=f"exit {code}",
             body=_ran_in(where or exit_line[2] or "", _command_body(lines)),
             failed=code != 0,
             duration=duration,
         )
-    return ToolView(headline=_clip(headline, _HEADLINE_CHARS), duration=duration)
+    return ToolView(headline=clip(headline, _HEADLINE_CHARS), duration=duration)
 
 
 #: The result shapes ``run_command`` answers with. A served line names the
@@ -400,28 +396,28 @@ def _task(
     assert isinstance(result, str)
     if (running := _TASK_RUNNING.match(result)) is not None:
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS), meta=f"running · {running[3]}s"
+            headline=clip(headline, _HEADLINE_CHARS), meta=f"running · {running[3]}s"
         )
     if (exited := _TASK_EXITED.match(result)) is not None:
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=f"exited {exited[2]} · {exited[3]}s",
         )
     if (stopped := _TASK_STOPPED.match(result)) is not None:
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=f"stopped (exit {stopped[2]})",
         )
     if result == "(no tasks)":
-        return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta="no tasks")
+        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no tasks")
     lines = result.splitlines()
     if action == "list":
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS),
+            headline=clip(headline, _HEADLINE_CHARS),
             meta=f"{len(lines)} tasks",
             body=result,
         )
-    return ToolView(headline=_clip(headline, _HEADLINE_CHARS), body=result)
+    return ToolView(headline=clip(headline, _HEADLINE_CHARS), body=result)
 
 
 #: The result shapes the ``task`` tool answers with.
@@ -449,7 +445,7 @@ def _web_fetch(
         if not rendered:
             meta += " · retry render=true"
         return ToolView(
-            headline=_clip(headline, _HEADLINE_CHARS), meta=meta, body=result, duration=duration
+            headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=result, duration=duration
         )
     if _plain(result):
         meta = "plain text"
@@ -458,7 +454,7 @@ def _web_fetch(
         if rendered:
             meta += " · rendered"
     return ToolView(
-        headline=_clip(headline, _HEADLINE_CHARS), meta=meta, body=result, duration=duration
+        headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=result, duration=duration
     )
 
 
@@ -478,9 +474,9 @@ def _web_search(
         return early
     assert isinstance(result, str)
     if result == "(web_search: no results)":
-        return ToolView(headline=_clip(headline, _HEADLINE_CHARS), meta="no results")
+        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no results")
     return ToolView(
-        headline=_clip(headline, _HEADLINE_CHARS),
+        headline=clip(headline, _HEADLINE_CHARS),
         meta=f"{len(result.splitlines())} results",
         body=result,
         duration=duration,

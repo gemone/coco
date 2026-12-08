@@ -1,15 +1,12 @@
 """The core's YAML file IO: the file checks around the contract's text reader."""
 
-import contextlib
-import os
-import stat
-import tempfile
 from collections.abc import Mapping
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any
 
 from coco.api.errors import ConfigError
+from coco.api.files import atomic_write
 from coco.api.yaml import YAMLTextError, dumps, loads
 
 
@@ -57,19 +54,7 @@ def write_yaml(path: Path, table: Mapping[str, Any]) -> None:
     mid-write leaves the previous file intact, and a reader never sees a
     truncated one. An existing file keeps its mode; a new one is 0600.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = dumps(dict(table))
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(data)
-        if path.exists():
-            Path(tmp).chmod(stat.S_IMODE(path.stat().st_mode))
-        Path(tmp).replace(path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            Path(tmp).unlink()
-        raise
+    atomic_write(path, dumps(dict(table)))
 
 
 def _check_keys(value: Any, path: Path | Traversable, what: str) -> None:

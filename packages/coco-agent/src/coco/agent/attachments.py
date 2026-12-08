@@ -23,6 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from coco.api.files import file_digest
 from coco.api.models import ImagePart
 
 #: Per-image raw-byte cap, the provider-side limit for one inline image.
@@ -181,15 +182,6 @@ def parse(text: str) -> tuple[str, tuple[ImagePart, ...]]:
     return text, tuple(images)
 
 
-def _digest_file(path: Path) -> str:
-    """The sha256 of a file's bytes, streamed so a large file costs no memory."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _paste_dir() -> Path:
     """The paste directory: per-user and private, so another account cannot
     pre-plant a file whose name the content hash makes predictable. A
@@ -235,7 +227,7 @@ def materialize(image: ImagePart) -> Path:
         fd = os.open(path, flags, 0o600)
     except FileExistsError:
         try:
-            matches = not path.is_symlink() and path.is_file() and _digest_file(path) == digest
+            matches = not path.is_symlink() and path.is_file() and file_digest(path) == digest
         except OSError as exc:
             raise AttachmentError(f"cannot verify the existing paste {path}: {exc}") from exc
         if not matches:

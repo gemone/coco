@@ -8,7 +8,6 @@ huge-but-valid output instead of refusing it.
 
 import contextlib
 import difflib
-import hashlib
 import os
 import re
 import shlex
@@ -34,6 +33,7 @@ from coco.api.context import Context
 from coco.api.hooks import CommandSpec, CommandVerdict, WriteSpec, hookimpl
 from coco.api.tools import Tool, ToolPlugin
 from coco.api.shells import Segment, invocation, segments, shell_name, shell_syntax, shell_text
+from coco.api.text import digest
 from coco.api.ui import UiSpec
 from coco.tools.views import ToolViews
 from coco.tools.web import WebFetchTool
@@ -775,7 +775,7 @@ def _digest(text: str) -> str:
     """The first 16 hex digits of the text's sha256: what a read names and an
     overwrite checks. The text is what ``read_text(errors="replace")``
     decoded; both sides decode alike, so the two digests compare."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return digest(text, length=16)
 
 
 def _digest_line(text: str) -> str:

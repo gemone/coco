@@ -13,13 +13,13 @@ file.
 """
 
 import contextlib
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
 from coco.api.config import Section
 from coco.api.context import Context
+from coco.api.files import atomic_write
 from coco.api.history import PromptHistory
 from coco.api.models import Event
 from coco.api.plugin import Plugin, StoreSlot
@@ -184,13 +184,5 @@ class History(Plugin):
         while len(raw) > _MAX_SESSIONS:
             raw.pop(next(iter(raw)))
         text = dumps(raw)
-        try:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", dir=self._file.parent, delete=False
-            ) as handle:
-                handle.write(text)
-                staged = handle.name
-            Path(staged).replace(self._file)
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            atomic_write(self._file, text)

@@ -2,7 +2,6 @@
 
 import contextlib
 import difflib
-import hashlib
 import json
 import os
 import re
@@ -35,6 +34,7 @@ from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.shells import SEPARATORS, shell_name
 from coco.api.plugin import Plugin
 from coco.api.provider import DeltaCoalescer, DeltaSink, Model, ModelSpec
+from coco.api.text import digest
 from coco.api.tools import Tool
 
 #: Subscriber payloads -- event details and gate previews -- are clipped to
@@ -545,11 +545,6 @@ def _edit_diff(name: str, arguments: Mapping[str, Any]) -> str | None:
     return "\n".join(lines) or "(no change)"
 
 
-def _digest(text: str) -> str:
-    """A stable digest for a tool call's arguments or its result."""
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
 def _missing_arguments(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
     """Why the loop refuses a call that omits a schema-required argument, or
     ``None`` when nothing required is missing.
@@ -813,7 +808,7 @@ def _restored_calls(text: str, reasoning: str) -> list[ToolCall]:
             arguments = json.dumps({key.strip(): value for key, value in params})
             restored.append(
                 ToolCall(
-                    id=f"restored-{_digest(arguments)[:8]}",
+                    id=f"restored-{digest(arguments)[:8]}",
                     name=call.group(1),
                     arguments=arguments,
                 )
@@ -833,7 +828,7 @@ def _restored_calls(text: str, reasoning: str) -> list[ToolCall]:
         arguments = json.dumps({key: value.strip() for key, value in params})
         restored.append(
             ToolCall(
-                id=f"restored-{_digest(arguments)[:8]}",
+                id=f"restored-{digest(arguments)[:8]}",
                 name=call.group(1),
                 arguments=arguments,
             )
@@ -850,7 +845,7 @@ def _restored_calls(text: str, reasoning: str) -> list[ToolCall]:
             arguments = json.dumps(dict(params))
             restored.append(
                 ToolCall(
-                    id=f"restored-{_digest(arguments)[:8]}",
+                    id=f"restored-{digest(arguments)[:8]}",
                     name=marker.group(1),
                     arguments=arguments,
                 )
@@ -1719,8 +1714,8 @@ class AgentLoop(Plugin, Loop):
         observations: list[ToolObservation] = []
         for call, result in calls:
             stripped = result.strip()
-            args_digest = _digest(f"{call.name}\0{call.arguments}")
-            result_digest = _digest(result)
+            args_digest = digest(f"{call.name}\0{call.arguments}")
+            result_digest = digest(result)
             count = seen.get((call.name, args_digest), 0)
             repeat = count > 0
             duplicate_result = result_digest in result_digests

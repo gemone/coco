@@ -39,7 +39,6 @@ one ``REVIEW`` report and proceeds -- review is fail-open by contract.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Iterable
@@ -55,6 +54,7 @@ from coco.api.models import Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.review import ReviewGuard
 from coco.api.shells import Segment, segments
+from coco.api.text import digest
 
 if TYPE_CHECKING:
     from coco.api.models import ToolCall
@@ -111,7 +111,7 @@ _CACHE_MAX = 256
 def _cache_key(name: str, arguments: dict) -> str:
     """The cache key for one call: the tool's name and its canonical arguments."""
     canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
+    return digest(f"{name}\0{canonical}")
 
 
 def _hits(pattern: re.Pattern[str], segments: tuple[Segment, ...]) -> bool:

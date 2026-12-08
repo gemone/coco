@@ -45,6 +45,7 @@ from coco.api.context import Context
 from coco.api.errors import CocoError
 from coco.api.models import Event, EventKind, ImagePart, Message
 from coco.api.plugin import Plugin
+from coco.api.text import clip
 from coco.core.config import load
 from rich.console import Console as RichConsole
 from rich.console import Group
@@ -162,11 +163,6 @@ def _paint_due(last: float, size: int, now: float) -> bool:
     return now - last >= max(_LIVE_PAINT_SECONDS, size / _LIVE_PAINT_RATE)
 
 
-def _clip(text: str, width: int = _HEADLINE) -> str:
-    """Clip text to ``width`` characters, marking the cut with an ellipsis."""
-    return text if len(text) <= width else text[: width - 1] + "…"
-
-
 def _live_tail(text: str) -> str:
     """The text a live block paints: the whole buffer, or its marked tail.
 
@@ -209,12 +205,12 @@ def _args_summary(arguments: str) -> str:
     try:
         parsed = json.loads(arguments)
     except ValueError:
-        return _clip(arguments)
+        return clip(arguments, _HEADLINE)
     if not isinstance(parsed, dict):
-        return _clip(arguments)
+        return clip(arguments, _HEADLINE)
     if not parsed:
         return ""
-    return _clip(str(next(iter(parsed.values()))))
+    return clip(str(next(iter(parsed.values()))), _HEADLINE)
 
 
 def _view_arguments(args: str) -> dict[str, Any]:
@@ -568,7 +564,7 @@ class ToolBlock(Static):
         else:
             self.state = _tool_state(result)
         if view is not None:
-            self.headline = _clip(view.headline) or getattr(self, "headline", "")
+            self.headline = clip(view.headline, _HEADLINE) or getattr(self, "headline", "")
         else:
             self.headline = _args_summary(self.arguments)
 
