@@ -56,7 +56,7 @@ The guidance itself.
 
 A file whose frontmatter is invalid -- an unknown key, a list where a string
 is required, a regular expression that does not compile -- is skipped and
-reported once as an `error` event (`category: instruction`) naming the file
+reported once as an `ERROR` event (`category: instruction`) naming the file
 and the reason. An empty body contributes nothing.
 
 ## Configuration
@@ -81,4 +81,7 @@ directories' scan alone. The section is declared as a struct
 is at least 0 and `max_notes` at least 1, and a value that fails is a
 configuration error naming the field.
 
-Install it by listing `instruction` in a profile.
+Install it by listing `instruction` in a profile. The `agent` and `code`
+profiles list it: the guidance fragment is delivered after `context`'s base
+prompt and, in `code`, after the persona fragment, so it reads as the last
+word before the conversation.

@@ -6,21 +6,14 @@ conversation starts.
 The contract (`coco.api.hooks.SystemSpec.system_context`) is composition: any
 number of plugins contribute one fragment each, and the loop joins the
 non-`None` fragments into `ModelSpec.system` for the turn. This plugin's
-strategy is two sources -- the standing instructions that say what the agent
-is for, and the project's own instructions, read from `AGENTS.md` and
-`CLAUDE.md`.
+fragment is the standing instructions that say what the agent is for,
+followed by the deployment's own `instructions` text when one is configured.
+The guidance files -- the project's and the operator's `AGENTS.md` /
+`CLAUDE.md`, the instruction directories -- are the `coco-instruction`
+plugin's fragment, listed beside this one in the `agent` and `code` profiles.
 
-The files are re-read every turn, so an edit takes effect on the next turn
-without a restart, and a file that cannot be read is skipped rather than
-failing the turn. There is no session message involved: the system prompt is
-per-call state on the spec, so nothing about it is persisted or replayed.
-
-Discovery walks from the working directory up to the filesystem root. At each
-directory, every configured name is read if it exists; outer directories come
-first, so a file in the working directory lands last and the most specific
-instructions are nearest the conversation. A path already read is never read
-twice. The character budget is spent in that order; the file that crosses it
-is cut with a `…(clipped)` note and the rest are dropped.
+There is no session message involved: the system prompt is per-call state on
+the spec, so nothing about it is persisted or replayed.
 
 The adapter maps the assembled text to its wire slot: Anthropic's top-level
 `system` parameter, a leading system message on Chat Completions, and
@@ -30,17 +23,17 @@ The adapter maps the assembled text to its wire slot: Anthropic's top-level
 
 ```yaml
 context:
-  files: [AGENTS.md, CLAUDE.md]   # names looked for at each directory
-  max_chars: 20000                # cap across the files; 0 keeps everything
   instructions: ""                # extra text after the standing instructions
 ```
 
 `instructions` is the place for deployment-specific rules that do not belong
-in a repository file. The section is declared as a struct (`ContextConfig`,
-what `coco explain context` prints): every file name is a non-empty string,
-`max_chars` is at least 0, and a value that fails is a configuration error
-naming the field. An empty `files` list reads no project file.
+in a guidance file. The section is declared as a struct (`ContextConfig`,
+what `coco explain context` prints): `instructions` is text, and a value that
+fails is a configuration error naming the field. `files` and `max_chars` are
+not keys of this section: a configuration still carrying them fails
+validation naming the unknown field. The guidance files and their budget are
+the `instruction` section's (`project_files`, `max_chars`).
 
 The standing instructions include the working directory, so the model knows
-where it is running. They are deliberately short; the repository's files are
-where a project states its own rules.
+where it is running. They are deliberately short; a project states its own
+rules in the guidance files the `instruction` plugin reads.

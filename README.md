@@ -31,9 +31,9 @@ doctor` therefore sweeps both shapes at once:
 
 ```
 $ coco doctor
-agent: ok (10 plugin(s))
+agent: ok (11 plugin(s))
 anthropic: ok (4 plugin(s))
-code: ok (12 plugin(s))
+code: ok (13 plugin(s))
 default: ok (0 plugin(s))
 echo: ok (10 plugin(s))
 openai: ok (4 plugin(s))
@@ -68,6 +68,9 @@ packages/
                 task / glob / grep, plus the web tools (web_fetch / web_search)
   coco-provider-openai/     plugin: Chat Completions + Responses adapters
   coco-provider-anthropic/  plugin: Messages adapter
+  coco-instruction/         plugin: the guidance files (AGENTS.md / CLAUDE.md, the
+                instruction directories) in the system prompt, and a triggered
+                instruction injected once per session
 ```
 
 Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace

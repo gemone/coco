@@ -194,9 +194,14 @@ the core never imports.
   `ModelSpec.system` -- Anthropic's top-level `system`, a leading message on
   Chat Completions, `instructions` on the Responses API. The shipped
   implementation is the separate `coco-context` distribution (plugin
-  `context`): standing instructions, optional configured `instructions`, and
-  the `AGENTS.md` / `CLAUDE.md` files found from the working directory
-  upward, re-read every turn so an edit lands on the next one. The `coco-clock`
+  `context`): standing instructions and optional configured `instructions`.
+  The `coco-instruction` distribution (plugin `instruction`) contributes the
+  guidance files -- the `AGENTS.md` / `CLAUDE.md` files found from the working
+  directory upward, the operator's own under the config home, and the
+  instruction directories' `*.md` -- re-read every turn so an edit lands on
+  the next one; a `*.md` whose frontmatter trigger matches a round is injected
+  as a one-shot human message through the `turn_notes` extension point
+  (`coco.api.hooks.TurnNotesSpec`). The `coco-clock`
   distribution (plugin `clock`) contributes one more fragment each turn: the
   current local time as ISO 8601 with its weekday, read when the turn begins.
   The prompt is per-call state, never a session message, so nothing about it is
@@ -255,8 +260,9 @@ leaves. `--resume <id-prefix>` resumes a saved session, `--new` starts fresh,
 and the terminal entry starts fresh by default. `coco agent` refuses to start
 off a tty and points at `coco chat`. A message sent before any selection reports that no
 model is selected and runs no turn. The bundled `agent` profile lists the
-tools, loop, session store, compaction, clock, context, auto-review, built-in
-commands, trace and work-guard plugins; `echo` adds the echo adapter; the
+tools, loop, session store, compaction, instruction, clock, context,
+auto-review, built-in commands, trace and work-guard plugins; `echo` adds the
+echo adapter; the
 provider packages bundle profiles of their own (`coco agent -p openai`); the
 separate `coco-code-agent` distribution ships a `code` profile that adds its
 coding prompt fragment to the same assembly (`coco agent -p code`, or
