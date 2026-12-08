@@ -1,11 +1,11 @@
 # The system-context plugin: what the model is told before the conversation.
 # Depends on the contract alone, like every plugin distribution; the base
-# prompt and the project files it reads are its strategy, not the contract.
+# prompt and the extra text it appends are its strategy, not the contract.
 
 [project]
 name = "coco-context"
 version = "0.1.0"
-description = "The coco system-context plugin: a base prompt plus AGENTS.md and CLAUDE.md, rebuilt every turn."
+description = "The coco system-context plugin: a base prompt plus the deployment's extra instructions."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

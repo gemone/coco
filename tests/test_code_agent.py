@@ -35,15 +35,17 @@ class Recorder:
 
 
 def test_the_code_profile_lists_the_standard_set_plus_the_fragment(coco_home):
-    """One listing, one name per plugin: the persona plugin sits between the
-    context and the reviewer, and the session store is present -- that is
-    what makes a code conversation persist."""
+    """One listing, one name per plugin: the persona plugin and the guidance
+    plugin are both listed before ``context``, so pluggy delivers their
+    fragments after the base prompt, and the session store is present -- that
+    is what makes a code conversation persist."""
     assert registry.plugin_names("code") == [
         "tools",
         "agent-loop",
         "sessions",
         "history",
         "compaction",
+        "instruction",
         "code-prompt",
         "clock",
         "context",
@@ -75,10 +77,14 @@ def test_the_fragment_refuses_another_profile(coco_home):
     assert "'code'" in str(info.value) and "'stray'" in str(info.value)
 
 
-async def test_a_turn_carries_the_base_prompt_and_the_coding_fragment(coco_home):
-    """The profile assembles: ``context`` keeps its base prompt and project
-    files, the code fragment rides beside it, and the loop hands the joined
-    text to the model on every call."""
+async def test_a_turn_carries_the_base_prompt_and_the_coding_fragment(coco_home, tmp_path, monkeypatch):
+    """The profile assembles: ``context`` keeps its base prompt, the code
+    fragment rides beside it, ``instruction`` appends the guidance files after
+    the persona, and the loop hands the joined text to the model on every
+    call. The working directory is the turn's root, so an AGENTS.md there is
+    the guidance the profile picks up."""
+    (tmp_path / "AGENTS.md").write_text("PROJECT RULE: run the tests before claiming done")
+    monkeypatch.chdir(tmp_path)
     Recorder.specs.clear()
     async with assembly(plan_for(load(), profile="code"), bus=EventBus()) as (ctx, asm):
         await asm.setup_all()
@@ -96,10 +102,13 @@ async def test_a_turn_carries_the_base_prompt_and_the_coding_fragment(coco_home)
     assert "heredoc" not in system, "the heredoc rule is the command policy's, not the persona's"
     assert "say why" not in system, "no model ever wrote the one-line reason"
     assert "expected_digest" in system, "the tool discipline teaches the overwrite digest protocol"
-    # The profile lists ``context`` after the fragment, and pluggy delivers
-    # implementations last-registered-first, so the base prompt leads and the
-    # persona reads as its continuation.
+    assert "PROJECT RULE: run the tests before claiming done" in system, "AGENTS.md is the guidance"
+    # The profile lists ``instruction`` before the fragment and ``context``
+    # after it, and pluggy delivers implementations last-registered-first, so
+    # the base prompt leads, the persona reads as its continuation, and the
+    # guidance files follow the persona.
     assert system.index("You are coco, a coding agent") < system.index("You are coco's code agent")
+    assert system.index("You are coco's code agent") < system.index("PROJECT RULE")
 
 
 async def test_the_fragment_stands_alone_when_context_is_absent():

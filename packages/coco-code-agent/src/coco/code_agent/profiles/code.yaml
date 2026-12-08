@@ -1,5 +1,8 @@
 # The code agent ships as its own profile: the standard chat assembly plus
 # the code persona's prompt fragment. `sessions` is what makes a code-agent
-# conversation survive a restart; `context` supplies the base prompt and the
-# project's AGENTS.md / CLAUDE.md files this plugin's fragment builds on.
-plugins: [tools, agent-loop, sessions, history, compaction, code-prompt, clock, context, auto-review, agent-commands, trace, work-guard]
+# conversation survive a restart; `context` supplies the base prompt and
+# `instruction` the guidance files this plugin's fragment builds on. pluggy
+# delivers the last-registered implementation first, so the prompt reads
+# base prompt, persona, guidance: `instruction` is listed before
+# `code-prompt`, and `context` after it.
+plugins: [tools, agent-loop, sessions, history, compaction, instruction, code-prompt, clock, context, auto-review, agent-commands, trace, work-guard]
