@@ -7,7 +7,7 @@
 ; plugin distributions sit beside that stack: providers, coco-tools,
 ; coco-sessions, coco-history, coco-compaction, coco-context, coco-instruction,
 ; coco-clock, coco-trace, coco-work-guard, coco-code-agent, coco-auto-review and
-; coco-monitor depend on coco-api alone,
+; coco-monitor depend on coco-api alone and on no other plugin,
 ; coco-agent on the
 ; application surface it drives, and none of them is reachable from below.
 
@@ -67,3 +67,37 @@ forbidden_modules =
     coco.runtime
     coco.cli
     coco.agent
+
+[importlinter:contract:plugins-are-independent]
+name = no plugin imports another plugin
+type = forbidden
+source_modules =
+    coco.auto_review
+    coco.clock
+    coco.code_agent
+    coco.compaction
+    coco.context
+    coco.history
+    coco.instruction
+    coco.monitor
+    coco.provider_openai
+    coco.provider_anthropic
+    coco.sessions
+    coco.tools
+    coco.trace
+    coco.work_guard
+forbidden_modules =
+    coco.auto_review
+    coco.clock
+    coco.code_agent
+    coco.compaction
+    coco.context
+    coco.history
+    coco.instruction
+    coco.monitor
+    coco.provider_openai
+    coco.provider_anthropic
+    coco.sessions
+    coco.tools
+    coco.trace
+    coco.work_guard
