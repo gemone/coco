@@ -332,8 +332,9 @@ class Instructions(Plugin):
     Provides no capability: it contributes two ``@hookimpl``. Its
     ``instruction`` config section is ``InstructionConfig``, whose docstring
     says what each field does. The plugin keeps per-session state -- the
-    armed and the spent stems, and the files the turn's ``system_context``
-    last collected -- in memory only; a restart re-arms everything.
+    armed and the spent file paths, and the files the turn's
+    ``system_context`` last collected -- in memory only; a restart re-arms
+    everything.
     """
 
     provides = ()
@@ -400,13 +401,13 @@ class Instructions(Plugin):
             if triggers is None or not triggers.matches(spec, calls):
                 continue
             if not instruction.once:
-                self._armed.setdefault(session.id, set()).add(instruction.stem)
-            elif instruction.stem not in spent:
+                self._armed.setdefault(session.id, set()).add(str(instruction.path))
+            elif str(instruction.path) not in spent:
                 notes.append(instruction)
         notes = notes[: self._cfg.max_notes]
         if not notes:
             return None
-        self._spent.setdefault(session.id, set()).update(item.stem for item in notes)
+        self._spent.setdefault(session.id, set()).update(str(item.path) for item in notes)
         return "\n\n".join(_note(item) for item in notes)
 
     def _collect(self, root: Path, session: Session, spec: ModelSpec) -> list[_Section]:
@@ -446,7 +447,7 @@ class Instructions(Plugin):
         sections.extend(
             _Section(item.path, item.text, item.target)
             for item in instructions
-            if item.triggers is not None and item.stem in armed
+            if item.triggers is not None and str(item.path) in armed
         )
         # A pure-model trigger is answered here, where the turn's model is
         # known: in force from the first call, re-checked every turn, and a
@@ -458,10 +459,10 @@ class Instructions(Plugin):
             if item.triggers is not None
             and item.triggers.model_only
             and item.triggers.matches(spec, ())
-            and not (item.once and item.stem in spent)
+            and not (item.once and str(item.path) in spent)
         ]
         sections.extend(_Section(item.path, item.text, item.target) for item in scoped)
-        spent.update(item.stem for item in scoped if item.once)
+        spent.update(str(item.path) for item in scoped if item.once)
         return sections
 
     @staticmethod

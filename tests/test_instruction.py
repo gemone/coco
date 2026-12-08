@@ -541,6 +541,43 @@ async def test_a_once_instruction_rides_one_call_and_is_spent(tmp_path):
         assert again is not None and "FIRST" in again
 
 
+async def test_same_stem_across_directories_keeps_separate_state(tmp_path, coco_home):
+    """State is keyed by the file's path, not its stem: two ``style.md`` files
+    -- the operator's and the project's -- each get their own one shot on
+    their own trigger, and spending one never silences the other."""
+    write(
+        coco_home / "instruction" / "style.md",
+        frontmatter("on:\n  tool: read_file\nonce: true", "GLOBAL"),
+    )
+    write(directory(tmp_path) / "style.md", frontmatter("on:\n  tool: grep\nonce: true", "PROJECT"))
+
+    async with plugin() as ctx:
+        fragment(ctx, tmp_path)
+        first = notes(ctx, [call("read_file")])
+        second = notes(ctx, [call("grep")])
+
+        assert first is not None and "GLOBAL" in first, "the global file's own shot"
+        assert second is not None and "PROJECT" in second, "the namesake's is untouched"
+        assert notes(ctx, [call("read_file")]) is None, "the global file is spent"
+        assert notes(ctx, [call("grep")]) is None, "the project file is spent in its own right"
+
+
+async def test_arming_one_stem_does_not_arm_its_namesake(tmp_path, coco_home):
+    """Arming is keyed by path too: a hit on the operator's ``style.md``
+    arms that file alone, and the project's namesake stays out of the
+    fragment."""
+    write(coco_home / "instruction" / "style.md", frontmatter("on:\n  tool: read_file", "GLOBAL"))
+    write(directory(tmp_path) / "style.md", frontmatter("on:\n  tool: [grep]", "PROJECT"))
+
+    async with plugin() as ctx:
+        fragment(ctx, tmp_path)
+        assert notes(ctx, [call("read_file")]) is None
+
+        after = fragment(ctx, tmp_path)
+        assert after is not None
+        assert "GLOBAL" in after and "PROJECT" not in after
+
+
 async def test_max_notes_bounds_one_call_and_the_rest_wait(tmp_path):
     """At most ``max_notes`` ride one call, in discovery order; the ones left
     out are not spent and ride the next call."""
