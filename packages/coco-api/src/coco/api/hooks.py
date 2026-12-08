@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 import pluggy
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
     from typing import Any
 
@@ -297,6 +297,20 @@ class ToolObservation:
 
 
 @dataclass(frozen=True)
+class RoundCall:
+    """One executed call of a round, with the result the model read for it.
+
+    ``call`` is the call as the model made it -- id, name and the raw
+    arguments JSON -- and ``result`` its final text: a tool's output, a
+    refusal's reason, a limit marker. A notes hook sees the round whole, so
+    it can match on what was asked and on what came back, re-running nothing.
+    """
+
+    call: ToolCall
+    result: str
+
+
+@dataclass(frozen=True)
 class TurnSnapshot:
     """The loop's state at the instant a turn guard is consulted.
 
@@ -358,4 +372,34 @@ class TurnSpec:
 
     @hookspec
     def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        ...
+
+
+class TurnNotesSpec:
+    """Extension point: contribute one-shot guidance to a model call.
+
+    The caller is the loop. Before every model call of a turn -- the first
+    one included -- it hands every implementation the session, the spec the
+    call will run with, and the previous round's executed calls as
+    :class:`RoundCall` pairs; the first call sees an empty sequence. An
+    implementation returns a guidance text -- natural language, for the model
+    -- or ``None`` to decline: nothing to say to this call, not an error.
+    Every non-``None`` text lands: the loop joins them with a blank line, in
+    the order pluggy delivers them, and stages the result as one
+    call-time-only human message on that call's message list. The note never
+    reaches the ledger or the session store -- it guides one call and is
+    gone, which keeps a long turn's history free of spent guidance.
+
+    The hook is synchronous and pure memory: an implementation matches its
+    triggers against the calls in hand and against state it keeps itself,
+    never against disk or the network -- slower work belongs in ``setup`` or
+    outside the turn, as with ``turn_guard``. A failure raises: a broken
+    implementation is loud, never a silent omission. Content problems -- a
+    malformed file, a bad pattern -- are the implementation's to absorb and
+    report on its own; they never leave the hook as exceptions. A hook with
+    no implementations means no note rides any call.
+    """
+
+    @hookspec
+    def turn_notes(self, session: Session, spec: ModelSpec, calls: Sequence[RoundCall]) -> str | None:
         ...
