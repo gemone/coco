@@ -140,7 +140,9 @@ class History(Plugin):
         """One submitted line into the active session's ring, with the
         adjacent-dupe collapse and the caps. One read-modify-write under the
         lock: the event that names a session could land mid-append, and the
-        write must not file the line under the other id."""
+        write must not file the line under the other id. The event's session
+        and count are read under the same lock, so the report names the
+        session the line was actually filed under."""
         with self._lock:
             ring = self._ring
             if not line or (ring and line == ring[-1]):
@@ -151,9 +153,10 @@ class History(Plugin):
             if self._active is None:
                 return
             self._write(self._active, ring)
+            active, lines = self._active, len(ring)
         if self._ctx is not None:
             self._ctx.try_emit(
-                Event(kind=HISTORY_APPENDED, detail={"session": self._active, "lines": str(len(ring))})
+                Event(kind=HISTORY_APPENDED, detail={"session": active, "lines": str(lines)})
             )
 
     def _read(self, session_id: str) -> list[str]:
