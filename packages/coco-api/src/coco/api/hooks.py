@@ -60,14 +60,21 @@ class SystemSpec:
     ``root`` is the working directory the turn runs in, passed explicitly so
     discovery is a stated input rather than an assumption about process
     state. ``session`` is the conversation the prompt is for, so a
-    contributor may specialize on its history. A failure raises, like
-    ``session_context``'s: failure and decline are different outcomes, so a
-    broken contributor is loud, never a quiet omission. A hook with no
+    contributor may specialize on its history. ``spec`` is the resolved model
+    the turn will run with -- the same frozen spec every call of the turn
+    uses -- so a contributor may specialize its fragment on the model, from
+    the first call onward. Implementations declare only the parameters they
+    use; pluggy hands each one its declared arguments, so a contributor that
+    needs neither the session nor the model states neither. A failure raises,
+    like ``session_context``'s: failure and decline are different outcomes, so
+    a broken contributor is loud, never a quiet omission. A hook with no
     implementations means the request carries no system prompt.
     """
 
     @hookspec
-    def system_context(self, root: Path, session: Session) -> str | None:
+    def system_context(
+        self, root: Path, session: Session, spec: ModelSpec
+    ) -> str | None:
         ...
 
 

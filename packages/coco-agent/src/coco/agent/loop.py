@@ -1627,7 +1627,11 @@ class AgentLoop(Plugin, Loop):
         caller = getattr(ctx.hook, "system_context", None)
         if caller is None:
             return spec
-        fragments = [fragment for fragment in caller(root=Path.cwd(), session=session) if fragment]
+        fragments = [
+            fragment
+            for fragment in caller(root=Path.cwd(), session=session, spec=spec)
+            if fragment
+        ]
         if not fragments:
             return spec
         return msgspec.structs.replace(spec, system="\n\n".join(fragments))
