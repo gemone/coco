@@ -257,7 +257,15 @@ source = { editable = "packages/coco-agent" }
 dependencies = [
     { name = "coco" },
     { name = "coco-api" },
+    { name = "coco-auto-review" },
+    { name = "coco-clock" },
+    { name = "coco-compaction" },
+    { name = "coco-context" },
+    { name = "coco-instruction" },
+    { name = "coco-sessions" },
     { name = "coco-tools" },
+    { name = "coco-trace" },
+    { name = "coco-work-guard" },
     { name = "msgspec" },
     { name = "textual" },
 ]
@@ -266,7 +274,15 @@ dependencies = [
 requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-auto-review", editable = "packages/coco-auto-review" },
+    { name = "coco-clock", editable = "packages/coco-clock" },
+    { name = "coco-compaction", editable = "packages/coco-compaction" },
+    { name = "coco-context", editable = "packages/coco-context" },
+    { name = "coco-instruction", editable = "packages/coco-instruction" },
+    { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
+    { name = "coco-trace", editable = "packages/coco-trace" },
+    { name = "coco-work-guard", editable = "packages/coco-work-guard" },
     { name = "msgspec", specifier = ">=0.22.0" },
     { name = "textual", specifier = ">=8.2" },
 ]
@@ -320,9 +336,11 @@ dependencies = [
     { name = "coco-compaction" },
     { name = "coco-context" },
     { name = "coco-history" },
+    { name = "coco-instruction" },
     { name = "coco-sessions" },
     { name = "coco-tools" },
     { name = "coco-trace" },
+    { name = "coco-work-guard" },
 ]
 
 [package.metadata]
@@ -334,9 +352,11 @@ requires-dist = [
     { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-context", editable = "packages/coco-context" },
     { name = "coco-history", editable = "packages/coco-history" },
+    { name = "coco-instruction", editable = "packages/coco-instruction" },
     { name = "coco-sessions", editable = "packages/coco-sessions" },
     { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "coco-trace", editable = "packages/coco-trace" },
+    { name = "coco-work-guard", editable = "packages/coco-work-guard" },
 ]
 
 [[package]]

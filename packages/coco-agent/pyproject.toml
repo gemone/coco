@@ -1,6 +1,8 @@
 # The agent application distribution: the loop, the provider facade with its
 # echo reference implementation, and the chat CLI. It sits at the driver layer:
 # it imports the core's runtime and CLI, and the core knows nothing about it.
+# The packaging dependencies name the plugins the `agent` profile lists,
+# because a profile resolves names, not code.
 
 [project]
 name = "coco-agent"
@@ -11,7 +13,15 @@ requires-python = ">=3.14"
 dependencies = [
     "coco",
     "coco-api",
+    "coco-auto-review",
+    "coco-clock",
+    "coco-compaction",
+    "coco-context",
+    "coco-instruction",
+    "coco-sessions",
     "coco-tools",
+    "coco-trace",
+    "coco-work-guard",
     "msgspec>=0.22.0",
     "textual>=8.2",
 ]
@@ -31,7 +41,15 @@ chat = "coco.agent.cli:register"
 [tool.uv.sources]
 coco = { workspace = true }
 coco-api = { workspace = true }
+coco-auto-review = { workspace = true }
+coco-clock = { workspace = true }
+coco-compaction = { workspace = true }
+coco-context = { workspace = true }
+coco-instruction = { workspace = true }
+coco-sessions = { workspace = true }
 coco-tools = { workspace = true }
+coco-trace = { workspace = true }
+coco-work-guard = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

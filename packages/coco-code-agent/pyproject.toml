@@ -16,9 +16,11 @@ dependencies = [
     "coco-compaction",
     "coco-context",
     "coco-history",
+    "coco-instruction",
     "coco-sessions",
     "coco-tools",
     "coco-trace",
+    "coco-work-guard",
 ]
 
 [project.entry-points."coco.plugins"]
@@ -35,9 +37,11 @@ coco-auto-review = { workspace = true }
 coco-compaction = { workspace = true }
 coco-context = { workspace = true }
 coco-history = { workspace = true }
+coco-instruction = { workspace = true }
 coco-sessions = { workspace = true }
 coco-tools = { workspace = true }
 coco-trace = { workspace = true }
+coco-work-guard = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]
