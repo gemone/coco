@@ -370,14 +370,18 @@ class Instructions(Plugin):
         is in force from the first call -- re-checked every turn, so a model
         switch drops it, and a ``once`` one is spent by its first fragment.
 
-        ``None`` when nothing was found: the plugin declines rather than
-        contributing a preamble alone. The round-trigger files found are kept
-        for the session's next ``turn_notes``.
+        ``None`` when nothing was found -- or when the budget leaves nothing
+        to render: the plugin declines rather than contributing a preamble
+        alone. The round-trigger files found are kept for the session's next
+        ``turn_notes``.
         """
         sections = self._collect(root, session, spec)
         if not sections:
             return None
-        return "\n\n".join([_PREAMBLE, self._render(sections)])
+        rendered = self._render(sections)
+        if not rendered:
+            return None
+        return f"{_PREAMBLE}\n\n{rendered}"
 
     @hookimpl
     def turn_notes(self, session: Session, spec: ModelSpec, calls: Sequence[RoundCall]) -> str | None:
@@ -549,23 +553,27 @@ class Instructions(Plugin):
     def _render(self, sections: list[_Section]) -> str:
         """The sections joined, clipped to the configured budget.
 
-        The budget is spent in order; the section that crosses it is cut and
-        the note says so, and the sections after it are dropped. An empty
-        budget keeps everything.
+        The budget is spent in order -- the blank-line separators count as
+        spent -- and the section that crosses it is cut, its clip note inside
+        the remaining budget, and the sections after it are dropped. An empty
+        budget keeps everything; a budget smaller than the clip note leaves
+        nothing to contribute.
         """
         rendered: list[str] = []
-        spent = 0
+        used = 0
         for section in sections:
             text = _wrap(section)
             if self._cfg.max_chars:
-                room = self._cfg.max_chars - spent
+                lead = 2 if rendered else 0
+                room = self._cfg.max_chars - used - lead
                 if room <= 0:
                     break
                 if len(text) > room:
-                    rendered.append(text[:room] + _CLIPPED)
+                    if room >= len(_CLIPPED):
+                        rendered.append(text[: room - len(_CLIPPED)] + _CLIPPED)
                     break
+                used += lead + len(text)
             rendered.append(text)
-            spent += len(text)
         return "\n\n".join(rendered)
 
     def _home(self) -> Path:

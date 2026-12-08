@@ -616,6 +616,28 @@ async def test_the_budget_clips_the_sections_and_drops_the_rest(tmp_path):
     assert "The files below" in found
 
 
+async def test_the_budget_counts_the_separators_and_the_clip_note(tmp_path):
+    """The budget is the rendered sections' total, the blank-line separators
+    and the clip note included, and a budget too small for the note
+    contributes nothing at all -- not a preamble over an empty list."""
+    from coco.instruction import _PREAMBLE
+
+    write(directory(tmp_path) / "a.md", "a" * 80)
+    write(directory(tmp_path) / "b.md", "b" * 80)
+
+    async with plugin(max_chars=100) as ctx:
+        found = fragment(ctx, tmp_path)
+
+    assert found is not None
+    body = found[len(_PREAMBLE) + 2 :]
+    assert len(body) <= 100
+    assert body.endswith("…(clipped)")
+    assert "b" * 10 not in body, "the section after the cut is dropped"
+
+    async with plugin(max_chars=5) as ctx:
+        assert fragment(ctx, tmp_path) is None
+
+
 # --- invalid frontmatter -----------------------------------------------------
 
 
