@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 
 import pytest
 from coco.api.config import AppConfig
-from coco.api.errors import ConfigError
+from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
 from coco.api.models import Event, EventKind, ImagePart, Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, ModelSpec
@@ -54,6 +54,30 @@ class RecordingModel:
         if self.error is not None:
             raise self.error
         return Message.agent(self.reply)
+
+
+class RateLimitedOnce(RecordingModel):
+    """Fails its first call with a 429, then answers like ``RecordingModel``."""
+
+    def __init__(self, reply: str = "summary body") -> None:
+        super().__init__(reply)
+        self._remaining = 1
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Any = None,
+        on_delta: Any = None,
+    ) -> Message:
+        if self._remaining:
+            self._remaining -= 1
+            self.calls.append(list(messages))
+            raise ProviderError("busy", status=429, reason=RATE_LIMITED)
+        return await super().complete(
+            messages, spec=spec, tools=tools, on_delta=on_delta
+        )
 
 
 class Audit(Plugin):
@@ -228,6 +252,23 @@ async def test_a_model_failure_raises_and_closes_the_live_block() -> None:
     assert [(e.kind, e.detail) for e in Audit.seen] == [
         (EventKind.ASSISTANT_DELTA, {"text": "half a summary"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
+    ]
+
+
+async def test_a_rate_limited_fold_waits_and_retries(monkeypatch) -> None:
+    """The fold is a semantic operation the user waits on: a 429 earns a wait
+    and a retry, and the retry's summary is the fold's answer."""
+    monkeypatch.setattr(compaction_module, "_FOLD_BASE_SECONDS", 0.0)
+    model = RateLimitedOnce("the work so far")
+
+    out = await _fold(_turns(3), model)
+
+    assert out is not None
+    assert out[0].text.endswith("the work so far")
+    assert len(model.calls) == 2, "one failed attempt, one retry"
+    retries = [e for e in Audit.seen if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [
+        {"reason": "rate_limited", "attempt": "1"}
     ]
 
 

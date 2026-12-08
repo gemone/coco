@@ -53,6 +53,7 @@ from coco.api.errors import ConfigError
 from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Message, Provenance
 from coco.api.plugin import Plugin
+from coco.api.provider import complete_with_policy
 from coco.api.review import ReviewGuard
 from coco.api.shells import Segment, segments
 from coco.api.text import digest
@@ -107,6 +108,11 @@ _REVIEW_MAX_TOKENS = 256
 #: The verdict cache's bound: identical (tool, arguments) calls keep their
 #: verdict without a second model round-trip; FIFO eviction past the bound.
 _CACHE_MAX = 256
+
+#: Review is fail-open: one short wait gives a transient 429 a chance to heal,
+#: and anything longer propagates for the loop to report and skip.
+_JUDGE_RETRIES = 1
+_JUDGE_BASE_SECONDS = 1.0
 
 
 def _cache_key(name: str, arguments: dict) -> str:
@@ -463,9 +469,12 @@ class AutoReview(Plugin):
             )
             if part
         )
-        reply = await model.complete(
+        reply = await complete_with_policy(
+            model,
             [Message(role="user", content=prompt, provenance=Provenance.AGENT)],
             spec=_review_spec(spec),
+            retries=_JUDGE_RETRIES,
+            base_seconds=_JUDGE_BASE_SECONDS,
         )
         verdict = _parse(reply.text)
         if self._cfg.cache:

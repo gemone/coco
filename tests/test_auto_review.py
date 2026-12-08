@@ -15,7 +15,7 @@ from coco.api import ReviewGuard
 from coco.auto_review import AutoReview
 from coco.api.shells import segments
 from coco.api.config import AppConfig
-from coco.api.errors import ConfigError
+from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
 from coco.api.hooks import ToolVerdict
 from coco.api.models import Message, Provenance, ToolCall
 from coco.api.provider import ModelSpec
@@ -48,6 +48,31 @@ class RecordingModel:
         if self.error is not None:
             raise self.error
         return Message.agent(self.reply)
+
+
+class RateLimitedOnce(RecordingModel):
+    """Fails its first call with a 429, then answers like ``RecordingModel``."""
+
+    def __init__(self, reply: str) -> None:
+        super().__init__(reply)
+        self._remaining = 1
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Any = None,
+        on_delta: Any = None,
+    ) -> Message:
+        if self._remaining:
+            self._remaining -= 1
+            self.calls.append(list(messages))
+            self.specs.append(spec)
+            raise ProviderError("busy", status=429, reason=RATE_LIMITED)
+        return await super().complete(
+            messages, spec=spec, tools=tools, on_delta=on_delta
+        )
 
 
 class WriteTool:
@@ -841,3 +866,15 @@ async def test_a_tool_without_a_command_argument_skips_the_table():
 
     assert first == second == ToolVerdict("allow", "")
     assert len(model.calls) == 2
+
+
+async def test_a_rate_limited_judge_waits_once(monkeypatch):
+    """The judge is fail-open, but a transient 429 is worth one short wait:
+    the retry's verdict is the answer, not the unavailable report."""
+    monkeypatch.setattr("coco.auto_review._JUDGE_BASE_SECONDS", 0.0)
+    model = RateLimitedOnce('{"risk": "low", "decision": "allow"}')
+
+    verdict = await review(model, tool=WriteTool(), arguments={"path": "x"})
+
+    assert verdict == ToolVerdict("allow", "")
+    assert len(model.calls) == 2, "one failed attempt, one retry"

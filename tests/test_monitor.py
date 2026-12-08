@@ -12,7 +12,7 @@ import pytest
 import msgspec
 from coco.api.config import AppConfig, Section
 from coco.api.context import Context
-from coco.api.errors import ConfigError
+from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
 from coco.api.models import Event, EventKind, Message, ToolCall
 from coco.api.provider import ModelSpec
 from coco.monitor import MonitorConfig, MonitorModel, _GIVE_UP, _is_give_up, _verdict
@@ -357,3 +357,24 @@ def test_the_defaults_are_the_structs_defaults():
         enabled=True, inner="openai", model="", url="", secret_name="", params={},
         max_retries=2, lookback=12, max_tokens=512,
     )
+
+
+async def test_a_rate_limited_review_and_followup_wait_once(monkeypatch):
+    """Both monitor calls are fail-open, but a transient 429 earns one short
+    wait before the wrapper releases its reply."""
+    monkeypatch.setattr("coco.monitor._MONITOR_BASE_SECONDS", 0.0)
+    final = Message.agent("done", tool_calls=())
+    busy = ProviderError("busy", status=429, reason=RATE_LIMITED)
+    inner = ScriptedInner(
+        give_up(),
+        busy,
+        monitor_says("CONTINUE: read /app/x"),
+        busy,
+        final,
+    )
+    plugin, _ = await monitor(inner)
+
+    reply = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+
+    assert reply is final
+    assert len(inner.calls) == 5, "the turn, two failed calls, two retries"

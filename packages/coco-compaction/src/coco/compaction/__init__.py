@@ -28,7 +28,7 @@ from coco.api.context import Context
 from coco.api.hooks import SessionSpec, hookimpl
 from coco.api.models import Event, EventKind, Message, Provenance
 from coco.api.plugin import Plugin
-from coco.api.provider import DeltaCoalescer
+from coco.api.provider import DeltaCoalescer, complete_with_policy
 
 if TYPE_CHECKING:
     from coco.api.provider import Model, ModelSpec
@@ -44,6 +44,11 @@ _INSTRUCTION = (
     "this summary alone. Keep the task state, the key decisions, the file "
     "paths, and the open questions. Be concise; no greetings."
 )
+
+#: The fold is a semantic operation the user is waiting on, so a rate limit is
+#: worth waiting out: two doubling waits, starting at two seconds.
+_FOLD_RETRIES = 2
+_FOLD_BASE_SECONDS = 2.0
 
 
 class CompactionConfig(Section, frozen=True):
@@ -129,8 +134,28 @@ class Compaction(Plugin):
             ctx = self._ctx
             assert ctx is not None, "the fold runs after setup held the context"
             sink = DeltaCoalescer(ctx)
+
+            def announce(waits: int) -> None:
+                # Best-effort like the failure path: an event the bus refuses
+                # must never replace the call's own outcome.
+                with contextlib.suppress(Exception):
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.RETRY,
+                            detail={"reason": "rate_limited", "attempt": str(waits)},
+                        )
+                    )
+
             try:
-                reply = await model.complete(prompt, spec=spec, on_delta=sink.feed)
+                reply = await complete_with_policy(
+                    model,
+                    prompt,
+                    spec=spec,
+                    on_delta=sink.feed,
+                    retries=_FOLD_RETRIES,
+                    base_seconds=_FOLD_BASE_SECONDS,
+                    on_wait=announce,
+                )
             except BaseException:
                 # Best-effort: events the bus refuses must never replace
                 # the exception being unwound.

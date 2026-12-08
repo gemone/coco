@@ -38,7 +38,7 @@ from msgspec.structs import replace
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message
-from coco.api.provider import FacadePlugin, Model, ModelSpec
+from coco.api.provider import FacadePlugin, Model, ModelSpec, complete_with_policy
 
 #: The monitor's role. It judges, it does not work: no tools are offered, and
 #: the answer is a two-word protocol so the wrapper never has to parse prose.
@@ -79,6 +79,10 @@ _TASK_CHARS = 2000
 _DIRECTION_CHARS = 400
 #: The monitor's answer budget; it is a judgement, not an essay.
 _MONITOR_MAX_TOKENS = 512
+#: Every monitor call is fail-open: one short wait lets a transient 429 heal,
+#: and any later failure releases the agent's reply.
+_MONITOR_RETRIES = 1
+_MONITOR_BASE_SECONDS = 1.0
 #: A direction that is itself a leaked tool template -- "<read_file> /app/x
 #: </read_file>" -- is not a direction: the supervising model reproduced the
 #: failure it was asked to fix, and handing it back would teach the agent
@@ -262,9 +266,12 @@ class MonitorModel(FacadePlugin):
             return reply
         self._reviews += 1
         try:
-            answer = await self._inner().complete(
+            answer = await complete_with_policy(
+                self._inner(),
                 [Message.human(_review_prompt(messages, reply, self._cfg.lookback))],
                 spec=self._spec(spec),
+                retries=_MONITOR_RETRIES,
+                base_seconds=_MONITOR_BASE_SECONDS,
             )
             direction = _verdict(answer.text)
         except Exception:  # the monitor must never cost the agent its reply
@@ -299,7 +306,8 @@ class MonitorModel(FacadePlugin):
             {"text": direction, "reason": "monitor_direction"},
         )
         try:
-            return await self._inner().complete(
+            return await complete_with_policy(
+                self._inner(),
                 [
                     *messages,
                     reply,
@@ -308,6 +316,8 @@ class MonitorModel(FacadePlugin):
                 spec=spec,
                 tools=tools,
                 on_delta=on_delta,
+                retries=_MONITOR_RETRIES,
+                base_seconds=_MONITOR_BASE_SECONDS,
             )
         except Exception:
             return reply
