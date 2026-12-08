@@ -24,6 +24,7 @@ from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.hooks import (
     CommandRuleSpec,
+    RoundCall,
     ToolObservation,
     ToolVerdict,
     TurnSnapshot,
@@ -1070,6 +1071,9 @@ class AgentLoop(Plugin, Loop):
             started = time.monotonic()
             model_calls = 0
             tool_calls = 0
+            # The previous round's executed calls, for the notes hooks: empty
+            # before the first call, so a trigger on the spec alone fires there.
+            last_round: tuple[RoundCall, ...] = ()
             nudged = False
             pending_nudge = ""
             seen: dict[tuple[str, str], int] = {}
@@ -1090,6 +1094,13 @@ class AgentLoop(Plugin, Loop):
                 tools = self._toolset(ctx)
                 sink = DeltaCoalescer(ctx)
                 try:
+                    # One-shot guidance rides the nudge seam: the notes hooks
+                    # read the previous round's calls before the outgoing list
+                    # is built, and their text leads any nudge already staged
+                    # -- one human message, this call only.
+                    notes = self._consult_notes(ctx, session, spec, calls=last_round)
+                    if notes:
+                        pending_nudge = f"{notes}\n\n{pending_nudge}" if pending_nudge else notes
                     # A nudge staged by the guard rides the next main call only:
                     # it is call-time state, never appended to the ledger.
                     outgoing = (
@@ -1284,6 +1295,7 @@ class AgentLoop(Plugin, Loop):
                 )
                 rounds += 1
                 tool_calls += len(batch_calls)
+                last_round = tuple(RoundCall(call=c, result=r) for c, r in batch_calls)
                 if len(reply.tool_calls) > self._reply_tool_calls:
                     # A capped reply: the dropped calls already say so in the
                     # ledger; the next main call also carries one call-time
@@ -1652,6 +1664,26 @@ class AgentLoop(Plugin, Loop):
             if chosen is None and verdict.action == "nudge":
                 chosen = verdict
         return chosen
+
+    def _consult_notes(
+        self, ctx: Context, session: Session, spec: ModelSpec, *, calls: Sequence[RoundCall]
+    ) -> str:
+        """Gather every notes hook's guidance for the call about to be made.
+
+        Every implementation sees the session, the spec the call runs with and
+        the previous round's executed calls -- empty before the first call --
+        and answers a text or ``None``; the non-``None`` texts join with a
+        blank line, in the order pluggy delivers them, and an empty string
+        means nothing rides. A relay nobody declared is absent, so an assembly
+        with no notes contributor stages no note. The caller stages the result
+        on the nudge seam -- guidance first, then a nudge already waiting --
+        as one human message the next call alone sees; it never reaches the
+        ledger.
+        """
+        caller = getattr(ctx.hook, "turn_notes", None)
+        if caller is None:
+            return ""
+        return "\n\n".join(filter(None, caller(session=session, spec=spec, calls=calls)))
 
     def _observe(
         self,
