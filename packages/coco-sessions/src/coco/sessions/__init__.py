@@ -839,3 +839,4 @@ class SessionStore(Plugin):
                 (self._dir / f"{session_id}.reasoning.jsonl").unlink()
             shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
             self._summaries.pop(session_id, None)
+            self._live_map.pop(session_id, None)
