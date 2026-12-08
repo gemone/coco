@@ -31,8 +31,9 @@ through to the judge unchanged. The table is convenience, not a security
 boundary.
 
 The hook is ``async``: it awaits the reviewing call itself. ``None`` is the
-answer only for a read-only tool (the loop already skips those; the plugin
-declines them again -- belt and braces). A reply that is not a verdict raises
+answer for a read-only tool (the loop already skips those; the plugin
+declines them again -- belt and braces) and while the reviewer is disabled.
+A reply that is not a verdict raises
 ``ValueError``; a provider failure propagates as-is: the loop turns both into
 one ``REVIEW`` report and proceeds -- review is fail-open by contract.
 """
