@@ -33,7 +33,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import CommandSpec, CommandVerdict, WriteSpec, hookimpl
 from coco.api.tools import Tool, ToolPlugin
-from coco.api.shells import invocation, shell_name
+from coco.api.shells import Segment, invocation, segments, shell_name, shell_syntax, shell_text
 from coco.api.ui import UiSpec
 from coco.tools.views import ToolViews
 from coco.tools.web import WebFetchTool
@@ -84,8 +84,8 @@ class ToolsConfig(Section, frozen=True):
 
 #: Shell syntax whose effect cannot be read from the words alone: a
 #: substitution or a glob (pipes and chains are split before this look, see
-#: ``_segments``). Quoted text is the shell's text, not its syntax, so the
-#: look runs on ``_shell_syntax``'s view. The policy stays out of these --
+#: ``segments``). Quoted text is the shell's text, not its syntax, so the
+#: look runs on ``shell_syntax``'s view. The policy stays out of these --
 #: they run as written.
 _SHELL_DYNAMIC = frozenset("|&;$`*?[]{}()\n")
 
@@ -100,25 +100,12 @@ _REDIRECT_WRITERS = frozenset(
     {":", "true", "false", "echo", "printf", "cat", "nl", "sort", "uniq", "base64"}
 )
 
-#: What the shell spells in more ways than one, read alike (``_shell_syntax``):
-#: a stream-only redirect -- ``2>&1``, ``2>&-``, ``>&2``, ``<&-``, anything
-#: onto ``/dev/null`` -- moves a stream without writing a file and blanks
-#: whole, so neither its ``&`` nor its ``>`` cuts the line or trips the
-#: dynamic look; the ``&`` of ``&>``/``&>>`` and the ``|`` of ``>|`` drop,
-#: leaving the write operator they spell.
-_ALIKE = re.compile(r"[0-9]?(?:>&|<&)[0-9-]|[0-9&]?>>?[ \t]?/dev/null|&(?=>)|(?<=>)\|")
-
 #: The heredoc and here-string operators feeding content into a command:
 #: ``<<``, ``<<-`` and ``<<<`` followed by a delimiter word -- a name, a
 #: quoted name, ``$NAME`` or ``${NAME}`` for a variable one. A left shift in
 #: arithmetic (``$(( x << 2 ))``) and a ``<<`` inside quotes are neither --
-#: ``_shell_syntax`` blanks both before the look.
+#: ``shell_syntax`` blanks both before the look.
 _HEREDOC = re.compile(r"(?:<<-|<<<|<<)\s*(?=[A-Za-z0-9_$\"'\\])")
-
-#: The separators a line is split on before it is judged: the bash row of
-#: ``coco.api.shells.SEPARATORS``, ``&`` and a newline included, so a
-#: backgrounded writer or a second line is judged like the first.
-_SEPARATORS = ("&&", "||", "|&", ";", "|", "&", "\n")
 
 #: Readers that take what the previous segment printed when they name no
 #: file of their own -- a pipe's filters. A served source makes them drop
@@ -235,92 +222,17 @@ def _tokens(command: str) -> list[str] | None:
     """The command's words, with ``<``/``>`` split out; ``None`` when the
     command carries anything the policy cannot read whole.
 
-    The look for shell syntax runs on ``_shell_syntax``'s view, so a quoted
+    The look for shell syntax runs on ``shell_syntax``'s view, so a quoted
     separator or brace is text (``cat "a|b"`` names a file), a comment
     drops off as the shell drops it and a stream redirect is neither a
     separator nor a write. An expansion -- ``$`` or a backtick outside
     single quotes, which are literal -- still disqualifies. The words come
-    off the same text with the quotes kept (``_shell_text``)."""
-    if any(ch in _shell_syntax(command) for ch in _SHELL_DYNAMIC):
+    off the same text with the quotes kept (``shell_text``)."""
+    if any(ch in shell_syntax(command) for ch in _SHELL_DYNAMIC):
         return None
-    if any(ch in _shell_syntax(command, "'") for ch in "$`"):
+    if any(ch in shell_syntax(command, "'") for ch in "$`"):
         return None
-    return _words(_shell_text(command))
-
-
-def _blanked(command: str, quotes: str) -> list[str]:
-    """``command``'s characters with what the shell takes as text -- the
-    spans ``quotes`` opens, the body of an ``((...))`` arithmetic expansion,
-    a comment -- replaced by spaces. ``quotes`` names the quote characters
-    read as text; a quote outside it still holds its span together (a ``'``
-    inside ``"…"`` opens nothing)."""
-    blanked = list(command)
-    index, size = 0, len(command)
-
-    def blank(start: int, stop: int) -> None:
-        blanked[start:stop] = " " * (stop - start)
-
-    while index < size:
-        char = command[index]
-        if char == "\\" and index + 1 < size:
-            index += 2
-            continue
-        if char in "'\"":
-            end = index + 1
-            while end < size:
-                here = command[end]
-                end += 1
-                if char == '"' and here == "\\" and end < size:
-                    end += 1
-                    continue
-                if here == char:
-                    break
-            if char in quotes:
-                blank(index, end)
-            index = end
-            continue
-        if char == "#" and (index == 0 or command[index - 1].isspace()):
-            end = command.find("\n", index)
-            end = size if end == -1 else end
-            blank(index, end)
-            index = end
-            continue
-        if command.startswith("((", index):
-            depth, end = 2, index + 2
-            while end < size and depth:
-                if command[end] == "(":
-                    depth += 1
-                elif command[end] == ")":
-                    depth -= 1
-                end += 1
-            blank(index, end)
-            index = end
-            continue
-        index += 1
-    return blanked
-
-
-def _shell_syntax(command: str, quotes: str = "'\"") -> str:
-    """``command`` with what the shell takes as text -- quoted spans, the body
-    of an ``((...))`` arithmetic expansion, a comment -- blanked to spaces,
-    and the shell's look-alikes made alike (``_ALIKE``, read off the view
-    with every quote blanked, so a quoted ``2>&1`` stays text): length
-    preserved, what remains is the shell's own syntax. ``quotes`` names the
-    quote characters read as text; a quote outside it still holds its span
-    together (a ``'`` inside ``"…"`` opens nothing)."""
-    chars = _blanked(command, quotes)
-    full = chars if quotes == "'\"" else _blanked(command, "'\"")
-    for match in _ALIKE.finditer("".join(full)):
-        start, stop = match.span()
-        chars[start:stop] = " " * (stop - start)
-    return "".join(chars)
-
-
-def _shell_text(command: str) -> str:
-    """``command`` as the tokenizer reads it: ``_shell_syntax``'s blanking
-    and likening with the quotes kept in place, so the words come out as
-    the shell splits them and a comment or a stream redirect is gone."""
-    return _shell_syntax(command, "")
+    return _words(shell_text(command))
 
 
 def _command_word(text: str) -> str:
@@ -328,10 +240,10 @@ def _command_word(text: str) -> str:
     the ``builtin``/``command``/``exec``/``env`` prefixes (options included)
     and an opening ``(``/``{`` -- ``FOO=1 cd /tmp``, ``env -i cd /tmp``,
     ``(cd /tmp && ls)`` all read as ``cd``. The words come off the
-    tokenizer's text (``_shell_text``), so a quoted value holds together; a
+    tokenizer's text (``shell_text``), so a quoted value holds together; a
     quoting that does not close answers ``""``, the raw look before it
     having had its own."""
-    words = _words(_shell_text(text), "()")
+    words = _words(shell_text(text), "()")
     if not words:
         return ""
     index = 0
@@ -353,52 +265,8 @@ def _heredoc(command: str) -> bool:
     """Whether ``command`` feeds content through a heredoc or a here-string
     (``cat << EOF > f``, ``python3 << 'PY'``, ``xargs <<< "$text"``): the
     operator in the shell's own syntax, followed by a delimiter word."""
-    syntax = _shell_syntax(command)
+    syntax = shell_syntax(command)
     return any(syntax[match.start()] == "<" for match in _HEREDOC.finditer(command))
-
-
-@dataclass(frozen=True)
-class _Segment:
-    """One segment of a split line; ``piped`` when a pipe feeds it the
-    previous segment's output."""
-
-    text: str
-    piped: bool
-
-
-def _segments(command: str) -> list[_Segment]:
-    """The line split on the shell's separators, quote-aware: a separator
-    inside quotes is text.
-
-    The separators are read off ``_shell_syntax``'s view -- quoted spans,
-    arithmetic and comments blanked, stream redirects and the write-redirect
-    spellings likened, length preserved -- and each segment is cut out of the
-    text with the quotes kept (``_shell_text``). Empty segments drop. A line
-    with one segment is a single command; the policy judges it exactly as
-    before.
-    """
-    view = _shell_syntax(command)
-    text = _shell_text(command)
-    segments: list[_Segment] = []
-    start, index, piped = 0, 0, False
-    while index < len(view):
-        separator = next(
-            (candidate for candidate in _SEPARATORS if view.startswith(candidate, index)),
-            None,
-        )
-        if separator is None:
-            index += 1
-            continue
-        piece = text[start:index].strip()
-        if piece:
-            segments.append(_Segment(piece, piped))
-        piped = separator in ("|", "|&")
-        index += len(separator)
-        start = index
-    piece = text[start:].strip()
-    if piece:
-        segments.append(_Segment(piece, piped))
-    return segments
 
 
 def _operands(words: list[str]) -> list[str]:
@@ -764,7 +632,7 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     return None
 
 
-def _chain(segments: list[_Segment], base: Path | None = None) -> CommandVerdict | None:
+def _chain(segments: tuple[Segment, ...], base: Path | None = None) -> CommandVerdict | None:
     """The verdict for a line of several segments, each judged on its own.
 
     The first refusal refuses the line with its own reason. A line whose
@@ -874,10 +742,10 @@ def _command_policy(command: str, base: Path | None = None) -> CommandVerdict | 
                 "write_file, then run the file"
             ),
         )
-    segments = _segments(command)
-    if len(segments) < 2:
-        return _judge(segments[0].text, segments[0].piped, base) if segments else None
-    return _chain(segments, base)
+    parts = segments(command)
+    if len(parts) < 2:
+        return _judge(parts[0].text, parts[0].piped, base) if parts else None
+    return _chain(parts, base)
 
 
 def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:

@@ -54,6 +54,7 @@ from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.review import ReviewGuard
+from coco.api.shells import Segment, segments
 
 if TYPE_CHECKING:
     from coco.api.models import ToolCall
@@ -113,112 +114,9 @@ def _cache_key(name: str, arguments: dict) -> str:
     return hashlib.sha256(f"{name}\0{canonical}".encode()).hexdigest()
 
 
-#: The separators a command is split on before the table reads it: the
-#: shell's chain, pipe, background and newline operators, longest first so
-#: ``&&`` is never two ``&`` and ``||`` never two ``|``.
-_SEPARATORS = ("&&", "||", "|&", ";", "|", "&", "\n")
-
-#: What the shell spells in more ways than one, read alike -- the coco-tools
-#: command policy's own look, mirrored here because this package cannot
-#: import it: a stream-only redirect (``2>&1``, ``2>&-``, anything onto
-#: ``/dev/null``) blanks whole, and the ``&`` of ``&>``/``&>>`` and the
-#: ``|`` of ``>|`` drop, leaving the ``>``/``>>`` they spell. So ``git push
-#: 2>&1 --force`` is one segment and the push rule reads it like the bare
-#: push.
-_ALIKE = re.compile(r"[0-9]?(?:>&|<&)[0-9-]|[0-9&]?>>?[ \t]?/dev/null|&(?=>)|(?<=>)\|")
-
-
-def _scanned(command: str, quotes: bool) -> list[str]:
-    """``command``'s characters with what the shell takes as text -- a quoted
-    span (while ``quotes`` is set), a comment -- replaced by spaces. A
-    backslash steps over the character it quotes; a quote outside ``quotes``
-    still holds its span together."""
-    view = list(command)
-    index, size = 0, len(command)
-    while index < size:
-        char = command[index]
-        if char == "\\" and index + 1 < size:
-            index += 2
-            continue
-        if char in "'\"":
-            end = index + 1
-            while end < size:
-                here = command[end]
-                end += 1
-                if char == '"' and here == "\\" and end < size:
-                    end += 1
-                    continue
-                if here == char:
-                    break
-            if quotes:
-                view[index:end] = " " * (end - index)
-            index = end
-            continue
-        if char == "#" and (index == 0 or command[index - 1].isspace()):
-            end = command.find("\n", index)
-            end = size if end == -1 else end
-            view[index:end] = " " * (end - index)
-            index = end
-            continue
-        index += 1
-    return view
-
-
-def _blanked(command: str, quotes: bool = True) -> str:
-    """``command`` with what the shell takes as text -- a quoted span, a
-    comment -- blanked to spaces, length preserved, and the look-alikes made
-    alike (``_ALIKE``, read off the view with the quotes blanked, so a
-    quoted ``2>&1`` stays text): the view the separators are read off, so
-    ``echo "a && b"`` is one segment, a ``;`` inside a comment cuts nothing
-    and ``git push 2>&1 --force`` is not cut at its ``&``. With ``quotes``
-    false the quoted spans stay in place: that is the text the segments are
-    cut from, the patterns reading the words as written."""
-    view = _scanned(command, quotes)
-    for match in _ALIKE.finditer("".join(view if quotes else _scanned(command, True))):
-        start, stop = match.span()
-        view[start:stop] = " " * (stop - start)
-    return "".join(view)
-
-
-def _segments(command: str) -> tuple[str, ...]:
-    """The command split on the shell's separators, quote-aware: the pieces
-    the table matches against, one search per piece.
-
-    The separators are read off ``_blanked``'s view and each segment is cut
-    out of the same text with the quotes kept, stripped; empty segments
-    drop. A one-segment command is matched exactly as a bare command always
-    was -- the shipped ``^`` anchors bind the segment, which is what makes a
-    ``cd x &&`` prefix stop shielding the command after it. A newline is a
-    separator, so a heredoc body's lines are segments like any other.
-    Substitutions, arithmetic and escapes are not interpreted: the table
-    stays convenience, not a security boundary.
-    """
-    view = _blanked(command)
-    text = _blanked(command, quotes=False)
-    segments: list[str] = []
-    start, index = 0, 0
-    while index < len(view):
-        separator = next(
-            (candidate for candidate in _SEPARATORS if view.startswith(candidate, index)),
-            None,
-        )
-        if separator is None:
-            index += 1
-            continue
-        piece = text[start:index].strip()
-        if piece:
-            segments.append(piece)
-        index += len(separator)
-        start = index
-    piece = text[start:].strip()
-    if piece:
-        segments.append(piece)
-    return tuple(segments)
-
-
-def _hits(pattern: re.Pattern[str], segments: tuple[str, ...]) -> bool:
+def _hits(pattern: re.Pattern[str], segments: tuple[Segment, ...]) -> bool:
     """Whether ``pattern`` matches any one of the command's segments."""
-    return any(pattern.search(segment) for segment in segments)
+    return any(pattern.search(segment.text) for segment in segments)
 
 
 #: The shipped deny table, active while ``default_rules`` is true: a flat,
@@ -263,7 +161,7 @@ def _compile(entries: Iterable[str | ReviewRule]) -> tuple[tuple[re.Pattern[str]
 
     A bare string is a pattern with no reason; a table entry brings its own.
     Every pattern compiles plain -- it is searched over one segment at a
-    time (``_segments``), so ``^`` and ``$`` anchor that segment -- and an
+    time (``segments``), so ``^`` and ``$`` anchor that segment -- and an
     un-compilable pattern is a loud setup failure naming the pattern and the
     regex engine's complaint.
     """
@@ -441,7 +339,7 @@ class AutoReview(Plugin):
     def _table(self, command: str) -> ToolVerdict | _Hint | None:
         """The table against one command; ``None`` is a miss.
 
-        The command is split on the shell's separators first (``_segments``)
+        The command is split on the shell's separators first (``segments``)
         and every pattern is searched over each segment: a deny, need_review
         or shipped rule hits when its pattern matches any one of them, so
         ``cd /tmp && git push --force`` meets the shipped push rule exactly
@@ -460,11 +358,11 @@ class AutoReview(Plugin):
         and substitutions read as literal characters, which is why the
         table is convenience, not a security boundary.
         """
-        segments = _segments(command)
+        parts = segments(command)
         for pattern, reason in self._denies:
-            if _hits(pattern, segments):
+            if _hits(pattern, parts):
                 return ToolVerdict("deny", reason)
-        allowing = self._allowing(segments)
+        allowing = self._allowing(parts)
         if allowing is not None:
             return ToolVerdict(
                 "allow",
@@ -474,14 +372,14 @@ class AutoReview(Plugin):
                 ),
             )
         for pattern, reason in self._needs:
-            if _hits(pattern, segments):
+            if _hits(pattern, parts):
                 return _Hint(pattern.pattern, reason)
         for pattern, reason in self._shipped:
-            if _hits(pattern, segments):
+            if _hits(pattern, parts):
                 return ToolVerdict("deny", reason)
         return None
 
-    def _allowing(self, segments: tuple[str, ...]) -> list[tuple[re.Pattern[str], str]] | None:
+    def _allowing(self, segments: tuple[Segment, ...]) -> list[tuple[re.Pattern[str], str]] | None:
         """The allow rules that together cover every segment -- the first
         rule matching each one, repeats dropped, in configured order -- or
         ``None`` when some segment matches none (an empty command matches
@@ -489,7 +387,7 @@ class AutoReview(Plugin):
         allow tier."""
         covering: list[tuple[re.Pattern[str], str]] = []
         for segment in segments:
-            rule = next((pair for pair in self._allows if pair[0].search(segment)), None)
+            rule = next((pair for pair in self._allows if pair[0].search(segment.text)), None)
             if rule is None:
                 return None
             if rule not in covering:

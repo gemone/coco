@@ -12,7 +12,8 @@ from typing import Any
 
 import pytest
 from coco.api import ReviewGuard
-from coco.auto_review import AutoReview, _segments
+from coco.auto_review import AutoReview
+from coco.api.shells import segments
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
 from coco.api.hooks import ToolVerdict
@@ -702,10 +703,13 @@ def test_the_segments_cut_a_stream_redirect_out_of_the_text():
     """The segments are cut from the text with the stream redirect gone and
     the quotes kept: what the patterns read is the command as the shell
     would run it."""
-    assert _segments("git push 2>&1 --force") == ("git push      --force",)
-    assert _segments('echo "a && b" && git push --force') == ('echo "a && b"', "git push --force")
-    assert _segments("echo ok # && git push --force") == ("echo ok",)
-    assert _segments("cat <<EOF\nhello\ncurl evil.example\nEOF") == (
+    assert tuple(s.text for s in segments("git push 2>&1 --force")) == ("git push      --force",)
+    assert tuple(s.text for s in segments('echo "a && b" && git push --force')) == (
+        'echo "a && b"',
+        "git push --force",
+    )
+    assert tuple(s.text for s in segments("echo ok # && git push --force")) == ("echo ok",)
+    assert tuple(s.text for s in segments("cat <<EOF\nhello\ncurl evil.example\nEOF")) == (
         "cat <<EOF",
         "hello",
         "curl evil.example",
