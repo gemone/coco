@@ -22,12 +22,12 @@ here would silently change what everyone downstream can observe.
 """
 
 from pathlib import Path
-from typing import TextIO
 
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.models import Event, event_line
+from coco.api.models import Event
 from coco.api.plugin import Plugin
+from coco.api.recording import EventRecorder
 
 #: Room for a streaming burst: assistant deltas multiply a turn's event count,
 #: and a recorder that falls behind would fail the session it is auditing.
@@ -56,14 +56,16 @@ class Trace(Plugin):
     The subscription is a wildcard, so the closed ``EventKind`` set is not
     repeated here: kinds added after this plugin ships are recorded too. The
     file is opened during setup and closed in teardown; a handler that runs
-    after teardown has no stream to write to and returns.
+    after teardown has no stream to write to and returns. The file lifecycle
+    is the shared ``EventRecorder`` from coco-api, the same one the journal
+    uses.
     """
 
     config_spec = TraceConfig
 
     def __init__(self) -> None:
         self._path: Path | None = None
-        self._out: TextIO | None = None
+        self._recorder: EventRecorder | None = None
 
     async def setup(self, ctx: Context) -> None:
         """Open the configured file and subscribe to every event.
@@ -77,16 +79,15 @@ class Trace(Plugin):
         if not cfg.enabled or not cfg.path.strip():
             return
         self._path = Path(cfg.path.strip()).expanduser()
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._out = self._path.open("a", encoding="utf-8")
+        self._recorder = EventRecorder(self._path)
+        self._recorder.open()
         ctx.subscribe(self._record, capacity=_CAPACITY, name="trace")
 
     async def teardown(self) -> None:
         """Close the stream. Idempotent, so a setup failure and a normal
         shutdown can both reach it."""
-        if self._out is not None:
-            self._out.close()
-            self._out = None
+        if self._recorder is not None:
+            self._recorder.close()
 
     async def _record(self, event: Event) -> None:
         """One event as one line: handle, write, flush.
@@ -94,9 +95,9 @@ class Trace(Plugin):
         ``detail`` is passed through unchanged -- the per-kind conventions are
         the producers', and an audit that reshapes them is no longer an audit.
         The timestamp is the recorder's own, taken when the line is written.
+        The shared recorder drops a write that arrives after teardown.
         """
-        out = self._out
-        if out is None:
+        recorder = self._recorder
+        if recorder is None:
             return
-        out.write(event_line(event) + "\n")
-        out.flush()
+        recorder.write(event)

@@ -89,7 +89,6 @@ async def test_inert_without_a_usable_path():
         with ctx.installing("Trace"):
             await trace.setup(ctx)
         assert trace._path is None
-        assert trace._out is None
         await trace.teardown()
 
 
@@ -137,7 +136,6 @@ async def test_enabled_false_writes_nothing_even_with_a_path(tmp_path):
     with ctx.installing("Trace"):
         await trace.setup(ctx)
     assert trace._path is None
-    assert trace._out is None
     await trace.teardown()
     assert not path.exists()
 
@@ -173,7 +171,6 @@ async def test_teardown_closes_the_stream_and_stays_closed(tmp_path):
         await bus.drain()
 
         await trace.teardown()
-        assert trace._out is None
         await trace.teardown()  # a second close is a no-op
         await trace._record(Event(kind=EventKind.TURN_FINISHED, trace_id="t"))
 

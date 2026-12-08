@@ -9,9 +9,7 @@ Types nothing produces yet are absent on purpose: ``Usage``, ``ToolResult`` and
 code fills in is a field plugins may start depending on for free.
 """
 
-import json
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from typing import Annotated, Literal
 
@@ -247,21 +245,6 @@ class EventKind(StrEnum):
     RETRY = "retry"
     ROLLBACK = "rollback"
     GUARD = "guard"
-
-
-def event_line(event: Event) -> str:
-    """One event as a JSON line -- the journalers' shared shape: the bus
-    fields plus the write-time wall clock. Callers own the writing."""
-    return json.dumps(
-        {
-            "ts": datetime.now(UTC).isoformat(),
-            "seq": event.seq,
-            "trace_id": event.trace_id,
-            "kind": str(event.kind),
-            "detail": dict(event.detail) if event.detail is not None else None,
-        },
-        ensure_ascii=False,
-    )
 
 
 class Priority(IntEnum):
