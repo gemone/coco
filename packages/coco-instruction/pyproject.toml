@@ -1,0 +1,32 @@
+# The instruction plugin: the shipped guidance collector. It reads the
+# operator's and the project's instruction files -- AGENTS.md, CLAUDE.md and the
+# instruction directories' *.md -- into the system prompt, and injects a
+# triggered instruction as a one-shot note when its frontmatter says so.
+# Depends on the contract alone, like every plugin distribution; the files it
+# reads and the trigger rules it applies are its strategy, not the contract.
+
+[project]
+name = "coco-instruction"
+version = "0.1.0"
+description = "The coco instruction plugin: AGENTS.md, CLAUDE.md and instruction *.md files, standing in the system prompt or injected once when triggered."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+    "msgspec>=0.22.0",
+    "pyyaml>=6.0.3",
+]
+
+[project.entry-points."coco.plugins"]
+instruction = "coco.instruction:Instructions"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

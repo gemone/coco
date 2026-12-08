@@ -13,6 +13,7 @@ members = [
     "coco-compaction",
     "coco-context",
     "coco-history",
+    "coco-instruction",
     "coco-monitor",
     "coco-provider-anthropic",
     "coco-provider-openai",
@@ -382,6 +383,23 @@ requires-dist = [
 ]
 
 [[package]]
+name = "coco-instruction"
+version = "0.1.0"
+source = { editable = "packages/coco-instruction" }
+dependencies = [
+    { name = "coco-api" },
+    { name = "msgspec" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "coco-api", editable = "packages/coco-api" },
+    { name = "msgspec", specifier = ">=0.22.0" },
+    { name = "pyyaml", specifier = ">=6.0.3" },
+]
+
+[[package]]
 name = "coco-monitor"
 version = "0.1.0"
 source = { editable = "packages/coco-monitor" }
@@ -509,6 +527,7 @@ dependencies = [
     { name = "coco-compaction" },
     { name = "coco-context" },
     { name = "coco-history" },
+    { name = "coco-instruction" },
     { name = "coco-monitor" },
     { name = "coco-provider-anthropic" },
     { name = "coco-provider-openai" },
@@ -538,6 +557,7 @@ requires-dist = [
     { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-context", editable = "packages/coco-context" },
     { name = "coco-history", editable = "packages/coco-history" },
+    { name = "coco-instruction", editable = "packages/coco-instruction" },
     { name = "coco-monitor", editable = "packages/coco-monitor" },
     { name = "coco-provider-anthropic", editable = "packages/coco-provider-anthropic" },
     { name = "coco-provider-openai", editable = "packages/coco-provider-openai" },
