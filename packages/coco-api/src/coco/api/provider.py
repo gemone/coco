@@ -15,9 +15,11 @@ from collections.abc import Callable, Sequence
 from enum import StrEnum
 from typing import Any, Protocol
 
+import anyio
 import msgspec
 
 from coco.api.context import Context
+from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.models import Event, EventKind, Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
@@ -45,6 +47,9 @@ class Delta(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=Tru
 #: Receives one streamed fragment at a time. A provider given one calls it
 #: synchronously on the caller's task; see :class:`Model`.
 DeltaSink = Callable[[Delta], None]
+
+#: The backoff's ceiling: a wait never exceeds this, however many retries.
+RATE_LIMIT_CAP_SECONDS = 60.0
 
 #: Streaming fragments coalesce per kind before they reach the bus. A fragment
 #: is emitted once the buffer holds this many characters...
@@ -179,6 +184,53 @@ class Model(Protocol):
         tools: Sequence[Tool] | None = None,
         on_delta: DeltaSink | None = None,
     ) -> Message: ...
+
+
+async def complete_with_policy(
+    model: Model,
+    messages: Sequence[Message],
+    *,
+    spec: ModelSpec,
+    tools: Sequence[Tool] | None = None,
+    on_delta: DeltaSink | None = None,
+    retries: int,
+    base_seconds: float,
+    on_attempt: Callable[[], None] | None = None,
+    on_wait: Callable[[int], None] | None = None,
+) -> Message:
+    """One model call under the shared rate-limit policy.
+
+    A rate limit (HTTP 429) is the provider saying *later*, not *never*: the
+    call waits ``base_seconds``, doubling per wait, and tries again, up to
+    ``retries`` waits (``0`` disables the wait). The delay is capped at
+    :data:`RATE_LIMIT_CAP_SECONDS`, however the base is configured. Any other
+    failure -- auth, billing, a 5xx, or a reply that breaks the contract --
+    propagates on the first try: waiting heals none of those.
+
+    ``on_attempt`` runs before every attempt, the first included, so a caller
+    counts the calls a retry multiplies. ``on_wait`` runs before each wait with
+    that wait's 1-based number, so a caller can trace it.
+
+    This is the transport policy only. A semantic retry -- an empty reply, a
+    truncated one -- belongs to the caller, which alone can judge the reply.
+    """
+    batch = list(messages)
+    waits = 0
+    while True:
+        if on_attempt is not None:
+            on_attempt()
+        try:
+            return await model.complete(
+                batch, spec=spec, tools=tools, on_delta=on_delta
+            )
+        except ProviderError as exc:
+            if exc.reason != RATE_LIMITED or waits >= retries:
+                raise
+            waits += 1
+            if on_wait is not None:
+                on_wait(waits)
+            delay = min(base_seconds * 2 ** (waits - 1), RATE_LIMIT_CAP_SECONDS)
+            await anyio.sleep(delay)
 
 
 class FacadePlugin(Plugin):

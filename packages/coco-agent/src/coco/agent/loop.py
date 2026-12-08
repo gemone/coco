@@ -20,7 +20,7 @@ from coco.agent.capabilities import Gate, Loop
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.errors import RATE_LIMITED, ProviderError
+from coco.api.errors import ProviderError
 from coco.api.hooks import (
     CommandRuleSpec,
     RoundCall,
@@ -33,7 +33,13 @@ from coco.api.hooks import (
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.shells import SEPARATORS, shell_name
 from coco.api.plugin import Plugin
-from coco.api.provider import DeltaCoalescer, DeltaSink, Model, ModelSpec
+from coco.api.provider import (
+    DeltaCoalescer,
+    DeltaSink,
+    Model,
+    ModelSpec,
+    complete_with_policy,
+)
 from coco.api.text import digest
 from coco.api.tools import Tool
 
@@ -234,8 +240,6 @@ _REPLY_TOOL_CAP = 32
 #: aborting. ``rate_limit_retries: 0`` disables the wait.
 _RATE_LIMIT_RETRIES = 4
 _RATE_LIMIT_BASE_SECONDS = 2.0
-#: The longest one wait may run, however the base is configured.
-_RATE_LIMIT_CAP_SECONDS = 60.0
 
 
 def _ledger_result(text: str, limit: int) -> str:
@@ -1451,33 +1455,35 @@ class AgentLoop(Plugin, Loop):
     ) -> Message:
         """One model call, a rate limit backed off instead of raised.
 
-        A 429 says *later*, not *never*: the call waits a doubling delay and
-        tries again, up to ``rate_limit_retries`` waits, one ``RETRY`` event
-        per wait naming ``rate_limited``. Any other provider failure -- auth,
-        billing, a 5xx -- propagates unchanged: waiting heals none of those.
-        Every attempt counts against the turn guard's model-call budget, the
-        first try included.
+        The wait policy lives in the contract
+        (:func:`coco.api.provider.complete_with_policy`); this method binds the
+        loop's configuration to it. A 429 waits a doubling delay and tries
+        again, up to ``rate_limit_retries`` waits, one ``RETRY`` event per wait
+        naming ``rate_limited``. Any other provider failure -- auth, billing, a
+        5xx -- propagates unchanged: waiting heals none of those. Every attempt
+        counts against the turn guard's model-call budget, the first try
+        included.
         """
-        waits = 0
-        while True:
-            if on_call is not None:
-                on_call()
-            try:
-                return await model.complete(
-                    messages, spec=spec, tools=tools, on_delta=on_delta
+
+        def announce(waits: int) -> None:
+            ctx.emit(
+                Event(
+                    kind=EventKind.RETRY,
+                    detail={"reason": "rate_limited", "attempt": str(waits)},
                 )
-            except ProviderError as exc:
-                if exc.reason != RATE_LIMITED or waits >= self._rate_limit_retries:
-                    raise
-                waits += 1
-                ctx.emit(
-                    Event(
-                        kind=EventKind.RETRY,
-                        detail={"reason": "rate_limited", "attempt": str(waits)},
-                    )
-                )
-                delay = min(self._rate_limit_base * 2 ** (waits - 1), _RATE_LIMIT_CAP_SECONDS)
-                await anyio.sleep(delay)
+            )
+
+        return await complete_with_policy(
+            model,
+            messages,
+            spec=spec,
+            tools=tools,
+            on_delta=on_delta,
+            retries=self._rate_limit_retries,
+            base_seconds=self._rate_limit_base,
+            on_attempt=on_call,
+            on_wait=announce,
+        )
 
     async def _capilogue(
         self,

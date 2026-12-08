@@ -292,6 +292,7 @@ name = "coco-api"
 version = "0.1.0"
 source = { editable = "packages/coco-api" }
 dependencies = [
+    { name = "anyio" },
     { name = "msgspec" },
     { name = "pluggy" },
     { name = "pyyaml" },
@@ -299,6 +300,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.15.1" },
     { name = "msgspec", specifier = ">=0.22.0" },
     { name = "pluggy", specifier = ">=1.6.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },

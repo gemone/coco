@@ -12,6 +12,7 @@ dependencies = [
     "msgspec>=0.22.0",
     "pluggy>=1.6.0",
     "pyyaml>=6.0.3",
+    "anyio>=4.15.1",
 ]
 
 [build-system]
