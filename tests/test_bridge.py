@@ -140,6 +140,29 @@ async def test_ask_round_trips_through_the_injected_ui():
     assert await bridge.receive() == "next line"
 
 
+async def test_ask_records_an_always_answer_once():
+    """An ``always`` answer approves the ask and leaves a one-shot flag the
+    caller reads; a later ask clears it again."""
+    bridge = Bridge()
+    await bridge.start()
+    bridge.ask_ui = lambda question: None
+    answers: list[bool] = []
+
+    async def asker() -> None:
+        answers.append(await bridge.ask("run the thing?"))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(asker)
+        await anyio.wait_all_tasks_blocked()
+        _tui_side(bridge.always)
+        while not answers:
+            await anyio.sleep(0.01)
+
+    assert answers == [True]
+    assert bridge.take_always() is True
+    assert bridge.take_always() is False
+
+
 async def test_ask_refuses_when_the_ui_never_answers(monkeypatch):
     """A silent front resolves ``False`` after the backstop, and close resolves
     a parked ask the same way -- a dead UI must not park the loop."""
@@ -352,6 +375,34 @@ async def test_an_ask_without_an_approval_panel_is_refused_and_reported(coco_hom
         assert app.panels == []
         assert app.log[-1] == ("show_notice", ("(no 'approval' panel in this profile: refusing)",))
         ui._join()
+
+
+async def test_always_approves_the_tool_silently_for_the_run():
+    """The front remembers a tool approved with ``always``: the next ask for
+    the same tool returns without a new question, while another tool asks."""
+
+    class Stub:
+        def __init__(self) -> None:
+            self.questions = 0
+            self.always = True
+
+        async def ask(self, question: str) -> bool:
+            self.questions += 1
+            return True
+
+        def take_always(self) -> bool:
+            value, self.always = self.always, False
+            return value
+
+    ui = ChatUI()
+    stub = Stub()
+    ui._bridge = cast(Bridge, stub)
+
+    assert await ui.ask("write_file", "approve?") is True
+    assert await ui.ask("write_file", "approve?") is True
+    assert stub.questions == 1
+    assert await ui.ask("run_command", "approve?") is True
+    assert stub.questions == 2
 
 
 async def test_a_broken_approval_panel_is_reported_and_refuses(coco_home, monkeypatch):

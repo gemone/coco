@@ -219,12 +219,15 @@ class PanelHost(Protocol):
 
     ``send`` delivers a driver input line -- ``/sessions <id>`` and
     ``/model p/m`` ride the existing command path; ``answer`` adjudicates a
-    pending approval. The front's bridge satisfies this structurally.
+    pending approval; ``always`` approves it and allows the same tool for the
+    rest of the run.
     """
 
     def send(self, line: str) -> None: ...
 
     def answer(self, ok: bool) -> None: ...
+
+    def always(self) -> None: ...
 
 
 class PanelSpec:

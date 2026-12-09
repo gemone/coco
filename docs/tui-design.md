@@ -84,7 +84,7 @@ Status: 已实现
 
 工具行与面板都经 `coco.api.ui` 的两个扩展点进入前端：`UiSpec.tool_view` 贡献工具行的视图，`PanelSpec.panels` 贡献面板。契约是数据（frozen dataclass，纯字符串与数字，跨线程安全），宿主渲染：工具行视图给出标题、状态、失败与折叠体；面板视图（`PanelView`）的 `kind` 决定面——`options` 浮层、`form` 模态表单、`bar` 停靠栏、`info` 只读面板——视图携带行、字段、问题与按钮，宿主不知道任何面板语义。视图仅是显示层，模型读到、台账保存、导出携带的始终是原始结果文本。
 
-`agent-panels` 装运审批栏、会话选择器与模型菜单（含添加表单），cli 把它注入在前端（`ui:`）之前——profile 显式列出该插件则不注入，行模式前端没有面板面、同样不注入。面板的 `open` / `submit` 跑在事件循环线程：前端线程的每次打开与提交作为 bridge intent 过桥，ChatUI 以 `ctx.task` 开的面板服务器按名现查注册表（每次 intent 现读，setup 顺序无关），调用面板并送回视图、关闭或通知；驱动侧的请求（裸 `/sessions`）直接在循环线程开面板、不经桥。`y` / `n` 经键位动作 `approve` / `refuse` 落到挂起 bar 视图标注的动作键上；底线规则泛化到所有面板：任何挂起面板（bar、options、form）都持有底线，编辑器不可聚焦、不能提交；面板互斥、相互让位，bar 到来时收起浮动面板与表单。
+`agent-panels` 装运审批栏、会话选择器与模型菜单（含添加表单），cli 把它注入在前端（`ui:`）之前——profile 显式列出该插件则不注入，行模式前端没有面板面、同样不注入。面板的 `open` / `submit` 跑在事件循环线程：前端线程的每次打开与提交作为 bridge intent 过桥，ChatUI 以 `ctx.task` 开的面板服务器按名现查注册表（每次 intent 现读，setup 顺序无关），调用面板并送回视图、关闭或通知；驱动侧的请求（裸 `/sessions`）直接在循环线程开面板、不经桥。`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 落到挂起 bar 视图标注的动作键上；底线规则泛化到所有面板：任何挂起面板（bar、options、form）都持有底线，编辑器不可聚焦、不能提交；面板互斥、相互让位，bar 到来时收起浮动面板与表单。
 
 ## 菜单与添加
 
@@ -110,12 +110,12 @@ Status: 已实现
 
 ## 审批
 
-审批不是浮层，是编辑框上方的一栏：提问一行，按钮行在其下左对齐（描边按钮，tone 色边框与标注、无底色），挂起时出现、回答后收起；出现时把编辑框往下推（对话区高度收缩，块不重排）。这一栏是 `agent-panels` 贡献的 `approval` 面板的 bar 视图（见「视图与面板」）：`y` / `n` 经键位动作 `approve` / `refuse` 落到视图标注的动作键上。按钮标注键位，`allow (y)` / `deny (n)`，鼠标单击与按 `y` / `n` 等价。
+审批不是浮层，是编辑框上方的一栏：提问一行，按钮行在其下左对齐（描边按钮，tone 色边框与标注、无底色），挂起时出现、回答后收起；出现时把编辑框往下推（对话区高度收缩，块不重排）。这一栏是 `agent-panels` 贡献的 `approval` 面板的 bar 视图（见「视图与面板」）：`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 落到视图标注的动作键上。按钮标注键位，`allow (y)` / `deny (n)` / `always (a)`，鼠标单击与按键等价；`always` 批准本次调用，并在本次运行余下时间里对该工具不再询问。
 
 ```text
 ╭────────────────────────────────────────────────────────────────────╮
 │ run_command  pytest -q tests/test_core.py                          │
-│ [allow (y)] [deny (n)]                                             │
+│ [allow (y)] [deny (n)] [always (a)]                                │
 ╰────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -144,7 +144,7 @@ Status: 已实现
 | `tab` | 接受补全；补全面板关闭时无动作，只吞掉焦点切换 |
 | `up` / `down` | 补全面板或会话面板打开时移动高亮；面板关闭时无动作 |
 | `escape` | 补全面板打开时关闭面板；否则交给当前模态（菜单、表单、会话面板） |
-| `y` / `n` | 审批栏挂起时允许 / 拒绝；未挂起时无动作——编辑器聚焦时 `y` / `n` 是正文 |
+| `y` / `n` / `a` | 审批栏挂起时允许 / 拒绝 / 本次运行始终允许该工具；未挂起时无动作——编辑器聚焦时它们是正文 |
 | `ctrl+t` | 展开/收回选中的折叠块（工具结果或思考；`alt+up`/`alt+down` 移动选择，默认最近一个） |
 | `ctrl+o` | 在可滚动的浮层里打开选中折叠块（工具结果或思考）的全量文本；未选中折叠块时查看当前流式回复的完整缓冲（含被尾部窗口隐去的头部） |
 | `ctrl+u` | 打开 token 记账浮层：每次已提交调用的 input/output tokens 与整段会话合计；无记录时无动作 |
@@ -163,7 +163,7 @@ prompt_newline: [alt+enter, f3]
 paste_image: alt+v
 ```
 
-可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`approve`、`refuse`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
+可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`approve`、`refuse`、`always`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
 
 状态栏布局可在 `<config>/status.yaml` 覆盖：`left` / `right` 各为一个段名列表（段名 `model`、`review`、`ctx`、`tok`、`state`），缺省左侧 `model`、`review`，右侧 `ctx`、`tok`、`state`；未知段名以 stderr 报告并忽略，文件缺失或损坏用默认布局。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
 

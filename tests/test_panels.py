@@ -22,6 +22,7 @@ from coco.agent.panels import (
     ADD,
     ADD_MODEL,
     ALLOW,
+    ALWAYS,
     APPROVAL,
     DENY,
     MODEL,
@@ -78,6 +79,7 @@ class Host:
 
     def __init__(self) -> None:
         self.answers: list[bool] = []
+        self.alwayses: list[bool] = []
         self.lines: list[str] = []
 
     def send(self, line: str) -> None:
@@ -85,6 +87,9 @@ class Host:
 
     def answer(self, ok: bool) -> None:
         self.answers.append(ok)
+
+    def always(self) -> None:
+        self.alwayses.append(True)
 
 
 def store_of(*infos: SessionInfo) -> Context:
@@ -107,10 +112,11 @@ def test_the_approval_panel_opens_the_question_as_a_bar():
         actions=(
             PanelAction("allow", "allow (y)", "approve", tone="success"),
             PanelAction("deny", "deny (n)", "refuse", tone="error"),
+            PanelAction("always", "always (a)", "always"),
         ),
     )
     assert panel.open(CTX).question == ""
-    assert (ALLOW, DENY) == ("allow", "deny")
+    assert (ALLOW, DENY, ALWAYS) == ("allow", "deny", "always")
 
 
 @pytest.mark.parametrize(("value", "answer"), [("allow", True), ("deny", False), ("y", False), ("", False)])
@@ -122,6 +128,15 @@ async def test_the_approval_panel_answers_through_the_host(value: str, answer: b
     result = await ApprovalPanel().submit(CTX, value, host)
     assert result is None
     assert host.answers == [answer]
+
+
+async def test_the_approval_panel_always_allows_through_its_own_seam():
+    """``always`` approves the ask and asks the host to remember the tool;
+    it never rides the plain answer seam."""
+    host = Host()
+    await ApprovalPanel().submit(CTX, ALWAYS, host)
+    assert host.answers == []
+    assert host.alwayses == [True]
 
 
 async def test_a_form_submission_to_the_approval_panel_refuses():

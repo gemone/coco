@@ -1783,6 +1783,10 @@ class ChatApp(App[None]):
         """n: the pending bar's refuse action."""
         self._press("refuse")
 
+    def action_always(self) -> None:
+        """a: the pending bar's always action -- allow this tool for the run."""
+        self._press("always")
+
     def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
         self._append(
             UserBlock(
@@ -2480,6 +2484,9 @@ class ChatUI(Plugin, Gate, Console):
         #: The TUI's binding list; ``setup`` replaces it with ``keymap.yaml``'s
         #: overrides. Line mode never uses it.
         self._bindings: list[BindingType] = keymap.default_bindings()
+        #: Tools the operator allowed for the rest of the run ("always"), so
+        #: the gate stops asking about them.
+        self._always: set[str] = set()
         #: The bar's segment layout; ``setup`` replaces it with ``status.yaml``'s
         #: sides. Line mode never uses it.
         self._status: tuple[tuple[str, ...], tuple[str, ...]] = statusbar.DEFAULTS
@@ -3034,9 +3041,17 @@ class ChatUI(Plugin, Gate, Console):
     async def ask(self, tool: str, preview: str) -> bool:
         """One approval. The tty front asks its approval panel; line mode has
         no prompt surface, so nothing can be approved interactively -- the
-        loop turns the refusal into the call's result text."""
+        loop turns the refusal into the call's result text. An ``always``
+        answer remembers the tool and approves it silently for the rest of the
+        run."""
+        if tool in self._always:
+            return True
         if self._bridge is not None:
-            return await self._bridge.ask(preview)
+            if not await self._bridge.ask(preview):
+                return False
+            if self._bridge.take_always():
+                self._always.add(tool)
+            return True
         return False
 
 

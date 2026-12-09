@@ -42,9 +42,10 @@ from coco.core.yaml import read_yaml, write_yaml
 #: The approval panel's address: the name the front's gate asks for.
 APPROVAL = "approval"
 
-#: The two answers the approval bar's buttons carry.
+#: The three answers the approval bar's buttons carry.
 ALLOW = "allow"
 DENY = "deny"
+ALWAYS = "always"
 
 #: The sessions panel's address: the name a bare ``/sessions`` opens.
 SESSIONS = "sessions"
@@ -80,10 +81,12 @@ def _session_stamp(updated: str) -> str:
 class ApprovalPanel:
     """The gate's question as a bar view, answered through the host.
 
-    ``open`` renders the question with its two actions -- allow, bound to
-    the ``approve`` key, and deny to ``refuse``. ``submit`` turns the pressed
-    value into the pending ask's verdict and closes the bar: ``allow``
-    approves, anything else refuses, so an unknown value never approves.
+    ``open`` renders the question with its three actions -- allow, bound to
+    the ``approve`` key, deny to ``refuse``, and always to ``always`` (allow
+    this tool for the rest of the run). ``submit`` turns the pressed value
+    into the pending ask's verdict and closes the bar: ``always`` goes through
+    the host's own seam, ``allow`` approves, anything else refuses, so an
+    unknown value never approves.
     """
 
     name = APPROVAL
@@ -96,11 +99,15 @@ class ApprovalPanel:
             actions=(
                 PanelAction(ALLOW, "allow (y)", "approve", tone="success"),
                 PanelAction(DENY, "deny (n)", "refuse", tone="error"),
+                PanelAction(ALWAYS, "always (a)", "always"),
             ),
         )
 
     async def submit(self, ctx: Context, value: str | Mapping[str, str], host: PanelHost) -> None:
-        host.answer(value == ALLOW)
+        if value == ALWAYS:
+            host.always()
+        else:
+            host.answer(value == ALLOW)
 
 
 class SessionsPanel:

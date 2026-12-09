@@ -59,6 +59,9 @@ class Bridge:
         self._token: trio.lowlevel.TrioToken | None = None
         self._waiters: set[anyio.Event] = set()
         self._closed = False
+        #: Set when the last approval chose "always"; ``take_always`` reads it
+        #: once, so the allowance belongs to the call that asked for it.
+        self._always_owed = False
         #: Posts an approval question to the app; injected by the UI plugin.
         self.ask_ui: Callable[[str], None] | None = None
 
@@ -76,6 +79,15 @@ class Bridge:
     def answer(self, ok: bool) -> None:
         """Resolve a pending approval question."""
         self._push("answer", ok)
+
+    def always(self) -> None:
+        """Approve the pending ask and allow the same tool for the rest of the run."""
+        self._push("always", True)
+
+    def take_always(self) -> bool:
+        """Whether the last approval was "always"; clears the flag."""
+        owed, self._always_owed = self._always_owed, False
+        return owed
 
     def cancel(self) -> None:
         """Cancel the in-flight turn; harmless when none runs."""
@@ -185,15 +197,24 @@ class Bridge:
         """One approval: post the question, await the TUI's answer.
 
         Close or a silent UI resolves ``False`` after ``ASK_TIMEOUT`` -- a dead
-        front must not park the loop's approval phase forever.
+        front must not park the loop's approval phase forever. An ``always``
+        answer resolves ``True`` and leaves the flag ``take_always`` reads, so
+        the caller that asked can remember the tool.
         """
         self._drop("answer")  # a stale answer from a timed-out ask approves nothing
+        self._drop("always")
         if self.ask_ui is not None:
             try:
                 self.ask_ui(question)
             except Exception:  # the app is gone; refuse rather than hang
                 return False
         with anyio.move_on_after(ASK_TIMEOUT):
-            await self._wait_until(lambda: self.closed() or self._peek("answer"))
+            await self._wait_until(
+                lambda: self.closed() or self._peek("answer") or self._peek("always")
+            )
+            if self._peek("always"):
+                self._pop("always")
+                self._always_owed = True
+                return True
             return bool(self._pop("answer"))
         return False
