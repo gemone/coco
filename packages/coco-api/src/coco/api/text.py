@@ -3,8 +3,9 @@
 The built-in tools' views, the front's rail and the tools' own read protocol
 all shorten text and fingerprint it; these two functions are the one place the
 rules live. ``clip`` counts the marker inside the width, so a cut never
-exceeds the caller's budget. ``digest`` is the sha256 hex of the UTF-8 bytes,
-truncatable where a short handle names a file.
+exceeds the caller's budget -- unless the budget is smaller than the marker,
+where the marker stands alone. ``digest`` is the sha256 hex of the UTF-8
+bytes, truncatable where a short handle names a file.
 """
 
 import hashlib
