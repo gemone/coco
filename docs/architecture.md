@@ -379,7 +379,7 @@ provider:
 
 每回合后（和启动时）驱动做一次超限提醒：会话消息文本的字符总数加每张图片的固定名义字符数，对当前选择的 `meta.context_window` 估算，越过 70% 报告一次 `context ~N% of window — consider /compact`——每次越过只报一次，回落到线下重新武装（一次 `/compact` 折叠到线下即重新武装）；未配置 `context_window` 时全程静默。这是字符近似，不是 token 计数；驱动从不自动压缩，只提醒。
 
-模型调用的传输策略统一在契约层：`coco.api.provider.complete_with_policy` 只对 `429` 做指数退避（`base_seconds` 逐次翻倍、封顶 60 秒，等待次数由调用方给），其余 provider 错误立即上抛；调用方各自决定 `retries` 与 `base_seconds`，并经 `on_attempt` 记账、`on_wait` 报告等待。循环把自己每次尝试计入回合守卫的 `model_calls`；审查裁判、压缩摘要与 `monitor` 门面的内层调用同样走这条策略，但不经过循环的计数回调，因此不计入回合预算——门面内部花掉的是审查与监督的成本，不是回合的成本。循环另有 `agent-loop.call_timeout_seconds`（默认 0，关闭）：一次模型调用从发出到收完的总墙钟，流式输出不会触发 provider SDK 的请求/读超时，这道墙才会把一直吐 chunk 的调用切断，并以 `timeout` 类别结束回合。
+模型调用的传输策略统一在契约层：`coco.api.provider.complete_with_policy` 只对 `429` 做指数退避（`base_seconds` 逐次翻倍、封顶 60 秒，等待次数由调用方给），其余 provider 错误立即上抛；调用方各自决定 `retries` 与 `base_seconds`，并经 `on_attempt` 记账、`on_wait` 报告等待。循环把自己每次尝试计入回合守卫的 `model_calls`；审查裁判、压缩摘要与 `monitor` 门面的内层调用同样走这条策略，但不经过循环的计数回调，因此不计入回合预算——门面内部花掉的是审查与监督的成本，不是回合的成本。循环另有 `agent-loop.call_timeout_seconds`（默认 0，关闭）：一次模型调用从发出到收完的总墙钟，流式输出不会触发 provider SDK 的请求/读超时，这道墙才会把一直吐 chunk 的调用切断，并以 `timeout` 类别结束回合；`call_timeout_retries`（默认 0）让被切断的调用重新开始，每次仍受同一道墙约束，每次重试发一条 `RETRY` 事件。
 
 ## Context 与所有权
 

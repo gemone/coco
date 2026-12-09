@@ -4611,6 +4611,51 @@ async def test_a_model_call_over_the_wall_deadline_aborts_the_turn():
     )
 
 
+class SlowFirstModel:
+    """Hangs on its first call, answers on the second."""
+
+    calls: ClassVar[int] = 0
+
+    async def complete(self, messages, *, spec, tools=(), on_delta=None) -> Message:
+        type(self).calls += 1
+        if type(self).calls == 1:
+            await anyio.sleep(30)
+        return Message.agent("recovered")
+
+
+async def test_a_wall_timeout_can_retry_the_call():
+    """With ``call_timeout_retries`` the cut call starts over, bounded again;
+    the second attempt's reply lands and a RETRY event names the timeout."""
+    app = AppConfig(
+        plugin_config={"AgentLoop": {"call_timeout_seconds": 0.05, "call_timeout_retries": 1}}
+    )
+    bus = EventBus()
+    events: list[Event] = []
+
+    async def collect(event: Event) -> None:
+        events.append(event)
+
+    SlowFirstModel.calls = 0
+    session = Session(id="retry")
+    session.append(Message.human("hi"))
+    async with assembly(plan_of(AgentLoop, config=app), bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        bus.subscribe(collect, name="audit")
+        await ctx.select(Loop).run_turn(
+            ctx, session, model=SlowFirstModel(), spec=ModelSpec(id="slow")
+        )
+        await bus.drain()
+
+    assert SlowFirstModel.calls == 2
+    assert any(
+        message.role == "assistant" and message.text == "recovered" for message in session.messages
+    )
+    assert any(
+        event.kind == EventKind.RETRY and (event.detail or {}).get("reason") == "timeout"
+        for event in events
+    )
+
+
 async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
     """A call that dies mid-stream still closes the front's live block: the
     text it streamed is flushed, one ASSISTANT_FINISHED carries an empty

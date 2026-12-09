@@ -914,7 +914,10 @@ class LoopConfig(Section, frozen=True):
     bounds one model call end to end, streaming included: ``0`` disables the
     wall. The provider's own timeout is a request/read timeout, and a stream
     that keeps producing chunks never trips it; this wall cancels the call and
-    aborts the turn with a ``timeout`` provider failure instead. ``reply_tool_calls`` (default 32, at least 1) caps
+    aborts the turn with a ``timeout`` provider failure instead.
+    ``call_timeout_retries`` (default 0, at least 0) makes a cut call start
+    over, each attempt bounded by the same wall, one ``RETRY`` event per retry;
+    ``0`` aborts at the first timeout. ``reply_tool_calls`` (default 32, at least 1) caps
     the tool calls one reply may carry, since the round budget bounds
     rounds, not calls: a call past the cap does not run -- its result text
     says so, and the next model call carries one line asking for a
@@ -934,6 +937,7 @@ class LoopConfig(Section, frozen=True):
     rate_limit_retries: Annotated[int, msgspec.Meta(ge=0)] = _RATE_LIMIT_RETRIES
     rate_limit_base_seconds: Annotated[float, msgspec.Meta(ge=0)] = _RATE_LIMIT_BASE_SECONDS
     call_timeout_seconds: Annotated[float, msgspec.Meta(ge=0)] = 0.0
+    call_timeout_retries: Annotated[int, msgspec.Meta(ge=0)] = 0
     reply_tool_calls: Annotated[int, msgspec.Meta(ge=1)] = _REPLY_TOOL_CAP
 
 
@@ -979,6 +983,7 @@ class AgentLoop(Plugin, Loop):
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
         self._rate_limit_base = _RATE_LIMIT_BASE_SECONDS
         self._call_timeout = 0.0
+        self._call_timeout_retries = 0
         self._reply_tool_calls = _REPLY_TOOL_CAP
 
     async def setup(self, ctx: Context) -> None:
@@ -1000,6 +1005,7 @@ class AgentLoop(Plugin, Loop):
         self._rate_limit_retries = cfg.rate_limit_retries
         self._rate_limit_base = cfg.rate_limit_base_seconds
         self._call_timeout = cfg.call_timeout_seconds
+        self._call_timeout_retries = cfg.call_timeout_retries
         self._reply_tool_calls = cfg.reply_tool_calls
 
     async def run_turn(
@@ -1497,17 +1503,30 @@ class AgentLoop(Plugin, Loop):
 
         if not self._call_timeout:
             return await call()
-        try:
-            with anyio.fail_after(self._call_timeout):
-                return await call()
-        except TimeoutError as exc:
-            # The wall cut the stream. A provider failure aborts the turn on
-            # the loop's existing path, with its own category so a hung call
-            # is not mistaken for a provider outage or a normal empty reply.
-            raise ProviderError(
-                f"model call exceeded {self._call_timeout:g}s",
-                reason="timeout",
-            ) from exc
+        attempts = 1 + self._call_timeout_retries
+        for attempt in range(1, attempts + 1):
+            try:
+                with anyio.fail_after(self._call_timeout):
+                    return await call()
+            except TimeoutError as exc:
+                # The wall cut the stream. A configured retry starts the call
+                # over with the same messages, bounded again; the last attempt
+                # aborts the turn on the loop's existing provider-failure path,
+                # with its own category so a hung call is not mistaken for a
+                # provider outage or a normal empty reply.
+                if attempt < attempts:
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.RETRY,
+                            detail={"reason": "timeout", "attempt": str(attempt)},
+                        )
+                    )
+                    continue
+                raise ProviderError(
+                    f"model call exceeded {self._call_timeout:g}s",
+                    reason="timeout",
+                ) from exc
+        raise AssertionError("unreachable: every attempt returns or raises")
 
     async def _capilogue(
         self,
