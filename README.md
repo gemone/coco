@@ -24,10 +24,11 @@ selected:
   (none)
 ```
 
-The tree also carries five plugin distributions — an agent application, a
-toolset, two model providers, and the instruction plugin — but they are
-plugins like any third-party one: each registers in `coco.plugins`, and the
-core never imports them. `coco doctor` therefore sweeps both shapes at once:
+The tree also carries six plugin distributions — an agent application, a
+toolset, two model providers, the instruction plugin, and the skill plugin —
+but they are plugins like any third-party one: each registers in
+`coco.plugins`, and the core never imports them. `coco doctor` therefore sweeps
+both shapes at once:
 
 ```
 $ coco doctor
@@ -49,7 +50,7 @@ down whatever the plugins registered.
 |:---|:---|
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
-| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction` |
+| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill` |
 | cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
@@ -71,6 +72,8 @@ packages/
   coco-instruction/         plugin: the guidance files (AGENTS.md / CLAUDE.md, the
                 instruction directories) in the system prompt, and a triggered
                 instruction injected once per session
+  coco-skill/               plugin: a catalogue of skills in the system prompt;
+                the skill tool loads one skill's instructions on demand
 ```
 
 Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace
@@ -93,7 +96,7 @@ uv run coco chat -p echo                # print mode: one turn per stdin line, r
 
 The bundled `default` profile lists no plugins. That is the point: it is how the
 claim "the core holds no business capability of its own" stays checkable, even
-with the five plugin distributions installed beside it.
+with the six plugin distributions installed beside it.
 
 Configure a real provider by writing `provider:` sections into `config.yaml`,
 store keys with `coco secret set <name>`, then `coco agent` picks the model with
