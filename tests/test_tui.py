@@ -1068,6 +1068,31 @@ async def test_the_session_opens_empty_with_a_ready_ribbon():
         assert status_text(app).strip().endswith("ready")
 
 
+async def test_streamed_output_does_not_pull_a_scrolled_up_reader():
+    """The transcript follows the tail only for a reader already there;
+    streaming output leaves a scrollback alone, and a sent prompt returns to
+    the tail."""
+    app = chat()
+    async with app.run_test() as pilot:
+        for index in range(80):
+            app.show_notice(f"line {index}")
+        await pilot.pause()
+        log = app._transcript()
+        assert log.is_vertical_scroll_end
+
+        log.scroll_home(animate=False)
+        await pilot.pause()
+        assert not log.is_vertical_scroll_end
+
+        app.show_notice("while reading")
+        await pilot.pause()
+        assert not log.is_vertical_scroll_end, "output must not yank the view"
+
+        app.show_user("hello")
+        await pilot.pause()
+        assert log.is_vertical_scroll_end, "a sent prompt returns to the tail"
+
+
 async def test_the_ribbon_tracks_the_turn_state():
     """Turn events walk the right side: thinking leaves it empty (the
     transcript row owns that state), the running tool names itself, thinking

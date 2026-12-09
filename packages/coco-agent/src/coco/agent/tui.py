@@ -1796,6 +1796,9 @@ class ChatApp(App[None]):
                 muted=self._token("text-muted", "dim"),
             )
         )
+        # A message the operator just sent is the one thing that always returns
+        # the view to the tail, even from a scrollback they were reading.
+        self._transcript().scroll_end(animate=False)
 
     def show_assistant(self, text: str) -> None:
         self._append(AgentBlock(text))
@@ -1864,7 +1867,7 @@ class ChatApp(App[None]):
         self._pending = ""
         if block is not None:
             block.finalize(reply or accumulated)
-            self._transcript().scroll_end(animate=False)
+            self._follow()
         elif reply:
             self.show_assistant(reply)
 
@@ -1898,7 +1901,7 @@ class ChatApp(App[None]):
         block.repaint()
         self._pending = ""
         self._last_live_paint = now
-        self._transcript().scroll_end(animate=False)
+        self._follow()
 
     def _paint_reasoning(self) -> None:
         """Flush the unpainted reasoning into the block, repaint it, follow it.
@@ -1919,7 +1922,7 @@ class ChatApp(App[None]):
         self._reasoning_pending = ""
         block.repaint()
         self._last_reasoning_paint = now
-        self._transcript().scroll_end(animate=False)
+        self._follow()
 
     def show_tool(self, detail: Mapping[str, str], view: ToolView | None = None) -> None:
         """One tool event: a start mounts a running block; a result updates the
@@ -1945,7 +1948,7 @@ class ChatApp(App[None]):
             return
         block.update_finished(detail["result"], view)
         self._remember_detail(block)
-        self._transcript().scroll_end(animate=False)
+        self._follow()
 
     def _remember_detail(self, block: _Foldable) -> None:
         """A completed call that can be unfolded -- or the thinking block just
@@ -2311,7 +2314,7 @@ class ChatApp(App[None]):
         left = Text(f"{_SPINNER[self._frame]} thinking", style=self._token("text-muted", "dim"))
         right = Text("" if _is_narrow(self.size.width) else self._clock_and_tokens())
         self._thinking.update(_two_column(left, right))
-        self._transcript().scroll_end(animate=False)
+        self._follow()
 
     def _clock_and_tokens(self) -> str:
         """The thinking row's right side: the elapsed clock and, once the
@@ -2413,8 +2416,20 @@ class ChatApp(App[None]):
         log.mount(block)
         if self._thinking is not None:
             log.move_child(self._thinking, after=block)
-        log.scroll_end(animate=False)
+        self._follow()
         self.query_one("#prompt-editor", TextArea).placeholder = ""
+
+    def _follow(self) -> None:
+        """Follow the tail only when the reader is already there.
+
+        Streaming output, tool results and notices must not pull the view away
+        from someone reading earlier blocks: the transcript scrolls to the end
+        only when it was at the end before the change. Sending a prompt is the
+        one action that goes to the tail regardless.
+        """
+        log = self._transcript()
+        if log.is_vertical_scroll_end:
+            log.scroll_end(animate=False)
 
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#log", VerticalScroll)
