@@ -65,6 +65,44 @@ async def configured(snap: TurnSnapshot, **section: object) -> TurnVerdict | Non
     return results[0] if results else None
 
 
+def test_verification_rounds_nudge_after_the_threshold():
+    """Consecutive rounds that do nothing but check work trip the verify rule,
+    which the ordinary repeat rule cannot see (the commands differ)."""
+    guard = WorkGuard()
+    verifying = (observation(command="pytest -q"),)
+    for rounds in range(1, 4):
+        assert guard.turn_guard(snapshot(rounds=rounds, observations=verifying)) is None
+    result = guard.turn_guard(snapshot(rounds=4, observations=verifying))
+
+    assert result is not None
+    assert (result.action, result.reason) == ("nudge", "verify_loop")
+    assert "verification" in result.text
+
+
+def test_verification_rounds_stop_after_the_nudge():
+    guard = WorkGuard()
+    verifying = (observation(command="node --check index.html"),)
+    for rounds in range(1, 8):
+        guard.turn_guard(snapshot(rounds=rounds, observations=verifying))
+    result = guard.turn_guard(snapshot(rounds=8, nudged=True, observations=verifying))
+
+    assert result is not None
+    assert (result.action, result.reason) == ("stop", "verify_loop_stop")
+
+
+def test_a_producing_round_resets_the_verification_streak():
+    """A round that produces work breaks the streak, so a later check starts
+    counting from one again."""
+    guard = WorkGuard()
+    verifying = (observation(command="pytest -q"),)
+    for rounds in range(1, 4):
+        guard.turn_guard(snapshot(rounds=rounds, observations=verifying))
+    producing = (observation(tool="write_file", command=""),)
+
+    assert guard.turn_guard(snapshot(rounds=4, observations=producing)) is None
+    assert guard.turn_guard(snapshot(rounds=5, observations=verifying)) is None
+
+
 def test_a_healthy_turn_gets_no_verdict():
     assert verdict(snapshot()) is None
 

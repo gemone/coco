@@ -1239,11 +1239,15 @@ async def test_a_guard_nudge_is_call_time_only_and_a_second_verdict_stops():
         "no_progress_streak",
         "max_repeat",
     }
-    assert guards[0].detail is not None and guards[0].detail["rounds"] == "1"
-    assert guards[1].detail is not None and guards[1].detail["no_progress_streak"] == "1"
-    assert all(isinstance(value, str) for value in (guards[0].detail or {}).values()), (
-        "the GUARD detail is a string map"
-    )
+    assert guards[0].detail is not None and guards[0].detail["rounds"] == 1
+    assert guards[1].detail is not None and guards[1].detail["no_progress_streak"] == 1
+    first_detail = guards[0].detail or {}
+    assert isinstance(first_detail["action"], str) and isinstance(first_detail["reason"], str)
+    assert all(
+        isinstance(first_detail[key], int)
+        for key in ("rounds", "model_calls", "tool_calls", "no_progress_streak", "max_repeat")
+    ), "the GUARD counts are numbers"
+    assert isinstance(first_detail["elapsed_seconds"], float)
 
 
 async def test_the_guard_snapshot_counts_rounds_calls_and_tools():

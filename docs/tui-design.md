@@ -72,9 +72,9 @@ Status: 已实现
 | 前端 | 裸 `/model` | 终端前端拦截，按名打开或关闭 `agent-panels` 贡献的模型面板，整行不发往驱动 |
 | 前端 | `/export [路径]` | 把屏幕上显示的会话记录写成 Markdown（正文取 Markdown 源文本，工具结果整段导出，折叠的思考块按折叠态导出）；省略路径时在工作目录生成 `coco-transcript-<时间戳>.md`，完成后以通知报告绝对路径，写入失败以通知说明原因 |
 | 驱动 | `/model <provider>/<model>`、`/reload`、`/new`、`/sessions`、`/compact`、`/quit` | 切换模型（裸 `/model` 在终端前端打开模型菜单、行模式打印用法）、重读配置与凭据缓存、开新会话并清空记录区（报告 `new session <id>`）、会话热切换（无参时终端前端按名打开 `sessions` 面板、行模式打印编号列表）、把旧回合折叠成摘要（经 `session_context` 扩展点，无插件时报告）、结束会话 |
-| 插件 | `/tools`、`/config` 与第三方命令 | 经 `coco.api.commands` 扩展点汇聚；驱动派发，前端列出 |
+| 插件 | `/tools`、`/config`、`/effort` 与第三方命令 | 经 `coco.api.commands` 扩展点汇聚；驱动派发，前端列出 |
 
-插件命令实现 `Command` 协议：`name`（裸名）、`summary`（补全列表的一行摘要）、`run(ctx, arguments)` 返回一行文本由前端呈现，返回 `None` 表示静默。内置命令插件 `agent-commands` 提供 `/tools` 与 `/config`，与会话共用同一扩展点，第三方插件按同一条路径加入。
+插件命令实现 `Command` 协议：`name`（裸名）、`summary`（补全列表的一行摘要）、`run(ctx, arguments)` 返回一行文本由前端呈现，返回 `None` 表示静默。内置命令插件 `agent-commands` 提供 `/tools`、`/config` 与 `/effort`，与会话共用同一扩展点，第三方插件按同一条路径加入。`/effort [provider/model] [level|-]` 查看或设置模型条目的 `params.reasoning_effort`：等级由 provider 定义、原样透传（不做固定枚举），`-` 清除；写入拥有该 provider 的配置层，`/reload` 生效。
 
 `/sessions` 在会话内切换保存的对话：无参时终端前端按名打开 `sessions` 面板（浮层）——首行 `(new session)`，其后每个会话一行 `MM-dd HH:mm  标题 (n turns)`，按更新时间倒序；行模式打印编号列表。`/sessions <id前缀>` 载入该会话（前缀须唯一命中，零匹配或多匹配报告原因），重放记录并报告 `switched to <id>`；`/new` 与面板首行的 `/sessions new` 是同一件事：开新会话、清空记录区、在存储上预留新 id，报告 `new session <id>`。面板内 `up`/`down` 移动高亮，`enter` 选中即向驱动发 `/sessions <id>`（首行发 `/sessions new`），`escape` 关闭且不改变当前会话。装配里没有 `sessions` 插件时 `/sessions` 报告一行说明。
 

@@ -4,6 +4,8 @@ The fetcher is injected, so no test touches the network; trafilatura runs for
 real on hand-written HTML.
 """
 
+import sys
+
 import pytest
 from coco.api.config import AppConfig
 from coco.tools.web import WebFetchPlugin, WebFetchTool, WebSearchTool
@@ -72,7 +74,11 @@ async def test_a_shell_page_takes_the_fallback_with_the_render_pointer():
     assert "<script>" in out, "the raw head keeps the shell's shape"
 
 
-async def test_render_true_without_the_extra_names_the_two_commands():
+async def test_render_true_without_the_extra_names_the_two_commands(monkeypatch):
+    """With the optional dependency absent the error names the extra and the
+    install command. Playwright is installed in this workspace (coco-browser
+    depends on it), so the absence is simulated at the import gate."""
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
     fetcher = lambda url: ARTICLE
 
     with pytest.raises(ValueError, match="render extra"):

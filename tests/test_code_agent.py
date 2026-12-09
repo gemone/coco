@@ -47,6 +47,7 @@ def test_the_code_profile_lists_the_standard_set_plus_the_fragment(coco_home):
         "compaction",
         "instruction",
         "skill",
+        "browser",
         "code-prompt",
         "clock",
         "context",

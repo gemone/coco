@@ -13,6 +13,7 @@ dependencies = [
     "coco-api",
     "coco-clock",
     "coco-auto-review",
+    "coco-browser",
     "coco-compaction",
     "coco-context",
     "coco-history",
@@ -35,6 +36,7 @@ coco-agent = { workspace = true }
 coco-api = { workspace = true }
 coco-clock = { workspace = true }
 coco-auto-review = { workspace = true }
+coco-browser = { workspace = true }
 coco-compaction = { workspace = true }
 coco-context = { workspace = true }
 coco-history = { workspace = true }

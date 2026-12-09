@@ -162,10 +162,11 @@ packages/
   coco-clock/               # 发行版：每回合注入当前本地时间（插件 clock，实现 SystemSpec.system_context）
   coco-instruction/         # 发行版：指导文件（插件 instruction，实现 SystemSpec.system_context：全局与项目的 AGENTS.md / CLAUDE.md、instruction 目录的 *.md；TurnNotesSpec.turn_notes：触发后的一次性指导）
   coco-skill/               # 发行版：技能（插件 skill，实现 SystemSpec.system_context：技能目录与 /skill 排队的正文；ToolsSpec.tools：按需加载正文的 skill 工具；CommandsSpec.commands：/skills 与 /skill）
+  coco-browser/             # 发行版：浏览器验证（插件 browser，ToolsSpec.tools：browser 工具 open/eval/console/close，Playwright 驱动系统 Chrome 或经 connect_over_cdp 接现有端点；ToolGuidanceSpec.tool_guidance：先验证再汇报）
   coco-trace/               # 发行版：把事件总线的完整执行流落成 JSONL 轨迹（插件 trace，与 session 账本分离）
   coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions、clock、context 与 instruction）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
-  coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/实际耗时/轮数预算）
+  coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/验证循环/实际耗时/轮数预算）
   coco-monitor/             # 发行版：监控角色（插件 monitor，提供 Model 适配器：包住真实适配器，对「工作未完成」的回复做一次独立审查，回传方向并重试；不改主循环）
 ```
 
@@ -356,7 +357,7 @@ provider:
 
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
-一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 带本回合的 `{"reply"}`，回合被 provider 错误中止时另带 `{"error"}` 类别，并同时发一条 `ERROR` 事件携带错误全文。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。工具轨迹同样上屏：铁轨行的标题、状态与折叠体由 `UiSpec.tool_view` 扩展点贡献的 ToolView 绘出（`coco-tools` 逐内置与 web 工具装运视图实现），宿主渲染视图并把 TOOL_FINISHED 的 `duration`（执行的墙钟秒数，字符串）格式化后接在状态之后（`exit 0 · 4.2s`）；无视图的工具回退到参数摘要与原始结果，台账与导出永远携带原始结果文本。
+一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 带本回合的 `{"reply"}`，回合被 provider 错误中止时另带 `{"error"}` 类别，并同时发一条 `ERROR` 事件携带错误全文。TUI 把思考渲染为暗色纯文本块、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。工具轨迹同样上屏：铁轨行的标题、状态与折叠体由 `UiSpec.tool_view` 扩展点贡献的 ToolView 绘出（`coco-tools` 逐内置与 web 工具装运视图实现），宿主渲染视图并把 TOOL_FINISHED 的 `duration`（执行的墙钟秒数，数字）格式化后接在状态之后（`exit 0 · 4.2s`）；无视图的工具回退到参数摘要与原始结果，台账与导出永远携带原始结果文本。
 
 会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——默认落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)）；折叠由调用方显式声明（`turn_done(session, compact=True)`，`/compact` 路径如此），落 `compact` 行（payload 重置累计），折叠结果不必短于原列表；未声明的缩短列表同样落 `compact` 行——重置累计是唯一不让游标倒退的落法。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`；模型的思考单独落盘：全文追加进 `{id}.reasoning.jsonl`（按调用一行 `{seq, ts, call, text}`），消息行只留 `reasoning_chars`，读侧经 `SessionStore.reasoning()` 取全文，账本不携带思考正文；旧格式会话的内联 `reasoning` 仍照原样读取。带图回合在消息内写入内容部件：文本部件原样，图片部件只存 `media_type`、`name` 与 `ref`；图片字节落在 `assets/{id}/{sha256}.{ext}`，同会话按内容去重，临时文件加原子改名落盘，且先于行追加。读侧只在恢复会话时把 `ref` 回读成 base64 `data`，列表、标题与计数器只做结构折叠、不碰资源目录；资源缺失、`ref` 非法或文件改名导致目录对不上时，该部件降级为 `[image missing: name]` 文本，会话照常打开。`keep` 裁剪会话时一并删除其资源目录。目录可配：顶层 `sessions` 节（声明的 `SessionsConfig`，`coco explain sessions` 渲染）。`location` 是 `user`——默认，落 core 授予的存储槽 `<data home>/sessions/sessions/`（插件键，再槽名；`COCO_DATA_HOME` 可搬迁）——或 `project`（`.coco/sessions`，随仓库走）；授权前旧落点（`<data home>/sessions/` 一级）的转录、思考侧车与 `assets/` 树在首个 setup 迁入授予目录，从不覆盖已存在的文件；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
 
@@ -424,4 +425,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-instruction`、`coco-skill`、`coco-trace`、`coco-code-agent`、`coco-auto-review` 与 `coco-work-guard` 只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证） |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-instruction`、`coco-skill`、`coco-browser`、`coco-trace`、`coco-code-agent`、`coco-auto-review` 与 `coco-work-guard` 只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证） |

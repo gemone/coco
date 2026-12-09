@@ -301,6 +301,9 @@ class ToolObservation:
     ok: bool
     neutral: bool = False
     unchanged: bool = False
+    #: The call's ``command`` argument, clipped, when the tool takes one --
+    #: the text a guard needs to tell a verification loop from other work.
+    command: str = ""
 
 
 @dataclass(frozen=True)

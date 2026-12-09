@@ -7,13 +7,21 @@ The drive dispatches them like any plugin command; only the front's bare
 """
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
+from coco.agent import state
 from coco.api.commands import CommandPlugin
 from coco.api.config import AppConfig
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.core.config import load
+from coco.core.paths import config_file, project_config_file
+from coco.core.yaml import read_yaml, write_yaml
+
+#: The argument that clears the effort instead of setting one: levels are
+#: provider-defined, so no fixed vocabulary can name "unset" safely.
+_CLEAR = "-"
 
 
 class ToolsCommand:
@@ -83,10 +91,91 @@ def _scalar(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value)
 
 
+class EffortCommand:
+    """``/effort [provider/model] [level|-]``: the model's reasoning effort.
+
+    Levels are provider-defined parameters, not a closed vocabulary: whatever
+    the model's API accepts is written through. With no arguments the command
+    reports the remembered selection's effort. One argument is a level for
+    that selection, or a selection to inspect; two are a selection and a
+    level; ``-`` removes the parameter. The write goes to whichever layer owns
+    the provider, the same choice the model form makes, and takes effect on
+    ``/reload``.
+    """
+
+    name = "effort"
+    summary = "show or set the current model's reasoning effort"
+
+    async def run(self, ctx: Context, arguments: str) -> str | None:
+        parts = arguments.split()
+        if len(parts) > 2:
+            return "usage: /effort [provider/model] [level|-]"
+        selection: str | None = None
+        level: str | None = None
+        if len(parts) == 1:
+            if "/" in parts[0]:
+                selection = parts[0]
+            else:
+                level = parts[0]
+        elif len(parts) == 2:
+            selection, level = parts
+        if selection is None:
+            selection = state.read_selection()
+        if selection is None:
+            return "no model selected; run /model <provider>/<model> first, or pass provider/model"
+        provider, _, name = selection.partition("/")
+        if not provider or not name:
+            return f"invalid selection {selection!r}; expected provider/model"
+
+        project_path = project_config_file()
+        project_raw = read_yaml(project_path, what="project configuration")
+        user_path = config_file()
+        user_raw = read_yaml(user_path, what="configuration")
+        if _model_entry(project_raw, provider, name) is not None:
+            path, raw = project_path, project_raw
+        else:
+            path, raw = user_path, user_raw
+        entry = _model_entry(raw, provider, name)
+        if entry is None:
+            return f"{selection} is not configured"
+        params = entry.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        if level is None:
+            current = params.get("reasoning_effort", "(unset)")
+            return f"{selection}: reasoning_effort {current}"
+        if level == _CLEAR:
+            params.pop("reasoning_effort", None)
+        else:
+            params["reasoning_effort"] = level
+        if params:
+            entry["params"] = params
+        else:
+            entry.pop("params", None)
+        write_yaml(path, raw)
+        shown = "unset" if level == _CLEAR else level
+        return f"{selection}: reasoning_effort {shown}; run /reload to apply"
+
+
+def _model_entry(raw: Mapping[str, Any], provider: str, name: str) -> dict[str, Any] | None:
+    """The model's configuration entry in one file, or ``None``."""
+    providers = raw.get("provider")
+    if not isinstance(providers, dict):
+        return None
+    table = providers.get(provider)
+    if not isinstance(table, dict):
+        return None
+    models = table.get("model")
+    if not isinstance(models, dict):
+        return None
+    entry = models.get(name)
+    return entry if isinstance(entry, dict) else None
+
+
 class BuiltinCommands(CommandPlugin):
     """The agent's built-in command set."""
 
     @hookimpl
-    def commands(self) -> tuple[ToolsCommand, ConfigCommand]:
-        return (ToolsCommand(), ConfigCommand())
+    def commands(self) -> tuple[ToolsCommand, ConfigCommand, EffortCommand]:
+        return (ToolsCommand(), ConfigCommand(), EffortCommand())
 

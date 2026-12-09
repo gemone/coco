@@ -88,6 +88,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "compaction",
         "instruction",
         "skill",
+        "browser",
         "clock",
         "context",
         "auto-review",
@@ -182,6 +183,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "compaction",
         "instruction",
         "skill",
+        "browser",
         "clock",
         "context",
         "auto-review",
@@ -210,6 +212,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "compaction",
         "instruction",
         "skill",
+        "browser",
         "clock",
         "context",
         "auto-review",
@@ -275,7 +278,7 @@ async def test_a_usage_reporting_reply_rides_the_finished_detail():
 
     finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
     assert [e.detail for e in finishes] == [
-        {"reply": "done", "input_tokens": "12", "output_tokens": "34"}
+        {"reply": "done", "input_tokens": 12, "output_tokens": 34}
     ]
 
 
@@ -806,9 +809,53 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert (
-        "unknown command /nope; commands: compact, config, model, new, quit, reload, sessions, skill, skills, tools"
+        "unknown command /nope; commands: compact, config, effort, model, new, quit, reload, sessions, skill, skills, tools"
         in result.output
     )
+
+
+def test_the_loop_observes_a_call_command_for_the_guard():
+    """The turn-guard observation carries a run_command call's command, which
+    is what the verification-loop rule reads; other calls carry nothing."""
+    loop = AgentLoop()
+    call = ToolCall(id="c1", name="run_command", arguments='{"command": "pytest -q"}')
+    observed = loop._observe([(call, "exit 0")], {}, set(), {})
+
+    assert observed[0].command == "pytest -q"
+
+    read = ToolCall(id="c2", name="read_file", arguments='{"path": "index.html"}')
+    assert loop._observe([(read, "hello")], {}, set(), {})[0].command == ""
+
+
+async def test_the_effort_command_passes_a_provider_defined_level_through(coco_home):
+    """The command writes any provider-defined level into the model's params,
+    reports it, and clears it with ``-``; no fixed vocabulary is enforced."""
+    from coco.agent.commands import EffortCommand
+    from coco.core.paths import config_file
+
+    write_yaml(
+        config_file(),
+        {"provider": {"glm": {"type": "openai", "model": {"fast": {"id": "x"}}}}},
+    )
+    write_selection("glm/fast")
+    command = EffortCommand()
+    ctx = cast(Context, None)
+
+    set_result = await command.run(ctx, "turbo")
+    assert set_result is not None
+    assert "glm/fast" in set_result and "turbo" in set_result
+    raw = read_yaml(config_file(), what="configuration")
+    assert raw["provider"]["glm"]["model"]["fast"]["params"]["reasoning_effort"] == "turbo"
+
+    reported = await command.run(ctx, "")
+    assert reported is not None and "turbo" in reported
+    inspected = await command.run(ctx, "glm/fast")
+    assert inspected is not None and "turbo" in inspected
+
+    cleared = await command.run(ctx, "-")
+    assert cleared is not None and "unset" in cleared
+    raw = read_yaml(config_file(), what="configuration")
+    assert "params" not in raw["provider"]["glm"]["model"]["fast"]
 
 
 class GreetCommand:

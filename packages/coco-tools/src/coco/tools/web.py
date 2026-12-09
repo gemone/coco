@@ -94,7 +94,7 @@ def _title(body: str) -> str:
 def _playwright_html(url: str) -> str:
     """The page after JavaScript runs; the error names how to enable it."""
     try:
-        from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+        from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise ValueError(
             "web_fetch render=true needs the render extra: sync with "

@@ -8,6 +8,7 @@ members = [
     "coco-agent",
     "coco-api",
     "coco-auto-review",
+    "coco-browser",
     "coco-clock",
     "coco-code-agent",
     "coco-compaction",
@@ -259,6 +260,7 @@ dependencies = [
     { name = "coco" },
     { name = "coco-api" },
     { name = "coco-auto-review" },
+    { name = "coco-browser" },
     { name = "coco-clock" },
     { name = "coco-compaction" },
     { name = "coco-context" },
@@ -277,6 +279,7 @@ requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "coco-auto-review", editable = "packages/coco-auto-review" },
+    { name = "coco-browser", editable = "packages/coco-browser" },
     { name = "coco-clock", editable = "packages/coco-clock" },
     { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-context", editable = "packages/coco-context" },
@@ -321,6 +324,23 @@ dependencies = [
 requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
 
 [[package]]
+name = "coco-browser"
+version = "0.1.0"
+source = { editable = "packages/coco-browser" }
+dependencies = [
+    { name = "coco-api" },
+    { name = "msgspec" },
+    { name = "playwright" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "coco-api", editable = "packages/coco-api" },
+    { name = "msgspec", specifier = ">=0.22.0" },
+    { name = "playwright", specifier = ">=1.49" },
+]
+
+[[package]]
 name = "coco-clock"
 version = "0.1.0"
 source = { editable = "packages/coco-clock" }
@@ -339,6 +359,7 @@ dependencies = [
     { name = "coco-agent" },
     { name = "coco-api" },
     { name = "coco-auto-review" },
+    { name = "coco-browser" },
     { name = "coco-clock" },
     { name = "coco-compaction" },
     { name = "coco-context" },
@@ -356,6 +377,7 @@ requires-dist = [
     { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "coco-auto-review", editable = "packages/coco-auto-review" },
+    { name = "coco-browser", editable = "packages/coco-browser" },
     { name = "coco-clock", editable = "packages/coco-clock" },
     { name = "coco-compaction", editable = "packages/coco-compaction" },
     { name = "coco-context", editable = "packages/coco-context" },
@@ -562,6 +584,7 @@ dependencies = [
     { name = "coco-agent" },
     { name = "coco-api" },
     { name = "coco-auto-review" },
+    { name = "coco-browser" },
     { name = "coco-clock" },
     { name = "coco-code-agent" },
     { name = "coco-compaction" },
@@ -593,6 +616,7 @@ requires-dist = [
     { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "coco-auto-review", editable = "packages/coco-auto-review" },
+    { name = "coco-browser", editable = "packages/coco-browser" },
     { name = "coco-clock", editable = "packages/coco-clock" },
     { name = "coco-code-agent", editable = "packages/coco-code-agent" },
     { name = "coco-compaction", editable = "packages/coco-compaction" },

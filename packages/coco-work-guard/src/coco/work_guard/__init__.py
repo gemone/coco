@@ -14,6 +14,7 @@ and two turns never see each other's history.
 from __future__ import annotations
 
 import math
+import re
 from typing import Annotated
 
 import msgspec
@@ -30,6 +31,24 @@ _NUDGE_TEXT = (
     "the arguments, or answer from the evidence you already have."
 )
 
+#: What the verification-loop nudge asks for: checking is work, re-checking is
+#: not.
+_VERIFY_NUDGE = (
+    "You have spent consecutive rounds running verification commands. If the "
+    "checks pass, stop verifying and report the result; if they fail, fix the "
+    "cause instead of running the same checks again."
+)
+
+#: Commands that check work rather than produce it. A round counts as a
+#: verification round only when every call in it is one of these.
+_VERIFY = re.compile(
+    r"\b(?:pytest|ruff|pyright|lint-imports|mypy|tsc|eslint|xmllint|"
+    r"node\s+--check|node\s+-e|python3?\s+-c|"
+    r"grep\s+-[a-z]*c|grep\s+.*?(?:canvas|requestAnimationFrame|</html>)|"
+    r"wc\s+-c|file\s+\S+\.(?:html|svg)|test\s+\S+)\b",
+    re.IGNORECASE,
+)
+
 
 class WorkGuardConfig(Section, frozen=True):
     """The ``work-guard`` section: when a stalled turn is nudged, then stopped.
@@ -38,7 +57,11 @@ class WorkGuardConfig(Section, frozen=True):
     and ``no_progress_stop`` bound the consecutive no-progress rounds (each
     at least 1; defaults 2 and 3); ``repeat_nudge`` and ``repeat_stop`` bound
     the largest repeat count of one ``(tool, args)`` pair (each at least 1;
-    defaults 3 and 5). ``soft_round_ratio`` is the fraction of the turn's
+    defaults 3 and 5). ``verify_nudge`` and ``verify_stop`` bound consecutive
+    rounds whose every call is a verification command -- tests, linters, type
+    checks, parse/check greps and the like (each at least 1; defaults 4 and
+    8): checking once is work, checking round after round is a loop.
+    ``soft_round_ratio`` is the fraction of the turn's
     ``max_rounds`` that triggers a nudge (greater than 0 and at most 1;
     default 0.8). ``wall_nudge_seconds`` and ``wall_stop_seconds`` bound the
     turn's elapsed time in seconds (each at least 0; defaults 600 and 900).
@@ -53,6 +76,8 @@ class WorkGuardConfig(Section, frozen=True):
     no_progress_stop: Annotated[int, msgspec.Meta(ge=1)] = 3
     repeat_nudge: Annotated[int, msgspec.Meta(ge=1)] = 3
     repeat_stop: Annotated[int, msgspec.Meta(ge=1)] = 5
+    verify_nudge: Annotated[int, msgspec.Meta(ge=1)] = 4
+    verify_stop: Annotated[int, msgspec.Meta(ge=1)] = 8
     soft_round_ratio: Annotated[float, msgspec.Meta(gt=0, le=1)] = 0.8
     wall_nudge_seconds: Annotated[float, msgspec.Meta(ge=0)] = 600.0
     wall_stop_seconds: Annotated[float, msgspec.Meta(ge=0)] = 900.0
@@ -70,6 +95,8 @@ class WorkGuard(Plugin):
 
     def __init__(self) -> None:
         self._cfg = WorkGuardConfig()
+        #: Consecutive rounds that were nothing but verification commands.
+        self._verify_streak = 0
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point and this implementation, then read the
@@ -91,9 +118,25 @@ class WorkGuard(Plugin):
         """
         if not self._cfg.enabled:
             return None
+        self._track_verification(snapshot)
         if snapshot.nudged:
             return self._after_nudge(snapshot)
         return self._before_nudge(snapshot)
+
+    def _track_verification(self, snapshot: TurnSnapshot) -> None:
+        """Advance the consecutive verification-round streak.
+
+        A round counts when it has observations and every one is a
+        ``run_command`` whose command reads as a check. A new turn's first
+        round resets the streak, and a producing round breaks it.
+        """
+        if snapshot.rounds <= 1:
+            self._verify_streak = 0
+        verifying = bool(snapshot.observations) and all(
+            observation.tool == "run_command" and _VERIFY.search(observation.command)
+            for observation in snapshot.observations
+        )
+        self._verify_streak = self._verify_streak + 1 if verifying else 0
 
     def _before_nudge(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
         """Nudge on the first stall signal; ``None`` while the turn is healthy."""
@@ -101,6 +144,8 @@ class WorkGuard(Plugin):
             return TurnVerdict("nudge", "no_progress", _NUDGE_TEXT)
         if snapshot.max_repeat >= self._cfg.repeat_nudge:
             return TurnVerdict("nudge", "repeat", _NUDGE_TEXT)
+        if self._verify_streak >= self._cfg.verify_nudge:
+            return TurnVerdict("nudge", "verify_loop", _VERIFY_NUDGE)
         if snapshot.elapsed_seconds >= self._cfg.wall_nudge_seconds and (
             snapshot.background_running == 0
         ):
@@ -115,6 +160,8 @@ class WorkGuard(Plugin):
             return TurnVerdict("stop", "no_progress_stop")
         if snapshot.max_repeat >= self._cfg.repeat_stop:
             return TurnVerdict("stop", "repeat_stop")
+        if self._verify_streak >= self._cfg.verify_stop:
+            return TurnVerdict("stop", "verify_loop_stop")
         if (
             snapshot.elapsed_seconds >= self._cfg.wall_stop_seconds
             and snapshot.no_progress_streak >= 1

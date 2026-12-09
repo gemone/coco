@@ -1871,13 +1871,13 @@ class ChatApp(App[None]):
         elif reply:
             self.show_assistant(reply)
 
-    def show_usage(self, detail: Mapping[str, str]) -> None:
+    def show_usage(self, detail: Mapping[str, object]) -> None:
         """One committed call's token accounting: appended when the finish
         carries both counts, so the ``ctx`` segment reads the newest call and
         ctrl+u lists them all; a finish without counts is not a record."""
         try:
-            pair = (int(detail["input_tokens"]), int(detail["output_tokens"]))
-        except (KeyError, TypeError, ValueError):
+            pair = (int(str(detail["input_tokens"])), int(str(detail["output_tokens"])))
+        except (KeyError, ValueError):
             return
         self._usage_log.append(pair)
         self._paint_ribbon()

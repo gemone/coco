@@ -11,7 +11,7 @@ code fills in is a field plugins may start depending on for free.
 
 from collections.abc import Mapping, Sequence
 from enum import IntEnum, StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import msgspec
 from msgspec import Meta
@@ -275,11 +275,12 @@ class Event(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     Set it to join a chain you already hold (a resumed session, another process).
 
     ``detail`` carries the kind-specific payload for subscribers; per-kind
-    conventions sit with the members in :class:`EventKind`.
+    conventions sit with the members in :class:`EventKind`. Counts, token
+    accounting and durations are numbers, not their string forms.
     """
 
     kind: str
     priority: Priority = Priority.NORMAL
     seq: int = 0
     trace_id: str = ""
-    detail: Mapping[str, str] | None = None
+    detail: Mapping[str, Any] | None = None

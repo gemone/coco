@@ -722,27 +722,27 @@ def _final_answer_problem(text: str) -> str | None:
     return None
 
 
-def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, str]:
+def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, Any]:
     """The GUARD event's detail: the applied verdict and the snapshot's counts."""
     return {
         "action": verdict.action,
         "reason": verdict.reason,
-        "rounds": str(snapshot.rounds),
-        "model_calls": str(snapshot.model_calls),
-        "tool_calls": str(snapshot.tool_calls),
-        "elapsed_seconds": f"{snapshot.elapsed_seconds:.3f}",
-        "no_progress_streak": str(snapshot.no_progress_streak),
-        "max_repeat": str(snapshot.max_repeat),
+        "rounds": snapshot.rounds,
+        "model_calls": snapshot.model_calls,
+        "tool_calls": snapshot.tool_calls,
+        "elapsed_seconds": round(snapshot.elapsed_seconds, 3),
+        "no_progress_streak": snapshot.no_progress_streak,
+        "max_repeat": snapshot.max_repeat,
     }
 
 
-def _finished_detail(reply: Message) -> dict[str, str]:
+def _finished_detail(reply: Message) -> dict[str, Any]:
     """One committed call's finish detail: the reply, plus its token
     accounting when the provider reported any."""
-    detail = {"reply": reply.text}
+    detail: dict[str, Any] = {"reply": reply.text}
     if reply.usage:
-        detail["input_tokens"] = str(reply.usage.get("input_tokens", 0))
-        detail["output_tokens"] = str(reply.usage.get("output_tokens", 0))
+        detail["input_tokens"] = int(reply.usage.get("input_tokens", 0))
+        detail["output_tokens"] = int(reply.usage.get("output_tokens", 0))
     return detail
 
 
@@ -1768,6 +1768,13 @@ class AgentLoop(Plugin, Loop):
         for call, result in calls:
             stripped = result.strip()
             args_digest = digest(f"{call.name}\0{call.arguments}")
+            try:
+                arguments = json.loads(call.arguments)
+            except ValueError:
+                arguments = None
+            command = ""
+            if isinstance(arguments, dict) and isinstance(arguments.get("command"), str):
+                command = arguments["command"][:200]
             result_digest = digest(result)
             count = seen.get((call.name, args_digest), 0)
             repeat = count > 0
@@ -1802,6 +1809,7 @@ class AgentLoop(Plugin, Loop):
                     ok=ok,
                     neutral=neutral,
                     unchanged=unchanged,
+                    command=command,
                 )
             )
         return observations
@@ -1920,7 +1928,7 @@ class AgentLoop(Plugin, Loop):
                     "call": call.id,
                     "tool": call.name,
                     "result": _clip(result, _RESULT_CLIP),
-                    "duration": f"{time.monotonic() - started:.3f}",
+                    "duration": round(time.monotonic() - started, 3),
                 },
             )
         )

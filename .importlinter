@@ -49,6 +49,7 @@ name = provider packages and coco-tools depend only on coco-api
 type = forbidden
 source_modules =
     coco.auto_review
+    coco.browser
     coco.clock
     coco.code_agent
     coco.compaction
@@ -74,6 +75,7 @@ name = no plugin imports another plugin
 type = forbidden
 source_modules =
     coco.auto_review
+    coco.browser
     coco.clock
     coco.code_agent
     coco.compaction
@@ -90,6 +92,7 @@ source_modules =
     coco.work_guard
 forbidden_modules =
     coco.auto_review
+    coco.browser
     coco.clock
     coco.code_agent
     coco.compaction

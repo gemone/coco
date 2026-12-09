@@ -669,6 +669,7 @@ async def test_the_agent_profile_aggregates_the_seven_tools_through_the_hook(coc
         names = sorted(t.name for ts in ctx.hook.tools() for t in ts)
 
     assert names == [
+        "browser",
         "edit_file",
         "glob",
         "grep",

@@ -1,0 +1,30 @@
+# The browser plugin: a Chrome DevTools Protocol sandbox for verifying pages.
+# One `browser` tool opens a page, evaluates expressions against the live DOM,
+# drains console errors, and closes the browser. Playwright is the CDP client;
+# it depends on the contract alone, like every plugin distribution.
+
+[project]
+name = "coco-browser"
+version = "0.1.0"
+description = "The coco browser plugin: open a page, evaluate expressions, read console errors, and close the browser."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+    "msgspec>=0.22.0",
+    "playwright>=1.49",
+]
+
+[project.entry-points."coco.plugins"]
+browser = "coco.browser:Browser"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true
