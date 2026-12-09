@@ -45,9 +45,10 @@ _HEADING = "# skills"
 _PREAMBLE = (
     "The skills below are available on demand. Each line is a skill's name and "
     "when it applies; when a task matches one, call the skill tool with that "
-    "name before starting, and follow the instructions it returns. The result "
-    "also names the skill's base directory, which relative paths in its "
-    "instructions resolve against."
+    "name before starting, and follow the instructions it returns. Choose the "
+    "single skill whose description fits best; load another only if the first "
+    "names it. The result also names the skill's base directory, which relative "
+    "paths in its instructions resolve against."
 )
 
 #: The note appended to a catalogue line that spends the character budget.
