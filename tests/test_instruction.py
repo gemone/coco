@@ -638,6 +638,19 @@ async def test_the_budget_counts_the_separators_and_the_clip_note(tmp_path):
         assert fragment(ctx, tmp_path) is None
 
 
+async def test_a_file_reached_by_two_sources_renders_once(tmp_path):
+    """A named file that also sits inside a scanned directory -- AGENTS.md
+    with ``project_dir: "."`` -- renders once: the named section wins and the
+    scan skips the path already read."""
+    write(tmp_path / "AGENTS.md", "ONE COPY")
+
+    async with plugin(project_files=["AGENTS.md"], project_dir=".") as ctx:
+        found = fragment(ctx, tmp_path)
+
+    assert found is not None
+    assert found.count("ONE COPY") == 1
+
+
 # --- invalid frontmatter -----------------------------------------------------
 
 

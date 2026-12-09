@@ -441,15 +441,22 @@ class Instructions(Plugin):
             for item in instructions
             if item.triggers is not None and not item.triggers.model_only
         )
-        sections.extend(
-            _Section(item.path, item.text, item.target) for item in instructions if item.triggers is None
-        )
+
+        def add(item: _Instruction) -> None:
+            # The same file can be reached twice -- a named file that also
+            # sits inside a scanned directory -- and renders once.
+            if item.path in seen:
+                return
+            seen.add(item.path)
+            sections.append(_Section(item.path, item.text, item.target))
+
+        for item in instructions:
+            if item.triggers is None:
+                add(item)
         armed = self._armed.get(session.id, ())
-        sections.extend(
-            _Section(item.path, item.text, item.target)
-            for item in instructions
-            if item.triggers is not None and str(item.path) in armed
-        )
+        for item in instructions:
+            if item.triggers is not None and str(item.path) in armed:
+                add(item)
         # A pure-model trigger is answered here, where the turn's model is
         # known: in force from the first call, re-checked every turn, and a
         # ``once`` one spent by its first fragment.
@@ -462,7 +469,8 @@ class Instructions(Plugin):
             and item.triggers.matches(spec, ())
             and not (item.once and str(item.path) in spent)
         ]
-        sections.extend(_Section(item.path, item.text, item.target) for item in scoped)
+        for item in scoped:
+            add(item)
         spent.update(str(item.path) for item in scoped if item.once)
         return sections
 
