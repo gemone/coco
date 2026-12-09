@@ -78,21 +78,22 @@ def agent(
     profile: str = PROFILE,
     new: bool = NEW,
     resume: str | None = RESUME,
+    model: str | None = MODEL,
 ) -> None:
     """Open the interactive terminal front; it requires a tty.
 
     Every installed model adapter joins the assembly, so ``/model`` can switch
-    in place. ``COCO_MODEL=<provider>/<model>`` picks the model for this run
-    only, like ``--model`` on ``chat``. A fresh session starts by default;
-    ``--resume <prefix>`` picks a stored one, ``--new`` is the same fresh start
-    stated explicitly, and ``/sessions`` lists or switches. Off a tty this
-    entry fails and points at ``coco chat``.
+    in place. ``--model <provider>/<model>`` or the ``COCO_MODEL`` environment
+    variable picks the model for this run only; ``--model`` wins. A fresh
+    session starts by default; ``--resume <prefix>`` picks a stored one,
+    ``--new`` is the same fresh start stated explicitly, and ``/sessions``
+    lists or switches. Off a tty this entry fails and points at ``coco chat``.
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # Checked before assembly so the refusal is the CLI's own message, not
         # a plugin-setup wrapper.
         _fail(CocoError(NEEDS_TERMINAL))
-    _launch(profile, new=new, resume=resume, resume_latest=False, ui=AgentUI)
+    _launch(profile, new=new, resume=resume, model=model, resume_latest=False, ui=AgentUI)
 
 
 def chat(

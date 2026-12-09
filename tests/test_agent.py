@@ -12,7 +12,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, ClassVar, cast
 
 import anyio
@@ -335,6 +335,33 @@ def test_agent_refuses_a_non_terminal_and_points_at_chat(coco_home):
     assert result.exit_code == 2
     assert "needs a terminal" in result.stderr
     assert "coco chat" in result.stderr
+
+
+def test_agent_model_flag_reaches_the_launch(coco_home, monkeypatch):
+    """`agent` accepts the same run-only selection as `chat`, so a TUI run
+    picks its model from the flag rather than the remembered state."""
+    import typer
+
+    import coco.agent.cli as cli
+
+    seen: dict = {}
+
+    def fake_launch(profile, **kwargs):
+        seen.update(profile=profile, **kwargs)
+
+    monkeypatch.setattr(cli, "_launch", fake_launch)
+    monkeypatch.setattr(
+        cli, "sys", SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True), stdout=SimpleNamespace(isatty=lambda: True))
+    )
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["agent", "--model", "local/fast", "--new"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["profile"] == "agent"
+    assert seen["model"] == "local/fast"
+    assert seen["new"] is True
 
 
 def test_chat_model_flag_selects_for_this_run_without_remembering(coco_home, monkeypatch):
