@@ -1270,9 +1270,20 @@ class ChatApp(App[None]):
         # list never built.
         if self._on_ready is not None:
             self._on_ready()
-        if self._first_panel is not None and self._bar is None and self._panel is None and self._form is None:
+        first = self._first_panel
+        if (
+            first is not None
+            and self._bar is None
+            and self._panel is None
+            and self._form is None
+            # A run-owned selection (``--model`` / ``COCO_MODEL``) is already
+            # active: the drive resolved it before the front mounted, so the
+            # model menu must not open over it with a "no model selected"
+            # notice. The sessions panel is unrelated and still opens.
+            and (first != MODEL or self._selection is None)
+        ):
             self.show_notice("no model selected — choose one from the menu")
-            self.open_panel(self._first_panel)
+            self.open_panel(first)
         self.query_one("#prompt-editor", TextArea).focus()
 
     @property
@@ -2066,9 +2077,19 @@ class ChatApp(App[None]):
         log.scroll_end(animate=False)
 
     def show_model(self, selection: str | None) -> None:
-        """The drive's active ``provider/model`` selection; None clears it."""
+        """The drive's active ``provider/model`` selection; None clears it.
+
+        A selection arriving while the startup model menu is still up closes
+        it: the menu only opened because the front mounted without one, and
+        the drive has now supplied the run's own choice.
+        """
+        was_unselected = self._selection is None
         self._selection = selection
         self._paint_ribbon()
+        if selection is not None and was_unselected:
+            panel = self._panel
+            if panel is not None and panel.panel == MODEL:
+                self.close_panel()
 
     def set_review(self, enabled: bool) -> None:
         """The drive's review guard state: the status row badges an enabled

@@ -2295,6 +2295,41 @@ async def test_the_menu_opens_on_first_run_and_offers_a_provider(coco_home):
         assert first.query_one("#prompt-editor", TextArea).has_focus
 
 
+async def test_a_known_selection_skips_the_startup_model_menu():
+    """A run-owned selection is known when the front mounts, so the model menu
+    stays shut and no notice claims nothing is selected."""
+    bridge = Bridge()
+    app = ChatApp(
+        bridge,
+        labels={"glm/fast": "glm / fast"},
+        selection="glm/fast",
+        open_panel=MODEL,
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert intents(bridge) == []
+        assert not any("no model selected" in block_text(block) for block in blocks(app))
+        assert status_text(app).strip().startswith("glm / fast")
+
+
+async def test_a_selection_arriving_while_the_startup_menu_is_up_closes_it():
+    """The menu opens when the front mounts with nothing selected; the drive's
+    selection then closes it instead of leaving the stale choice surface over
+    the prompt."""
+    bridge = Bridge()
+    app = ChatApp(bridge, open_panel=MODEL)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert intents(bridge) == [Intent("open", MODEL)]
+        await serve(bridge, model_server(app), app)
+        await pilot.pause()
+        assert menu_panel(app) is not None
+
+        app.show_model("glm/fast")
+        await pilot.pause()
+        assert menu_panel(app) is None
+
+
 async def test_the_add_rows_push_the_form_for_that_provider_or_a_new_one(coco_home):
     """An ``add model`` row opens the form for its provider -- the model fields
     alone, titled with the provider; the last row opens the form that adds a
