@@ -6,6 +6,7 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 ``agent`` opens the terminal front; ``chat`` runs the print front.
 """
 
+import os
 import sys
 import time
 from collections.abc import Sequence
@@ -81,10 +82,11 @@ def agent(
     """Open the interactive terminal front; it requires a tty.
 
     Every installed model adapter joins the assembly, so ``/model`` can switch
-    in place. A fresh session starts by default; ``--resume <prefix>`` picks a
-    stored one, ``--new`` is the same fresh start stated explicitly, and
-    ``/sessions`` lists or switches. Off a tty this entry fails and points at
-    ``coco chat``.
+    in place. ``COCO_MODEL=<provider>/<model>`` picks the model for this run
+    only, like ``--model`` on ``chat``. A fresh session starts by default;
+    ``--resume <prefix>`` picks a stored one, ``--new`` is the same fresh start
+    stated explicitly, and ``/sessions`` lists or switches. Off a tty this
+    entry fails and points at ``coco chat``.
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # Checked before assembly so the refusal is the CLI's own message, not
@@ -110,9 +112,11 @@ def chat(
     ``--resume <prefix>`` choose another. ``--ephemeral`` keeps the conversation
     in memory and touches no session file; it cannot be combined with
     ``--resume``. ``--model <provider>/<model>`` selects the model for this run
-    only and leaves the remembered selection alone. ``--final-only`` holds
-    stdout to the authoritative per-turn reply -- machine consumption; stderr
-    keeps status, reasoning and tools.
+    only and leaves the remembered selection alone. The ``COCO_MODEL``
+    environment variable does the same when the flag is absent, so parallel
+    runs can pick different models. ``--final-only`` holds stdout to the
+    authoritative per-turn reply -- machine consumption; stderr keeps status,
+    reasoning and tools.
     """
     if ephemeral and resume is not None:
         _fail(CocoError("--ephemeral cannot be combined with --resume"))
@@ -194,9 +198,12 @@ async def _run(
     arguments: the CLI flag is the session choice, the drive is where it acts.
     ``model`` is resolved here, before assembly, so a bad selection fails the
     command instead of starting a session that cannot run; the resolved choice
-    rides the drive and is never written to the remembered state.
+    rides the drive and is never written to the remembered state. A ``model``
+    argument (``--model``) wins over the ``COCO_MODEL`` environment variable,
+    which lets parallel runs pick different models without writing state.
     """
     config = load()
+    model = model or os.environ.get("COCO_MODEL") or None
     choice_override: ModelChoice | None = None
     if model:
         try:

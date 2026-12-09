@@ -101,7 +101,11 @@ with the six plugin distributions installed beside it.
 Configure a real provider by writing `provider:` sections into `config.yaml`,
 store keys with `coco secret set <name>`, then `coco agent` picks the model with
 `/model` (bare opens the menu in the terminal; `/model <provider>/<model>`
-works in either entry).
+works in either entry). `COCO_MODEL=<provider>/<model>` picks the model for one
+run without touching the remembered state, and the three home variables
+(`COCO_CONFIG_HOME`, `COCO_STATE_HOME`, `COCO_DATA_HOME`) relocate the
+configuration, state and data trees; together they let several runs, each with
+its own model, work side by side.
 
 ## Gates
 

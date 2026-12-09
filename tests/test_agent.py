@@ -356,6 +356,31 @@ def test_chat_model_flag_selects_for_this_run_without_remembering(coco_home, mon
     assert not (coco_home / "state.yaml").exists(), "the flag is not remembered"
 
 
+def test_chat_model_env_selects_for_this_run_without_remembering(coco_home, monkeypatch):
+    """``COCO_MODEL`` is the flag's environment twin: the run uses it, state
+    stays empty, and an explicit ``--model`` still wins over it."""
+    import typer
+    from coco.core.paths import config_file
+
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
+    monkeypatch.setenv("COCO_MODEL", "local/fast")
+    write_yaml(config_file(), model_config(("local", "fast", "echo", "wire-fast")).plugin_config)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat"], input="hi\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "echo: hi\n"
+    assert "model -> local/fast" in result.stderr
+    assert not (coco_home / "state.yaml").exists(), "the variable is not remembered"
+
+    monkeypatch.setenv("COCO_MODEL", "nope/nope")
+    flag_wins = runner.invoke(chat_app, ["chat", "--model", "local/fast"], input="hi\n")
+    assert flag_wins.exit_code == 0, flag_wins.output
+    assert "echo: hi" in flag_wins.stdout
+
+
 async def test_line_ui_default_mode_keeps_stdout_as_it_was(capsys):
     """``LineUI`` with the flag off is the historical print front: the reply
     streams to stdout and closes once at the finish, the turn end prints
