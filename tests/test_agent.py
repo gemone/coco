@@ -64,7 +64,7 @@ from coco.core.plan import plan_for
 from coco.core.resolve import solve
 from coco.core.yaml import read_yaml, write_yaml
 from coco.sessions import SessionStore
-from conftest import TEST_PROFILE, assembly, entry, real_ctx, set_up
+from conftest import TEST_PROFILE, assembly, entry, plan_of, real_ctx, set_up
 from typer.testing import CliRunner
 
 pytestmark = pytest.mark.anyio
@@ -4538,6 +4538,50 @@ async def test_a_failure_flushes_buffered_reasoning_before_the_empty_finish(monk
         (EventKind.ERROR, {"category": "provider", "text": "boom"}),
         (EventKind.TURN_FINISHED, {"reply": "", "error": "provider"}),
     ]
+
+
+class HangingModel:
+    """A model double that never finishes: only the wall can end its call."""
+
+    async def complete(self, messages, *, spec, tools=(), on_delta=None) -> Message:
+        await anyio.sleep(30)
+        return Message.agent("late")
+
+
+async def test_a_model_call_over_the_wall_deadline_aborts_the_turn():
+    """A call still streaming when ``call_timeout_seconds`` passes is cut: the
+    turn closes with its own ``timeout`` category instead of holding the
+    session, and the failure reaches the events the front reads."""
+    app = AppConfig(plugin_config={"AgentLoop": {"call_timeout_seconds": 0.05}})
+    bus = EventBus()
+    events: list[Event] = []
+
+    async def collect(event: Event) -> None:
+        events.append(event)
+
+    async with assembly(plan_of(AgentLoop, config=app), bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        bus.subscribe(collect, name="audit")
+        session = Session(id="wall")
+        session.append(Message.human("hi"))
+        started = anyio.current_time()
+        with pytest.raises(ProviderError) as caught:
+            await ctx.select(Loop).run_turn(
+                ctx, session, model=HangingModel(), spec=ModelSpec(id="hang")
+            )
+        elapsed = anyio.current_time() - started
+        await bus.drain()
+
+    assert caught.value.reason == "timeout"
+    assert elapsed < 5.0, "the wall fired, not the double's sleep"
+    assert any(
+        event.kind == EventKind.ERROR and (event.detail or {}).get("category") == "timeout"
+        for event in events
+    )
+    assert any(
+        event.kind == EventKind.TURN_FINISHED and (event.detail or {}).get("error") == "timeout"
+        for event in events
+    )
 
 
 async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():

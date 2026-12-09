@@ -910,7 +910,11 @@ class LoopConfig(Section, frozen=True):
     at least 0) bounds the waits one model call makes after a rate limit,
     each a doubling delay that starts at ``rate_limit_base_seconds``
     (default 2, at least 0) and never exceeds 60 seconds; ``0`` retries
-    disables the waits. ``reply_tool_calls`` (default 32, at least 1) caps
+    disables the waits. ``call_timeout_seconds`` (default 0, at least 0)
+    bounds one model call end to end, streaming included: ``0`` disables the
+    wall. The provider's own timeout is a request/read timeout, and a stream
+    that keeps producing chunks never trips it; this wall cancels the call and
+    aborts the turn with a ``timeout`` provider failure instead. ``reply_tool_calls`` (default 32, at least 1) caps
     the tool calls one reply may carry, since the round budget bounds
     rounds, not calls: a call past the cap does not run -- its result text
     says so, and the next model call carries one line asking for a
@@ -929,6 +933,7 @@ class LoopConfig(Section, frozen=True):
     tool_result_chars: Annotated[int, msgspec.Meta(ge=0)] = _TOOL_RESULT_CHARS
     rate_limit_retries: Annotated[int, msgspec.Meta(ge=0)] = _RATE_LIMIT_RETRIES
     rate_limit_base_seconds: Annotated[float, msgspec.Meta(ge=0)] = _RATE_LIMIT_BASE_SECONDS
+    call_timeout_seconds: Annotated[float, msgspec.Meta(ge=0)] = 0.0
     reply_tool_calls: Annotated[int, msgspec.Meta(ge=1)] = _REPLY_TOOL_CAP
 
 
@@ -973,6 +978,7 @@ class AgentLoop(Plugin, Loop):
         self._tool_result_chars = _TOOL_RESULT_CHARS
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
         self._rate_limit_base = _RATE_LIMIT_BASE_SECONDS
+        self._call_timeout = 0.0
         self._reply_tool_calls = _REPLY_TOOL_CAP
 
     async def setup(self, ctx: Context) -> None:
@@ -993,6 +999,7 @@ class AgentLoop(Plugin, Loop):
         self._tool_result_chars = cfg.tool_result_chars
         self._rate_limit_retries = cfg.rate_limit_retries
         self._rate_limit_base = cfg.rate_limit_base_seconds
+        self._call_timeout = cfg.call_timeout_seconds
         self._reply_tool_calls = cfg.reply_tool_calls
 
     async def run_turn(
@@ -1460,7 +1467,9 @@ class AgentLoop(Plugin, Loop):
         loop's configuration to it. A 429 waits a doubling delay and tries
         again, up to ``rate_limit_retries`` waits, one ``RETRY`` event per wait
         naming ``rate_limited``. Any other provider failure -- auth, billing, a
-        5xx -- propagates unchanged: waiting heals none of those. Every attempt
+        5xx -- propagates unchanged: waiting heals none of those. A configured
+        ``call_timeout_seconds`` cuts a call that is still streaming when the
+        wall passes and raises a ``timeout`` provider failure. Every attempt
         counts against the turn guard's model-call budget, the first try
         included.
         """
@@ -1473,17 +1482,32 @@ class AgentLoop(Plugin, Loop):
                 )
             )
 
-        return await complete_with_policy(
-            model,
-            messages,
-            spec=spec,
-            tools=tools,
-            on_delta=on_delta,
-            retries=self._rate_limit_retries,
-            base_seconds=self._rate_limit_base,
-            on_attempt=on_call,
-            on_wait=announce,
-        )
+        async def call() -> Message:
+            return await complete_with_policy(
+                model,
+                messages,
+                spec=spec,
+                tools=tools,
+                on_delta=on_delta,
+                retries=self._rate_limit_retries,
+                base_seconds=self._rate_limit_base,
+                on_attempt=on_call,
+                on_wait=announce,
+            )
+
+        if not self._call_timeout:
+            return await call()
+        try:
+            with anyio.fail_after(self._call_timeout):
+                return await call()
+        except TimeoutError as exc:
+            # The wall cut the stream. A provider failure aborts the turn on
+            # the loop's existing path, with its own category so a hung call
+            # is not mistaken for a provider outage or a normal empty reply.
+            raise ProviderError(
+                f"model call exceeded {self._call_timeout:g}s",
+                reason="timeout",
+            ) from exc
 
     async def _capilogue(
         self,
