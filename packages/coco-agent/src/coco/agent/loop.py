@@ -41,7 +41,7 @@ from coco.api.provider import (
     complete_with_policy,
 )
 from coco.api.text import digest
-from coco.api.tools import Tool
+from coco.api.tools import Tool, ToolGuidanceSpec
 
 #: Subscriber payloads -- event details and gate previews -- are clipped to
 #: this many characters; the model always sees the full text. A tool result
@@ -993,6 +993,7 @@ class AgentLoop(Plugin, Loop):
         # turn with no guard calls a hook with zero implementations.
         ctx.register_hookspecs(TurnSpec)
         ctx.register_hookspecs(CommandRuleSpec)
+        ctx.register_hookspecs(ToolGuidanceSpec)
         cfg = ctx.config(LoopConfig)
         self._max_rounds = cfg.max_rounds
         self._permissions = dict(cfg.permissions)
@@ -1669,13 +1670,16 @@ class AgentLoop(Plugin, Loop):
         directory the driver was launched from.
         """
         caller = getattr(ctx.hook, "system_context", None)
-        if caller is None:
-            return spec
-        fragments = [
-            fragment
-            for fragment in caller(root=Path.cwd(), session=session, spec=spec)
-            if fragment
-        ]
+        fragments = (
+            [fragment for fragment in caller(root=Path.cwd(), session=session, spec=spec) if fragment]
+            if caller is not None
+            else []
+        )
+        guidance = getattr(ctx.hook, "tool_guidance", None)
+        if guidance is not None:
+            lines = [line for batch in guidance() for line in batch if line.strip()]
+            if lines:
+                fragments.append("# tool guidance\n\n" + "\n".join(lines))
         if not fragments:
             return spec
         return msgspec.structs.replace(spec, system="\n\n".join(fragments))

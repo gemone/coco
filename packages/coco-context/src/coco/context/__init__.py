@@ -28,8 +28,9 @@ Work in small, verifiable steps: read a file before changing it, run the \
 project's tests when you change code, and report what the tools actually \
 returned rather than what you expected. Change files with the file tools \
 (write_file, edit_file); run_command is for running programs and pipelines. \
-Ask before an action you cannot undo. Answer the question that was asked; \
-length is not thoroughness."""
+Put a file's content in the tool call that writes it, not in your reasoning \
+-- the thinking text is not the deliverable. Ask before an action you cannot \
+undo. Answer the question that was asked; length is not thoroughness."""
 
 
 class ContextConfig(Section, frozen=True):

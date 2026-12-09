@@ -2101,6 +2101,20 @@ class CodingTools(ToolPlugin):
         return _command_policy(command, cwd)
 
     @hookimpl
+    def tool_guidance(self) -> tuple[str, ...]:
+        """How the built-in tools are meant to be used, appended to the prompt."""
+        return (
+            "Act through the dedicated tools: read_file/glob/grep for inspection, "
+            "write_file/edit_file for changes, and run_command only for what no "
+            "tool does.",
+            "Compose file content inside the write_file or edit_file call. Do not "
+            "draft the whole file in your reasoning: the thinking text is not the "
+            "deliverable, and it spends the output budget the tool call needs.",
+            "For a long file, write the skeleton first and extend it with "
+            "edit_file; after the one verification pass, stop.",
+        )
+
+    @hookimpl
     def tools(self) -> Iterable[Tool]:
         if self._tools is None:
             read = ReadFile()

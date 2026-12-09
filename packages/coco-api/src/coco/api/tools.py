@@ -68,10 +68,25 @@ class ToolsSpec:
         ...
 
 
+class ToolGuidanceSpec:
+    """Extension point: tool plugins say how their tools are meant to be used.
+
+    The loop collects every implementation's lines and appends them to the
+    turn's system prompt under one ``# tool guidance`` heading. Guidance lives
+    with the tool that owns it, so a plugin can explain how its calls should be
+    composed without editing the base prompt or another plugin's files.
+    """
+
+    @hookspec
+    def tool_guidance(self) -> Iterable[str]:
+        # Return this plugin's guidance lines. Synchronous; called per turn.
+        ...
+
+
 class ToolPlugin(Plugin):
     """Base for plugins that contribute tools through the extension point.
 
-    ``setup`` registers the spec and this plugin's implementations, in that
+    ``setup`` registers the specs and this plugin's implementations, in that
     order: the core refuses an implementation whose spec was never declared
     (``ContractViolation``). Registering the same spec class from several
     plugins is safe (pluggy's ``add_hookspecs`` is re-entrant), so setup
@@ -80,4 +95,5 @@ class ToolPlugin(Plugin):
 
     async def setup(self, ctx: Context) -> None:
         ctx.register_hookspecs(ToolsSpec)
+        ctx.register_hookspecs(ToolGuidanceSpec)
         ctx.register_hooks(self)

@@ -2631,6 +2631,30 @@ async def test_a_broken_system_contributor_fails_the_turn():
     assert ScriptedModel.specs_seen == [], "no model call happens"
 
 
+class GuidedTools(ThingTools):
+    """A tool plugin that also explains how its tools are used."""
+
+    @hookimpl
+    def tool_guidance(self) -> tuple[str, ...]:
+        return ("use the thing",)
+
+
+async def test_tool_guidance_joins_the_system_prompt():
+    """A tool plugin's guidance lands under one heading after the context
+    fragments; a toolset without guidance adds nothing."""
+    await scripted_turn(
+        Message.agent("ok"), tool_plugin=GuidedTools, system_plugins=(BaseSystem,)
+    )
+    system = ScriptedModel.specs_seen[-1].system or ""
+    assert "BASE RULES" in system
+    assert system.endswith("# tool guidance\n\nuse the thing")
+
+    await scripted_turn(
+        Message.agent("ok"), tool_plugin=ThingTools, system_plugins=(BaseSystem,)
+    )
+    assert "# tool guidance" not in (ScriptedModel.specs_seen[-1].system or "")
+
+
 async def test_the_system_prompt_reaches_every_model_call_of_the_turn():
     """The loop joins the ``system_context`` fragments into the spec it hands
     the provider -- every round of the turn, not only the first."""
