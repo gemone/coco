@@ -1,0 +1,30 @@
+# The skill plugin: on-demand instructions, disclosed progressively. A skill is
+# a directory holding a SKILL.md; the system prompt carries a one-line
+# catalogue, and the body enters the context only when the skill is called.
+# Depends on the contract alone, like every plugin distribution; the directory
+# layout and the frontmatter it reads are its strategy, not the contract.
+
+[project]
+name = "coco-skill"
+version = "0.1.0"
+description = "The coco skill plugin: on-demand SKILL.md instructions, a one-line catalogue in the system prompt and a body loaded when called."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+    "msgspec>=0.22.0",
+]
+
+[project.entry-points."coco.plugins"]
+skill = "coco.skill:Skills"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

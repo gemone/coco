@@ -59,6 +59,7 @@ source_modules =
     coco.provider_openai
     coco.provider_anthropic
     coco.sessions
+    coco.skill
     coco.tools
     coco.trace
     coco.work_guard
@@ -83,6 +84,7 @@ source_modules =
     coco.provider_openai
     coco.provider_anthropic
     coco.sessions
+    coco.skill
     coco.tools
     coco.trace
     coco.work_guard
@@ -98,6 +100,7 @@ forbidden_modules =
     coco.provider_openai
     coco.provider_anthropic
     coco.sessions
+    coco.skill
     coco.tools
     coco.trace
     coco.work_guard

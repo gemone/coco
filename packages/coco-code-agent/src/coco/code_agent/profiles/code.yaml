@@ -3,6 +3,6 @@
 # conversation survive a restart; `context` supplies the base prompt and
 # `instruction` the guidance files this plugin's fragment builds on. pluggy
 # delivers the last-registered implementation first, so the prompt reads
-# base prompt, persona, guidance: `instruction` is listed before
-# `code-prompt`, and `context` after it.
-plugins: [tools, agent-loop, sessions, history, compaction, instruction, code-prompt, clock, context, auto-review, agent-commands, trace, work-guard]
+# base prompt, persona, skill catalogue, guidance: `skill` and `instruction`
+# are listed before `code-prompt`, and `context` after it.
+plugins: [tools, agent-loop, sessions, history, compaction, instruction, skill, code-prompt, clock, context, auto-review, agent-commands, trace, work-guard]

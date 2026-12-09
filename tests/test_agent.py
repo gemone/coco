@@ -87,6 +87,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "sessions",
         "compaction",
         "instruction",
+        "skill",
         "clock",
         "context",
         "auto-review",
@@ -180,6 +181,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "sessions",
         "compaction",
         "instruction",
+        "skill",
         "clock",
         "context",
         "auto-review",
@@ -207,6 +209,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "sessions",
         "compaction",
         "instruction",
+        "skill",
         "clock",
         "context",
         "auto-review",
@@ -751,7 +754,7 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert (
-        "unknown command /nope; commands: compact, config, model, new, quit, reload, sessions, tools"
+        "unknown command /nope; commands: compact, config, model, new, quit, reload, sessions, skill, skills, tools"
         in result.output
     )
 

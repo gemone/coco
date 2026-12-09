@@ -674,6 +674,7 @@ async def test_the_agent_profile_aggregates_the_seven_tools_through_the_hook(coc
         "grep",
         "read_file",
         "run_command",
+        "skill",
         "task",
         "write_file",
     ]

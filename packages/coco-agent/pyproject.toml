@@ -19,6 +19,7 @@ dependencies = [
     "coco-context",
     "coco-instruction",
     "coco-sessions",
+    "coco-skill",
     "coco-tools",
     "coco-trace",
     "coco-work-guard",
@@ -47,6 +48,7 @@ coco-compaction = { workspace = true }
 coco-context = { workspace = true }
 coco-instruction = { workspace = true }
 coco-sessions = { workspace = true }
+coco-skill = { workspace = true }
 coco-tools = { workspace = true }
 coco-trace = { workspace = true }
 coco-work-guard = { workspace = true }

@@ -18,6 +18,7 @@ members = [
     "coco-provider-anthropic",
     "coco-provider-openai",
     "coco-sessions",
+    "coco-skill",
     "coco-tools",
     "coco-trace",
     "coco-work-guard",
@@ -263,6 +264,7 @@ dependencies = [
     { name = "coco-context" },
     { name = "coco-instruction" },
     { name = "coco-sessions" },
+    { name = "coco-skill" },
     { name = "coco-tools" },
     { name = "coco-trace" },
     { name = "coco-work-guard" },
@@ -280,6 +282,7 @@ requires-dist = [
     { name = "coco-context", editable = "packages/coco-context" },
     { name = "coco-instruction", editable = "packages/coco-instruction" },
     { name = "coco-sessions", editable = "packages/coco-sessions" },
+    { name = "coco-skill", editable = "packages/coco-skill" },
     { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "coco-trace", editable = "packages/coco-trace" },
     { name = "coco-work-guard", editable = "packages/coco-work-guard" },
@@ -342,6 +345,7 @@ dependencies = [
     { name = "coco-history" },
     { name = "coco-instruction" },
     { name = "coco-sessions" },
+    { name = "coco-skill" },
     { name = "coco-tools" },
     { name = "coco-trace" },
     { name = "coco-work-guard" },
@@ -358,6 +362,7 @@ requires-dist = [
     { name = "coco-history", editable = "packages/coco-history" },
     { name = "coco-instruction", editable = "packages/coco-instruction" },
     { name = "coco-sessions", editable = "packages/coco-sessions" },
+    { name = "coco-skill", editable = "packages/coco-skill" },
     { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "coco-trace", editable = "packages/coco-trace" },
     { name = "coco-work-guard", editable = "packages/coco-work-guard" },
@@ -488,6 +493,21 @@ requires-dist = [
 ]
 
 [[package]]
+name = "coco-skill"
+version = "0.1.0"
+source = { editable = "packages/coco-skill" }
+dependencies = [
+    { name = "coco-api" },
+    { name = "msgspec" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "coco-api", editable = "packages/coco-api" },
+    { name = "msgspec", specifier = ">=0.22.0" },
+]
+
+[[package]]
 name = "coco-tools"
 version = "0.1.0"
 source = { editable = "packages/coco-tools" }
@@ -552,6 +572,7 @@ dependencies = [
     { name = "coco-provider-anthropic" },
     { name = "coco-provider-openai" },
     { name = "coco-sessions" },
+    { name = "coco-skill" },
     { name = "coco-tools" },
     { name = "coco-trace" },
     { name = "coco-work-guard" },
@@ -582,6 +603,7 @@ requires-dist = [
     { name = "coco-provider-anthropic", editable = "packages/coco-provider-anthropic" },
     { name = "coco-provider-openai", editable = "packages/coco-provider-openai" },
     { name = "coco-sessions", editable = "packages/coco-sessions" },
+    { name = "coco-skill", editable = "packages/coco-skill" },
     { name = "coco-tools", editable = "packages/coco-tools" },
     { name = "coco-trace", editable = "packages/coco-trace" },
     { name = "coco-work-guard", editable = "packages/coco-work-guard" },
