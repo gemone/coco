@@ -12,13 +12,13 @@ from typing import Any
 
 import pytest
 from coco.api import ReviewGuard
-from coco.auto_review import AutoReview
-from coco.api.shells import segments
 from coco.api.config import AppConfig
 from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
 from coco.api.hooks import ToolVerdict
 from coco.api.models import Message, Provenance, ToolCall
 from coco.api.provider import ModelSpec
+from coco.api.shells import segments
+from coco.auto_review import AutoReview
 from coco.core.resolve import solve
 
 from conftest import assembly, entry
