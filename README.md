@@ -24,10 +24,10 @@ selected:
   (none)
 ```
 
-The tree also carries four plugin distributions — an agent application, a
-toolset, and two model providers — but they are plugins like any third-party
-one: each registers in `coco.plugins`, and the core never imports them. `coco
-doctor` therefore sweeps both shapes at once:
+The tree also carries five plugin distributions — an agent application, a
+toolset, two model providers, and the instruction plugin — but they are
+plugins like any third-party one: each registers in `coco.plugins`, and the
+core never imports them. `coco doctor` therefore sweeps both shapes at once:
 
 ```
 $ coco doctor
@@ -49,7 +49,7 @@ down whatever the plugins registered.
 |:---|:---|
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
-| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic` |
+| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction` |
 | cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
@@ -93,7 +93,7 @@ uv run coco chat -p echo                # print mode: one turn per stdin line, r
 
 The bundled `default` profile lists no plugins. That is the point: it is how the
 claim "the core holds no business capability of its own" stays checkable, even
-with the four plugin distributions installed beside it.
+with the five plugin distributions installed beside it.
 
 Configure a real provider by writing `provider:` sections into `config.yaml`,
 store keys with `coco secret set <name>`, then `coco agent` picks the model with
