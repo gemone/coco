@@ -1,11 +1,11 @@
-# The auto-learning plugin: durable project memory distilled from the session
-# records other agents leave in and around the working tree. Depends on the
-# contract alone; where it reads and how it distills are its strategy.
+# The auto-learning plugin: durable project memory distilled from the
+# conversations coco itself runs in the working tree. Depends on the contract
+# alone; what it captures and how it distills are its strategy.
 
 [project]
 name = "coco-auto-learning"
 version = "0.1.0"
-description = "The coco auto-learning plugin: reads local agent session records, keeps a project memory under .agents/coco, and registers what it learned into the conversation."
+description = "The coco auto-learning plugin: captures the operator's turns into a project memory under .agents/coco and registers that memory into the conversation."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

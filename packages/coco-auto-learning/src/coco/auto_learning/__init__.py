@@ -1,16 +1,17 @@
-"""The auto-learning plugin: project memory distilled from local sessions.
+"""The auto-learning plugin: project memory distilled from this project's sessions.
 
-The working tree already holds other agents' conversations -- Claude Code's
-transcripts, OpenCode's database, the operator's shell history -- and the
-operator's own turns hold the decisions this project runs on. This plugin
-turns that material into durable, plain-markdown memory under
-``.agents/coco/`` and registers the compiled memory into the conversation, so
-a later session starts knowing what an earlier one settled.
+The operator's own turns hold the decisions this project runs on. This plugin
+records them under ``.agents/coco/`` as they arrive and, at the next
+initialization, distills the durable part into plain-markdown memory that
+later sessions register into the conversation. Reading other agents'
+transcripts is a separate feature: this plugin learns from the conversations
+coco itself runs in this tree.
 
-Initialization happens once: a startup task scans the configured sources, and
-``/learn`` repeats it on demand. After that the conversation uses only what
-was generated -- ``memory.md`` and the decisions recorded explicitly. There is
-no in-session polling: a running session is not re-learning underneath itself.
+Initialization happens once: a startup task distills the records captured by
+earlier sessions, and ``/learn`` repeats it on demand. After that the
+conversation uses only what was generated -- ``memory.md`` and the decisions
+recorded explicitly. There is no in-session polling: a running session is not
+re-learning underneath itself.
 
 *Capture* is deterministic and immediate. Each turn's human messages land in
 ``records.jsonl`` as they arrive (with cosmetic filters and credential
@@ -50,33 +51,27 @@ import msgspec
 from coco.api.commands import CommandsSpec
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.errors import ConfigError, ProviderError
+from coco.api.errors import ProviderError
 from coco.api.hooks import HistorySpec, hookimpl
 from coco.api.models import Event, Message, Provenance, Session
 from coco.api.plugin import Plugin
 from coco.api.provider import Model, ModelSpec, complete_with_policy
 from coco.api.text import digest
-from coco.auto_learning import memory, sources
-from coco.auto_learning.sources import USER_CHARS, Record
+from coco.auto_learning import memory, records
+from coco.auto_learning.records import USER_CHARS, Record
 from coco.auto_learning.store import Store
 from coco.auto_learning.text import clip, redact
 
 #: The plugin's own event vocabulary, namespaced by its entry-point key.
-SCANNED = "auto-learning.scanned"
 SUMMARIZED = "auto-learning.summarized"
 RECORDED = "auto-learning.recorded"
 FAILED = "auto-learning.failed"
 
-#: The sources an assembly may name. A typo is a configuration error at setup,
-#: not a source that silently never runs.
-_SOURCES = ("claude", "opencode", "shell")
-
 
 def _disabled() -> bool:
     """The process-level kill switch: ``COCO_AUTO_LEARNING=0`` makes the
-    plugin inert -- no scan, no capture, no registration. Sandboxes, CI and
-    the test suite set it so a run never reads the developer's real
-    transcripts or writes into the working tree."""
+    plugin inert -- no capture, no registration. Sandboxes, CI and the test
+    suite set it so a run never writes into the working tree."""
     return os.environ.get("COCO_AUTO_LEARNING", "").strip().lower() in {
         "0",
         "off",
@@ -149,33 +144,24 @@ class SummarizeConfig(Section, frozen=True):
 
 
 class AutoLearningConfig(Section, frozen=True):
-    """The ``auto-learning`` section: what is read, kept and registered.
+    """The ``auto-learning`` section: what is captured, kept and registered.
 
     ``root`` is the store's directory: relative to the working tree by default
-    (``.agents/coco``), absolute and ``~`` honored. ``sources`` names the
-    adapters to scan -- ``claude`` (Claude Code transcripts under
-    ``claude_dir``, default ``~/.claude/projects``), ``opencode`` (the SQLite
-    database at ``opencode_db``) and ``shell`` (the ``shell_history`` files,
-    default empty: shell history carries no working directory, so enabling it
-    mixes projects). ``register`` puts the compiled memory into the
-    conversation when the ledger does not yet carry it; ``capture_session``
-    records the operator's own turns as they arrive.
+    (``.agents/coco``), absolute and ``~`` honored. ``register`` puts the
+    compiled memory into the conversation when the ledger does not yet carry
+    it; ``capture_session`` records the operator's own turns as they arrive.
 
     The caps: ``max_register_chars`` bounds the message registered into
     history, ``max_records`` the record log's length, ``max_note_chars`` one
     learned bullet, ``max_memory_chars`` the whole memory file, and
     ``max_notes_per_section`` each section. ``startup_delay_seconds`` lets the
-    assembly finish before the startup scan begins.
+    assembly finish before the startup distillation begins.
 
     ``summarize`` is the optional model pass; its own docstring says what each
     field does.
     """
 
     root: str = ".agents/coco"
-    sources: tuple[str, ...] = ("claude", "opencode")
-    claude_dir: str = "~/.claude/projects"
-    opencode_db: str = "~/.local/share/opencode/opencode.db"
-    shell_history: tuple[str, ...] = ()
     register: bool = True
     capture_session: bool = True
     max_register_chars: Annotated[int, msgspec.Meta(ge=0)] = 6_000
@@ -220,14 +206,19 @@ class _LearnCommand:
         if text:
             return self._plugin._record(text)
         report = await self._plugin._guarded("learn", force=True)
-        scanned = report.get("records", 0)
+        pending = report.get("records", 0)
         notes = report.get("notes", 0)
+        if not pending:
+            return "nothing to learn yet: decisions are captured as you chat"
         if report.get("problem"):
-            return f"learned {scanned} new records; {notes} notes merged; {report['problem']}"
+            return f"processed {pending} pending records; {report['problem']}"
         if not self._plugin._summarizer_on():
-            return f"learned {scanned} new records; set summarize.model to distill them"
+            return (
+                f"{pending} records await distillation; "
+                "set summarize.model to fold them into memory"
+            )
         return (
-            f"learned {scanned} new records; {notes} notes merged into "
+            f"processed {pending} pending records; {notes} notes merged into "
             f"{self._plugin._cfg.root}/memory.md"
         )
 
@@ -283,12 +274,6 @@ class AutoLearning(Plugin):
         core refuses the implementation. The environment kill switch makes the
         plugin inert before any registration."""
         self._cfg = ctx.config(AutoLearningConfig)
-        unknown = sorted(set(self._cfg.sources) - set(_SOURCES))
-        if unknown:
-            raise ConfigError(
-                f"auto-learning.sources names unknown sources {unknown}; "
-                f"available: {', '.join(_SOURCES)}"
-            )
         if _disabled():
             return
         ctx.register_hookspecs(HistorySpec)
@@ -306,8 +291,8 @@ class AutoLearning(Plugin):
         ctx.task(self._initialize())
 
     async def _initialize(self) -> None:
-        """The session's one initialization: wait for the assembly, scan the
-        sources, and distill when the interval allows.
+        """The session's one initialization: wait for the assembly, then
+        distill the records earlier sessions captured.
 
         A failure is absorbed into an event: a learner must never take the
         agent down, and ``/learn`` is the operator's retry.
@@ -388,7 +373,7 @@ class AutoLearning(Plugin):
                     role="user",
                     text=clip(redact(text), USER_CHARS),
                     ts=message.timestamp or 0.0,
-                    decision=sources.decision_shaped(text),
+                    decision=records.decision_shaped(text),
                 )
             )
         if not fresh:
@@ -426,71 +411,22 @@ class AutoLearning(Plugin):
             )
 
     async def _run_once(self, *, force: bool) -> dict[str, int | str]:
-        """Scan every source, write new records, then distill when due.
+        """Distill the records earlier sessions captured.
 
-        The cursors are rebuilt from this pass, so a file removed from a
-        source drops its cursor instead of accumulating forever. They are
-        committed only after the records they describe are on disk; the
-        summary cursor is committed only after a distillation succeeds (or
-        answers ``NONE``). A failure therefore costs a retry, never a lost
-        record or a record summarized twice.
+        Capture writes records as turns happen; this pass only reads the
+        pending ones and asks the configured model to fold them into the
+        memory. The summary cursor is committed after a distillation succeeds
+        (or answers ``NONE``), so a failure costs a retry and never loses a
+        record or summarizes one twice.
         """
         assert self._store is not None and self._lock is not None
         async with self._lock:
-            report: dict[str, int | str] = {"records": 0, "notes": 0}
-            cwd = Path.cwd()
-            cfg = self._cfg
-            problems: list[str] = []
-            records: list[Record] = []
-            files: dict[str, dict[str, int]] = {}
-            opened: dict[str, int] = {}
-            if "claude" in cfg.sources:
-                found, cursors, why = sources.claude_records(
-                    cwd, Path(cfg.claude_dir).expanduser(), self._state.get("files", {})
-                )
-                records.extend(found)
-                files.update(cursors)
-                problems.extend(why)
-            if "opencode" in cfg.sources:
-                found, cursors, why = sources.opencode_records(
-                    cwd,
-                    Path(cfg.opencode_db).expanduser(),
-                    self._state.get("opencode", {}),
-                )
-                records.extend(found)
-                opened.update(cursors)
-                problems.extend(why)
-            if "shell" in cfg.sources and cfg.shell_history:
-                found, cursors, why = sources.shell_records(
-                    tuple(Path(path).expanduser() for path in cfg.shell_history), files
-                )
-                records.extend(found)
-                files.update(cursors)
-                problems.extend(why)
-            added = self._store.append(records)
-            report["records"] = added
-            state = self._store.state
-            state["files"] = files
-            state["opencode"] = opened
-            self._store.save_state(state)
-            if added:
-                self._emit(SCANNED, {"records": added, "sources": len(cfg.sources)})
-            if problems:
-                report["problem"] = "; ".join(problems)
-                if self._ctx is not None:
-                    self._ctx.try_emit(
-                        Event(
-                            kind=FAILED,
-                            detail={
-                                "stage": "scan",
-                                "text": clip(redact("; ".join(problems)), 500),
-                            },
-                        )
-                    )
+            pending = self._store.pending(
+                max_chars=self._cfg.summarize.max_input_chars
+            )
             notes = await self._distill(force=force)
-            report["notes"] = notes
             self._memory = self._store.memory()
-            return report
+            return {"records": len(pending), "notes": notes}
 
     def _summarizer_on(self) -> bool:
         """Whether a distillation route is configured."""

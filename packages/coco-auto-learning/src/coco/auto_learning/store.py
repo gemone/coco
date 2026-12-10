@@ -31,7 +31,7 @@ from typing import Any
 from coco.api.files import atomic_write
 from coco.api.text import digest
 
-from coco.auto_learning.sources import Record
+from coco.auto_learning.records import Record
 from coco.auto_learning.text import clip, redact
 
 #: The state file's schema version. A file from a future version is treated

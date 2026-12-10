@@ -77,10 +77,9 @@ packages/
   coco-browser/             plugin: the browser tool — a headless Chromium over
                 Playwright/CDP for opening pages, evaluating against the live
                 DOM and reading console errors
-  coco-auto-learning/       plugin: project memory — reads local Claude Code /
-                OpenCode / shell session records under the working tree,
-                distills them into .agents/coco/memory.md with an optional
-                model, and registers the memory into the conversation
+  coco-auto-learning/       plugin: project memory — captures the operator's
+                turns under .agents/coco, distills them with an optional model,
+                and registers the memory into the conversation
 ```
 
 Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace
