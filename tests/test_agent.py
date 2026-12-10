@@ -2873,6 +2873,35 @@ async def test_message_context_is_the_registration_shape():
     )
 
 
+async def test_a_registered_message_keeps_the_store_delta_cursor_valid(
+    coco_home, monkeypatch, tmp_path
+):
+    """A turn that dies after the request leaves the ledger ending in a user
+    message. The next turn's registration appends at the tail, so the store's
+    count-based delta still lands every new message; a mid-list insert would
+    replay the already-landed user turn and drop the note."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    store = SessionStore()
+    await set_up(store, "sessions")
+    session = Session(id="cli")
+    store.begin(session)
+    session.messages.append(Message.human("first"))
+    store.turn_done(session)  # the turn died before a reply
+
+    session.messages.append(Message.human("second"))
+    session.messages.append(Message.context("[project memory]"))
+    session.messages.append(Message.agent("done"))
+    store.turn_done(session)
+
+    reloaded = store.load(session.id)
+    assert [message.text for message in reloaded.messages] == [
+        "first",
+        "second",
+        "[project memory]",
+        "done",
+    ]
+
+
 async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
     """One tool round: the result lands as a tool message, the next model call
     sees the aggregated toolset, and the events name the round in order."""
