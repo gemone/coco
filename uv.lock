@@ -7,6 +7,7 @@ members = [
     "coco",
     "coco-agent",
     "coco-api",
+    "coco-auto-learning",
     "coco-auto-review",
     "coco-browser",
     "coco-clock",
@@ -259,6 +260,7 @@ source = { editable = "packages/coco-agent" }
 dependencies = [
     { name = "coco" },
     { name = "coco-api" },
+    { name = "coco-auto-learning" },
     { name = "coco-auto-review" },
     { name = "coco-browser" },
     { name = "coco-clock" },
@@ -278,6 +280,7 @@ dependencies = [
 requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-auto-learning", editable = "packages/coco-auto-learning" },
     { name = "coco-auto-review", editable = "packages/coco-auto-review" },
     { name = "coco-browser", editable = "packages/coco-browser" },
     { name = "coco-clock", editable = "packages/coco-clock" },
@@ -310,6 +313,23 @@ requires-dist = [
     { name = "msgspec", specifier = ">=0.22.0" },
     { name = "pluggy", specifier = ">=1.6.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
+]
+
+[[package]]
+name = "coco-auto-learning"
+version = "0.1.0"
+source = { editable = "packages/coco-auto-learning" }
+dependencies = [
+    { name = "anyio" },
+    { name = "coco-api" },
+    { name = "msgspec" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "anyio", specifier = ">=4.15.1" },
+    { name = "coco-api", editable = "packages/coco-api" },
+    { name = "msgspec", specifier = ">=0.22.0" },
 ]
 
 [[package]]
@@ -358,6 +378,7 @@ source = { editable = "packages/coco-code-agent" }
 dependencies = [
     { name = "coco-agent" },
     { name = "coco-api" },
+    { name = "coco-auto-learning" },
     { name = "coco-auto-review" },
     { name = "coco-browser" },
     { name = "coco-clock" },
@@ -376,6 +397,7 @@ dependencies = [
 requires-dist = [
     { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-auto-learning", editable = "packages/coco-auto-learning" },
     { name = "coco-auto-review", editable = "packages/coco-auto-review" },
     { name = "coco-browser", editable = "packages/coco-browser" },
     { name = "coco-clock", editable = "packages/coco-clock" },
@@ -583,6 +605,7 @@ dependencies = [
     { name = "coco" },
     { name = "coco-agent" },
     { name = "coco-api" },
+    { name = "coco-auto-learning" },
     { name = "coco-auto-review" },
     { name = "coco-browser" },
     { name = "coco-clock" },
@@ -615,6 +638,7 @@ requires-dist = [
     { name = "coco", editable = "packages/coco" },
     { name = "coco-agent", editable = "packages/coco-agent" },
     { name = "coco-api", editable = "packages/coco-api" },
+    { name = "coco-auto-learning", editable = "packages/coco-auto-learning" },
     { name = "coco-auto-review", editable = "packages/coco-auto-review" },
     { name = "coco-browser", editable = "packages/coco-browser" },
     { name = "coco-clock", editable = "packages/coco-clock" },

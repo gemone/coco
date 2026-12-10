@@ -50,7 +50,7 @@ down whatever the plugins registered.
 |:---|:---|
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
-| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser` |
+| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning` |
 | cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
@@ -77,6 +77,10 @@ packages/
   coco-browser/             plugin: the browser tool — a headless Chromium over
                 Playwright/CDP for opening pages, evaluating against the live
                 DOM and reading console errors
+  coco-auto-learning/       plugin: project memory — reads local Claude Code /
+                OpenCode / shell session records under the working tree,
+                distills them into .agents/coco/memory.md with an optional
+                model, and registers the memory into the conversation
 ```
 
 Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace

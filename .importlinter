@@ -6,8 +6,9 @@
 ; mechanism) <- coco.runtime (the lifecycle) <- coco.cli (the surface). The
 ; plugin distributions sit beside that stack: providers, coco-tools,
 ; coco-sessions, coco-history, coco-compaction, coco-context, coco-instruction,
-; coco-clock, coco-trace, coco-work-guard, coco-code-agent, coco-auto-review and
-; coco-monitor depend on coco-api alone and on no other plugin,
+; coco-clock, coco-trace, coco-work-guard, coco-code-agent, coco-auto-review,
+; coco-auto-learning and coco-monitor depend on coco-api alone and on no other
+; plugin,
 ; coco-agent on the
 ; application surface it drives, and none of them is reachable from below.
 
@@ -49,6 +50,7 @@ name = provider packages and coco-tools depend only on coco-api
 type = forbidden
 source_modules =
     coco.auto_review
+    coco.auto_learning
     coco.browser
     coco.clock
     coco.code_agent
@@ -75,6 +77,7 @@ name = no plugin imports another plugin
 type = forbidden
 source_modules =
     coco.auto_review
+    coco.auto_learning
     coco.browser
     coco.clock
     coco.code_agent
@@ -92,6 +95,7 @@ source_modules =
     coco.work_guard
 forbidden_modules =
     coco.auto_review
+    coco.auto_learning
     coco.browser
     coco.clock
     coco.code_agent

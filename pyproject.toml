@@ -9,7 +9,7 @@ requires-python = ">=3.14"
 # uv sync installs the root project's dependencies, not every workspace member.
 # Naming the members here is what makes a plain `uv sync` provision the whole
 # workspace instead of requiring `--all-packages` from everyone who clones it.
-dependencies = ["coco", "coco-api", "coco-clock", "coco-agent", "coco-auto-review", "coco-browser", "coco-code-agent", "coco-compaction", "coco-context", "coco-history", "coco-instruction", "coco-monitor", "coco-provider-openai", "coco-provider-anthropic", "coco-sessions", "coco-skill", "coco-tools", "coco-trace", "coco-work-guard"]
+dependencies = ["coco", "coco-api", "coco-auto-learning", "coco-clock", "coco-agent", "coco-auto-review", "coco-browser", "coco-code-agent", "coco-compaction", "coco-context", "coco-history", "coco-instruction", "coco-monitor", "coco-provider-openai", "coco-provider-anthropic", "coco-sessions", "coco-skill", "coco-tools", "coco-trace", "coco-work-guard"]
 
 [tool.uv]
 package = false
@@ -20,6 +20,7 @@ members = ["packages/*"]
 [tool.uv.sources]
 coco = { workspace = true }
 coco-api = { workspace = true }
+coco-auto-learning = { workspace = true }
 coco-clock = { workspace = true }
 coco-history = { workspace = true }
 coco-instruction = { workspace = true }

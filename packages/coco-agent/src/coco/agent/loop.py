@@ -7,7 +7,7 @@ import os
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 
 import msgspec
@@ -23,6 +23,7 @@ from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.hooks import (
     CommandRuleSpec,
+    HistorySpec,
     RoundCall,
     ToolObservation,
     ToolVerdict,
@@ -30,7 +31,7 @@ from coco.api.hooks import (
     TurnSpec,
     TurnVerdict,
 )
-from coco.api.models import Event, EventKind, Message, Session, ToolCall
+from coco.api.models import Event, EventKind, Message, Provenance, Session, ToolCall
 from coco.api.shells import SEPARATORS, shell_name
 from coco.api.plugin import Plugin
 from coco.api.provider import (
@@ -941,6 +942,32 @@ class LoopConfig(Section, frozen=True):
     reply_tool_calls: Annotated[int, msgspec.Meta(ge=1)] = _REPLY_TOOL_CAP
 
 
+def _check_registered(message: object) -> None:
+    """Refuse a history registration that would corrupt or mislabel the ledger.
+
+    A registered message is conversation input, so it must be a user-role text
+    message with no tool plumbing -- an assistant tool-call or a tool reply
+    without its pair breaks the wire shape every provider expects. Human
+    provenance is refused too: text a plugin contributes is not the operator's
+    own words, and the transcript must keep that distinction. A violation is a
+    broken implementation, loud like every other contributor failure.
+    """
+    if not isinstance(message, Message):
+        raise ValueError("history_messages registered a value that is not a message")
+    if message.role != "user" or message.tool_calls or message.tool_call_id is not None:
+        raise ValueError(
+            "history_messages registers user-role text messages only; "
+            f"got role {message.role!r} with tool plumbing"
+        )
+    if not isinstance(message.content, str) or not message.text.strip():
+        raise ValueError("history_messages registers non-empty text content")
+    if message.provenance == Provenance.HUMAN:
+        raise ValueError(
+            "history_messages may not register human-provenance text; "
+            "build the message with Message.context()"
+        )
+
+
 class AgentLoop(Plugin, Loop):
     """Provides ``Loop`` as ``"simple"``: events, model calls, tool rounds.
 
@@ -994,6 +1021,7 @@ class AgentLoop(Plugin, Loop):
         ctx.register_hookspecs(TurnSpec)
         ctx.register_hookspecs(CommandRuleSpec)
         ctx.register_hookspecs(ToolGuidanceSpec)
+        ctx.register_hookspecs(HistorySpec)
         cfg = ctx.config(LoopConfig)
         self._max_rounds = cfg.max_rounds
         self._permissions = dict(cfg.permissions)
@@ -1057,15 +1085,19 @@ class AgentLoop(Plugin, Loop):
         cancelled flushes what it streamed, emits the finish with an empty
         reply so the front can close its live block, and re-raises.
         """
-        turn = sum(1 for m in session.messages if m.role == "user") + 1
+        turn = (
+            sum(
+                1
+                for m in session.messages
+                if m.role == "user" and m.provenance is Provenance.HUMAN
+            )
+            + 1
+        )
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
         batch = _Batch()
         finished = False
         try:
-            # The system prompt is the turn's, like the spec it rides on:
-            # rebuilt from the contributors now, so a file edited between
-            # turns is seen. Inside the try: a contributor that raises must
-            # still pop the trace.
+            self._register_history(ctx, session, spec)
             spec = self._system(ctx, session, spec)
             ctx.emit(Event(kind=EventKind.TURN_STARTED))
             rounds = 0
@@ -1657,6 +1689,50 @@ class AgentLoop(Plugin, Loop):
             return marker
         session.append(reply)
         return reply.text
+
+    def _register_history(self, ctx: Context, session: Session, spec: ModelSpec) -> None:
+        """Register every ``history_messages`` contribution into the ledger.
+
+        Each implementation returns messages to register; the loop validates
+        each one, skips a message the session already carries verbatim -- the
+        idempotence that lets an implementation resend its whole contribution
+        every turn -- and appends the rest, in delivery order. The tail is the
+        only safe place: the session store lands the session's delta from a
+        count of already-landed messages, and a mid-list insert would shift
+        that cursor, replaying an old message and dropping the registered one.
+        The ledger is the contract, so a malformed message raises instead of
+        being dropped; a turn with no contributor registers nothing. The one
+        event carries the counts a journal can audit; the messages themselves
+        are ordinary history from then on.
+        """
+        caller = getattr(ctx.hook, "history_messages", None)
+        if caller is None:
+            return
+        incoming: list[Message] = []
+        for batch in caller(session=session, spec=spec):
+            if batch is None:
+                continue
+            if isinstance(batch, (str, bytes)) or not isinstance(batch, Iterable):
+                raise ValueError(
+                    "history_messages returns an iterable of messages, or None"
+                )
+            for message in batch:
+                _check_registered(message)
+                if message in session.messages or message in incoming:
+                    continue
+                incoming.append(message)
+        if not incoming:
+            return
+        session.messages.extend(incoming)
+        ctx.emit(
+            Event(
+                kind=EventKind.HISTORY_REGISTERED,
+                detail={
+                    "count": len(incoming),
+                    "chars": sum(len(message.text) for message in incoming),
+                },
+            )
+        )
 
     def _system(self, ctx: Context, session: Session, spec: ModelSpec) -> ModelSpec:
         """The turn's spec, carrying the joined system prompt.

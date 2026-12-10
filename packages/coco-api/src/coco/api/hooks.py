@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 import pluggy
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
     from typing import Any
 
@@ -382,6 +382,54 @@ class TurnSpec:
 
     @hookspec
     def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
+        ...
+
+
+class HistorySpec:
+    """Extension point: register messages into the conversation itself.
+
+    The caller is the loop, once per turn, before the first model call. Each
+    implementation returns messages to register; every non-``None`` message
+    lands in the session's ledger, appended in the order pluggy delivers the
+    implementations and each implementation's own order. The turn's request
+    stays where the operator put it; registered context follows it, framed by
+    whatever the implementation wrote. Appending at the tail also keeps the
+    session store's delta cursor valid: a count of already-landed messages
+    never sees an insertion it did not write.
+
+    A registered message must be a user-role, text-content message with no
+    tool calls and no ``tool_call_id``, and its provenance must not be
+    ``HUMAN``: the ledger stays wire-shaped, and text a plugin contributes is
+    never mislabelled as the operator's own. Build one with
+    :meth:`coco.api.models.Message.context`. The loop refuses anything else
+    with ``ValueError``: a malformed registration is a broken implementation,
+    not a decline. A batch that is not an iterable of messages is refused the
+    same way.
+
+    Registration is idempotent by equality: a message the session already
+    carries verbatim registers nothing, so an implementation may return its
+    whole contribution every turn and only new content lands. Equality
+    includes every field, ``timestamp`` included: an implementation that
+    stamps a fresh stamp on every return never dedupes. Registered
+    messages are part of the ledger -- they survive compaction as ordinary
+    history and are persisted by the session store with the turn -- which is
+    the difference from :class:`TurnNotesSpec`: notes guide one call and
+    vanish, registered history stays. Use this point for durable context a
+    plugin owns (learned project memory, a pinned brief), not for corrective
+    guidance.
+
+    The hook is synchronous and cheap: an implementation reads state it
+    already holds and matches it against the session. Slower work -- scanning
+    files, calling a model -- belongs in ``setup``, a background task, or a
+    command, and the hook serves the result. ``None`` and an empty sequence
+    both contribute nothing; a failure raises and fails the turn, like every
+    other contributor. A hook with no implementations registers nothing.
+    """
+
+    @hookspec
+    def history_messages(
+        self, session: Session, spec: ModelSpec
+    ) -> Iterable[Message] | None:
         ...
 
 

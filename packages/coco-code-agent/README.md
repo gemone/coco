@@ -25,7 +25,7 @@ to the base prompt that `coco-context` supplies and the guidance files that
 The profile is the standard chat assembly plus this fragment:
 
 ```yaml
-plugins: [tools, agent-loop, sessions, history, compaction, instruction, code-prompt, clock, context, auto-review, agent-commands, trace, work-guard]
+plugins: [tools, agent-loop, sessions, history, compaction, instruction, skill, browser, auto-learning, code-prompt, clock, context, auto-review, agent-commands, trace, work-guard]
 ```
 
 `sessions` is what makes a code-agent conversation survive a restart: the

@@ -143,6 +143,18 @@ class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defa
                    provenance=Provenance.AGENT)
 
     @classmethod
+    def context(cls, content: str) -> Message:
+        """A framework-contributed context message: user role, agent
+        provenance.
+
+        A plugin registering history through ``HistorySpec.history_messages``
+        uses this rather than :meth:`human`: the model reads it as
+        conversation input, while the transcript records that an agent
+        authored it, not the operator whose words it stands beside.
+        """
+        return cls(role="user", content=content, provenance=Provenance.AGENT)
+
+    @classmethod
     def tool(cls, tool_call_id: str, content: str) -> Message:
         return cls(role="tool", content=content, tool_call_id=tool_call_id)
 
@@ -230,6 +242,12 @@ class EventKind(StrEnum):
     guard nudges or stops a turn: ``action`` is the applied verdict
     (``"nudge"`` or ``"stop"``), ``reason`` the rule that produced it, and the
     remaining fields are the snapshot's counts at that instant.
+
+    ``HISTORY_REGISTERED`` ``{count, chars}``, emitted once per turn when a
+    ``history_messages`` implementation registered messages into the ledger:
+    ``count`` is how many messages landed and ``chars`` the text they added.
+    The event is the audit line for content the operator did not type; the
+    messages themselves are ordinary history from then on.
     """
 
     TURN_STARTED = "turn.started"
@@ -245,6 +263,7 @@ class EventKind(StrEnum):
     RETRY = "retry"
     ROLLBACK = "rollback"
     GUARD = "guard"
+    HISTORY_REGISTERED = "history.registered"
 
 
 class Priority(IntEnum):

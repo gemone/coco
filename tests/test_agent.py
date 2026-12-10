@@ -35,6 +35,7 @@ from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderEr
 from coco.api.hooks import (
     PLUGGY_PROJECT,
     CommandRuleSpec,
+    HistorySpec,
     SessionSpec,
     SystemSpec,
     ToolReviewSpec,
@@ -44,7 +45,7 @@ from coco.api.hooks import (
     TurnVerdict,
     hookimpl,
 )
-from coco.api.models import Event, EventKind, ImagePart, Message, Session, ToolCall
+from coco.api.models import Event, EventKind, ImagePart, Message, Provenance, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import (
     Delta,
@@ -89,6 +90,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "instruction",
         "skill",
         "browser",
+        "auto-learning",
         "clock",
         "context",
         "auto-review",
@@ -184,6 +186,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "instruction",
         "skill",
         "browser",
+        "auto-learning",
         "clock",
         "context",
         "auto-review",
@@ -213,6 +216,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "instruction",
         "skill",
         "browser",
+        "auto-learning",
         "clock",
         "context",
         "auto-review",
@@ -809,8 +813,8 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert (
-        "unknown command /nope; commands: compact, config, effort, model, new, quit, reload, sessions, skill, skills, tools"
-        in result.output
+        "unknown command /nope; commands: compact, config, effort, model, new, quit, "
+        "reload, sessions, skill, skills, tools" in result.output
     )
 
 
@@ -2545,12 +2549,16 @@ async def scripted_turn(
     second_review: type[Plugin] | None = None,
     guard: type[RecordingGuard] | Sequence[type[RecordingGuard]] | None = None,
     system_plugins: Sequence[type[Plugin]] = (),
+    history_plugins: Sequence[type[Plugin]] = (),
+    history_seed: Sequence[Message] = (),
     bus: EventBus | None = None,
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
     ``tool_plugin`` swaps the stub toolset for a custom one, ``review`` joins
     a reviewer double plugin, ``guard`` joins one turn-guard double or several
-    (their snapshots reset, their verdicts left as the test scripted them), and
+    (their snapshots reset, their verdicts left as the test scripted them),
+    ``system_plugins`` and ``history_plugins`` join prompt and ledger
+    contributors, ``history_seed`` preloads the ledger after the request, and
     ``bus`` swaps the event bus. The model is
     not assembled: the driver hands the loop an adapter per turn, so a bare
     instance proves the loop holds none. The knobs reset per call, so the
@@ -2598,10 +2606,13 @@ async def scripted_turn(
             guard_plugin.snapshots = []
     for index, plugin in enumerate(system_plugins):
         found[f"system-{index}"] = entry(f"system-{index}", plugin)
+    for index, plugin in enumerate(history_plugins):
+        found[f"history-{index}"] = entry(f"history-{index}", plugin)
     app = AppConfig(plugin_config={"agent-loop": dict(loop_config or {})})
     plan = solve(list(found), found, app, "p")
     outcome = TurnOutcome(Session(id="t"), events, None)
     outcome.session.append(Message.human("hi"))
+    outcome.session.messages.extend(history_seed)
     bus = bus if bus is not None else EventBus()
 
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
@@ -2734,6 +2745,132 @@ async def test_a_declining_system_contributor_leaves_no_system_prompt():
     await scripted_turn(Message.agent("done"), system_plugins=(ExtraSystem,))
 
     assert ScriptedModel.specs_seen == [ModelSpec(id="scripted")]
+
+
+NOTE = "[project memory]\n- use pytest"
+
+
+class HistoryNote(Plugin):
+    """A ``history_messages`` contributor: one context message, or two copies
+    when ``twice`` is set -- the idempotence probe."""
+
+    provides = ()
+    twice: ClassVar[bool] = False
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(HistorySpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def history_messages(self, session, spec):
+        message = Message.context(NOTE)
+        return [message, message] if type(self).twice else [message]
+
+
+class BadHistory(Plugin):
+    """A registration the loop must refuse: the class says which."""
+
+    provides = ()
+    message: ClassVar[Message] = Message.agent("not history")
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(HistorySpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def history_messages(self, session, spec):
+        return [type(self).message]
+
+
+async def test_registered_history_follows_the_turns_request():
+    """A contributor's message enters the ledger after the request the turn
+    answers: the tail is the only insert the session store's delta cursor can
+    land without replaying an older message. The event audits the registration
+    with counts, and provenance says an agent authored it."""
+    outcome = await scripted_turn(Message.agent("done"), history_plugins=(HistoryNote,))
+
+    assert [(m.role, m.text, m.provenance) for m in outcome.session.messages] == [
+        ("user", "hi", Provenance.HUMAN),
+        ("user", NOTE, Provenance.AGENT),
+        ("assistant", "done", Provenance.AGENT),
+    ]
+    assert ScriptedModel.messages_seen[0] == outcome.session.messages[:-1], (
+        "the first model call already sees the registered message"
+    )
+    [registered] = [e for e in outcome.events if e.kind is EventKind.HISTORY_REGISTERED]
+    assert registered.detail is not None
+    assert registered.detail == {"count": 1, "chars": len(NOTE)}
+    assert isinstance(registered.detail["count"], int)
+    assert isinstance(registered.detail["chars"], int)
+
+
+async def test_a_message_the_ledger_already_carries_registers_nothing():
+    """Idempotence across turns: an implementation may resend its whole
+    contribution, and the message already in the session lands once."""
+    outcome = await scripted_turn(
+        Message.agent("done"),
+        history_plugins=(HistoryNote,),
+        history_seed=(Message.context(NOTE),),
+    )
+
+    assert [m.text for m in outcome.session.messages].count(NOTE) == 1
+    assert not [e for e in outcome.events if e.kind is EventKind.HISTORY_REGISTERED]
+
+
+async def test_registration_is_idempotent_by_equality():
+    """The same message twice in one batch lands once: a contributor may
+    resend its whole contribution every turn and only new content registers."""
+    HistoryNote.twice = True
+    try:
+        outcome = await scripted_turn(Message.agent("done"), history_plugins=(HistoryNote,))
+    finally:
+        HistoryNote.twice = False
+
+    assert [m.text for m in outcome.session.messages].count(NOTE) == 1
+
+
+async def test_a_malformed_registration_fails_the_turn_before_any_model_call():
+    """A role or tool shape that would corrupt the ledger is loud: the turn
+    fails with no model call made."""
+    outcome = await scripted_turn(Message.agent("done"), history_plugins=(BadHistory,))
+
+    assert isinstance(outcome.failure, ValueError)
+    assert "user-role text" in str(outcome.failure)
+    assert ScriptedModel.specs_seen == [], "no model call happens"
+
+
+async def test_human_provenance_is_refused():
+    """Text a plugin registers is not the operator's words: the loop refuses
+    to file it as a human message."""
+    BadHistory.message = Message.human("pretend I said this")
+    try:
+        outcome = await scripted_turn(Message.agent("done"), history_plugins=(BadHistory,))
+    finally:
+        BadHistory.message = Message.agent("not history")
+
+    assert isinstance(outcome.failure, ValueError)
+    assert "human-provenance" in str(outcome.failure)
+
+
+async def test_no_history_contributor_leaves_the_ledger_alone():
+    """Without an implementation the turn registers nothing: no message, no
+    event."""
+    outcome = await scripted_turn(Message.agent("done"))
+
+    assert [m.text for m in outcome.session.messages] == ["hi", "done"]
+    assert not [e for e in outcome.events if e.kind is EventKind.HISTORY_REGISTERED]
+
+
+async def test_message_context_is_the_registration_shape():
+    """The classmethod gives a plugin the sanctioned shape: user role,
+    agent provenance, text content."""
+    message = Message.context("note")
+
+    assert (message.role, message.provenance, message.content) == (
+        "user",
+        Provenance.AGENT,
+        "note",
+    )
 
 
 async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():

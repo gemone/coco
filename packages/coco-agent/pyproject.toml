@@ -13,6 +13,7 @@ requires-python = ">=3.14"
 dependencies = [
     "coco",
     "coco-api",
+    "coco-auto-learning",
     "coco-auto-review",
     "coco-browser",
     "coco-clock",
@@ -44,6 +45,7 @@ chat = "coco.agent.cli:register"
 coco = { workspace = true }
 coco-api = { workspace = true }
 coco-auto-review = { workspace = true }
+coco-auto-learning = { workspace = true }
 coco-browser = { workspace = true }
 coco-clock = { workspace = true }
 coco-compaction = { workspace = true }

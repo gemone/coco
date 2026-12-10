@@ -1,1 +1,1 @@
-plugins: [tools, agent-loop, sessions, compaction, instruction, skill, browser, clock, context, auto-review, agent-commands, trace, work-guard]
+plugins: [tools, agent-loop, sessions, compaction, instruction, skill, browser, auto-learning, clock, context, auto-review, agent-commands, trace, work-guard]

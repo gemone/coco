@@ -97,6 +97,15 @@ def coco_home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def auto_learning_off(monkeypatch):
+    """The bundled agent and code profiles carry ``auto-learning``; keep the
+    suite from reading the developer's real transcripts or writing
+    ``.agents/coco`` into the working tree. The plugin's own module deletes
+    this lever before it assembles anything."""
+    monkeypatch.setenv("COCO_AUTO_LEARNING", "0")
+
+
 #: The capability protocols the tests use. They live here, not in ``coco.api``,
 #: because the core ships no capability of its own: any Protocol class a layer
 #: defines is a capability, and ``provides``/``requires`` are what register it.

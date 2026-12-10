@@ -143,7 +143,7 @@ packages/
       cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
-      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, instruction, skill, clock, context, auto-review, agent-commands, trace, work-guard]
+      profiles/agent.yaml   # plugins: [tools, agent-loop, sessions, compaction, instruction, skill, browser, auto-learning, clock, context, auto-review, agent-commands, trace, work-guard]
       profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent 与 code profile 里（测试与开发）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
@@ -163,6 +163,7 @@ packages/
   coco-instruction/         # 发行版：指导文件（插件 instruction，实现 SystemSpec.system_context：全局与项目的 AGENTS.md / CLAUDE.md、instruction 目录的 *.md；TurnNotesSpec.turn_notes：触发后的一次性指导）
   coco-skill/               # 发行版：技能（插件 skill，实现 SystemSpec.system_context：技能目录与 /skill 排队的正文；ToolsSpec.tools：按需加载正文的 skill 工具；CommandsSpec.commands：/skills 与 /skill）
   coco-browser/             # 发行版：浏览器验证（插件 browser，ToolsSpec.tools：browser 工具 open/eval/console/close，Playwright 驱动系统 Chrome 或经 connect_over_cdp 接现有端点；ToolGuidanceSpec.tool_guidance：先验证再汇报）
+  coco-auto-learning/       # 发行版：项目记忆（插件 auto-learning，实现 HistorySpec.history_messages：把 .agents/coco/memory.md 注册进会话；CommandsSpec.commands：/learn 与 /memory；后台任务增量扫描 Claude Code / OpenCode / shell 的本地会话记录，可选模型摘要成四节笔记）
   coco-trace/               # 发行版：把事件总线的完整执行流落成 JSONL 轨迹（插件 trace，与 session 账本分离）
   coco-code-agent/          # 发行版：代码 agent（插件 code-prompt 贡献编码指令片段；自带 profiles/code.yaml，含 sessions、clock、context 与 instruction）
   coco-auto-review/         # 发行版：工具调用自动审查（插件 auto-review，实现 ToolReviewSpec.review_tool）
@@ -378,6 +379,10 @@ provider:
 
 技能由 `coco-skill` 发行版（插件 `skill`）提供，是同一份「按需指导」的另一形态：技能是 `<dir>/<name>/SKILL.md`，frontmatter 只读 `name`（缺省取目录名）与 `description`（必需），其余键忽略，Claude Code 的技能文件可直接放进来源目录；来源是 `project_dirs`（默认 `.agents/skills`，相对当回合的 `root`）与 `global_dirs`（默认 `skills`，相对配置主目录）的目录列表，后发现的同名技能覆盖先发现的。系统片段只列目录，正文由模型调用 `skill` 工具取回：工具只读，参数 `name` 与可选的 `arguments`，返回 `# skill: <name>`、技能绝对目录与正文，正文里的 `$ARGUMENTS` 被参数替换、相对路径按该目录解析；结果进账本，随后续会话保留。用户也能点名：`/skills` 列出目录，`/skill <name> [arguments]` 在命令执行时读好正文，放进下一回合的系统片段——`system_context` 渲染一次后清空，该回合的所有模型调用（含重试）都带着它，之后不再出现；不进账本、不落会话存储，进程重启即失效。坏技能（frontmatter 不合法、缺 `description`、`name` 非法）跳过并报一次 `ERROR` 事件（`category: skill`）。`agent` 与 `code` profile 都列出 `skill`。
 
+会话账本的第三条入口是 `coco.api.hooks.HistorySpec`：每回合首个模型调用之前，循环调用各实现的 `history_messages(session, spec)`，收集返回的消息并注册进账本。注册消息必须是 user 角色、文本内容、无工具字段，provenance 不得为 `HUMAN`——账本因此保持线格式完整，插件写入的文本也不会被记成操作者本人说的；用 `Message.context(text)` 构造。循环按相等去重（同一消息在一次会话里只注册一次，实现可以每回合重发全部内容），新消息追加在账本末尾，随后随回合一起落盘；末尾是会话存储游标的要求——`turn_done` 以「已落盘消息数」为边界落增量，中段插入会让游标重放旧消息、丢掉新注册的消息。注册成功发一条 `history.registered {count, chars}`。与 `TurnNotesSpec` 的分工：notes 只影响一次调用、不进账本；history 注册的是持久上下文。失败抛出、令回合失败；无实现时什么都不注册。
+
+`coco-auto-learning` 发行版（插件 `auto-learning`）装运这条入口：它在 `.agents/coco/` 下维护 `memory.md`（`decisions` / `conventions` / `preferences` / `facts` 四节，纯 markdown，可直接编辑、随仓库提交）、`records.jsonl`（每条记录带稳定 id 与 seq，重复扫描不重复落盘，超过 `max_records` 保留最新）和 `state.json`（各来源游标、摘要游标与上次摘要时间）；插件自写 `.gitignore`，原始记录与游标不随仓库走。来源适配器按游标增量读取：`claude` 读 `<claude_dir>/<编码后的工作目录>/*.jsonl`，只取 user/assistant 文本，跳过 sidechain、meta、tool_result 与注入的 scaffolding；`opencode` 只读打开 SQLite，取 `directory` 等于工作树的会话的 message 与 text part；`shell` 解析 zsh/bash 历史，因历史不带工作目录而默认关闭。所有记录先做凭据擦除与长度截断；操作者自己的每条消息在到达时立即落进 `records.jsonl`。初始化只发生一次：会话启动时由后台任务扫描并在需要时蒸馏，`/learn` 可手动再来一次；运行中的会话不再扫描，之后只使用生成好的 `memory.md`。摘要只处理未摘要记录与已有记忆，按固定四节 schema 产出笔记，合并时按大小写与标点归一化去重、按节与整文件设上限；模型路由独立配置（`type` / `model` / `url` / `secret_name`，`effort` 原样作为 `reasoning_effort`），调用非流式，不扰动前端正在显示的回合。会话首回合、账本中尚无记忆帧时，插件把 `memory.md` 以一条 agent 来源消息注册进历史；`/learn <text>` 立即记录一条决策并在下一回合以小更新注册；`/learn` 立即初始化；`/memory` 显示当前记忆。后台失败统一记为 `auto-learning.failed` 事件，永不影响回合。`agent` 与 `code` profile 都列出 `auto-learning`。
+
 每回合后（和启动时）驱动做一次超限提醒：会话消息文本的字符总数加每张图片的固定名义字符数，对当前选择的 `meta.context_window` 估算，越过 70% 报告一次 `context ~N% of window — consider /compact`——每次越过只报一次，回落到线下重新武装（一次 `/compact` 折叠到线下即重新武装）；未配置 `context_window` 时全程静默。这是字符近似，不是 token 计数；驱动从不自动压缩，只提醒。
 
 模型调用的传输策略统一在契约层：`coco.api.provider.complete_with_policy` 只对 `429` 做指数退避（`base_seconds` 逐次翻倍、封顶 60 秒，等待次数由调用方给），其余 provider 错误立即上抛；调用方各自决定 `retries` 与 `base_seconds`，并经 `on_attempt` 记账、`on_wait` 报告等待。循环把自己每次尝试计入回合守卫的 `model_calls`；审查裁判、压缩摘要与 `monitor` 门面的内层调用同样走这条策略，但不经过循环的计数回调，因此不计入回合预算——门面内部花掉的是审查与监督的成本，不是回合的成本。循环另有 `agent-loop.call_timeout_seconds`（默认 0，关闭）：一次模型调用从发出到收完的总墙钟，流式输出不会触发 provider SDK 的请求/读超时，这道墙才会把一直吐 chunk 的调用切断，并以 `timeout` 类别结束回合；`call_timeout_retries`（默认 0）让被切断的调用重新开始，每次仍受同一道墙约束，每次重试发一条 `RETRY` 事件。
@@ -425,4 +430,4 @@ provider:
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-instruction`、`coco-skill`、`coco-browser`、`coco-trace`、`coco-code-agent`、`coco-auto-review` 与 `coco-work-guard` 只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证） |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-instruction`、`coco-skill`、`coco-browser`、`coco-auto-learning`、`coco-trace`、`coco-code-agent`、`coco-auto-review` 与 `coco-work-guard` 只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证） |
