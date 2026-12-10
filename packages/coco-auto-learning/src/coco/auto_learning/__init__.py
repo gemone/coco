@@ -50,7 +50,7 @@ import msgspec
 from coco.api.commands import CommandsSpec
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.errors import ConfigError
+from coco.api.errors import ConfigError, ProviderError
 from coco.api.hooks import HistorySpec, hookimpl
 from coco.api.models import Event, Message, Provenance, Session
 from coco.api.plugin import Plugin
@@ -143,7 +143,7 @@ class SummarizeConfig(Section, frozen=True):
     on_start: bool = True
     min_interval_seconds: Annotated[float, msgspec.Meta(ge=0)] = 3_600.0
     max_input_chars: Annotated[int, msgspec.Meta(ge=1)] = 24_000
-    max_output_tokens: Annotated[int, msgspec.Meta(ge=1)] = 1_200
+    max_output_tokens: Annotated[int, msgspec.Meta(ge=1)] = 2_400
     timeout_seconds: Annotated[float, msgspec.Meta(ge=0)] = 180.0
     retries: Annotated[int, msgspec.Meta(ge=0)] = 1
 
@@ -533,9 +533,19 @@ class AutoLearning(Plugin):
             base_seconds=2.0,
         )
         answer = reply.text.strip()
+        if not answer:
+            # A reasoning-heavy model can spend the whole output budget before
+            # writing a line; its finish reason says length. The records were
+            # seen but not distilled, so the cursor stays put and the next
+            # initialization (or /learn) tries again with a fresh budget.
+            raise ProviderError(
+                "distillation returned no text "
+                f"(finish_reason={reply.finish_reason or 'unknown'}); "
+                "raise summarize.max_output_tokens"
+            )
         sections = (
             {}
-            if not answer or answer.upper() == "NONE"
+            if answer.upper() == "NONE"
             else {
                 name: [clip(bullet, self._cfg.max_note_chars) for bullet in bullets]
                 for name, bullets in memory.parse(answer).items()

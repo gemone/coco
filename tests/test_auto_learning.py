@@ -577,6 +577,26 @@ async def test_a_failed_distillation_keeps_the_records_pending(tmp_path):
         assert any(event.kind == "auto-learning.failed" for event in events)
 
 
+async def test_an_empty_distillation_reply_keeps_the_records_pending(tmp_path):
+    """A reasoning-heavy model can spend the whole output budget and return no
+    text. The pass is a failure -- the cursor stays and the records are
+    retried -- rather than a silent NONE."""
+    root = tmp_path / "coco"
+    FakeModel.answer = ""
+    try:
+        async with running(root) as (plugin, _, events, bus):
+            store_of(plugin).append([_record("use uv")])
+            report = await plugin._guarded("test", force=False)
+            await bus.drain()
+    finally:
+        FakeModel.answer = "## decisions\n- use uv"
+
+    assert "no text" in str(report["problem"])
+    assert store_of(plugin).pending(max_chars=10_000), "the cursor did not advance"
+    assert not (root / "memory.md").exists()
+    assert any(event.kind == "auto-learning.failed" for event in events)
+
+
 async def test_a_none_reply_advances_without_writing_memory(tmp_path):
     root = tmp_path / "coco"
     FakeModel.answer = "NONE"
