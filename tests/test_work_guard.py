@@ -84,7 +84,14 @@ def test_verification_rounds_stop_after_the_nudge():
     verifying = (observation(command="node --check index.html"),)
     for rounds in range(1, 8):
         guard.turn_guard(snapshot(rounds=rounds, observations=verifying))
-    result = guard.turn_guard(snapshot(rounds=8, nudged=True, observations=verifying))
+    result = guard.turn_guard(
+        snapshot(
+            rounds=12,
+            nudged=True,
+            elapsed_seconds=300.0,
+            observations=verifying,
+        )
+    )
 
     assert result is not None
     assert (result.action, result.reason) == ("stop", "verify_loop_stop")
@@ -155,10 +162,24 @@ def test_an_existing_nudge_suppresses_the_nudge_rules():
 
 
 def test_no_progress_stop_after_the_nudge():
-    result = verdict(snapshot(nudged=True, no_progress_streak=3))
+    result = verdict(
+        snapshot(nudged=True, no_progress_streak=3, rounds=12, elapsed_seconds=300.0)
+    )
 
     assert result is not None
     assert (result.action, result.reason) == ("stop", "no_progress_stop")
+
+
+def test_the_exploration_stops_wait_for_the_floor():
+    """A stall signal before the floor asks the model to change course; the
+    stop lands only once the turn has had room to explore."""
+    below = snapshot(nudged=True, no_progress_streak=3, rounds=5, elapsed_seconds=100.0)
+    at_rounds = snapshot(
+        nudged=True, no_progress_streak=3, rounds=12, elapsed_seconds=100.0
+    )
+
+    assert verdict(below) is None
+    assert verdict(at_rounds) is None, "time and rounds are both part of the floor"
 
 
 def test_repeat_stop_after_the_nudge():

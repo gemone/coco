@@ -1435,6 +1435,9 @@ async def test_refusal_only_rounds_reach_the_shipped_guard():
         guard=SilentGuard,
         system_plugins=[WorkGuard],
         tool_plugin=StrictTools,
+        # This test pins the refusal path; the stop floor has its own unit
+        # tests, so it is disabled here to keep the three-round shape.
+        plugin_config={"system-0": {"min_stop_seconds": 0, "min_stop_rounds": 0}},
     )
 
     assert outcome.failure is None
@@ -1472,6 +1475,7 @@ async def test_a_productive_round_between_refusals_resets_the_streak():
         guard=SilentGuard,
         system_plugins=[WorkGuard],
         tool_plugin=StrictTools,
+        plugin_config={"system-0": {"min_stop_seconds": 0, "min_stop_rounds": 0}},
     )
 
     assert outcome.failure is None

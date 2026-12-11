@@ -65,6 +65,13 @@ class WorkGuardConfig(Section, frozen=True):
     ``max_rounds`` that triggers a nudge (greater than 0 and at most 1;
     default 0.8). ``wall_nudge_seconds`` and ``wall_stop_seconds`` bound the
     turn's elapsed time in seconds (each at least 0; defaults 600 and 900).
+    ``min_stop_seconds`` and ``min_stop_rounds`` (each at least 0; defaults
+    300 and 12) are the floor a stall stop waits for: a turn with fewer
+    rounds or less elapsed time gets the nudge only, so an exploring model
+    is never ended before it has had room to change course. ``0`` disables
+    a bound. The repeat stop is not gated: the same call repeated is
+    deterministic evidence, not exploration.
+
     Every stop rule fires only after a nudge, so the model always gets one
     chance to change course first; the wall-clock stop also needs a
     no-progress streak, and a background job running suppresses the
@@ -81,6 +88,8 @@ class WorkGuardConfig(Section, frozen=True):
     soft_round_ratio: Annotated[float, msgspec.Meta(gt=0, le=1)] = 0.8
     wall_nudge_seconds: Annotated[float, msgspec.Meta(ge=0)] = 600.0
     wall_stop_seconds: Annotated[float, msgspec.Meta(ge=0)] = 900.0
+    min_stop_seconds: Annotated[float, msgspec.Meta(ge=0)] = 300.0
+    min_stop_rounds: Annotated[int, msgspec.Meta(ge=0)] = 12
 
 
 class WorkGuard(Plugin):
@@ -155,12 +164,23 @@ class WorkGuard(Plugin):
         return None
 
     def _after_nudge(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
-        """Stop on the higher thresholds; ``None`` when the nudge worked."""
-        if snapshot.no_progress_streak >= self._cfg.no_progress_stop:
+        """Stop on the higher thresholds; ``None`` when the nudge worked.
+
+        The exploration stops -- no progress and a verification loop -- wait
+        for the floor: below ``min_stop_rounds`` or ``min_stop_seconds`` the
+        turn keeps the nudge alone, giving a slow model room to change
+        course. The repeat stop and the wall-clock stop carry their own
+        evidence and are not gated.
+        """
+        floor = (
+            snapshot.rounds >= self._cfg.min_stop_rounds
+            and snapshot.elapsed_seconds >= self._cfg.min_stop_seconds
+        )
+        if floor and snapshot.no_progress_streak >= self._cfg.no_progress_stop:
             return TurnVerdict("stop", "no_progress_stop")
         if snapshot.max_repeat >= self._cfg.repeat_stop:
             return TurnVerdict("stop", "repeat_stop")
-        if self._verify_streak >= self._cfg.verify_stop:
+        if floor and self._verify_streak >= self._cfg.verify_stop:
             return TurnVerdict("stop", "verify_loop_stop")
         if (
             snapshot.elapsed_seconds >= self._cfg.wall_stop_seconds

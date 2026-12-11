@@ -2540,6 +2540,7 @@ class TurnOutcome:
 async def scripted_turn(
     *replies: Message | Streamed | Exception,
     loop_config: Mapping[str, Any] | None = None,
+    plugin_config: Mapping[str, Any] | None = None,
     gate: bool = False,
     gate_answer: bool = True,
     gate_raises: bool = False,
@@ -2558,8 +2559,9 @@ async def scripted_turn(
     a reviewer double plugin, ``guard`` joins one turn-guard double or several
     (their snapshots reset, their verdicts left as the test scripted them),
     ``system_plugins`` and ``history_plugins`` join prompt and ledger
-    contributors, ``history_seed`` preloads the ledger after the request, and
-    ``bus`` swaps the event bus. The model is
+    contributors, ``history_seed`` preloads the ledger after the request,
+    ``plugin_config`` adds sections for the assembled plugins (a system plugin
+    is keyed ``system-<index>``), and ``bus`` swaps the event bus. The model is
     not assembled: the driver hands the loop an adapter per turn, so a bare
     instance proves the loop holds none. The knobs reset per call, so the
     tests stay independent of each other and of file order."""
@@ -2608,7 +2610,9 @@ async def scripted_turn(
         found[f"system-{index}"] = entry(f"system-{index}", plugin)
     for index, plugin in enumerate(history_plugins):
         found[f"history-{index}"] = entry(f"history-{index}", plugin)
-    app = AppConfig(plugin_config={"agent-loop": dict(loop_config or {})})
+    app = AppConfig(
+        plugin_config={"agent-loop": dict(loop_config or {}), **(plugin_config or {})}
+    )
     plan = solve(list(found), found, app, "p")
     outcome = TurnOutcome(Session(id="t"), events, None)
     outcome.session.append(Message.human("hi"))
