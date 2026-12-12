@@ -100,8 +100,8 @@ _WORK_GUARD_STOP = "(work guard stopped)"
 _ROUND_LIMIT = "(round limit reached)"
 
 #: The truncated-reply nudge: a reply that came back empty with
-#: ``finish_reason="length"`` produced nothing usable, so the model gets one
-#: corrective turn to call a tool or answer in one line.
+#: ``finish_reason="length"`` produced nothing usable, so the model gets a
+#: corrective call to call a tool or answer in one line.
 _TRUNCATED_NUDGE = (
     "Your reply was cut off mid-generation. Continue: call a tool, or give "
     "the final answer in one short line."
@@ -109,16 +109,16 @@ _TRUNCATED_NUDGE = (
 
 #: The empty-reply nudge: a reply with no body and no tool call leaves the
 #: turn with nothing to show or run, whatever its finish reason -- a clean
-#: ``stop`` can arrive empty too. One corrective turn asks for a call or a
-#: one-line answer.
+#: ``stop`` can arrive empty too. A corrective call asks for a tool call or
+#: a one-line answer.
 _EMPTY_NUDGE = (
     "Your reply carried no answer and no tool call. Continue: either call a "
     "tool, or give the final answer in one short line."
 )
 
 #: The unparsed-tool-call nudge: the model emitted a tool-call template as
-#: body text instead of a structured call, so the call was lost. One
-#: corrective turn asks it to re-send the call or answer in one line.
+#: body text instead of a structured call, so the call was lost. A
+#: corrective call asks it to re-send the call or answer in one line.
 _UNPARSED_NUDGE = (
     "Your tool call was emitted as text, not as a structured tool call. "
     "Re-send it as a tool call, or give the final answer in one short line."
@@ -155,7 +155,7 @@ _UNPARSED_MARKERS = (
 )
 
 #: The degenerate-reply nudge: a tool-less reply whose body collapsed into
-#: repeated lines is junk generation, not an answer. One corrective turn asks
+#: repeated lines is junk generation, not an answer. A corrective call asks
 #: for the one-line answer.
 _DEGENERATE_NUDGE = (
     "Your reply degraded into repeated lines. Give the final answer in one "
@@ -190,7 +190,7 @@ def _cap_exceeded(cap: int, dropped: int) -> str:
         "— continue in the next round with the rest)"
     )
 
-#: The turn's reply when a corrective retry also produced no answer and no
+#: The turn's reply when the corrective calls also produced no answer and no
 #: tool call: the ledger keeps no empty assistant message, and the turn's
 #: close names the drop instead of ending on empty text.
 _EMPTY_REPLY_MARKER = "(empty reply)"
@@ -198,15 +198,14 @@ _EMPTY_REPLY_MARKER = "(empty reply)"
 #: The turn's reply when a degenerate retry still repeats: named, not silent.
 _DEGENERATE_REPLY_MARKER = "(degenerate reply)"
 
-#: The turn's reply when a corrective retry again carried a tool-call
+#: The turn's reply when a corrective reply again carried a tool-call
 #: template as text: the call never became structured, so the narration is
 #: not an answer; the ledger keeps no assistant message and the close names
 #: the lost call.
 _UNPARSED_REPLY_MARKER = "(unparsed tool call)"
 
 #: The close marker for each guard reason: used when no usable reply is
-#: committed -- the attempt pair's retry is spent, or the retry was rejected
-#: too.
+#: committed -- the attempt pair's retry budget is spent.
 _REPLY_MARKERS = {
     "truncated_empty": _EMPTY_REPLY_MARKER,
     "empty_reply": _EMPTY_REPLY_MARKER,
@@ -772,6 +771,28 @@ def _incomplete(reply: Message, reasoning: str) -> str | None:
     return None
 
 
+def _classified(reply: Message, reasoning: str) -> tuple[str | None, Message]:
+    """The reply's unusable reason, and the reply itself.
+
+    The ``length`` truncation that left no body keeps its own reason. A lost
+    call whose template carries every parameter is restored to structured
+    calls and returned as usable: the work behind it runs instead of being
+    thrown away behind a corrective retry. Every other verdict passes
+    through.
+    """
+    reason = _incomplete(reply, reasoning)
+    if reason == "empty_reply" and reply.finish_reason == "length":
+        reason = "truncated_empty"
+    if reason == "unparsed_tool_call":
+        restored = _restored_calls(reply.text, reply.reasoning or reasoning)
+        if restored:
+            reply = msgspec.structs.replace(
+                reply, content="", tool_calls=tuple(restored)
+            )
+            reason = None
+    return reason, reply
+
+
 def _degenerate(text: str) -> bool:
     """Whether a reply body collapsed into repeating lines.
 
@@ -904,7 +925,12 @@ class LoopConfig(Section, frozen=True):
     set admits ``pylint --init-hook`` the way ``sed -n:*`` already could, so
     the boundary is the review and the gate. ``strict_final_answer``
     (default false) makes the loop ask once for a bare one-line answer when
-    the final reply arrives wrapped in prose or markdown.
+    the final reply arrives wrapped in prose or markdown. ``reply_retries``
+    (default 2, at least 0) bounds the corrective calls one attempt pair may
+    spend on an unusable tool-less reply -- no body, a ``length`` truncation
+    with nothing to show, a leaked tool-call template, or degenerate
+    repetition; every committed round re-arms the budget, and ``0`` closes on
+    the marker at the first such reply.
     ``tool_result_chars`` (default 16000, at least 0) clips one tool result
     into the ledger, keeping its head and tail around a marker that names
     the dropped count; ``0`` disables it. ``rate_limit_retries`` (default 4,
@@ -934,6 +960,7 @@ class LoopConfig(Section, frozen=True):
     deny: list[str | CommandRule] = msgspec.field(default_factory=list)
     builtin_rules: bool = True
     strict_final_answer: bool = False
+    reply_retries: Annotated[int, msgspec.Meta(ge=0)] = 2
     tool_result_chars: Annotated[int, msgspec.Meta(ge=0)] = _TOOL_RESULT_CHARS
     rate_limit_retries: Annotated[int, msgspec.Meta(ge=0)] = _RATE_LIMIT_RETRIES
     rate_limit_base_seconds: Annotated[float, msgspec.Meta(ge=0)] = _RATE_LIMIT_BASE_SECONDS
@@ -1006,6 +1033,7 @@ class AgentLoop(Plugin, Loop):
         self._denies: tuple[CommandRule, ...] = ()
         self._builtin_rules = True
         self._strict_final_answer = False
+        self._reply_retries = 2
         self._tool_result_chars = _TOOL_RESULT_CHARS
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
         self._rate_limit_base = _RATE_LIMIT_BASE_SECONDS
@@ -1030,6 +1058,7 @@ class AgentLoop(Plugin, Loop):
         self._denies = _rules(cfg.deny)
         self._builtin_rules = cfg.builtin_rules
         self._strict_final_answer = cfg.strict_final_answer
+        self._reply_retries = cfg.reply_retries
         self._tool_result_chars = cfg.tool_result_chars
         self._rate_limit_retries = cfg.rate_limit_retries
         self._rate_limit_base = cfg.rate_limit_base_seconds
@@ -1101,12 +1130,12 @@ class AgentLoop(Plugin, Loop):
             spec = self._system(ctx, session, spec)
             ctx.emit(Event(kind=EventKind.TURN_STARTED))
             rounds = 0
-            # The incomplete-reply retry, one per attempt pair: every committed
-            # round re-arms it, so a long turn is not left unguarded by an
-            # early retry; the capilogue reply's text once the round budget is
-            # spent; and the turn's explicit marker when a retry produced
-            # nothing to commit.
-            resumed = False
+            # The incomplete-reply retries, bounded per attempt pair: every
+            # committed round re-arms the budget, so one unusable reply late
+            # in a turn still gets its corrective calls; the capilogue reply's
+            # text once the round budget is spent; and the turn's explicit
+            # marker when the retries produced nothing to commit.
+            retries = 0
             final_retry = False
             capilogue = ""
             final_marker = ""
@@ -1171,78 +1200,54 @@ class AgentLoop(Plugin, Loop):
                     # transaction: the corrective prompt is a call-time-only
                     # message and the incomplete reply never lands, so the
                     # ledger keeps the retry's reply, never the failed
-                    # attempt. One retry per attempt pair -- a committed round
-                    # re-arms it -- with the toolset as usual. The "length"
-                    # path keeps its own nudge and reason; any other finish
-                    # reason that lands empty is the ``empty_reply`` guard's.
-                    reason = _incomplete(reply, sink.reasoning)
-                    if reason == "empty_reply" and reply.finish_reason == "length":
-                        reason = "truncated_empty"
-                    if reason == "unparsed_tool_call":
-                        restored = _restored_calls(reply.text, sink.reasoning)
-                        if restored:
-                            # The calls leaked into the text channel with their
-                            # parameters whole: run them instead of discarding
-                            # the work behind a corrective retry.
-                            reply = msgspec.structs.replace(
-                                reply, content="", tool_calls=tuple(restored)
+                    # attempt. The budget is ``reply_retries`` per attempt
+                    # pair -- a committed round re-arms it -- with the toolset
+                    # as usual. The "length" path keeps its own nudge and
+                    # reason; any other finish reason that lands empty is the
+                    # ``empty_reply`` guard's.
+                    reason, reply = _classified(reply, sink.reasoning)
+                    while reason is not None and retries < self._reply_retries:
+                        # The pair's next corrective call, a fresh sink: the
+                        # discarded attempt's thinking was already emitted, so
+                        # the reply that lands carries only the retry's.
+                        retries += 1
+                        nudge = {
+                            "truncated_empty": _TRUNCATED_NUDGE,
+                            "empty_reply": _EMPTY_NUDGE,
+                            "unparsed_tool_call": _UNPARSED_NUDGE,
+                            "degenerate_reply": _DEGENERATE_NUDGE,
+                        }[reason]
+                        base = session.fork()
+                        correction = Message.human(nudge)
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.CORRECTION,
+                                detail={"text": nudge, "reason": reason},
                             )
-                            reason = None
+                        )
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.RETRY,
+                                detail={"reason": reason, "attempt": str(retries)},
+                            )
+                        )
+                        sink = DeltaCoalescer(ctx)
+                        reply = await self._complete(
+                            ctx,
+                            model,
+                            [*base.messages, correction],
+                            spec=spec,
+                            tools=tools,
+                            on_delta=sink.feed,
+                            on_call=count_model_call,
+                        )
+                        sink.flush()
+                        reason, reply = _classified(reply, sink.reasoning)
                     if reason is not None:
-                        if not resumed:
-                            # The pair's one retry, a fresh sink: the discarded
-                            # attempt's thinking was already emitted, so the
-                            # reply that lands carries only the retry's.
-                            resumed = True
-                            nudge = {
-                                "truncated_empty": _TRUNCATED_NUDGE,
-                                "empty_reply": _EMPTY_NUDGE,
-                                "unparsed_tool_call": _UNPARSED_NUDGE,
-                                "degenerate_reply": _DEGENERATE_NUDGE,
-                            }[reason]
-                            base = session.fork()
-                            correction = Message.human(nudge)
-                            ctx.emit(
-                                Event(
-                                    kind=EventKind.CORRECTION,
-                                    detail={"text": nudge, "reason": reason},
-                                )
-                            )
-                            ctx.emit(
-                                Event(
-                                    kind=EventKind.RETRY,
-                                    detail={"reason": reason, "attempt": "1"},
-                                )
-                            )
-                            sink = DeltaCoalescer(ctx)
-                            reply = await self._complete(
-                                ctx,
-                                model,
-                                [*base.messages, correction],
-                                spec=spec,
-                                tools=tools,
-                                on_delta=sink.feed,
-                                on_call=count_model_call,
-                            )
-                            sink.flush()
-                            # The retry is checked like any other call, but it
-                            # gets no second chance -- a rejected retry is not
-                            # committed either, and the turn closes on the
-                            # matching marker.
-                            retry_reason = _incomplete(reply, sink.reasoning)
-                            if (
-                                retry_reason == "empty_reply"
-                                and reply.finish_reason == "length"
-                            ):
-                                retry_reason = "truncated_empty"
-                            if retry_reason is not None:
-                                final_marker = _REPLY_MARKERS[retry_reason]
-                        else:
-                            # The pair's one retry is already spent and the
-                            # guard fired again: nothing is committed, and the
-                            # close names the drop -- whatever the reason,
-                            # including a truncated-empty retry or a lost call.
-                            final_marker = _REPLY_MARKERS[reason]
+                        # The budget is spent and the latest reply is still
+                        # unusable: nothing is committed, and the close names
+                        # the drop with the matching marker.
+                        final_marker = _REPLY_MARKERS[reason]
                 except BaseException:
                     # Best-effort: events the bus refuses must never replace
                     # the exception being unwound.
@@ -1353,10 +1358,10 @@ class AgentLoop(Plugin, Loop):
                         )
                     )
                 # A committed round is progress: the incomplete-reply retry
-                # re-arms, so the guard's budget tracks attempt pairs rather
+                # budget re-arms, so the guard tracks attempt pairs rather
                 # than the whole turn. Consecutive failures still close the
-                # turn -- the retry gets no second chance within the pair.
-                resumed = False
+                # turn -- the retries get no further chance within the pair.
+                retries = 0
                 if guard_active:
                     # A turn waiting on a background job is working, not
                     # stuck: its streak neither grows nor resets, and the calls

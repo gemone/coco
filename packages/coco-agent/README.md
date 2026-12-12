@@ -21,6 +21,7 @@ the core never imports.
   | `allow`, `deny` | `[]` | a bare string or a `{command, path}` table | shell-command rules; `command` names a head (exact or `:*` prefix), `path` scopes the rule to one directory |
   | `builtin_rules` | true | bool | adds the built-in read-only inspection set to the allow side; false leaves only the configured rules |
   | `strict_final_answer` | false | bool | the loop judges the final reply by its shape (below) |
+  | `reply_retries` | 2 | at least 0 | corrective calls one attempt pair may spend on an unusable tool-less reply; every committed round re-arms the budget, 0 closes on the marker at once |
   | `tool_result_chars` | 16000 | at least 0 | clips one tool result into the ledger head-and-tail around a `…(clipped N chars)` marker; 0 disables |
   | `rate_limit_retries` | 4 | at least 0 | waits one model call makes after a rate limit; 0 disables the waits |
   | `rate_limit_base_seconds` | 2.0 | at least 0 | the first wait; each retry doubles it, capped at 60 s |

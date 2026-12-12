@@ -4,8 +4,8 @@ Feature A pins the normalization contract at each provider boundary --
 ``finish_reason`` and ``usage`` on the assistant ``Message`` -- and its
 survival through the session store. Feature B pins the loop semantics that
 consume it: the capilogue round that lands an over-budget turn and the
-one-shot guard for incomplete replies -- empty bodies and tool calls that
-leaked into the text channel.
+bounded, re-arming retry budget for incomplete replies -- empty bodies and
+tool calls that leaked into the text channel.
 """
 
 import json
@@ -447,18 +447,29 @@ async def test_a_truncated_empty_reply_recovers_with_one_corrective_message():
     )
 
 
-async def test_a_persistently_truncated_model_ends_after_one_retry():
-    """One retry is all the guard spends: the still-empty reply is not
-    committed -- no empty assistant message lands -- and the turn closes on
-    the explicit marker. The marker path emits one empty finish so the front
-    can close the live block its discarded calls opened."""
-    outcome = await scripted_turn(truncated(), truncated())
+async def test_a_persistently_truncated_model_ends_after_the_retries():
+    """The retry budget is spent: each still-empty reply earns one more
+    corrective call, none is committed -- no empty assistant message lands --
+    and the turn closes on the explicit marker. The marker path emits one
+    empty finish so the front can close the live block its discarded calls
+    opened."""
+    outcome = await scripted_turn(truncated(), truncated(), truncated())
 
     assert outcome.failure is None
-    assert len(ScriptedModel.tools_seen) == 2, "no second retry"
+    assert len(ScriptedModel.tools_seen) == 3, "two retries, then the marker"
     assert [m.role for m in outcome.session.messages] == ["user"], (
         "neither empty reply nor the corrective prompt lands"
     )
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": _TRUNCATED_NUDGE, "reason": "truncated_empty"},
+        {"text": _TRUNCATED_NUDGE, "reason": "truncated_empty"},
+    ]
+    retries = [e.detail for e in outcome.events if e.kind is EventKind.RETRY]
+    assert retries == [
+        {"reason": "truncated_empty", "attempt": "1"},
+        {"reason": "truncated_empty", "attempt": "2"},
+    ]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": _EMPTY_REPLY_MARKER}
     assistant_finishes = [
@@ -578,16 +589,17 @@ async def test_an_empty_stop_reply_recovers_with_one_corrective_message():
 
 
 async def test_a_persistently_empty_stop_reply_ends_on_an_explicit_marker():
-    """The one retry is the whole budget: a second empty, tool-less reply is
-    not committed -- no empty assistant message lands -- and the turn closes
-    on the explicit marker instead of an empty final reply."""
+    """The retry budget is the whole allowance: a third empty, tool-less
+    reply is not committed -- no empty assistant message lands -- and the turn
+    closes on the explicit marker instead of an empty final reply."""
     outcome = await scripted_turn(
+        replace(Message.agent(""), finish_reason="stop"),
         replace(Message.agent(""), finish_reason="stop"),
         replace(Message.agent(""), finish_reason="stop"),
     )
 
     assert outcome.failure is None
-    assert len(ScriptedModel.tools_seen) == 2, "no second retry"
+    assert len(ScriptedModel.tools_seen) == 3, "two retries, then the marker"
     assert [m.role for m in outcome.session.messages] == ["user"], (
         "neither empty reply nor the corrective prompt lands"
     )
@@ -628,13 +640,13 @@ async def test_an_unparsed_tool_call_recovers_with_one_corrective_message():
 
 
 async def test_a_persistently_unparsed_tool_call_ends_on_its_marker():
-    """The retry's template is rejected too: narration is not an answer, so
-    it never lands either and the turn closes naming the lost call. The
-    marker path emits one empty finish to close the front's live block."""
-    outcome = await scripted_turn(template(), template())
+    """Every retry's template is rejected too: narration is not an answer, so
+    none lands and the turn closes naming the lost call. The marker path
+    emits one empty finish to close the front's live block."""
+    outcome = await scripted_turn(template(), template(), template())
 
     assert outcome.failure is None
-    assert len(ScriptedModel.tools_seen) == 2, "no second retry"
+    assert len(ScriptedModel.tools_seen) == 3, "two retries, then the marker"
     assert [m.role for m in outcome.session.messages] == ["user"], (
         "neither template reply nor the corrective prompt lands"
     )
@@ -746,6 +758,33 @@ async def test_a_leaked_template_with_whole_parameters_runs_instead_of_retrying(
         "the leak was run, not retried"
     )
     assert not [e for e in outcome.events if e.kind is EventKind.RETRY]
+
+
+async def test_a_restored_call_in_a_retry_runs_instead_of_retrying_again():
+    """A retry that leaks a whole call is restored and run like any other
+    reply: the corrective budget stops at the attempt that produced work."""
+    VaryingTool.results = {"value-a": "found"}
+    VaryingTool.ran_with = []
+    outcome = await scripted_turn(
+        replace(Message.agent(""), finish_reason="stop"),
+        Message.agent(
+            "assistant to=vary_thing<|channel|>analysis <|constrain|>xml<|message|>"
+            '<rfl:parameter name="k">value-a</rfl:parameter>>|assistant to=vary_thing'
+        ),
+        Message.agent("done"),
+        tool_plugin=VaryingTools,
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 3, "initial, restored retry, answer"
+    assert VaryingTool.ran_with == [{"k": "value-a"}]
+    corrections = [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert [(e.detail or {}).get("reason") for e in corrections] == ["empty_reply"]
+    retries = [e for e in outcome.events if e.kind is EventKind.RETRY]
+    assert [e.detail for e in retries] == [
+        {"reason": "empty_reply", "attempt": "1"}
+    ]
+    assert outcome.session.messages[-1].text == "done"
 
 
 async def test_a_call_template_with_parameters_runs_instead_of_retrying():
@@ -860,10 +899,11 @@ async def test_plain_prose_is_never_mistaken_for_an_unparsed_tool_call():
     assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
 
 
-async def test_a_degenerate_reply_takes_one_corrective_retry():
+async def test_a_degenerate_reply_spends_its_corrective_budget():
     """A tool-less reply that collapsed into repeated lines is junk
-    generation: one corrective turn asks for the one-line answer, the junk
-    never lands, and a retry that still repeats marks the drop."""
+    generation: a corrective call asks for the one-line answer, the junk
+    never lands, and a budget that runs out on repeated junk marks the
+    drop."""
     junk = "\n".join(["echo ok >> /tmp/DONE_FLAG"] * 5)
 
     outcome = await scripted_turn(Message.agent(junk), Message.agent("done"))
@@ -873,10 +913,61 @@ async def test_a_degenerate_reply_takes_one_corrective_retry():
     corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
     assert corrections == [{"text": _DEGENERATE_NUDGE, "reason": "degenerate_reply"}]
 
-    outcome = await scripted_turn(Message.agent(junk), Message.agent(junk))
+    outcome = await scripted_turn(Message.agent(junk), Message.agent(junk), Message.agent(junk))
 
+    assert len(ScriptedModel.tools_seen) == 3, "two retries, then the marker"
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": _DEGENERATE_NUDGE, "reason": "degenerate_reply"},
+        {"text": _DEGENERATE_NUDGE, "reason": "degenerate_reply"},
+    ]
+    retries = [e.detail for e in outcome.events if e.kind is EventKind.RETRY]
+    assert retries == [
+        {"reason": "degenerate_reply", "attempt": "1"},
+        {"reason": "degenerate_reply", "attempt": "2"},
+    ]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes[-1].detail == {"reply": _DEGENERATE_REPLY_MARKER}
+
+
+async def test_a_later_retry_is_classified_on_its_own_reason():
+    """Each retry is judged on the reply it actually produced: an empty first
+    reply and a leaked-call second reply spend one corrective call each, with
+    the nudge and event naming the current failure."""
+    outcome = await scripted_turn(
+        replace(Message.agent(""), finish_reason="stop"),
+        template(),
+        Message.agent("the answer"),
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 3, "two corrective calls, then the answer"
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": _EMPTY_NUDGE, "reason": "empty_reply"},
+        {"text": _UNPARSED_NUDGE, "reason": "unparsed_tool_call"},
+    ]
+    retries = [e.detail for e in outcome.events if e.kind is EventKind.RETRY]
+    assert retries == [
+        {"reason": "empty_reply", "attempt": "1"},
+        {"reason": "unparsed_tool_call", "attempt": "2"},
+    ]
+    assert outcome.session.messages[-1].text == "the answer"
+
+
+async def test_the_incomplete_retry_budget_is_configurable():
+    """``reply_retries: 0`` spends no corrective call: the first unusable
+    reply closes on its marker and the retry budget stays a knob rather than
+    a fixed step."""
+    outcome = await scripted_turn(
+        truncated(), loop_config={"reply_retries": 0}
+    )
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 1, "no corrective call"
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": _EMPTY_REPLY_MARKER}
 
 
 async def test_three_repeating_lines_still_read_as_an_answer():
