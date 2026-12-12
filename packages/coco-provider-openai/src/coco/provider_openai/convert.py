@@ -52,7 +52,10 @@ def to_chat_messages(messages: list[Message]) -> list[dict[str, Any]]:
         if message.role == "assistant" and message.tool_calls:
             out.append({
                 "role": "assistant",
-                "content": _assistant_text(message) or None,
+                # Empty text rides as "": the chat API accepts an empty
+                # string, while a null content is refused by proxies that
+                # translate the turn to the Responses shape.
+                "content": _assistant_text(message),
                 "tool_calls": [
                     {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
                     for c in message.tool_calls

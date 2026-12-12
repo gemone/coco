@@ -182,7 +182,7 @@ def test_openai_mapping_sends_a_tool_session_onto_the_wire():
         {"role": "user", "content": "find it"},
         {
             "role": "assistant",
-            "content": None,
+            "content": "",
             "tool_calls": [
                 {"id": "c1", "type": "function", "function": {"name": "find", "arguments": '{"q": "x"}'}}
             ],
