@@ -49,6 +49,15 @@ async def test_the_standing_instructions_route_file_changes_to_the_file_tools(tm
     assert "run_command is for running programs" in fragment
 
 
+async def test_the_standing_instructions_name_the_task_check_as_the_contract(tmp_path):
+    """The brief sends the model to the task's own check: the exact command
+    it names, with a substitute that passes counting for nothing."""
+    fragment = await system(tmp_path)
+
+    assert "the exact command" in fragment
+    assert "is not evidence" in fragment
+
+
 async def test_extra_instructions_follow_the_base(tmp_path):
     """``instructions`` is the deployment's own text, in the same fragment."""
     fragment = await system(tmp_path, instructions="Always answer in Chinese.")
