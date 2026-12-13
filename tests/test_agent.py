@@ -99,6 +99,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
         "agent-commands",
         "trace",
         "work-guard",
+        "plan-loop",
     ]
     assert registry.plugin_names("echo") == [
         "tools",
@@ -195,6 +196,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "agent-commands",
         "trace",
         "work-guard",
+        "plan-loop",
     ]
     assert plan.selected == {
         Loop: "simple",
@@ -230,6 +232,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
         "agent-commands",
         "trace",
         "work-guard",
+        "plan-loop",
         "chat:Extra",
     ]
     assert plan.order[-1].dist == "driver"

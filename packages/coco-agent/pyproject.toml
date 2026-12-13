@@ -31,6 +31,7 @@ dependencies = [
 
 [project.entry-points."coco.plugins"]
 agent-loop = "coco.agent.loop:AgentLoop"
+plan-loop = "coco.agent.plan:PlanLoop"
 agent-echo = "coco.agent.provider:EchoModel"
 agent-commands = "coco.agent.commands:BuiltinCommands"
 agent-panels = "coco.agent.panels:AgentPanels"

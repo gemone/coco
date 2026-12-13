@@ -259,6 +259,40 @@ the core never imports.
   configuration and the
   credential cache without re-solving the assembly; a selection that still
   resolves survives, one that does not is cleared with a report.
+- `plan-loop` provides no capability: it is a turn scenario over the loop's
+  own valves. With `[plan-loop] enabled: true` one turn runs three phases.
+  The plan phase is read-only (`review_tool` refuses non-read-only tools and
+  `command_rule` refuses shell commands the static rules did not approve);
+  the first tool-less reply is captured as the plan and written to
+  `<plan_dir>/<session>.md`. `approval: auto` sends the plan into execution in
+  the same turn through the finish gate; `approval: manual` commits the plan
+  as the turn's answer and waits for `/execute`. Execution's first tool-less
+  reply is offered to a review model call (`complete_with_policy`, no tools,
+  not streamed): `{"verdict": "pass"}` accepts, `{"verdict": "gaps"}` spends
+  one corrective round, and a broken or unparsable review is fail-open.
+  `/plan` re-enters planning, `/plan show` prints the recorded plan, and
+  `/execute` approves a manual plan. The plan file is the durable artifact;
+  the plugin's own state is per session and per process. Setup refuses an
+  assembly whose selected loop cannot fund the phases (`finish_retries` of
+  `1 + review_rounds` with auto approval, `review_rounds` with manual), and
+  refuses `strict_final_answer` while the plan phase is on. The review call
+  reuses the turn's generation parameters; it invents no provider-specific
+  cap key. The plan phase is a workflow constraint, not a sandbox: static
+  command allow rules and a misdeclared `read_only` tool can still run, and
+  the capilogue is never reviewed.
+
+  | field | default | notes |
+  |:---|:---|:---|
+  | `enabled` | false | register the scenario's hooks and commands |
+  | `approval` | `auto` | `auto` continues into execution; `manual` waits for `/execute` |
+  | `plan` | true | run the read-only plan phase; false starts in execution |
+  | `review` | true | run the review model call before an execution reply commits |
+  | `review_rounds` | 1 | corrective rounds a gaps verdict may demand |
+  | `plan_dir` | `.agents/plans` | plan file directory, relative to the working directory |
+  | `instructions` | `""` | deployment text appended to every phase note |
+  | `review_retries` | 1 | rate-limit waits for the review call |
+  | `review_base_seconds` | 1.0 | first review wait |
+
 - `agent-echo` provides `Model` as `"echo"` -- the reference implementation
   that needs no network. The bundled `echo` profile assembles it for tests and
   development; the add-provider `type` list never offers `echo`. Real providers
@@ -288,7 +322,7 @@ and the terminal entry starts fresh by default. `coco agent` refuses to start
 off a tty and points at `coco chat`. A message sent before any selection reports that no
 model is selected and runs no turn. The bundled `agent` profile lists the
 tools, loop, session store, compaction, instruction, clock, context,
-auto-review, built-in commands, trace and work-guard plugins; `echo` adds the
+auto-review, built-in commands, trace, work-guard and the plan scenario; `echo` adds the
 echo adapter; the
 provider packages bundle profiles of their own (`coco agent -p openai`); the
 separate `coco-code-agent` distribution ships a `code` profile that adds its
