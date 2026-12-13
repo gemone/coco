@@ -1048,9 +1048,9 @@ class AgentLoop(Plugin, Loop):
     offered to it before committing: a non-empty correction keeps the reply
     out of the ledger and asks again, bounded by ``finish_retries``; a failed
     review reports an ``ERROR`` with category ``finish_gate`` and accepts.
-    The capilogue's closing reply is offered too, with ``closing=True``: a
-    correction rejects the close -- the reply does not land, the turn's marker
-    does -- and no repair round follows.
+    The capilogue's close is offered too, with ``closing=True``, an empty or
+    unusable reply included: a correction rejects the close -- the reply does
+    not land, the turn's marker does -- and no repair round follows.
     """
 
     provides = ((Loop, "simple"), (Toolset, "simple"))
@@ -1729,14 +1729,14 @@ class AgentLoop(Plugin, Loop):
         first, so the ledger stays balanced and wire-shaped. A reply with no
         text emits an empty finish, is discarded (``ROLLBACK``), and the turn
         falls back to the reason's marker, so it never ends in silent empty
-        narration. The closing reply is offered to the finish gate with
-        ``closing=True``: a non-empty correction rejects the close -- the
-        reply does not land, one empty finish and a ``ROLLBACK`` naming
-        ``review_rejected`` record the verdict, and the turn closes on its
-        marker. There is no budget left for a repair round, and
-        ``finish_retries: 0`` skips the consultation. A call that raises or is
-        cancelled flushes what it streamed, emits the finish with an empty
-        reply, and re-raises, like the loop's own calls.
+        narration. Every close is offered to the finish gate with
+        ``closing=True``, an empty or unusable reply included: a non-None
+        correction rejects the close -- the reply does not land, one empty
+        finish and a ``ROLLBACK`` naming ``review_rejected`` record the verdict,
+        and the turn closes on its marker. There is no budget left for a repair
+        round, and ``finish_retries: 0`` skips the consultation. A call that
+        raises or is cancelled flushes what it streamed, emits the finish with
+        an empty reply, and re-raises, like the loop's own calls.
         """
         marker = _WORK_GUARD_STOP if reason == "work_guard_stop" else _ROUND_LIMIT
         prompt = _STRICT_CAPILOGUE_PROMPT if self._strict_final_answer else _CAPILOGUE_PROMPT
@@ -1830,10 +1830,12 @@ class AgentLoop(Plugin, Loop):
             # The closing call offered no tools; structured calls in its
             # reply are an unusable close, not a continuation.
             unusable = "unparsed_tool_call"
-        if reply.text and unusable is None and self._finish_retries > 0:
-            # The close is offered to the finish gate too: a correction must
-            # not land the reply. There is no budget left for a repair round,
-            # so the correction is a verdict -- the marker closes the turn.
+        if self._finish_retries > 0:
+            # Every close is offered to the finish gate, an empty or unusable
+            # reply included: the reviewer can still judge the actual work and
+            # record gaps, even though such a reply was never going to land.
+            # A correction rejects the close; there is no budget left for a
+            # repair round, so the marker closes the turn.
             gate_correction = await self._review_finish(
                 ctx, session, spec, reply, model, closing=True
             )

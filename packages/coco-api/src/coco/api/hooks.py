@@ -186,7 +186,9 @@ class FinishSpec:
     and a non-``None`` correction rejects the close: the reply does not land,
     the turn closes on its marker (``(round limit reached)`` or
     ``(work guard stopped)``), and no repair round follows, because there is
-    no budget left to repair with. pluggy passes only the parameters an
+    no budget left to repair with. An empty or unusable close is offered too:
+    its correction records the verdict, and the marker still closes the turn.
+    pluggy passes only the parameters an
     implementation declares, so an implementation that does not declare
     ``closing`` is still consulted for the close, and its correction still
     rejects it. An implementation that *does* declare ``closing`` must declare

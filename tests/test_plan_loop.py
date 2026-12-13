@@ -915,3 +915,83 @@ async def test_a_closing_review_respects_review_false(tmp_path, monkeypatch):
     assert reviews(outcome) == []
     assert len(ScriptedModel.messages_seen) == 4, "no closing review call"
 
+
+async def test_the_reviewer_sees_the_files_the_turn_wrote(tmp_path, monkeypatch):
+    """The harness pre-reads each written path and puts it in the prompt, so a
+    reviewer that calls no tools still judges the actual artifact."""
+    monkeypatch.chdir(tmp_path)
+    try:
+        async with plan_assembly(
+            loop_config={
+                "finish_retries": 2,
+                "permissions": {"write_thing": "allow"},
+            }
+        ) as (_ctx, outcome, run):
+            ThingTool.result = "the artifact"
+            await run(
+                text("# Plan"),
+                tool_call("t1", "write_thing", '{"path": "out.txt"}'),
+                text("done"),
+                text('{"verdict": "pass"}'),
+            )
+    finally:
+        ThingTool.result = "the content"
+
+    assert outcome.session.messages[-1].text == "done"
+    assert {"path": "out.txt"} in ThingTool.ran_with, "the evidence read ran"
+    review_prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "Files the turn wrote (checked now):" in review_prompt
+    assert "out.txt" in review_prompt
+    assert "the artifact" in review_prompt
+    assert reviews(outcome)[-1]["tool_calls"] == 0, "the reviewer did not need its own read"
+    evidence = [e for e in outcome.events if e.kind == "plan-loop.review_evidence"]
+    assert len(evidence) == 1
+    assert detail(evidence[0])["paths"] == ["out.txt"]
+
+
+async def test_an_empty_close_is_still_reviewed(tmp_path, monkeypatch):
+    """The capilogue's empty reply is offered too: the review runs, its gaps
+    reject the close, and the marker lands."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 1}
+    ) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            tool_call("t1", "read_thing"),
+            tool_call("t2", "read_thing"),
+            Message.agent(""),
+            text('{"verdict": "gaps", "gaps": "the work is incomplete"}'),
+        )
+
+    assert outcome.session.messages[-1].text == "(round limit reached)"
+    assert reviews(outcome)[-1]["verdict"] == "gaps"
+    assert reviews(outcome)[-1]["closing"] is True
+    rollbacks = [e.detail for e in outcome.events if e.kind is EventKind.ROLLBACK]
+    assert rollbacks == [{"reason": "review_rejected"}]
+
+
+async def test_an_empty_close_that_passes_still_falls_back_to_the_marker(
+    tmp_path, monkeypatch
+):
+    """A pass on an empty close does not make the empty reply land; the marker
+    still closes the turn, but the review verdict is recorded."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 1}
+    ) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            tool_call("t1", "read_thing"),
+            tool_call("t2", "read_thing"),
+            Message.agent(""),
+            text('{"verdict": "pass"}'),
+        )
+
+    assert outcome.session.messages[-1].text == "(round limit reached)"
+    assert reviews(outcome)[-1]["verdict"] == "pass"
+    assert reviews(outcome)[-1]["closing"] is True
+    rollbacks = [e.detail for e in outcome.events if e.kind is EventKind.ROLLBACK]
+    assert rollbacks == [{"reason": "empty_capilogue"}]
+
+

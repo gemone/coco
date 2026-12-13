@@ -75,9 +75,10 @@ the core never imports.
   the reply out of the ledger, sends the text as a call-time-only prompt, and
   takes another call; `None` accepts. The budget is `finish_retries` per
   attempt pair, and a gate that raises reports an `ERROR` with category
-  `finish_gate` and accepts the reply -- fail-open, like the tool review. The
-  capilogue's closing reply is offered too, with `closing=True`: a non-empty
-  correction rejects the close -- the reply does not land, the turn's marker
+  `finish_gate` and accepts the reply -- fail-open, like the tool review.
+  Every close is offered too, with `closing=True`, an empty or unusable reply
+  included: a non-None correction rejects the close -- the reply does not
+  land, the turn's marker
   (`(round limit reached)` or `(work guard stopped)`) does, and a
   `ROLLBACK {reason: review_rejected}` records the verdict. No repair round
   follows, and `finish_retries: 0` skips the closing consultation. An
@@ -277,7 +278,11 @@ the core never imports.
   is offered to a bounded review loop (`complete_with_policy`, not streamed):
   the reviewer inspects the actual deliverables with the turn's read-only
   tools and runs only commands the loop's static allow rules approve, then
-  answers `{"verdict": "pass"}` or `{"verdict": "gaps", "gaps": "..."}`. A
+  answers `{"verdict": "pass"}` or `{"verdict": "gaps", "gaps": "..."}`.
+  Before the review call the harness pre-reads the files the turn wrote (the
+  paths named by its non-read-only tool calls) with the same read-only tools
+  and puts that evidence in the prompt, so a verdict with zero tool calls still
+  sees the actual artifacts; the reviewer may inspect further itself. A
   `gaps` verdict spends one corrective round; a broken or unparsable review,
   or one that keeps calling tools on its tool-less verdict call, is fail-open.
   The tool-call budget feeds a refusal back to the reviewer and continues; the
@@ -286,10 +291,10 @@ the core never imports.
   stay outside the turn snapshot. The reviewer never prompts a human -- no
   gate, no tool review and no command-rule hook -- and refuses
   `background: true`. `review_tools: false` restores the single tool-less
-  call. The capilogue's closing reply is reviewed with `closing=True`: gaps
-  reject the close, the marker lands, and no repair round follows; a plan- or
-  pending-phase close is never captured as a plan (the trace records
-  `verdict: skipped`). `/plan` re-enters planning, `/plan show` prints the
+  call. Every close is reviewed with `closing=True`, an empty or unusable
+  capilogue reply included: gaps reject the close, the marker lands, and no
+  repair round follows; a plan- or pending-phase close is never captured as a
+  plan (the trace records `verdict: skipped`). `/plan` re-enters planning, `/plan show` prints the
   recorded plan, and `/execute` approves a manual plan. The plan file is the
   durable artifact; the plugin's own state is per session and per process.
   Setup refuses an assembly whose selected loop cannot fund the phases

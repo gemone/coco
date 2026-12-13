@@ -27,6 +27,7 @@ import contextlib
 import hashlib
 import json
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -119,6 +120,9 @@ _REVIEW_PROMPT = """\
 Approved plan in {plan_path}:
 {plan}
 
+Actual outputs collected from the turn's environment:
+{evidence}
+
 Candidate final reply:
 {reply}
 
@@ -134,6 +138,10 @@ _REVIEW_CLOSING = (
 #: The last review call carries no tools; it must answer instead of asking for
 #: another inspection.
 _REVIEW_LAST = "\n\nNo more tool calls are available; answer the JSON verdict now."
+
+#: Path-like argument names a write call may carry; the review evidence follows
+#: these to the files the turn wrote.
+_PATH_KEYS = ("path", "file", "file_path", "filename", "target")
 
 #: The finish-gate correction a gaps verdict produces.
 _GAPS_CORRECTION = """\
@@ -159,13 +167,15 @@ class PlanConfig(Section, frozen=True):
 
     ``review_tools`` (default true) lets the reviewer inspect the actual
     deliverables with the turn's read-only tools and run shell commands the
-    loop's static allow rules approve; false restores the single tool-less
-    call. ``review_tool_rounds`` (default 4, at least 1) is the reviewer's
-    total model-call budget -- the last call is tool-less and must answer the
-    verdict; ``review_tool_calls`` (default 8, at least 1) bounds the tool
-    attempts it may process; ``review_tool_chars`` (default 4000, at least 0)
-    clips one result fed back, and ``0`` disables the clip. The reviewer never
-    prompts a human and never starts a background job.
+    loop's static allow rules approve; the harness also pre-reads the files the
+    turn wrote into the review prompt, so a zero-tool verdict still sees them.
+    False restores the single tool-less call. ``review_tool_rounds`` (default
+    4, at least 1) is the reviewer's total model-call budget -- the last call
+    is tool-less and must answer the verdict; ``review_tool_calls`` (default 8,
+    at least 1) bounds the tool attempts it may process; ``review_tool_chars``
+    (default 4000, at least 0) clips one result fed back, and ``0`` disables
+    the clip. The reviewer never prompts a human and never starts a background
+    job.
 
     ``instructions`` is deployment text appended to every phase note; the
     phase prompts themselves are the plugin's content, not configuration.
@@ -223,7 +233,7 @@ def _fill(template: str, **values: str) -> str:
     ``str.replace`` would rewrite it.
     """
     return re.sub(
-        r"\{(plan|plan_path|reply|gaps)\}",
+        r"\{(plan|plan_path|reply|gaps|evidence)\}",
         lambda match: values.get(match.group(1), match.group(0)),
         template,
     )
@@ -620,6 +630,112 @@ class PlanLoop(Plugin):
                 chosen.append(tool)
         return tuple(chosen)
 
+    def _written_paths(self, session: Session, spec: ModelSpec) -> tuple[str, ...]:
+        """The files the turn wrote, newest first, deduplicated and capped.
+
+        A write is a call to a tool that is not read-only; its arguments name
+        the file under one of ``_PATH_KEYS``. The review evidence follows those
+        paths, so the reviewer sees the final artifacts even when it never
+        calls a tool itself.
+        """
+        ctx = self._ctx
+        if ctx is None:
+            return ()
+        toolset = ctx.try_select(Toolset)
+        if toolset is None:
+            return ()
+        read_only = {
+            tool.name: tool.read_only for tool in toolset.tools(ctx, session, spec)
+        }
+        found: list[str] = []
+        for message in reversed(session.messages):
+            if message.role != "assistant":
+                continue
+            for call in message.tool_calls:
+                if read_only.get(call.name, True):
+                    continue
+                try:
+                    arguments = json.loads(call.arguments)
+                except ValueError:
+                    continue
+                if not isinstance(arguments, Mapping):
+                    continue
+                for key in _PATH_KEYS:
+                    value = arguments.get(key)
+                    if isinstance(value, str) and value and value not in found:
+                        found.append(value)
+                        break
+        return tuple(found[:8])
+
+    async def _evidence(
+        self, session: Session, spec: ModelSpec, tools: Sequence[Tool]
+    ) -> str:
+        """A compact snapshot of the files the turn wrote, for the reviewer.
+
+        The reviewer is not trusted to inspect on its own: the harness runs the
+        same read-only tools first, one read per written path, and puts the
+        result in the prompt. Tool calls made here are evidence, not reviewer
+        attempts, so they do not spend ``review_tool_calls``. A read failure is
+        reported in place; the review continues.
+        """
+        paths = self._written_paths(session, spec)
+        if not paths:
+            return (
+                "(no file path was written by the turn; inspect the work with "
+                "the tools)"
+            )
+        reader = next(
+            (
+                tool
+                for tool in tools
+                if tool.read_only
+                and (
+                    "path" in (tool.parameters.get("properties") or {})
+                    or "read" in tool.name
+                )
+            ),
+            None,
+        )
+        command_tool = next(
+            (
+                tool
+                for tool in tools
+                if not tool.read_only
+                and "command" in (tool.parameters.get("properties") or {})
+            ),
+            None,
+        )
+        lines: list[str] = []
+        for path in paths:
+            if reader is not None:
+                try:
+                    raw = str(await reader.run({"path": path}))
+                except Exception as exc:
+                    detail = f"(unreadable: {exc})"
+                else:
+                    detail = (
+                        f"{len(raw)} chars\n"
+                        f"{_review_clip(raw, self._cfg.review_tool_chars)}"
+                    )
+            elif command_tool is not None:
+                command = f"wc -c -- {shlex.quote(path)}"
+                if self._review_denial(command_tool, {"command": command}) is None:
+                    try:
+                        detail = str(await command_tool.run({"command": command})).strip()
+                    except Exception as exc:
+                        detail = f"(unreadable: {exc})"
+                else:
+                    detail = "(the static rules do not allow reading its size)"
+            else:
+                detail = "(no read-only file tool or allowed command to inspect it)"
+            lines.append(f"- {path}: {detail}")
+        text = "Files the turn wrote (checked now):\n" + "\n".join(lines)
+        self._emit(
+            "review_evidence",
+            {"session": session.id, "paths": list(paths), "chars": len(text)},
+        )
+        return text
+
     def _review_denial(self, tool: Tool, arguments: Mapping[str, Any]) -> str | None:
         """Why the reviewer may not run this call, or ``None`` when it may.
 
@@ -729,9 +845,13 @@ class PlanLoop(Plugin):
         deliverables, not the candidate's account of them: each call sees the
         conversation plus the review prompt, and a reply carrying tool calls
         has them run under the review's read-only rules before the next call.
-        ``review_tool_rounds`` bounds the model calls, the last of which is
-        tool-less and must answer; ``review_tool_calls`` bounds the attempts
-        that may run; ``review_tool_chars`` clips one result fed back. The
+        Before the first call the harness gathers a compact evidence pack --
+        the files the turn wrote, each read with the same read-only tools --
+        and puts it in the prompt, so a reviewer that calls no tools still
+        sees the actual artifacts. ``review_tool_rounds`` bounds the model
+        calls, the last of which is tool-less and must answer;
+        ``review_tool_calls`` bounds the attempts that may run;
+        ``review_tool_chars`` clips one result fed back. The
         commands are the loop's static allow rules, never its gate, tool
         review or rule hooks: the reviewer inspects, it does not ask.
 
@@ -741,19 +861,28 @@ class PlanLoop(Plugin):
         review (``closing=True``) judges the capilogue's reply after the budget
         is spent: its gaps are only a rejection signal, never a repair prompt.
         """
-        path = str(state.plan_path) if state.plan_path is not None else "(none)"
-        prompt = _fill(
-            _REVIEW_PROMPT, plan=state.plan_text, plan_path=path, reply=reply.text
-        )
-        if closing:
-            prompt = f"{prompt}{_REVIEW_CLOSING}"
-        messages = [*session.messages, Message.context(prompt)]
         verdict: _Verdict | None = None
         used = 0
         try:
             # Toolset enumeration is inside the guard: a broken contributor
             # reports the review error instead of skipping the event.
             tools = self._review_tools(session, spec)
+            evidence = (
+                await self._evidence(session, spec, tools)
+                if tools
+                else "(tool-based evidence is disabled)"
+            )
+            path = str(state.plan_path) if state.plan_path is not None else "(none)"
+            prompt = _fill(
+                _REVIEW_PROMPT,
+                plan=state.plan_text,
+                plan_path=path,
+                evidence=evidence,
+                reply=reply.text or "(no final reply)",
+            )
+            if closing:
+                prompt = f"{prompt}{_REVIEW_CLOSING}"
+            messages = [*session.messages, Message.context(prompt)]
             # The turn's own spec, with only the review system prompt swapped
             # in: generation caps and sampling stay the deployment's, so a
             # provider's accepted parameter names are never guessed here. A
