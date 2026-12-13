@@ -16,6 +16,7 @@ members = [
     "coco-context",
     "coco-history",
     "coco-instruction",
+    "coco-meter",
     "coco-monitor",
     "coco-provider-anthropic",
     "coco-provider-openai",
@@ -469,6 +470,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "coco-meter"
+version = "0.1.0"
+source = { editable = "packages/coco-meter" }
+dependencies = [
+    { name = "coco-api" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "coco-api", editable = "packages/coco-api" }]
+
+[[package]]
 name = "coco-monitor"
 version = "0.1.0"
 source = { editable = "packages/coco-monitor" }
@@ -614,6 +626,7 @@ dependencies = [
     { name = "coco-context" },
     { name = "coco-history" },
     { name = "coco-instruction" },
+    { name = "coco-meter" },
     { name = "coco-monitor" },
     { name = "coco-provider-anthropic" },
     { name = "coco-provider-openai" },
@@ -647,6 +660,7 @@ requires-dist = [
     { name = "coco-context", editable = "packages/coco-context" },
     { name = "coco-history", editable = "packages/coco-history" },
     { name = "coco-instruction", editable = "packages/coco-instruction" },
+    { name = "coco-meter", editable = "packages/coco-meter" },
     { name = "coco-monitor", editable = "packages/coco-monitor" },
     { name = "coco-provider-anthropic", editable = "packages/coco-provider-anthropic" },
     { name = "coco-provider-openai", editable = "packages/coco-provider-openai" },

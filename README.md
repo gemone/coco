@@ -50,7 +50,7 @@ down whatever the plugins registered.
 |:---|:---|
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
-| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning` |
+| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning`, `coco-meter` |
 | cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
@@ -80,6 +80,8 @@ packages/
   coco-auto-learning/       plugin: project memory — captures the operator's
                 turns under .agents/coco, distills them with an optional model,
                 and registers the memory into the conversation
+  coco-meter/               plugin: a Model facade that counts Message.usage
+                and a read-only meter tool reporting the running tally
 ```
 
 Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace

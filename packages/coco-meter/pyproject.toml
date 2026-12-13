@@ -1,0 +1,27 @@
+# The meter plugin: a Model facade that counts token usage and a read-only
+# tool that reports the tally. Depends on the contract (coco-api) -- never on
+# the application or the core.
+
+[project]
+name = "coco-meter"
+version = "0.1.0"
+description = "A Model facade that counts token usage, with a read-only tool reporting the tally."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "coco-api",
+]
+
+[project.entry-points."coco.plugins"]
+meter = "coco.meter:MeterModel"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true
