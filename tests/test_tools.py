@@ -21,6 +21,8 @@ import anyio
 import pytest
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
+from coco.api.models import Session
+from coco.api.provider import ModelSpec
 from coco.api.tools import Tool
 from coco.core.config import load
 from coco.core.plan import plan_for
@@ -29,6 +31,9 @@ from coco.tools import builtin
 from conftest import assembly, plan_of, real_ctx
 
 pytestmark = pytest.mark.anyio
+
+SESSION = Session(id="session")
+SPEC = ModelSpec(id="scripted")
 
 
 def footer(text: str) -> str:
@@ -440,7 +445,7 @@ async def test_coding_tools_reads_the_timeout_cap_from_its_config_section():
 
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
-        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        tools = [tool for contributed in ctx.hook.tools(session=SESSION, spec=SPEC) for tool in contributed]
         command = next(tool for tool in tools if tool.name == "run_command")
         out = await command.run({"command": "true", "timeout": 6})
         assert out.startswith("(timeout capped at 5s of the requested 6s")
@@ -666,7 +671,7 @@ async def test_the_agent_profile_aggregates_the_seven_tools_through_the_hook(coc
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
-        names = sorted(t.name for ts in ctx.hook.tools() for t in ts)
+        names = sorted(t.name for ts in ctx.hook.tools(session=SESSION, spec=SPEC) for t in ts)
 
     assert names == [
         "browser",
@@ -1643,7 +1648,7 @@ async def test_the_assembled_run_command_serves_a_simple_read(tmp_path, monkeypa
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
-        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        tools = [tool for contributed in ctx.hook.tools(session=SESSION, spec=SPEC) for tool in contributed]
         command = next(tool for tool in tools if tool.name == "run_command")
         out = await command.run({"command": "cat notes.txt"})
 
@@ -1657,7 +1662,7 @@ async def test_intercept_commands_false_turns_the_policy_off(tmp_path, monkeypat
 
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
-        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        tools = [tool for contributed in ctx.hook.tools(session=SESSION, spec=SPEC) for tool in contributed]
         command = next(tool for tool in tools if tool.name == "run_command")
         out = await command.run({"command": "echo hi > out.txt"})
 
@@ -1695,7 +1700,7 @@ async def test_a_numeric_string_timeout_cap_converts(tmp_path, monkeypatch):
 
     async with assembly(plan_of(builtin.CodingTools, config=config), config=config) as (ctx, asm):
         await asm.setup_all()
-        tools = [tool for contributed in ctx.hook.tools() for tool in contributed]
+        tools = [tool for contributed in ctx.hook.tools(session=SESSION, spec=SPEC) for tool in contributed]
         command = next(tool for tool in tools if tool.name == "run_command")
         out = await command.run({"command": "true", "timeout": 6})
 
@@ -2159,7 +2164,7 @@ async def test_the_assembly_hands_the_write_tools_the_after_write_relay(tmp_path
 
     async with assembly(plan) as (ctx, asm):
         await asm.setup_all()
-        tools = {tool.name: tool for contributed in ctx.hook.tools() for tool in contributed}
+        tools = {tool.name: tool for contributed in ctx.hook.tools(session=SESSION, spec=SPEC) for tool in contributed}
         out = await tools["write_file"].run({"path": "f.txt", "content": "a\nb\n"})
         edit = await tools["edit_file"].run(
             {"path": "f.txt", "old_string": "b", "new_string": "c"}

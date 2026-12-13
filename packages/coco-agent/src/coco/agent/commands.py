@@ -11,13 +11,23 @@ from collections.abc import Mapping
 from typing import Any
 
 from coco.agent import state
+from coco.agent.capabilities import Toolset
 from coco.api.commands import CommandPlugin
 from coco.api.config import AppConfig
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
+from coco.api.models import Session
+from coco.api.provider import ModelSpec
 from coco.core.config import load
 from coco.core.paths import config_file, project_config_file
 from coco.core.yaml import read_yaml, write_yaml
+
+#: The listing has no turn behind it, while the tools hook requires the
+#: conversation and resolved model a turn runs with. These placeholders name
+#: what is true -- there is no conversation and no model selection -- so a
+#: contributor that specializes on either still answers for a context.
+_LISTING_SESSION = Session(id="(listing)")
+_LISTING_SPEC = ModelSpec(id="(listing)")
 
 #: The argument that clears the effort instead of setting one: levels are
 #: provider-defined, so no fixed vocabulary can name "unset" safely.
@@ -25,15 +35,25 @@ _CLEAR = "-"
 
 
 class ToolsCommand:
-    """``/tools``: the aggregated toolset, one line per tool."""
+    """``/tools``: the toolset the model may call, one line per tool."""
 
     name = "tools"
-    summary = "list the aggregated toolset"
+    summary = "list the toolset the model may call"
 
     async def run(self, ctx: Context, arguments: str) -> str | None:
-        caller = getattr(ctx.hook, "tools", None)
-        contributed = caller() if caller is not None else ()
-        tools = tuple(tool for batch in contributed for tool in batch)
+        toolset = ctx.try_select(Toolset)
+        if toolset is not None:
+            # The loop owns the effective toolset: the aggregation with the
+            # profile's exclusions applied.
+            tools = toolset.tools(ctx, _LISTING_SESSION, _LISTING_SPEC)
+        else:
+            caller = getattr(ctx.hook, "tools", None)
+            contributed = (
+                caller(session=_LISTING_SESSION, spec=_LISTING_SPEC)
+                if caller is not None
+                else ()
+            )
+            tools = tuple(tool for batch in contributed for tool in batch)
         if not tools:
             return "(no tools)"
         return "\n".join(

@@ -5,7 +5,9 @@ The built-in coco coding tools: seven tools over the working tree --
 The file tools are the way to read and change files; `run_command` runs
 programs and pipelines. Their schemas describe every parameter, because the
 wire schema is the only account of a parameter the model gets.
-Depends only on `coco-api` -- the tools extension point -- plus `anyio` for
+Depends only on `coco-api` -- the tools extension point
+(`ToolsSpec.tools(session, spec)`, which hands a contributor the turn's
+conversation and resolved model) -- plus `anyio` for
 worker threads, `trafilatura` for the web tools' extraction, and registers
 through the same `coco.plugins` entry point any third-party toolset would use.
 The web tools ride the same entry-point mechanism under their own key,

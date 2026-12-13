@@ -30,6 +30,7 @@ from coco.api.errors import (
 )
 from coco.api.hooks import (
     PLUGGY_PROJECT,
+    FinishSpec,
     HistorySpec,
     SystemSpec,
     ToolReviewSpec,
@@ -100,6 +101,7 @@ __all__ = [
     "Event",
     "EventHandler",
     "EventKind",
+    "FinishSpec",
     "HistorySpec",
     "ImagePart",
     "Message",

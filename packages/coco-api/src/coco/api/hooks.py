@@ -13,8 +13,9 @@ Hooks are synchronous unless their spec is an ``async def``: pluggy calls
 implementations and gathers results on the synchronous path, so an async
 implementation against a synchronous spec would hand the caller an awaitable
 nobody awaits -- the core's registration guard enforces the pairing. The
-async hooks are ``SessionSpec.session_context`` and
-``ToolReviewSpec.review_tool``: pluggy hands the caller one coroutine per
+async hooks are ``SessionSpec.session_context``, ``ToolReviewSpec.review_tool``,
+``CommandRuleSpec.command_rule`` and ``FinishSpec.review_finish``: pluggy
+hands the caller one coroutine per
 implementation, and the caller awaits them one by one, taking the first
 non-``None`` as the answer. Discovery that must await finishes in ``setup``
 and is cached, leaving the hook to read that cache.
@@ -157,6 +158,39 @@ class ToolReviewSpec:
         model: Model,
         spec: ModelSpec,
     ) -> ToolVerdict | None:
+        ...
+
+
+class FinishSpec:
+    """Extension point: judge a tool-less reply before it commits.
+
+    The caller is the loop, right before a reply with no tool calls would end
+    the turn. ``reply`` is the candidate final answer, ``session`` the
+    conversation it would land in, ``spec`` the resolved model the turn ran
+    with, and ``model`` the adapter it ran on -- the same one, so a reviewer
+    that calls a model (say a task's own check) reaches the provider the turn
+    used. A non-empty string is a correction: the reply is not committed,
+    the model gets the text as a call-time-only prompt, and the turn takes
+    another call. ``None`` accepts the reply; an empty string is treated as
+    ``None``. The spec is an ``async def`` -- that is how the core's
+    registration guard knows the implementations may await (the reviewer may
+    call a model, say a task's own check). pluggy hands the caller one
+    coroutine per implementation, and the caller awaits them one by one in the
+    order pluggy delivers them, taking the first non-``None`` as the answer;
+    the coroutines after it are closed.
+
+    The hook is fail-open: an implementation that raises is reported as an
+    ``ERROR`` event with category ``finish_gate`` and the reply is accepted --
+    a broken gate must not hold a turn open. The capilogue's closing reply is
+    not consulted: the round budget is already spent, and rejecting the close
+    would contradict what the close is for. A hook with no implementations
+    accepts every reply.
+    """
+
+    @hookspec
+    async def review_finish(
+        self, session: Session, spec: ModelSpec, reply: Message, model: Model
+    ) -> str | None:
         ...
 
 
@@ -338,7 +372,11 @@ class TurnSnapshot:
     is work, and polling it with the same call is how that work is watched);
     ``background_running`` -- live background tasks across every tool plugin;
     ``observations`` -- the latest round's executed and refused calls, in
-    execution order.
+    execution order; ``input_tokens`` and ``output_tokens`` -- the token
+    accounting every model call up to this snapshot reported, summed,
+    including discarded attempts. The capilogue runs after the last snapshot
+    and contributes to none; its own accounting rides its commit's
+    ``ASSISTANT_FINISHED``. A call that reported no usage contributes zero.
     """
 
     rounds: int
@@ -351,6 +389,8 @@ class TurnSnapshot:
     max_repeat: int
     background_running: int
     observations: tuple[ToolObservation, ...]
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 @dataclass(frozen=True)

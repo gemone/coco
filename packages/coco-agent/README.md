@@ -4,7 +4,10 @@ The agent application over the coco core: a tool-round loop with permissions
 and approvals, a chat front, and a chat command -- all wired in as extensions
 the core never imports.
 
-- `agent-loop` provides this application's own `Loop` protocol as `"simple"`.
+- `agent-loop` provides this application's own `Loop` protocol as `"simple"`,
+  and a `Toolset` capability as `"simple"` beside it: the loop owns the
+  effective toolset, so a listing of the tools shows what the model may call
+  rather than what the tool plugins contribute.
   The driver hands each turn the selected `Model` adapter and its resolved
   `ModelSpec`; the loop stores neither. One turn: model calls and tool rounds
   until a plain reply. Each round resolves every tool call in order -- permission policy,
@@ -17,15 +20,25 @@ the core never imports.
   | field | default | constraint | notes |
   |:---|:---|:---|:---|
   | `max_rounds` | 40 | at least 1 | tool rounds per turn; a reply still wanting tools at the limit gets one closing round without them |
+  | `tools_exclude` | `()` | tool names | removes aggregated tools by name; an excluded tool never reaches the model's schema, and a ledger call naming it answers as an unknown tool |
+  | `tool_guidance` | true | bool | false leaves the `# tool guidance` fragment out of the system prompt |
   | `permissions` | `{}` | tool -> `allow` / `ask` / `deny` | an unlisted read-only tool behaves as `allow`, the rest as `ask` |
   | `allow`, `deny` | `[]` | a bare string or a `{command, path}` table | shell-command rules; `command` names a head (exact or `:*` prefix), `path` scopes the rule to one directory |
   | `builtin_rules` | true | bool | adds the built-in read-only inspection set to the allow side; false leaves only the configured rules |
   | `strict_final_answer` | false | bool | the loop judges the final reply by its shape (below) |
   | `reply_retries` | 2 | at least 0 | corrective calls one attempt pair may spend on an unusable tool-less reply; every committed round re-arms the budget, 0 closes on the marker at once |
+  | `finish_retries` | 1 | at least 0 | corrective calls the final-answer gate may spend on rejected tool-less replies; every committed round re-arms the budget, 0 disables the gate |
   | `tool_result_chars` | 16000 | at least 0 | clips one tool result into the ledger head-and-tail around a `…(clipped N chars)` marker; 0 disables |
   | `rate_limit_retries` | 4 | at least 0 | waits one model call makes after a rate limit; 0 disables the waits |
   | `rate_limit_base_seconds` | 2.0 | at least 0 | the first wait; each retry doubles it, capped at 60 s |
   | `reply_tool_calls` | 32 | at least 1 | tool calls one reply may carry; a call past the cap does not run -- its result text says so, and the next model call carries a re-plan note |
+
+  The toolset is aggregated fresh each round from every `tools` contributor,
+  then filtered by name: `tools_exclude` is the profile's way to remove a
+  tool a listed plugin contributes without dropping the plugin, and a name
+  nothing contributes is ignored. The same profiles that unload tools can set
+  `tool_guidance: false` when the contributed guidance would still name a
+  tool the model can no longer call.
 
   The shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows)
   and the compound command splits quote-aware on its separator row; `python -m
@@ -56,11 +69,23 @@ the core never imports.
   call's result names the cap and the count, the rest a short marker, and the
   next model call carries one line asking for a re-plan. Dropped calls and
   repeats still land as tool messages with a started/finished pair, so the
-  ledger stays balanced and the rail complete. The turn emits `TURN_STARTED`,
+  ledger stays balanced and the rail complete. Before a tool-less reply
+  commits, the loop consults the final-answer gate
+  (`coco.api.hooks.FinishSpec.review_finish`): a non-empty correction keeps
+  the reply out of the ledger, sends the text as a call-time-only prompt, and
+  takes another call; `None` accepts. The budget is `finish_retries` per
+  attempt pair, and a gate that raises reports an `ERROR` with category
+  `finish_gate` and accepts the reply -- fail-open, like the tool review. The
+  capilogue's closing reply is not consulted: the round budget is already
+  spent, and rejecting the close would contradict what the close is for. The
+  turn emits `TURN_STARTED` (naming the session and model),
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
   `TOOL_STARTED`, `TOOL_FINISHED`, `GUARD` and `TURN_FINISHED` on one causal
-  chain. `GUARD` reports a turn guard's applied `action` (`nudge` or `stop`),
-  its `reason`, and the snapshot counts at that instant.
+  chain. A committed `ASSISTANT_FINISHED` names its model and carries the
+  call's token counts when reported; a finish that closes a discarded attempt
+  keeps the reply alone. `GUARD` reports a turn guard's applied
+  `action` (`nudge` or `stop`), its `reason`, and the snapshot counts --
+  token totals included -- at that instant.
   Every model call streams: the loop buffers reasoning and body fragments
   separately, flushes the pending buffer when the kind switches, and coalesces
   each kind at 64 characters or 100 ms into `ASSISTANT_REASONING` or
@@ -240,8 +265,9 @@ the core never imports.
   are their own distributions: `coco-provider-openai` (Chat Completions and
   Responses) and `coco-provider-anthropic` (Messages).
 - Tools come from the `coco-tools` distribution. The loop aggregates the
-  `tools` extension point (`coco.api.tools`) fresh each round, so a
-  third-party toolset joins the same way. `run_command` refuses heredoc-fed
+  `tools` extension point (`coco.api.tools`, `tools(session, spec)`) fresh
+  each round with the turn's session and resolved model, so a
+  third-party toolset joins the same way and may specialize on either. `run_command` refuses heredoc-fed
   content before anything else runs (`shell heredoc input is intercepted:
   write the content with write_file, then run the file`) -- content goes into
   a file first; arithmetic shifts and a quoted `<<` are not heredocs. A `cd`,
@@ -255,7 +281,7 @@ one `coco.commands` entry point the core CLI discovers at startup registers
 both -- against the same session. `coco chat` reads one turn per line and prints each reply;
 `/model <provider>/<model>` selects a configured model in either entry,
 `/reload` re-reads configuration and credentials, `/tools` (a plugin command)
-lists the aggregated toolset, `/sessions` switches saved sessions, `/compact`
+lists the toolset the model may call, `/sessions` switches saved sessions, `/compact`
 folds the conversation through the `session_context` extension point, `/quit`
 leaves. `--resume <id-prefix>` resumes a saved session, `--new` starts fresh,
 and the terminal entry starts fresh by default. `coco agent` refuses to start

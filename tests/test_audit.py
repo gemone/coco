@@ -442,7 +442,9 @@ async def test_a_truncated_empty_reply_recovers_with_one_corrective_message():
     assistant_finishes = [
         e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED
     ]
-    assert [e.detail for e in assistant_finishes] == [{"reply": "the answer"}], (
+    assert [e.detail for e in assistant_finishes] == [
+        {"reply": "the answer", "model": "scripted"}
+    ], (
         "one finish for the committed retry; the discarded attempt has none"
     )
 
@@ -710,8 +712,8 @@ async def test_a_retry_supplied_tool_call_continues_the_turn():
         e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED
     ]
     assert [e.detail for e in assistant_finishes] == [
-        {"reply": ""},  # the retry's structured call, committed with no body
-        {"reply": "the answer"},
+        {"reply": "", "model": "scripted"},  # the retry's structured call, committed with no body
+        {"reply": "the answer", "model": "scripted"},
     ], "one finish per committed reply"
 
 
@@ -996,7 +998,7 @@ async def test_a_wrapped_final_answer_is_asked_for_once_and_the_bare_one_lands()
 
     assert outcome.failure is None
     finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
-    assert finishes[-1].detail == {"reply": "$8.00"}
+    assert finishes[-1].detail == {"reply": "$8.00", "model": "scripted"}
     corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
     assert corrections == [
         {"text": _FINAL_ANSWER_NUDGE, "reason": "final_answer_multiline"}
@@ -1016,7 +1018,7 @@ async def test_a_bare_final_answer_needs_no_correction():
     assert outcome.failure is None
     assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
     finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
-    assert finishes[-1].detail == {"reply": "8"}
+    assert finishes[-1].detail == {"reply": "8", "model": "scripted"}
 
 
 async def test_a_verbose_reply_lands_when_strict_final_answer_is_off():
@@ -1025,7 +1027,7 @@ async def test_a_verbose_reply_lands_when_strict_final_answer_is_off():
     assert outcome.failure is None
     assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
     finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
-    assert finishes[-1].detail == {"reply": "**8**"}
+    assert finishes[-1].detail == {"reply": "**8**", "model": "scripted"}
 
 
 async def test_an_unusable_correction_keeps_the_wrapped_answer():
@@ -1039,7 +1041,7 @@ async def test_an_unusable_correction_keeps_the_wrapped_answer():
 
     assert outcome.failure is None
     finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
-    assert finishes[-1].detail == {"reply": "**8**"}
+    assert finishes[-1].detail == {"reply": "**8**", "model": "scripted"}
 
 
 # --- the capilogue round ------------------------------------------------------------
@@ -1329,6 +1331,8 @@ async def test_a_guard_nudge_is_call_time_only_and_a_second_verdict_stops():
         "elapsed_seconds",
         "no_progress_streak",
         "max_repeat",
+        "input_tokens",
+        "output_tokens",
     }
     assert guards[0].detail is not None and guards[0].detail["rounds"] == 1
     assert guards[1].detail is not None and guards[1].detail["no_progress_streak"] == 1

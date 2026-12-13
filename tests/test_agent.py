@@ -20,8 +20,9 @@ import pluggy
 import pytest
 from msgspec.structs import replace
 from coco.agent.bridge import Bridge
-from coco.agent.capabilities import Console, Gate, Loop
+from coco.agent.capabilities import Console, Gate, Loop, Toolset
 from coco.agent.cli import register
+from coco.agent.commands import BuiltinCommands
 from coco.agent.loop import AgentLoop, _approval_preview
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
@@ -35,6 +36,7 @@ from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderEr
 from coco.api.hooks import (
     PLUGGY_PROJECT,
     CommandRuleSpec,
+    FinishSpec,
     HistorySpec,
     SessionSpec,
     SystemSpec,
@@ -65,7 +67,7 @@ from coco.core.plan import plan_for
 from coco.core.resolve import solve
 from coco.core.yaml import read_yaml, write_yaml
 from coco.sessions import SessionStore
-from conftest import TEST_PROFILE, assembly, entry, plan_of, real_ctx, set_up
+from conftest import TEST_PROFILE, assembly, entry, plan_from, plan_of, real_ctx, set_up
 from typer.testing import CliRunner
 
 pytestmark = pytest.mark.anyio
@@ -194,7 +196,12 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         "trace",
         "work-guard",
     ]
-    assert plan.selected == {Loop: "simple", Sessions: "sessions", ReviewGuard: "auto-review"}
+    assert plan.selected == {
+        Loop: "simple",
+        Toolset: "simple",
+        Sessions: "sessions",
+        ReviewGuard: "auto-review",
+    }
 
 
 def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
@@ -264,9 +271,9 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
     assert session.messages[-1].content == "echo: hi"
     assert session.messages[-1].reasoning is None, "the echo adapter streams no thinking"
     assert [(e.kind, e.detail) for e in events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "echo"}),
         (EventKind.ASSISTANT_DELTA, {"text": "echo: hi"}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": "echo: hi"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "echo: hi", "model": "echo"}),
         (EventKind.TURN_FINISHED, {"reply": "echo: hi"}),
     ]
     assert len({e.trace_id for e in events}) == 1, "the turn is one causal chain"
@@ -282,7 +289,7 @@ async def test_a_usage_reporting_reply_rides_the_finished_detail():
 
     finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
     assert [e.detail for e in finishes] == [
-        {"reply": "done", "input_tokens": 12, "output_tokens": 34}
+        {"reply": "done", "model": "scripted", "input_tokens": 12, "output_tokens": 34}
     ]
 
 
@@ -2339,6 +2346,74 @@ class ThingTools(ToolPlugin):
         return [ThingTools.read_thing, ThingTools.write_thing]
 
 
+class ContextTool(ThingTool):
+    """A stub whose name marks it as the context-aware contributor's own."""
+
+    name = "ctx_thing"
+    ran_with: ClassVar[list[dict[str, Any]]] = []
+
+
+class ContextTools(ToolPlugin):
+    """Contributes a tool and guidance through hooks that declare the turn
+    context: each records the session and model it was handed."""
+
+    contexts: ClassVar[list[tuple[str, str, str]]] = []
+
+    @hookimpl
+    def tools(self, session: Session, spec: ModelSpec) -> list[Tool]:
+        type(self).contexts.append(("tools", session.id, spec.id))
+        return [ContextTool()]
+
+    @hookimpl
+    def tool_guidance(self, session: Session, spec: ModelSpec) -> list[str]:
+        type(self).contexts.append(("guidance", session.id, spec.id))
+        return [f"use it on {spec.id}"]
+
+
+class FinishReview(Plugin):
+    """A final-answer gate double: records each candidate and answers the next
+    scripted correction -- ``None`` once the script is spent; ``raises`` turns
+    every consultation into a failure."""
+
+    provides = ()
+
+    corrections: ClassVar[list[str | None]] = []
+    seen: ClassVar[list[tuple[str, str, str]]] = []
+    raises: ClassVar[bool] = False
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(FinishSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    async def review_finish(
+        self, session: Session, spec: ModelSpec, reply: Message
+    ) -> str | None:
+        type(self).seen.append((session.id, spec.id, reply.text))
+        if type(self).raises:
+            raise RuntimeError("broken gate")
+        return type(self).corrections.pop(0) if type(self).corrections else None
+
+
+class DeclinesFinish(Plugin):
+    """A finish gate that always declines, for delivery-order tests. Its
+    implementation declares only ``reply``, proving pluggy's subset pass on
+    an async hook too."""
+
+    provides = ()
+
+    seen: ClassVar[list[str]] = []
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(FinishSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    async def review_finish(self, reply: Message) -> str | None:
+        type(self).seen.append(reply.text)
+        return None
+
+
 class StrictTool(ThingTool):
     """A stub with a real schema: the loop's missing-argument refusal reads
     its ``required`` list and its properties' descriptions. It declares one
@@ -2551,6 +2626,7 @@ async def scripted_turn(
     guard: type[RecordingGuard] | Sequence[type[RecordingGuard]] | None = None,
     system_plugins: Sequence[type[Plugin]] = (),
     history_plugins: Sequence[type[Plugin]] = (),
+    finish_plugins: Sequence[type[Plugin]] = (),
     history_seed: Sequence[Message] = (),
     bus: EventBus | None = None,
 ) -> TurnOutcome:
@@ -2559,7 +2635,8 @@ async def scripted_turn(
     a reviewer double plugin, ``guard`` joins one turn-guard double or several
     (their snapshots reset, their verdicts left as the test scripted them),
     ``system_plugins`` and ``history_plugins`` join prompt and ledger
-    contributors, ``history_seed`` preloads the ledger after the request,
+    contributors, ``finish_plugins`` join final-answer gate contributors,
+    ``history_seed`` preloads the ledger after the request,
     ``plugin_config`` adds sections for the assembled plugins (a system plugin
     is keyed ``system-<index>``), and ``bus`` swaps the event bus. The model is
     not assembled: the driver hands the loop an adapter per turn, so a bare
@@ -2610,6 +2687,8 @@ async def scripted_turn(
         found[f"system-{index}"] = entry(f"system-{index}", plugin)
     for index, plugin in enumerate(history_plugins):
         found[f"history-{index}"] = entry(f"history-{index}", plugin)
+    for index, plugin in enumerate(finish_plugins):
+        found[f"finish-{index}"] = entry(f"finish-{index}", plugin)
     app = AppConfig(
         plugin_config={"agent-loop": dict(loop_config or {}), **(plugin_config or {})}
     )
@@ -2633,11 +2712,16 @@ async def scripted_turn(
 
 
 def settled(detail: Mapping[str, str] | None) -> dict[str, str] | None:
-    """``detail`` without ``duration``: the loop times executed calls, so a
-    finish detail stays shape-stable for exact comparison."""
+    """``detail`` without its volatile keys: the loop times executed calls and
+    stamps the model on a committed finish, so a finish detail stays
+    shape-stable for exact comparison."""
     if detail is None:
         return None
-    return {key: value for key, value in detail.items() if key != "duration"}
+    return {
+        key: value
+        for key, value in detail.items()
+        if key not in ("duration", "model")
+    }
 
 
 class BaseSystem(Plugin):
@@ -2715,6 +2799,84 @@ async def test_tool_guidance_joins_the_system_prompt():
         Message.agent("ok"), tool_plugin=ThingTools, system_plugins=(BaseSystem,)
     )
     assert "# tool guidance" not in (ScriptedModel.specs_seen[-1].system or "")
+
+
+async def test_tool_guidance_can_be_switched_off():
+    """``tool_guidance: false`` leaves the contributed lines out of the prompt;
+    the fragments themselves still join."""
+    await scripted_turn(
+        Message.agent("ok"),
+        tool_plugin=GuidedTools,
+        system_plugins=(BaseSystem,),
+        loop_config={"tool_guidance": False},
+    )
+
+    system = ScriptedModel.specs_seen[-1].system or ""
+    assert system == "BASE RULES"
+
+
+async def test_an_excluded_tool_is_absent_from_every_rounds_toolset():
+    """``tools_exclude`` filters the aggregated toolset by name: the removed
+    tool's schema never reaches the model, while the rest stay."""
+    await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("done"),
+        loop_config={"tools_exclude": ["write_thing"]},
+    )
+
+    assert len(ScriptedModel.tools_seen) == 2
+    for tools in ScriptedModel.tools_seen:
+        assert {tool.name for tool in tools or ()} == {"read_thing"}
+
+
+async def test_a_call_to_an_excluded_tool_answers_as_an_unknown_tool():
+    """The filter is the only door: a ledger call naming the removed tool
+    resolves to nothing and gets the loop's unknown-tool result."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="write_thing"),)),
+        Message.agent("done"),
+        loop_config={"tools_exclude": ["write_thing"]},
+    )
+
+    assert outcome.session.messages[2].content == "(unknown tool: write_thing)"
+    assert WriteTool.ran_with == []
+    assert outcome.session.messages[-1].content == "done"
+
+
+async def test_unknown_excluded_names_are_ignored():
+    """A profile may name a tool the current assembly never contributes; that
+    is not an error, and it removes nothing."""
+    await scripted_turn(
+        Message.agent("ok"),
+        loop_config={"tools_exclude": ["no_such_tool"]},
+    )
+
+    [tools] = ScriptedModel.tools_seen
+    assert {tool.name for tool in tools or ()} == {"read_thing", "write_thing"}
+
+
+async def test_the_tools_listing_names_the_tools_the_model_may_call():
+    """``/tools`` lists the effective toolset: the loop owns it, so a tool
+    the profile excluded does not appear -- the model cannot call it."""
+    app = AppConfig(plugin_config={"agent-loop": {"tools_exclude": ["write_thing"]}})
+    found = {
+        "agent-loop": entry("agent-loop", AgentLoop),
+        "thing-tools": entry("thing-tools", ThingTools),
+        "agent-commands": entry("agent-commands", BuiltinCommands),
+    }
+    async with assembly(plan_from(found, config=app), config=app) as (ctx, asm):
+        await asm.setup_all()
+        [command] = [
+            command
+            for batch in ctx.hook.commands()
+            for command in batch
+            if command.name == "tools"
+        ]
+        listing = await command.run(ctx, "")
+
+    assert listing is not None
+    assert "write_thing" not in listing
+    assert "read_thing" in listing
 
 
 async def test_the_system_prompt_reaches_every_model_call_of_the_turn():
@@ -2929,7 +3091,7 @@ async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
     )
     assert ThingTool.ran_with == [{"x": 1}]
     assert [(e.kind, settled(e.detail)) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t"}),
         # The tool-only round finishes before the call it belongs to starts.
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
         (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": '{"x": 1}'}),
@@ -2942,6 +3104,338 @@ async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
     assert float(finish.detail["duration"]) >= 0.0, "the executed call is timed"
     assert ScriptedModel.on_delta_seen == [True, True], "every model call gets a sink"
     assert len({e.trace_id for e in outcome.events}) == 1, "the turn is one causal chain"
+
+
+async def test_tool_hooks_receive_the_turn_context():
+    """A contributor that declares ``session`` and ``spec`` is handed the
+    turn's conversation and resolved model -- on the tools hook and on the
+    guidance hook -- so it can specialize its contribution on either."""
+    ContextTools.contexts = []
+
+    outcome = await scripted_turn(Message.agent("done"), tool_plugin=ContextTools)
+
+    assert ContextTools.contexts == [
+        ("guidance", "t", "scripted"),
+        ("tools", "t", "scripted"),
+    ]
+    assert "use it on scripted" in (ScriptedModel.specs_seen[0].system or "")
+    assert outcome.session.messages[-1].text == "done"
+
+
+async def test_tools_aggregate_context_aware_and_zero_argument_implementations():
+    """The loop's call passes the context to every implementation; a
+    zero-argument contributor still lands in the aggregation, because pluggy
+    hands each implementation only the arguments it declares."""
+    found = {
+        "agent-loop": entry("agent-loop", AgentLoop),
+        "context-tools": entry("context-tools", ContextTools),
+        "plain-tools": entry("plain-tools", ThingTools),
+    }
+    plan = solve(list(found), found, AppConfig(), TEST_PROFILE)
+
+    async with assembly(plan) as (ctx, asm):
+        await asm.setup_all()
+        tools = list(
+            ctx.hook.tools(session=Session(id="s"), spec=ModelSpec(id="m"))
+        )
+
+    assert {tool.name for batch in tools for tool in batch} == {
+        "ctx_thing",
+        "read_thing",
+        "write_thing",
+    }
+
+
+async def test_the_turn_snapshot_sums_the_tokens_every_call_reported():
+    """The snapshot carries the turn's cumulative accounting: the main call,
+    the discarded incomplete-reply retry and every later call, so a cost guard
+    reads the whole spend rather than the surviving reply's."""
+    outcome = await scripted_turn(
+        replace(
+            Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+            usage={"input_tokens": 5, "output_tokens": 1},
+        ),
+        replace(
+            Message.agent(""),
+            finish_reason="stop",
+            usage={"input_tokens": 7, "output_tokens": 2},
+        ),
+        replace(
+            Message.agent("", tool_calls=(ToolCall(id="t2", name="read_thing"),)),
+            usage={"input_tokens": 11, "output_tokens": 3},
+        ),
+        Message.agent("done"),
+        guard=RecordingGuard,
+    )
+
+    assert outcome.failure is None
+    first, second = RecordingGuard.snapshots
+    assert (first.input_tokens, first.output_tokens) == (5, 1)
+    assert (second.input_tokens, second.output_tokens) == (23, 6), (
+        "the discarded incomplete retry's accounting is counted too"
+    )
+
+
+async def test_a_call_without_usage_contributes_zero_tokens():
+    await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("done"),
+        guard=RecordingGuard,
+    )
+
+    [snapshot] = RecordingGuard.snapshots
+    assert (snapshot.input_tokens, snapshot.output_tokens) == (0, 0)
+
+
+async def test_the_capilogue_reports_each_reply_to_the_token_accountant():
+    """The capilogue owns its two model calls, so it hands each returned reply
+    to the caller's accountant; the close and its strict-final retry both
+    count."""
+
+    class WrapModel:
+        async def complete(self, messages, *, spec, tools=(), on_delta=None):
+            return replace(
+                Message.agent("wrapping up"),
+                usage={"input_tokens": 3, "output_tokens": 4},
+            )
+
+    loop = AgentLoop()
+    reported: list[Message] = []
+    recorder = SimpleNamespace(emit=lambda event: None)
+
+    text = await loop._capilogue(
+        cast(Context, recorder),
+        Session(id="t"),
+        WrapModel(),
+        ModelSpec(id="m"),
+        base=Session(id="t"),
+        on_reply=reported.append,
+    )
+
+    assert text == "wrapping up"
+    assert [message.usage for message in reported] == [
+        {"input_tokens": 3, "output_tokens": 4}
+    ]
+
+
+async def test_a_rejected_finish_never_lands_and_the_gate_is_asked_again():
+    """A gate rejection is a transaction: the candidate emits no
+    ``ASSISTANT_FINISHED`` and never reaches the ledger, its corrective text
+    rides the next call only, and the reply that passes commits."""
+    FinishReview.corrections = ["quote the source"]
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("an answer"),
+        Message.agent("an answer with a source"),
+        finish_plugins=(FinishReview,),
+        loop_config={"finish_retries": 2},
+    )
+
+    assert [m.text for m in outcome.session.messages] == [
+        "hi",
+        "an answer with a source",
+    ]
+    assert FinishReview.seen == [
+        ("t", "scripted", "an answer"),
+        ("t", "scripted", "an answer with a source"),
+    ]
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [{"text": "quote the source", "reason": "finish_gate"}]
+    retries = [e.detail for e in outcome.events if e.kind is EventKind.RETRY]
+    assert retries == [{"reason": "finish_gate", "attempt": "1"}]
+    assert ScriptedModel.messages_seen[1][-1].text == "quote the source"
+    finishes = [
+        e.detail for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED
+    ]
+    assert finishes == [{"reply": "an answer with a source", "model": "scripted"}], (
+        "the rejected reply emits no finish"
+    )
+
+
+async def test_a_finish_gate_rejection_is_capped_by_finish_retries():
+    """The budget bounds the corrective calls; once it is spent the gate is
+    not consulted again and the reply commits anyway, so the gate cannot hold
+    the turn."""
+    FinishReview.corrections = ["still no", "still no"]
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("first"),
+        Message.agent("second"),
+        Message.agent("unused"),
+        finish_plugins=(FinishReview,),
+        loop_config={"finish_retries": 1},
+    )
+
+    assert len(ScriptedModel.messages_seen) == 2, "one corrective call, then accept"
+    assert outcome.session.messages[-1].text == "second"
+    assert FinishReview.seen == [("t", "scripted", "first")], (
+        "a spent budget does not consult the gate again"
+    )
+    retries = [e.detail for e in outcome.events if e.kind is EventKind.RETRY]
+    assert retries == [{"reason": "finish_gate", "attempt": "1"}]
+
+
+async def test_a_committed_tool_round_re_arms_the_finish_gate():
+    """The budget is per attempt pair, not per turn: a committed round arms
+    the gate again, so a later candidate still earns its corrective call."""
+    FinishReview.corrections = ["fix one", "fix two"]
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("bad one"),
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("bad two"),
+        Message.agent("good"),
+        finish_plugins=(FinishReview,),
+        loop_config={"finish_retries": 1},
+    )
+
+    assert outcome.session.messages[-1].text == "good"
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": "fix one", "reason": "finish_gate"},
+        {"text": "fix two", "reason": "finish_gate"},
+    ]
+    assert [m.text for m in outcome.session.messages].count("bad one") == 0
+    assert [m.text for m in outcome.session.messages].count("bad two") == 0
+
+
+async def test_a_broken_finish_gate_reports_and_accepts_the_reply():
+    """A gate that raises is fail-open: the reply commits, and the failure
+    lands as an ``ERROR`` with category ``finish_gate`` -- never as a
+    correction."""
+    FinishReview.corrections = []
+    FinishReview.raises = True
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("answer"), finish_plugins=(FinishReview,)
+    )
+    FinishReview.raises = False
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "answer"
+    errors = [e.detail for e in outcome.events if e.kind is EventKind.ERROR]
+    assert errors == [
+        {
+            "category": "finish_gate",
+            "text": "(finish review unavailable: broken gate)",
+        }
+    ]
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+
+
+async def test_finish_retries_zero_skips_the_gate():
+    """``0`` disables the review: the gate is never asked and every reply
+    commits as it did before the extension point existed."""
+    FinishReview.corrections = ["no"]
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("answer"),
+        finish_plugins=(FinishReview,),
+        loop_config={"finish_retries": 0},
+    )
+
+    assert FinishReview.seen == []
+    assert outcome.session.messages[-1].text == "answer"
+
+
+async def test_a_finish_rejection_restarts_the_strict_final_pass():
+    """A rejected answer leaves the replacement a fresh candidate: with
+    ``strict_final_answer`` on, the new answer earns its own bare-form
+    correction even though the rejected one already spent the pass."""
+    FinishReview.corrections = ["cite the source"]
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("first\nsecond"),
+        Message.agent("terse"),
+        Message.agent("third\nfourth"),
+        Message.agent("final"),
+        finish_plugins=(FinishReview,),
+        loop_config={"strict_final_answer": True},
+    )
+
+    assert outcome.session.messages[-1].text == "final"
+    reasons = [
+        e.detail.get("reason")
+        for e in outcome.events
+        if e.kind is EventKind.CORRECTION and e.detail
+    ]
+    assert reasons == [
+        "final_answer_multiline",
+        "finish_gate",
+        "final_answer_multiline",
+    ]
+
+
+async def test_the_capilogue_close_is_not_offered_to_the_finish_gate():
+    """A turn that spends its round budget closes with one tool-less call; the
+    closing answer commits without the gate, so a rejection cannot reopen a
+    spent budget."""
+    FinishReview.corrections = ["no"]
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("", tool_calls=(ToolCall(id="t2", name="read_thing"),)),
+        Message.agent("closing"),
+        finish_plugins=(FinishReview,),
+        loop_config={"max_rounds": 1},
+    )
+
+    assert FinishReview.seen == []
+    assert outcome.session.messages[-1].text == "closing"
+    assert not [
+        e
+        for e in outcome.events
+        if e.kind is EventKind.CORRECTION
+        and e.detail
+        and e.detail.get("reason") == "finish_gate"
+    ]
+
+
+async def test_an_empty_finish_answer_declines():
+    """An empty string is a decline, not a correction: the reply commits and
+    nothing rides the next call."""
+    FinishReview.corrections = [""]
+    FinishReview.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("answer"), finish_plugins=(FinishReview,)
+    )
+
+    assert FinishReview.seen == [("t", "scripted", "answer")]
+    assert outcome.session.messages[-1].text == "answer"
+    assert not [e for e in outcome.events if e.kind is EventKind.CORRECTION]
+
+
+async def test_the_first_finish_gate_answer_wins():
+    """Implementations are awaited in delivery order and the first non-None
+    answer wins: a declining gate moves the review on, and the answering
+    gate's correction rides the next call."""
+    FinishReview.corrections = ["fix it"]
+    FinishReview.seen = []
+    DeclinesFinish.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("first"),
+        Message.agent("second"),
+        finish_plugins=(FinishReview, DeclinesFinish),
+        loop_config={"finish_retries": 2},
+    )
+
+    assert DeclinesFinish.seen == ["first", "second"]
+    assert FinishReview.seen == [
+        ("t", "scripted", "first"),
+        ("t", "scripted", "second"),
+    ]
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [{"text": "fix it", "reason": "finish_gate"}]
+    assert outcome.session.messages[-1].text == "second"
 
 
 async def test_a_deny_policy_answers_the_call_without_running_the_tool():
@@ -3439,6 +3933,7 @@ def _loop_plan(loop_config: Mapping[str, Any]) -> Any:
         ({"tool_result_chars": True}, "$.tool_result_chars"),
         ({"reply_tool_calls": 0}, "$.reply_tool_calls"),
         ({"reply_retries": -1}, "$.reply_retries"),
+        ({"finish_retries": -1}, "$.finish_retries"),
         ({"permissions": {"x": "maybe"}}, "$.permissions"),
         ({"allow": "ls:*"}, "$.allow"),
         ({"allow": ["ok", 5]}, "$.allow[1]"),
@@ -3452,6 +3947,7 @@ def _loop_plan(loop_config: Mapping[str, Any]) -> Any:
         "bool-as-number",
         "cap-below-one",
         "retries-below-zero",
+        "finish-retries-below-zero",
         "policy-outside-the-three",
         "rule-list-as-string",
         "junk-rule-entry",
@@ -4586,10 +5082,10 @@ async def test_deltas_coalesce_and_the_reply_is_authoritative(monkeypatch):
     outcome = await scripted_turn(Streamed(Message.agent(text), body("x" * 30, "x" * 30, "x" * 30)))
 
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_DELTA, {"text": "x" * 30}),
         (EventKind.ASSISTANT_DELTA, {"text": "x" * 60}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": text}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": text, "model": "scripted"}),
         (EventKind.TURN_FINISHED, {"reply": text}),
     ]
     assert ScriptedModel.on_delta_seen == [True]
@@ -4657,10 +5153,10 @@ async def test_reasoning_streams_before_the_body(monkeypatch):
     outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
 
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_REASONING, {"text": "pondering"}),
         (EventKind.ASSISTANT_DELTA, {"text": "done"}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done", "model": "scripted"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
 
@@ -4681,11 +5177,11 @@ async def test_the_reply_stamps_the_full_streamed_reasoning(monkeypatch):
 
     assert outcome.failure is None
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_REASONING, {"text": "thin"}),
         (EventKind.ASSISTANT_REASONING, {"text": "king"}),
         (EventKind.ASSISTANT_DELTA, {"text": "done"}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done", "model": "scripted"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ], "the events stay coalesced; the attribute is what keeps the whole"
     reply = outcome.session.messages[-1]
@@ -4714,7 +5210,7 @@ async def test_reasoning_across_a_kind_switch_stays_in_order(monkeypatch):
     assert reply.reasoning == "thinking", "the accumulation crosses kind switches"
     assert [(e.kind, e.detail) for e in outcome.events][-3:] == [
         (EventKind.ASSISTANT_REASONING, {"text": "king"}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done", "model": "scripted"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
 
@@ -4733,11 +5229,11 @@ async def test_a_kind_switch_flushes_the_pending_buffer_first(monkeypatch):
     outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
 
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 20}),
         (EventKind.ASSISTANT_DELTA, {"text": "t" * 5}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done", "model": "scripted"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
 
@@ -4755,11 +5251,11 @@ async def test_a_text_to_reasoning_switch_flushes_the_text_buffer_first(monkeypa
     outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
 
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_DELTA, {"text": "t" * 10}),
         (EventKind.ASSISTANT_DELTA, {"text": "t" * 20}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 5}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done", "model": "scripted"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
 
@@ -4779,11 +5275,11 @@ async def test_a_string_constructed_kind_still_maps_to_reasoning(monkeypatch):
     outcome = await scripted_turn(Streamed(Message.agent("done"), chunks))
 
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 20}),
         (EventKind.ASSISTANT_DELTA, {"text": "done"}),
-        (EventKind.ASSISTANT_FINISHED, {"reply": "done"}),
+        (EventKind.ASSISTANT_FINISHED, {"reply": "done", "model": "scripted"}),
         (EventKind.TURN_FINISHED, {"reply": "done"}),
     ]
 
@@ -4801,7 +5297,7 @@ async def test_a_failure_flushes_buffered_reasoning_before_the_empty_finish(monk
 
     assert isinstance(outcome.failure, ProviderError)
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 10}),
         (EventKind.ASSISTANT_REASONING, {"text": "r" * 50}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
@@ -4908,7 +5404,7 @@ async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
 
     assert isinstance(outcome.failure, ProviderError)
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_DELTA, {"text": "partial"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
         (EventKind.ERROR, {"category": "provider", "text": "boom"}),
@@ -4946,7 +5442,7 @@ async def test_a_refused_flush_does_not_mask_the_model_exception(monkeypatch):
     assert isinstance(outcome.failure, ProviderError)
     assert str(outcome.failure) == "boom"
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_DELTA, {"text": "first"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
         (EventKind.ERROR, {"category": "provider", "text": "boom"}),
@@ -4967,7 +5463,7 @@ async def test_a_streamed_tool_round_keeps_its_explanatory_text(monkeypatch):
     )
 
     assert [(e.kind, settled(e.detail)) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t"}),
         (EventKind.ASSISTANT_DELTA, {"text": "Let me look"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": "Let me look"}),
         (EventKind.TOOL_STARTED, {"call": "t1", "tool": "read_thing", "args": "{}"}),
@@ -5005,7 +5501,7 @@ async def test_a_cancelled_model_call_flushes_and_closes_with_an_empty_reply():
 
     assert isinstance(outcome.failure, Cancelled)
     assert [(e.kind, e.detail) for e in outcome.events] == [
-        (EventKind.TURN_STARTED, None),
+        (EventKind.TURN_STARTED, {"session": "t", "model": "scripted"}),
         (EventKind.ASSISTANT_DELTA, {"text": "partial"}),
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
         (EventKind.TURN_FINISHED, {"reply": ""}),

@@ -14,11 +14,16 @@ from pathlib import Path
 import anyio
 import pytest
 from coco.api.config import AppConfig
+from coco.api.models import Session
+from coco.api.provider import ModelSpec
 from coco.browser import Browser, BrowserConfig, BrowserTool
 
 from conftest import assembly, plan_of
 
 pytestmark = pytest.mark.anyio
+
+SESSION = Session(id="session")
+SPEC = ModelSpec(id="scripted")
 
 #: The Chrome the integration tests will drive, or ``None`` to skip them.
 CHROME = shutil.which("google-chrome-stable") or shutil.which("chromium")
@@ -79,8 +84,16 @@ async def test_the_plugin_contributes_one_read_only_browser_tool():
     async with assembly(plan_of(Browser), config=AppConfig()) as (ctx, asm):
         await asm.setup_all()
 
-        tools = {tool.name: tool for batch in ctx.hook.tools() for tool in batch}
-        guidance = [line for batch in ctx.hook.tool_guidance() for line in batch]
+        tools = {
+            tool.name: tool
+            for batch in ctx.hook.tools(session=SESSION, spec=SPEC)
+            for tool in batch
+        }
+        guidance = [
+            line
+            for batch in ctx.hook.tool_guidance(session=SESSION, spec=SPEC)
+            for line in batch
+        ]
 
     assert set(tools) == {"browser"}
     assert tools["browser"].read_only is True

@@ -198,12 +198,16 @@ class EventKind(StrEnum):
     is a plain string, so the bus, the journalers and the fronts treat them
     like any other event.
 
-    ``Event.detail`` conventions: ``ASSISTANT_REASONING`` carries ``{text}``,
+    ``Event.detail`` conventions: ``TURN_STARTED`` ``{session, model}``, the
+    turn's opening event naming the conversation and the model it runs with;
+    ``ASSISTANT_REASONING`` carries ``{text}``,
     one streamed fragment of the model's thinking; ``ASSISTANT_DELTA``
     ``{text}``, one streamed fragment of the reply body; ``ASSISTANT_FINISHED``
-    ``{reply[, input_tokens, output_tokens]}``, the authoritative reply of a
-    committed model call, one per committed reply -- the token counts ride a
-    finish when the provider reported the call's accounting; an attempt a
+    ``{reply[, model, input_tokens, output_tokens]}``, the authoritative reply
+    of a committed model call, one per committed reply -- a committed reply
+    names its model and carries the call's token counts when the provider
+    reported them, while a finish that closes a discarded attempt -- a
+    failure, a marker, a rollback -- carries the reply alone; an attempt a
     turn transaction discards emits deltas
     only, except the capilogue's rejected reply, which emits one empty finish
     before its ``ROLLBACK``; a turn closed on a marker emits one such event
@@ -215,7 +219,9 @@ class EventKind(StrEnum):
     ``"provider"`` for any other provider failure), so a failed turn is never
     mistaken for a normal empty reply; ``ERROR`` ``{category, text}``, the
     provider failure itself with its full, untruncated message, kept beside the
-    turn's close so analytics need not recover it from a clipped console line.
+    turn's close so analytics need not recover it from a clipped console line;
+    a plugin failure that fails open (a ``finish_gate`` review) lands here too,
+    with its category -- that turn continues.
     Tool events: ``TOOL_STARTED`` ``{tool, args}``, ``TOOL_FINISHED``
     ``{tool, result[, duration]}`` -- ``duration`` is the executed call's
     wall time in seconds, absent when the call was refused;
@@ -228,7 +234,7 @@ class EventKind(StrEnum):
     Turn transactions: ``CORRECTION`` ``{text, reason}``, one corrective
     prompt sent to the model without landing on the ledger -- ``reason`` names
     the guard that staged it (``truncated_empty``, ``empty_reply``,
-    ``unparsed_tool_call``, ``round_limit``); ``RETRY`` ``{reason, attempt}``,
+    ``unparsed_tool_call``, ``round_limit``, ``finish_gate``); ``RETRY`` ``{reason, attempt}``,
     one corrective call about to replace a reply the ledger never keeps;
     ``ROLLBACK`` ``{reason}``, a forked attempt discarded instead of
     committed -- the capilogue's empty reply (``empty_capilogue``) is its only
@@ -238,10 +244,12 @@ class EventKind(StrEnum):
     turns only.
 
     ``GUARD`` ``{action, reason, rounds, model_calls, tool_calls,
-    elapsed_seconds, no_progress_streak, max_repeat}``, emitted when a turn
+    elapsed_seconds, no_progress_streak, max_repeat, input_tokens,
+    output_tokens}``, emitted when a turn
     guard nudges or stops a turn: ``action`` is the applied verdict
     (``"nudge"`` or ``"stop"``), ``reason`` the rule that produced it, and the
-    remaining fields are the snapshot's counts at that instant.
+    remaining fields are the snapshot's counts and token totals at that
+    instant.
 
     ``HISTORY_REGISTERED`` ``{count, chars}``, emitted once per turn when a
     ``history_messages`` implementation registered messages into the ledger:

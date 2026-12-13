@@ -16,13 +16,14 @@ from typing import Annotated, Any, Literal
 
 import anyio
 
-from coco.agent.capabilities import Gate, Loop
+from coco.agent.capabilities import Gate, Loop, Toolset
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.errors import ProviderError
 from coco.api.hooks import (
     CommandRuleSpec,
+    FinishSpec,
     HistorySpec,
     RoundCall,
     ToolObservation,
@@ -733,13 +734,15 @@ def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, 
         "elapsed_seconds": round(snapshot.elapsed_seconds, 3),
         "no_progress_streak": snapshot.no_progress_streak,
         "max_repeat": snapshot.max_repeat,
+        "input_tokens": snapshot.input_tokens,
+        "output_tokens": snapshot.output_tokens,
     }
 
 
-def _finished_detail(reply: Message) -> dict[str, Any]:
-    """One committed call's finish detail: the reply, plus its token
-    accounting when the provider reported any."""
-    detail: dict[str, Any] = {"reply": reply.text}
+def _finished_detail(reply: Message, spec: ModelSpec) -> dict[str, Any]:
+    """One committed call's finish detail: the reply, the model it ran on,
+    plus its token accounting when the provider reported any."""
+    detail: dict[str, Any] = {"reply": reply.text, "model": spec.id}
     if reply.usage:
         detail["input_tokens"] = int(reply.usage.get("input_tokens", 0))
         detail["output_tokens"] = int(reply.usage.get("output_tokens", 0))
@@ -930,7 +933,12 @@ class LoopConfig(Section, frozen=True):
     spend on an unusable tool-less reply -- no body, a ``length`` truncation
     with nothing to show, a leaked tool-call template, or degenerate
     repetition; every committed round re-arms the budget, and ``0`` closes on
-    the marker at the first such reply.
+    the marker at the first such reply. ``finish_retries`` (default 1, at
+    least 0) bounds the corrective calls the final-answer gate
+    (``FinishSpec.review_finish``) may spend on rejected tool-less replies:
+    a rejection never lands, and the model is asked again with the gate's
+    text; every committed round re-arms the budget, and ``0`` disables the
+    gate.
     ``tool_result_chars`` (default 16000, at least 0) clips one tool result
     into the ledger, keeping its head and tail around a marker that names
     the dropped count; ``0`` disables it. ``rate_limit_retries`` (default 4,
@@ -952,15 +960,27 @@ class LoopConfig(Section, frozen=True):
     name and arguments, never runs again either, whatever the cap: it
     reuses that call's result with a note naming it. The reuse is not
     configurable -- mechanical containment, like the tools' digest guard.
+    ``tools_exclude`` names tools the profile removes from the aggregated
+    toolset (default empty): a name the aggregation does not carry is
+    ignored, and a call to an excluded tool in the ledger answers as an
+    unknown tool. Exclusion hides the tool from the model; another tool's
+    internal use of it is untouched -- ``run_command`` keeps serving reads
+    through its own file tools whatever the model is shown. ``tool_guidance``
+    (default true) controls the ``# tool
+    guidance`` fragment; false leaves the contributed lines out, for a
+    profile whose removed tools the guidance would otherwise still name.
     """
 
     max_rounds: Annotated[int, msgspec.Meta(ge=1)] = 40
+    tools_exclude: tuple[str, ...] = ()
+    tool_guidance: bool = True
     permissions: dict[str, Literal["allow", "ask", "deny"]] = msgspec.field(default_factory=dict)
     allow: list[str | CommandRule] = msgspec.field(default_factory=list)
     deny: list[str | CommandRule] = msgspec.field(default_factory=list)
     builtin_rules: bool = True
     strict_final_answer: bool = False
     reply_retries: Annotated[int, msgspec.Meta(ge=0)] = 2
+    finish_retries: Annotated[int, msgspec.Meta(ge=0)] = 1
     tool_result_chars: Annotated[int, msgspec.Meta(ge=0)] = _TOOL_RESULT_CHARS
     rate_limit_retries: Annotated[int, msgspec.Meta(ge=0)] = _RATE_LIMIT_RETRIES
     rate_limit_base_seconds: Annotated[float, msgspec.Meta(ge=0)] = _RATE_LIMIT_BASE_SECONDS
@@ -1007,7 +1027,8 @@ class AgentLoop(Plugin, Loop):
     adapters without being reassembled. The loop stores neither.
 
     Its ``agent-loop`` section is ``LoopConfig``, whose docstring says what
-    each field does: the round budget, the per-tool permission policies, the
+    each field does: the round budget, the excluded tool names and the tool
+    guidance switch, the per-tool permission policies, the
     shell-command rules and their built-in inspection set, the strict final
     answer, the ledger clip, the rate-limit waits and the per-reply tool-call
     cap. Rule hooks
@@ -1020,20 +1041,28 @@ class AgentLoop(Plugin, Loop):
     reason, whatever the policy -- no gate attached, the call refuses; no
     verdict at all (no reviewer, a declining one) falls through to the normal
     gate, and a failed review reports and falls through the same way --
-    review is fail-open, it never approves for the operator.
+    review is fail-open, it never approves for the operator. When a
+    ``review_finish`` implementation is assembled, every tool-less reply is
+    offered to it before committing: a non-empty correction keeps the reply
+    out of the ledger and asks again, bounded by ``finish_retries``; a failed
+    review reports an ``ERROR`` with category ``finish_gate`` and accepts.
+    The capilogue's closing reply is not reviewed.
     """
 
-    provides = ((Loop, "simple"),)
+    provides = ((Loop, "simple"), (Toolset, "simple"))
     config_spec = LoopConfig
 
     def __init__(self) -> None:
         self._max_rounds = 40
+        self._tools_exclude: frozenset[str] = frozenset()
+        self._tool_guidance = True
         self._permissions: dict[str, str] = {}
         self._allows: tuple[CommandRule, ...] = ()
         self._denies: tuple[CommandRule, ...] = ()
         self._builtin_rules = True
         self._strict_final_answer = False
         self._reply_retries = 2
+        self._finish_retries = 1
         self._tool_result_chars = _TOOL_RESULT_CHARS
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
         self._rate_limit_base = _RATE_LIMIT_BASE_SECONDS
@@ -1043,6 +1072,9 @@ class AgentLoop(Plugin, Loop):
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
+        # The effective toolset is the loop's own: a listing that goes through
+        # the tool hook alone would name the tools the profile excluded.
+        ctx.provide(Toolset, "simple", self)
         # The turn-guard extension point is the loop's own: registration is
         # re-entrant, so a guard plugin declaring it too is harmless, and a
         # turn with no guard calls a hook with zero implementations.
@@ -1050,8 +1082,11 @@ class AgentLoop(Plugin, Loop):
         ctx.register_hookspecs(CommandRuleSpec)
         ctx.register_hookspecs(ToolGuidanceSpec)
         ctx.register_hookspecs(HistorySpec)
+        ctx.register_hookspecs(FinishSpec)
         cfg = ctx.config(LoopConfig)
         self._max_rounds = cfg.max_rounds
+        self._tools_exclude = frozenset(cfg.tools_exclude)
+        self._tool_guidance = cfg.tool_guidance
         self._permissions = dict(cfg.permissions)
         self._shell = shell_name()
         self._allows = _rules(cfg.allow)
@@ -1059,12 +1094,23 @@ class AgentLoop(Plugin, Loop):
         self._builtin_rules = cfg.builtin_rules
         self._strict_final_answer = cfg.strict_final_answer
         self._reply_retries = cfg.reply_retries
+        self._finish_retries = cfg.finish_retries
         self._tool_result_chars = cfg.tool_result_chars
         self._rate_limit_retries = cfg.rate_limit_retries
         self._rate_limit_base = cfg.rate_limit_base_seconds
         self._call_timeout = cfg.call_timeout_seconds
         self._call_timeout_retries = cfg.call_timeout_retries
         self._reply_tool_calls = cfg.reply_tool_calls
+
+    @property
+    def finish_retries(self) -> int:
+        """The finish-gate budget; a scenario plugin that spends it reads this."""
+        return self._finish_retries
+
+    @property
+    def strict_final_answer(self) -> bool:
+        """Whether a wrapped final answer earns a bare-value correction."""
+        return self._strict_final_answer
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
@@ -1097,7 +1143,9 @@ class AgentLoop(Plugin, Loop):
         must not keep -- the incomplete one, an empty capilogue -- is
         discarded. The trace keeps the scaffolding as ``CORRECTION``/``RETRY``/
         ``ROLLBACK`` events, so what a front shows and what the transcript
-        keeps are two views of one turn.
+        keeps are two views of one turn. The final-answer gate is the same
+        kind of transaction: a rejected tool-less reply never lands, and the
+        gate's text rides the next call only.
 
         Every model call streams: its thinking arrives as
         ``ASSISTANT_REASONING`` events and its body text as
@@ -1128,7 +1176,12 @@ class AgentLoop(Plugin, Loop):
         try:
             self._register_history(ctx, session, spec)
             spec = self._system(ctx, session, spec)
-            ctx.emit(Event(kind=EventKind.TURN_STARTED))
+            ctx.emit(
+                Event(
+                    kind=EventKind.TURN_STARTED,
+                    detail={"session": session.id, "model": spec.id},
+                )
+            )
             rounds = 0
             # The incomplete-reply retries, bounded per attempt pair: every
             # committed round re-arms the budget, so one unusable reply late
@@ -1137,14 +1190,19 @@ class AgentLoop(Plugin, Loop):
             # marker when the retries produced nothing to commit.
             retries = 0
             final_retry = False
+            finish_used = 0
             capilogue = ""
             final_marker = ""
             # The turn guard's cumulative counters and the latest round's
             # observations. Every model call -- main, retry, capilogue -- is
-            # counted; the guard sees the count as of the snapshot.
+            # counted; the guard sees the count as of the snapshot. Token
+            # totals sum every returned call's accounting, discarded attempts
+            # included, so a cost guard is never fed an undercount.
             started = time.monotonic()
             model_calls = 0
             tool_calls = 0
+            input_tokens = 0
+            output_tokens = 0
             # The previous round's executed calls, for the notes hooks: empty
             # before the first call, so a trigger on the spec alone fires there.
             last_round: tuple[RoundCall, ...] = ()
@@ -1164,8 +1222,17 @@ class AgentLoop(Plugin, Loop):
                 nonlocal model_calls
                 model_calls += 1
 
+            def add_usage(message: Message) -> None:
+                """Sum one returned call's accounting; a call reporting none
+                contributes zero. Runs right after every ``_complete`` return,
+                so discarded attempts count too."""
+                nonlocal input_tokens, output_tokens
+                if message.usage:
+                    input_tokens += int(message.usage.get("input_tokens", 0))
+                    output_tokens += int(message.usage.get("output_tokens", 0))
+
             while True:
-                tools = self._toolset(ctx)
+                tools = self._toolset(ctx, session, spec)
                 sink = DeltaCoalescer(ctx)
                 try:
                     # One-shot guidance rides the nudge seam: the notes hooks
@@ -1191,6 +1258,7 @@ class AgentLoop(Plugin, Loop):
                         on_delta=sink.feed,
                         on_call=count_model_call,
                     )
+                    add_usage(reply)
                     pending_nudge = ""
                     sink.flush()
                     # The incomplete-reply guard: a tool-less reply that came
@@ -1241,6 +1309,7 @@ class AgentLoop(Plugin, Loop):
                             on_delta=sink.feed,
                             on_call=count_model_call,
                         )
+                        add_usage(reply)
                         sink.flush()
                         reason, reply = _classified(reply, sink.reasoning)
                     if reason is not None:
@@ -1300,10 +1369,44 @@ class AgentLoop(Plugin, Loop):
                             on_delta=retry_sink.feed,
                             on_call=count_model_call,
                         )
+                        add_usage(retry_reply)
                         retry_sink.flush()
                         if _incomplete(retry_reply, retry_sink.reasoning) is None:
                             reply = retry_reply
                             sink = retry_sink
+                if not reply.tool_calls and finish_used < self._finish_retries:
+                    # The finish gate: a candidate final answer is offered to
+                    # the extension point before it lands. A rejection is a
+                    # transaction -- the reply is discarded and the gate's
+                    # text rides the next main call only -- so the ledger
+                    # keeps the reply that passes. The budget is per attempt
+                    # pair, like ``reply_retries``; once it is spent the gate
+                    # is not consulted, and the reply commits.
+                    correction = await self._review_finish(ctx, session, spec, reply, model)
+                    if correction is not None:
+                        finish_used += 1
+                        # The replacement is a fresh candidate: it earns its
+                        # own strict-final pass, whatever the rejected answer
+                        # spent.
+                        final_retry = False
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.CORRECTION,
+                                detail={"text": correction, "reason": "finish_gate"},
+                            )
+                        )
+                        ctx.emit(
+                            Event(
+                                kind=EventKind.RETRY,
+                                detail={"reason": "finish_gate", "attempt": str(finish_used)},
+                            )
+                        )
+                        pending_nudge = (
+                            f"{pending_nudge}\n{correction}"
+                            if pending_nudge
+                            else correction
+                        )
+                        continue
                 # The reply's clock: when it joined the conversation, so the
                 # transcript can order by time later. Providers never send the
                 # field; the loop owns the stamp. The call's thinking rides on
@@ -1316,7 +1419,7 @@ class AgentLoop(Plugin, Loop):
                 ctx.emit(
                     Event(
                         kind=EventKind.ASSISTANT_FINISHED,
-                        detail=_finished_detail(reply),
+                        detail=_finished_detail(reply, spec),
                     )
                 )
                 if not reply.tool_calls:
@@ -1338,6 +1441,7 @@ class AgentLoop(Plugin, Loop):
                         spec,
                         base=base,
                         on_call=count_model_call,
+                        on_reply=add_usage,
                     )
                     break
                 batch_calls = await self._run_batch(
@@ -1361,7 +1465,10 @@ class AgentLoop(Plugin, Loop):
                 # budget re-arms, so the guard tracks attempt pairs rather
                 # than the whole turn. Consecutive failures still close the
                 # turn -- the retries get no further chance within the pair.
+                # The finish gate's budget re-arms with it, so a later
+                # candidate answer is judged afresh.
                 retries = 0
+                finish_used = 0
                 if guard_active:
                     # A turn waiting on a background job is working, not
                     # stuck: its streak neither grows nor resets, and the calls
@@ -1403,6 +1510,8 @@ class AgentLoop(Plugin, Loop):
                         max_repeat=max(seen.values(), default=0),
                         background_running=background_running,
                         observations=tuple(batch_observations),
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
                     )
                     verdict = self._consult_guard(ctx, snapshot)
                 else:
@@ -1426,6 +1535,7 @@ class AgentLoop(Plugin, Loop):
                         base=session.fork(),
                         reason="work_guard_stop",
                         on_call=count_model_call,
+                        on_reply=add_usage,
                     )
                     break
                 if verdict is not None and verdict.action == "nudge" and not nudged:
@@ -1576,6 +1686,7 @@ class AgentLoop(Plugin, Loop):
         base: Session,
         reason: str = "round_limit",
         on_call: Callable[[], None] | None = None,
+        on_reply: Callable[[Message], None] | None = None,
     ) -> str:
         """The turn's closing round: one last call with no tools.
 
@@ -1583,7 +1694,9 @@ class AgentLoop(Plugin, Loop):
         (``round_limit``) or a work guard's stop (``work_guard_stop``) -- and
         rides the ``CORRECTION`` event. ``on_call`` runs immediately before
         the model call, so the caller's ``model_calls`` counter sees this call
-        even though the capilogue owns the await.
+        even though the capilogue owns the await; ``on_reply`` runs with each
+        returned reply, so the caller's token accounting covers both the close
+        and its strict-final retry.
 
         A transaction, like the incomplete-reply retry: ``base`` is the ledger
         before the round, the corrective prompt is call-time-only, and only a
@@ -1592,9 +1705,11 @@ class AgentLoop(Plugin, Loop):
         first, so the ledger stays balanced and wire-shaped. A reply with no
         text emits an empty finish, is discarded (``ROLLBACK``), and the turn
         falls back to the reason's marker, so it never ends in silent empty
-        narration. A call that raises or is cancelled flushes what it
-        streamed, emits the finish with an empty reply, and re-raises, like
-        the loop's own calls.
+        narration. The closing reply is not offered to the finish gate: the
+        round budget is already spent, and rejecting the close would
+        contradict what the close is for. A call that raises or is cancelled
+        flushes what it streamed, emits the finish with an empty reply, and
+        re-raises, like the loop's own calls.
         """
         marker = _WORK_GUARD_STOP if reason == "work_guard_stop" else _ROUND_LIMIT
         prompt = _STRICT_CAPILOGUE_PROMPT if self._strict_final_answer else _CAPILOGUE_PROMPT
@@ -1616,6 +1731,8 @@ class AgentLoop(Plugin, Loop):
                 on_delta=sink.feed,
                 on_call=on_call,
             )
+            if on_reply is not None:
+                on_reply(reply)
         except BaseException:
             with contextlib.suppress(Exception):
                 sink.flush()
@@ -1659,6 +1776,8 @@ class AgentLoop(Plugin, Loop):
                     on_delta=retry_sink.feed,
                     on_call=on_call,
                 )
+                if on_reply is not None:
+                    on_reply(retry)
             except BaseException:
                 with contextlib.suppress(Exception):
                     retry_sink.flush()
@@ -1676,13 +1795,17 @@ class AgentLoop(Plugin, Loop):
                     reasoning=retry_sink.reasoning or None,
                     timestamp=time.time(),
                 )
+        unusable = _incomplete(reply, sink.reasoning)
         ctx.emit(
             Event(
                 kind=EventKind.ASSISTANT_FINISHED,
-                detail=_finished_detail(reply),
+                detail=(
+                    _finished_detail(reply, spec)
+                    if reply.text and unusable is None
+                    else {"reply": reply.text}
+                ),
             )
         )
-        unusable = _incomplete(reply, sink.reasoning)
         if not reply.text or unusable is not None:
             # The closing round must land a final answer; a leaked tool-call
             # template is not one -- it is the model still reaching for a
@@ -1757,25 +1880,53 @@ class AgentLoop(Plugin, Loop):
             else []
         )
         guidance = getattr(ctx.hook, "tool_guidance", None)
-        if guidance is not None:
-            lines = [line for batch in guidance() for line in batch if line.strip()]
+        if guidance is not None and self._tool_guidance:
+            lines = [
+                line
+                for batch in guidance(session=session, spec=spec)
+                for line in batch
+                if line.strip()
+            ]
             if lines:
                 fragments.append("# tool guidance\n\n" + "\n".join(lines))
         if not fragments:
             return spec
         return msgspec.structs.replace(spec, system="\n\n".join(fragments))
 
-    def _toolset(self, ctx: Context) -> tuple[Tool, ...]:
+    def tools(
+        self, ctx: Context, session: Session, spec: ModelSpec
+    ) -> tuple[Tool, ...]:
+        """The tools a turn's model may call: the aggregation with the
+        profile's exclusions applied.
+
+        The ``Toolset`` capability. A listing of the tools goes through here,
+        so it names what the model can call rather than what the tool plugins
+        contribute.
+        """
+        return self._toolset(ctx, session, spec)
+
+    def _toolset(
+        self, ctx: Context, session: Session, spec: ModelSpec
+    ) -> tuple[Tool, ...]:
         """The aggregated toolset for one model call, read fresh each round.
 
         Not cached: tool plugins may set up after the loop, and aggregation
-        must see the final state. A pluggy call is cheap; flattening keeps the
-        callers on plain tuples instead of one list per contributor.
+        must see the final state. ``session`` and ``spec`` are the call's
+        conversation and resolved model, so a contributor may specialize its
+        tools on either. A pluggy call is cheap; flattening keeps the callers
+        on plain tuples instead of one list per contributor. Names in
+        ``tools_exclude`` are dropped after aggregation: a name nothing
+        contributes is ignored, and the model never sees the tool's schema.
         """
         caller = getattr(ctx.hook, "tools", None)
         if caller is None:
             return ()
-        return tuple(t for ts in caller() for t in ts)
+        return tuple(
+            tool
+            for ts in caller(session=session, spec=spec)
+            for tool in ts
+            if tool.name not in self._tools_exclude
+        )
 
     def _consult_guard(self, ctx: Context, snapshot: TurnSnapshot) -> TurnVerdict | None:
         """Fold every turn guard's verdict into the turn's one decision.
@@ -2285,6 +2436,66 @@ class AgentLoop(Plugin, Loop):
                 )
             )
         return True
+
+    async def _review_finish(
+        self,
+        ctx: Context,
+        session: Session,
+        spec: ModelSpec,
+        reply: Message,
+        model: Model,
+    ) -> str | None:
+        """One candidate final answer through the finish extension point.
+
+        No plugin registered the ``review_finish`` hookspec: nothing reviews
+        the reply and this answers ``None`` -- it commits. Otherwise the
+        coroutines pluggy delivers are awaited one by one, in delivery order,
+        and the first non-``None`` answer wins: a non-empty string is the
+        corrective text that replaces the reply, an empty string is a
+        decline. The turn's adapter rides along so a reviewer may call a
+        model the same turn used. A failure -- a provider error, a broken
+        implementation -- emits one ``ERROR`` with category ``finish_gate``
+        and answers ``None``: the gate is fail-open, a broken review must not
+        hold a turn open, and the reply it could not review is accepted.
+        """
+        caller = getattr(ctx.hook, "review_finish", None)
+        if caller is None:
+            return None
+        # One coroutine per implementation, in pluggy's delivery order; the
+        # while pops off what it awaits, so the finally closes whatever a
+        # failure leaves behind -- a coroutine nobody awaits warns on
+        # collection. Collection sits inside the guard as well: a relay that
+        # raises while handing out coroutines is a broken gate, not a broken
+        # turn. Cancellation at the await is the turn watcher's, and the
+        # finally runs on its way out too.
+        answers: list[Any] = []
+        correction: str | None = None
+        try:
+            answers = list(
+                caller(session=session, spec=spec, reply=reply, model=model)
+            )
+            while answers:
+                correction = await answers.pop(0)
+                if correction is not None:
+                    break
+        except Exception as exc:
+            # Best-effort: on an already-fatal bus the emit itself raises, and
+            # the report must never replace the commit the contract ends in.
+            with contextlib.suppress(Exception):
+                ctx.emit(
+                    Event(
+                        kind=EventKind.ERROR,
+                        detail={
+                            "category": "finish_gate",
+                            "text": _clip(f"(finish review unavailable: {exc})"),
+                        },
+                    )
+                )
+            return None
+        finally:
+            for leftover in answers:
+                leftover.close()
+        return correction or None
 
     def _repair(self, session: Session, batch: _Batch) -> None:
         """The interrupted turn's ledger pass: land whatever the in-flight

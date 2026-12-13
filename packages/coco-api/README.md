@@ -8,10 +8,14 @@ other coco layer, which is what makes the layering rule a property of the
 install graph rather than a convention.
 
 It defines the capability protocols plugins adapt to (`Model`, `Tool`,
-`Command`) and their hookspecs (`ToolsSpec`, `ToolGuidanceSpec`, `CommandsSpec`). Any other
+`Command`) and their hookspecs (`ToolsSpec.tools(session, spec)`,
+`ToolGuidanceSpec.tool_guidance(session, spec)`, `CommandsSpec`). Any other
 `typing.Protocol` a layer declares is a capability too, selected by its class
 name under `select`; any class of `@hookspec` methods is an extension point,
-registered with `ctx.register_hookspecs`.
+registered with `ctx.register_hookspecs`. A hook implementation declares only
+the parameters it uses -- pluggy hands each one its declared arguments -- so a
+zero-argument implementation against a hookspec that also names the session
+and the resolved model keeps working unchanged.
 
 The display contracts are data, not widgets. `ToolView` describes one tool
 call for a front's rail and `UiSpec.tool_view` contributes such views -- first

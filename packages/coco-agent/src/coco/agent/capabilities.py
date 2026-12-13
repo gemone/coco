@@ -4,7 +4,9 @@ The provider facade (``Model``) and the session-store contract (``Sessions``,
 ``SessionInfo``) live in ``coco.api``: they are contracts other distributions
 adapt to, and they must not depend on this application to get them. ``Loop``
 is the application's own protocol: only this distribution's loop provides it,
-and only its driver selects it. ``Gate`` is the approval seam: the loop
+and only its driver selects it. ``Toolset`` is the loop's own view of the
+tools a turn may call: the aggregation with the profile's exclusions applied.
+``Gate`` is the approval seam: the loop
 consults it when the permission policy says ``ask``; implementations come from
 a UI plugin, driver-injected. ``Console`` is the driver's front door: one line
 in, cancellation, out-of-band reports; like ``Gate``, implementations come
@@ -17,6 +19,7 @@ from typing import Protocol
 from coco.api.context import Context
 from coco.api.models import Session
 from coco.api.provider import Model, ModelSpec
+from coco.api.tools import Tool
 
 
 class Loop(Protocol):
@@ -38,6 +41,21 @@ class Loop(Protocol):
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
     ) -> None: ...
+
+
+class Toolset(Protocol):
+    """The tools a turn's model may call.
+
+    The loop owns the effective toolset: it aggregates what the tool plugins
+    contribute and drops what the profile excludes, so a listing of the tools
+    shows what the model can actually call. ``ctx`` is the assembly the tools
+    are read from, ``session`` the conversation and ``spec`` the resolved
+    model -- the same three the tool hook itself takes.
+    """
+
+    def tools(
+        self, ctx: Context, session: Session, spec: ModelSpec
+    ) -> tuple[Tool, ...]: ...
 
 
 class Gate(Protocol):
