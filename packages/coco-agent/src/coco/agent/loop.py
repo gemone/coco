@@ -938,7 +938,9 @@ class LoopConfig(Section, frozen=True):
     (``FinishSpec.review_finish``) may spend on rejected tool-less replies:
     a rejection never lands, and the model is asked again with the gate's
     text; every committed round re-arms the budget, and ``0`` disables the
-    gate.
+    gate. The capilogue's closing reply is offered with ``closing=True`` and
+    spends nothing from this budget -- a rejection closes the turn on its
+    marker, and ``0`` skips the closing consultation too.
     ``tool_result_chars`` (default 16000, at least 0) clips one tool result
     into the ledger, keeping its head and tail around a marker that names
     the dropped count; ``0`` disables it. ``rate_limit_retries`` (default 4,
@@ -1046,7 +1048,9 @@ class AgentLoop(Plugin, Loop):
     offered to it before committing: a non-empty correction keeps the reply
     out of the ledger and asks again, bounded by ``finish_retries``; a failed
     review reports an ``ERROR`` with category ``finish_gate`` and accepts.
-    The capilogue's closing reply is not reviewed.
+    The capilogue's closing reply is offered too, with ``closing=True``: a
+    correction rejects the close -- the reply does not land, the turn's marker
+    does -- and no repair round follows.
     """
 
     provides = ((Loop, "simple"), (Toolset, "simple"))
@@ -1111,6 +1115,26 @@ class AgentLoop(Plugin, Loop):
     def strict_final_answer(self) -> bool:
         """Whether a wrapped final answer earns a bare-value correction."""
         return self._strict_final_answer
+
+    def tool_policy(self, name: str, tool: Tool) -> str:
+        """The permission policy for one tool, with the read-only default.
+
+        The same rule ``_resolve`` applies: an explicit ``permissions`` entry
+        wins, and a tool with none is ``allow`` when read-only, ``ask``
+        otherwise. Public because a scenario plugin's reviewer needs the same
+        policy for the tools it may show itself.
+        """
+        policy = self._permissions.get(name)
+        return policy if policy is not None else ("allow" if tool.read_only else "ask")
+
+    def command_verdict(self, command: str) -> tuple[str, str] | None:
+        """Public read-only view of the static shell-command rules.
+
+        A scenario plugin's reviewer consults the same rules the loop applies
+        to a tool call, so a check command is approved -- or refused -- by the
+        deployment's table, not by the reviewer's own reading.
+        """
+        return self._command_verdict(command)
 
     async def run_turn(
         self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
@@ -1705,11 +1729,14 @@ class AgentLoop(Plugin, Loop):
         first, so the ledger stays balanced and wire-shaped. A reply with no
         text emits an empty finish, is discarded (``ROLLBACK``), and the turn
         falls back to the reason's marker, so it never ends in silent empty
-        narration. The closing reply is not offered to the finish gate: the
-        round budget is already spent, and rejecting the close would
-        contradict what the close is for. A call that raises or is cancelled
-        flushes what it streamed, emits the finish with an empty reply, and
-        re-raises, like the loop's own calls.
+        narration. The closing reply is offered to the finish gate with
+        ``closing=True``: a non-empty correction rejects the close -- the
+        reply does not land, one empty finish and a ``ROLLBACK`` naming
+        ``review_rejected`` record the verdict, and the turn closes on its
+        marker. There is no budget left for a repair round, and
+        ``finish_retries: 0`` skips the consultation. A call that raises or is
+        cancelled flushes what it streamed, emits the finish with an empty
+        reply, and re-raises, like the loop's own calls.
         """
         marker = _WORK_GUARD_STOP if reason == "work_guard_stop" else _ROUND_LIMIT
         prompt = _STRICT_CAPILOGUE_PROMPT if self._strict_final_answer else _CAPILOGUE_PROMPT
@@ -1795,7 +1822,32 @@ class AgentLoop(Plugin, Loop):
                     reasoning=retry_sink.reasoning or None,
                     timestamp=time.time(),
                 )
+                # The retry replaced the reply, so its stream is the one the
+                # unusable-reply classification below must read.
+                sink = retry_sink
         unusable = _incomplete(reply, sink.reasoning)
+        if unusable is None and reply.tool_calls:
+            # The closing call offered no tools; structured calls in its
+            # reply are an unusable close, not a continuation.
+            unusable = "unparsed_tool_call"
+        if reply.text and unusable is None and self._finish_retries > 0:
+            # The close is offered to the finish gate too: a correction must
+            # not land the reply. There is no budget left for a repair round,
+            # so the correction is a verdict -- the marker closes the turn.
+            gate_correction = await self._review_finish(
+                ctx, session, spec, reply, model, closing=True
+            )
+            if gate_correction is not None:
+                ctx.emit(
+                    Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""})
+                )
+                ctx.emit(
+                    Event(
+                        kind=EventKind.ROLLBACK,
+                        detail={"reason": "review_rejected"},
+                    )
+                )
+                return marker
         ctx.emit(
             Event(
                 kind=EventKind.ASSISTANT_FINISHED,
@@ -2214,9 +2266,7 @@ class AgentLoop(Plugin, Loop):
         refusal = _missing_arguments(tool, arguments) or _unknown_argument(tool, arguments)
         if refusal is not None:
             return refusal
-        policy = self._permissions.get(call.name)
-        if policy is None:
-            policy = "allow" if tool.read_only else "ask"
+        policy = self.tool_policy(call.name, tool)
         if policy == "deny":
             return f"(denied: {call.name})"
         command = arguments.get("command")
@@ -2444,6 +2494,8 @@ class AgentLoop(Plugin, Loop):
         spec: ModelSpec,
         reply: Message,
         model: Model,
+        *,
+        closing: bool = False,
     ) -> str | None:
         """One candidate final answer through the finish extension point.
 
@@ -2453,12 +2505,17 @@ class AgentLoop(Plugin, Loop):
         and the first non-``None`` answer wins: a non-empty string is the
         corrective text that replaces the reply, an empty string is a
         decline. The turn's adapter rides along so a reviewer may call a
-        model the same turn used. A failure -- a provider error, a broken
+        model the same turn used. ``closing`` tells the implementation this is
+        the capilogue's close: a correction then rejects the close rather
+        than asking for another call. A failure -- a provider error, a broken
         implementation -- emits one ``ERROR`` with category ``finish_gate``
         and answers ``None``: the gate is fail-open, a broken review must not
         hold a turn open, and the reply it could not review is accepted.
         """
-        caller = getattr(ctx.hook, "review_finish", None)
+        # ``getattr`` on the context, not on ``ctx.hook``: a caller holding a
+        # minimal double -- the direct ``_capilogue`` tests -- has no relay.
+        hook = getattr(ctx, "hook", None)
+        caller = getattr(hook, "review_finish", None)
         if caller is None:
             return None
         # One coroutine per implementation, in pluggy's delivery order; the
@@ -2472,7 +2529,13 @@ class AgentLoop(Plugin, Loop):
         correction: str | None = None
         try:
             answers = list(
-                caller(session=session, spec=spec, reply=reply, model=model)
+                caller(
+                    session=session,
+                    spec=spec,
+                    reply=reply,
+                    model=model,
+                    closing=closing,
+                )
             )
             while answers:
                 correction = await answers.pop(0)

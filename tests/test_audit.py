@@ -45,6 +45,7 @@ from coco.provider_openai.convert import ChatStreamAccumulator, from_chat_comple
 from coco.provider_openai.convert_responses import ResponsesStreamAccumulator
 from coco.work_guard import _NUDGE_TEXT, WorkGuard
 from test_agent import (
+    FinishReview,
     RecordingGuard,
     ScriptedModel,
     Streamed,
@@ -1774,6 +1775,59 @@ async def test_a_guard_stop_with_an_empty_capilogue_marks_the_drop():
     rollbacks = [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
     assert [e.detail for e in rollbacks] == [{"reason": "empty_capilogue"}]
     assert ScriptedModel.tools_seen[1] == (), "the capilogue call carries no tools"
+
+
+async def test_a_guard_stop_close_is_reviewed_with_closing_true():
+    """The capilogue close after a guard stop is offered to the finish gate
+    with ``closing=True``; a decline commits it."""
+    FinishReview.corrections = [None]
+    FinishReview.seen = []
+    FinishReview.closing_seen = []
+
+    outcome = await scripted_turn(
+        call(1),
+        Message.agent("stopped by the guard"),
+        guard=AlwaysStop,
+        finish_plugins=(FinishReview,),
+    )
+
+    assert outcome.failure is None
+    assert FinishReview.seen == [("t", "scripted", "stopped by the guard")]
+    assert FinishReview.closing_seen == [True]
+    assert outcome.session.messages[-1].content == "stopped by the guard"
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": "stopped by the guard"}
+    assert not [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
+
+
+async def test_a_rejected_guard_stop_close_lands_the_marker():
+    """A closing rejection after a guard stop never lands the reply: the turn
+    closes on the stop marker, with one empty finish and a
+    ``review_rejected`` rollback, and no repair call follows."""
+    FinishReview.corrections = ["the artifact is missing"]
+    FinishReview.seen = []
+    FinishReview.closing_seen = []
+
+    outcome = await scripted_turn(
+        call(1),
+        Message.agent("stopped by the guard"),
+        guard=AlwaysStop,
+        finish_plugins=(FinishReview,),
+    )
+
+    assert outcome.failure is None
+    assert FinishReview.closing_seen == [True]
+    assert "stopped by the guard" not in [m.text for m in outcome.session.messages]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": _WORK_GUARD_STOP}
+    assert [e.detail for e in outcome.events if e.kind is EventKind.ROLLBACK] == [
+        {"reason": "review_rejected"}
+    ]
+    committed = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert [e.detail for e in committed if e.detail == {"reply": ""}] == [
+        {"reply": ""}
+    ], "one empty finish closes the rejected close"
+    assert len(ScriptedModel.messages_seen) == 2, "no repair call follows"
 
 
 async def test_a_tool_call_tag_template_is_restored_and_run():

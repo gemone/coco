@@ -2376,12 +2376,14 @@ class ContextTools(ToolPlugin):
 class FinishReview(Plugin):
     """A final-answer gate double: records each candidate and answers the next
     scripted correction -- ``None`` once the script is spent; ``raises`` turns
-    every consultation into a failure."""
+    every consultation into a failure. ``closing_seen`` records whether each
+    consultation was the capilogue's close."""
 
     provides = ()
 
     corrections: ClassVar[list[str | None]] = []
     seen: ClassVar[list[tuple[str, str, str]]] = []
+    closing_seen: ClassVar[list[bool]] = []
     raises: ClassVar[bool] = False
 
     async def setup(self, ctx):
@@ -2390,9 +2392,14 @@ class FinishReview(Plugin):
 
     @hookimpl
     async def review_finish(
-        self, session: Session, spec: ModelSpec, reply: Message
+        self,
+        session: Session,
+        spec: ModelSpec,
+        reply: Message,
+        closing: bool,
     ) -> str | None:
         type(self).seen.append((session.id, spec.id, reply.text))
+        type(self).closing_seen.append(closing)
         if type(self).raises:
             raise RuntimeError("broken gate")
         return type(self).corrections.pop(0) if type(self).corrections else None
@@ -2415,6 +2422,25 @@ class DeclinesFinish(Plugin):
     async def review_finish(self, reply: Message) -> str | None:
         type(self).seen.append(reply.text)
         return None
+
+
+class RejectsFinish(Plugin):
+    """A subset finish gate that rejects every candidate. It declares only
+    ``reply``, so a closing consultation proves a subset implementation still
+    receives the close's correction path."""
+
+    provides = ()
+
+    seen: ClassVar[list[str]] = []
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(FinishSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    async def review_finish(self, reply: Message) -> str | None:
+        type(self).seen.append(reply.text)
+        return "no"
 
 
 class StrictTool(ThingTool):
@@ -3375,12 +3401,13 @@ async def test_a_finish_rejection_restarts_the_strict_final_pass():
     ]
 
 
-async def test_the_capilogue_close_is_not_offered_to_the_finish_gate():
+async def test_the_capilogue_close_is_offered_to_the_finish_gate():
     """A turn that spends its round budget closes with one tool-less call; the
-    closing answer commits without the gate, so a rejection cannot reopen a
-    spent budget."""
-    FinishReview.corrections = ["no"]
+    closing answer is offered to the gate with ``closing=True`` and commits
+    when the gate declines."""
+    FinishReview.corrections = [None]
     FinishReview.seen = []
+    FinishReview.closing_seen = []
 
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
@@ -3390,15 +3417,119 @@ async def test_the_capilogue_close_is_not_offered_to_the_finish_gate():
         loop_config={"max_rounds": 1},
     )
 
-    assert FinishReview.seen == []
+    assert FinishReview.seen == [("t", "scripted", "closing")]
+    assert FinishReview.closing_seen == [True]
     assert outcome.session.messages[-1].text == "closing"
-    assert not [
-        e
-        for e in outcome.events
-        if e.kind is EventKind.CORRECTION
-        and e.detail
-        and e.detail.get("reason") == "finish_gate"
+
+
+async def test_a_rejected_closing_reply_lands_the_marker():
+    """A closing correction rejects the close: the reply never lands, the turn
+    closes on its marker, one empty finish and a ``review_rejected`` rollback
+    record the verdict, and no repair call follows."""
+    FinishReview.corrections = ["the file is still too large"]
+    FinishReview.seen = []
+    FinishReview.closing_seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("", tool_calls=(ToolCall(id="t2", name="read_thing"),)),
+        Message.agent("closing"),
+        finish_plugins=(FinishReview,),
+        loop_config={"max_rounds": 1},
+    )
+
+    assert FinishReview.closing_seen == [True]
+    assert "closing" not in [m.text for m in outcome.session.messages]
+    assert outcome.session.messages[-1].text == "(round limit reached)"
+    assert [e.detail for e in outcome.events if e.kind is EventKind.ROLLBACK] == [
+        {"reason": "review_rejected"}
     ]
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert [e.detail for e in finishes if e.detail == {"reply": ""}] == [
+        {"reply": ""}
+    ], "one empty finish closes the rejected close"
+    assert len(ScriptedModel.messages_seen) == 3, "the close is not retried"
+    turn = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert turn and turn[-1].detail == {"reply": "(round limit reached)"}
+
+
+async def test_a_broken_closing_gate_fails_open():
+    """A closing gate that raises is reported as ``finish_gate`` and the close
+    commits -- fail-open, like any other gate failure."""
+    FinishReview.raises = True
+    FinishReview.seen = []
+    FinishReview.closing_seen = []
+    try:
+        outcome = await scripted_turn(
+            Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+            Message.agent("", tool_calls=(ToolCall(id="t2", name="read_thing"),)),
+            Message.agent("closing"),
+            finish_plugins=(FinishReview,),
+            loop_config={"max_rounds": 1},
+        )
+    finally:
+        FinishReview.raises = False
+
+    assert FinishReview.closing_seen == [True]
+    assert outcome.session.messages[-1].text == "closing"
+    errors = [e for e in outcome.events if e.kind is EventKind.ERROR]
+    assert [(e.detail or {}).get("category") for e in errors] == ["finish_gate"]
+    assert not [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
+
+
+async def test_a_normal_finish_gate_consultation_is_not_closing():
+    """The ordinary tool-less reply is judged with ``closing=False``; a decline
+    commits it as usual."""
+    FinishReview.corrections = [None]
+    FinishReview.seen = []
+    FinishReview.closing_seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("answer"), finish_plugins=(FinishReview,)
+    )
+
+    assert FinishReview.seen == [("t", "scripted", "answer")]
+    assert FinishReview.closing_seen == [False]
+    assert outcome.session.messages[-1].text == "answer"
+
+
+async def test_finish_retries_zero_skips_the_closing_review():
+    """``finish_retries: 0`` disables the gate, the capilogue's close
+    included."""
+    FinishReview.corrections = ["no"]
+    FinishReview.seen = []
+    FinishReview.closing_seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("", tool_calls=(ToolCall(id="t2", name="read_thing"),)),
+        Message.agent("closing"),
+        finish_plugins=(FinishReview,),
+        loop_config={"max_rounds": 1, "finish_retries": 0},
+    )
+
+    assert FinishReview.closing_seen == []
+    assert outcome.session.messages[-1].text == "closing"
+
+
+async def test_a_subset_finish_gate_still_rejects_a_close():
+    """A gate declaring only ``reply`` is still consulted for the close; its
+    correction rejects the reply and the marker lands."""
+    RejectsFinish.seen = []
+
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("", tool_calls=(ToolCall(id="t2", name="read_thing"),)),
+        Message.agent("closing"),
+        finish_plugins=(RejectsFinish,),
+        loop_config={"max_rounds": 1},
+    )
+
+    assert RejectsFinish.seen == ["closing"]
+    assert "closing" not in [m.text for m in outcome.session.messages]
+    assert outcome.session.messages[-1].text == "(round limit reached)"
+    rollbacks = [e.detail for e in outcome.events if e.kind is EventKind.ROLLBACK]
+    assert rollbacks == [{"reason": "review_rejected"}]
 
 
 async def test_an_empty_finish_answer_declines():

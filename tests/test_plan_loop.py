@@ -75,6 +75,7 @@ async def plan_assembly(
     WriteTool.ran_with = []
     CommandTool.ran_with = []
     ThingTool.raises = None
+    ThingTool.result = "the content"
 
     events: list[Event] = []
     bus = EventBus()
@@ -415,3 +416,502 @@ async def test_plan_command_resets_after_execution(tmp_path, monkeypatch):
 
     assert plan_file(Path.cwd()).read_text().startswith("# plan")
     assert "# Fresh plan" in plan_file(Path.cwd()).read_text()
+
+
+# --- the reviewer's tool loop -------------------------------------------------------
+
+
+def tool_call(call_id: str, name: str, arguments: str = "{}") -> Message:
+    """One assistant reply carrying a single tool call."""
+    return Message.agent("", tool_calls=(ToolCall(id=call_id, name=name, arguments=arguments),))
+
+
+def reviews(outcome: Outcome) -> list[Mapping[str, Any]]:
+    """The review events' details, in delivery order."""
+    return [detail(event) for event in outcome.events if event.kind == "plan-loop.review"]
+
+
+async def test_the_reviewer_inspects_the_artifacts_with_read_tools(tmp_path, monkeypatch):
+    """The reviewer gets the turn's read-only tools and the statically allowed
+    command tool; a tool round is fed back before the verdict call."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(loop_config={"finish_retries": 2}) as (_ctx, outcome, run):
+        await run(
+            text("# Plan\n1. do the thing"),
+            text("done"),
+            tool_call("r1", "read_thing"),
+            text('{"verdict": "pass"}'),
+        )
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "done"
+    assert ThingTool.ran_with == [{}], "the reviewer read the artifact"
+    review_tools = ScriptedModel.tools_seen[2]
+    assert review_tools is not None
+    names = [tool.name for tool in review_tools]
+    assert "read_thing" in names
+    assert "run_command" in names
+    assert "write_thing" not in names, "non-read-only, non-command tools stay out"
+    follow_up = ScriptedModel.messages_seen[3]
+    assert follow_up[-1].role == "tool"
+    assert follow_up[-1].text == "the content"
+    tools_used = [e for e in outcome.events if e.kind == "plan-loop.review_tool"]
+    assert len(tools_used) == 1
+    assert detail(tools_used[0])["tool"] == "read_thing"
+    assert detail(tools_used[0])["allowed"] is True
+    assert detail(tools_used[0])["chars"] == len("the content")
+    assert reviews(outcome)[-1]["tool_calls"] == 1
+
+
+async def test_the_reviewer_runs_only_statically_allowed_commands(tmp_path, monkeypatch):
+    """A statically allowed command runs; one no rule settles is refused as
+    result text, so the reviewer sees why."""
+    monkeypatch.chdir(tmp_path)
+    calls = Message.agent(
+        "",
+        tool_calls=(
+            ToolCall(id="r1", name="run_command", arguments='{"command": "ls"}'),
+            ToolCall(
+                id="r2",
+                name="run_command",
+                arguments='{"command": "touch /tmp/plan-loop-side"}',
+            ),
+        ),
+    )
+    async with plan_assembly(loop_config={"finish_retries": 2}) as (_ctx, outcome, run):
+        await run(text("# Plan"), text("done"), calls, text('{"verdict": "pass"}'))
+
+    assert outcome.session.messages[-1].text == "done"
+    assert CommandTool.ran_with == [{"command": "ls"}], "only the allowed command ran"
+    review_tools = ScriptedModel.tools_seen[2]
+    assert review_tools is not None
+    assert "run_command" in [tool.name for tool in review_tools]
+    tool_texts = [m.text for m in ScriptedModel.messages_seen[3] if m.role == "tool"]
+    assert "ran" in tool_texts
+    assert any(text.startswith("(denied:") for text in tool_texts)
+    used = [detail(e) for e in outcome.events if e.kind == "plan-loop.review_tool"]
+    assert [entry["allowed"] for entry in used] == [True, False]
+    assert "no static allow rule" in used[1]["reason"]
+
+
+async def test_a_policy_denied_tool_is_not_offered_to_the_reviewer(tmp_path, monkeypatch):
+    """A tool the permission table denies is absent from the reviewer's toolset
+    entirely, not merely refused when called."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "permissions": {"read_thing": "deny"}}
+    ) as (_ctx, outcome, run):
+        await run(text("# Plan"), text("done"), text('{"verdict": "pass"}'))
+
+    assert outcome.session.messages[-1].text == "done"
+    review_tools = ScriptedModel.tools_seen[2]
+    assert review_tools is not None
+    names = [tool.name for tool in review_tools]
+    assert "read_thing" not in names
+    assert "run_command" in names
+
+
+async def test_review_tools_false_restores_the_tool_less_call(tmp_path, monkeypatch):
+    """``review_tools: false`` is the original single tool-less review call."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2}, plan_config={"review_tools": False}
+    ) as (_ctx, outcome, run):
+        await run(text("# Plan"), text("done"), text('{"verdict": "pass"}'))
+
+    assert outcome.session.messages[-1].text == "done"
+    assert len(ScriptedModel.messages_seen) == 3
+    assert ScriptedModel.tools_seen[2] is None
+    assert "read-only tools" not in ScriptedModel.specs_seen[2].system, (
+        "the tool-less review is not told to use tools it was not given"
+    )
+
+
+async def test_a_tool_call_on_the_last_review_call_fails_open(tmp_path, monkeypatch):
+    """The last review call is tool-less and must answer; a tool call there is
+    an over-budget error, reported and fail-open."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2}, plan_config={"review_tool_rounds": 1}
+    ) as (_ctx, outcome, run):
+        await run(text("# Plan"), text("done"), tool_call("r1", "read_thing"))
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "done"
+    assert ScriptedModel.tools_seen[2] is None, "the only review call is tool-less"
+    assert ThingTool.ran_with == [], "the late call never ran"
+    assert reviews(outcome)[-1]["verdict"] == "error"
+    errors = [e for e in outcome.events if e.kind is EventKind.ERROR]
+    assert [detail(e)["category"] for e in errors] == ["finish_gate"]
+
+
+async def test_the_review_tool_call_budget_caps_execution(tmp_path, monkeypatch):
+    """``review_tool_calls`` bounds the attempts that run; the rest answer with
+    the budget marker and the review continues to its verdict."""
+    monkeypatch.chdir(tmp_path)
+    calls = Message.agent(
+        "",
+        tool_calls=(
+            ToolCall(id="r1", name="read_thing", arguments="{}"),
+            ToolCall(id="r2", name="read_thing", arguments="{}"),
+        ),
+    )
+    async with plan_assembly(
+        loop_config={"finish_retries": 2}, plan_config={"review_tool_calls": 1}
+    ) as (_ctx, outcome, run):
+        await run(text("# Plan"), text("done"), calls, text('{"verdict": "pass"}'))
+
+    assert outcome.session.messages[-1].text == "done"
+    assert ThingTool.ran_with == [{}], "only the first attempt ran"
+    tool_texts = [m.text for m in ScriptedModel.messages_seen[3] if m.role == "tool"]
+    assert any("budget exhausted" in text for text in tool_texts)
+    assert [detail(e)["allowed"] for e in outcome.events if e.kind == "plan-loop.review_tool"] == [
+        True,
+        False,
+    ]
+
+
+async def test_a_review_tool_error_is_fed_back_as_text(tmp_path, monkeypatch):
+    """A tool that raises becomes ``(error: ...)`` in the review conversation;
+    the review itself still lands a verdict."""
+    monkeypatch.chdir(tmp_path)
+    try:
+        async with plan_assembly(loop_config={"finish_retries": 2}) as (_ctx, outcome, run):
+            ThingTool.raises = RuntimeError
+            await run(
+                text("# Plan"),
+                text("done"),
+                tool_call("r1", "read_thing"),
+                text('{"verdict": "pass"}'),
+            )
+    finally:
+        ThingTool.raises = None
+
+    assert outcome.session.messages[-1].text == "done"
+    tool_texts = [m.text for m in ScriptedModel.messages_seen[3] if m.role == "tool"]
+    assert tool_texts == ["(error: boom)"]
+    assert reviews(outcome)[-1]["verdict"] == "pass"
+
+
+async def test_invalid_review_arguments_are_refused_as_text(tmp_path, monkeypatch):
+    """Malformed arguments never raise out of the review: the reviewer reads
+    the refusal and answers the verdict."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(loop_config={"finish_retries": 2}) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            text("done"),
+            tool_call("r1", "read_thing", "not json"),
+            text('{"verdict": "pass"}'),
+        )
+
+    assert outcome.session.messages[-1].text == "done"
+    tool_texts = [m.text for m in ScriptedModel.messages_seen[3] if m.role == "tool"]
+    assert tool_texts and tool_texts[0].startswith("(invalid arguments:")
+    used = [detail(e) for e in outcome.events if e.kind == "plan-loop.review_tool"]
+    assert used[0]["allowed"] is False
+    assert used[0]["reason"] == "invalid arguments"
+
+
+async def test_review_results_clip_to_the_configured_budget(tmp_path, monkeypatch):
+    """``review_tool_chars`` head-and-tail clips one result fed back, keeping
+    both edges around a marker that names the dropped count."""
+    monkeypatch.chdir(tmp_path)
+    try:
+        async with plan_assembly(
+            loop_config={"finish_retries": 2}, plan_config={"review_tool_chars": 10}
+        ) as (_ctx, outcome, run):
+            ThingTool.result = "abcdefghij" * 10
+            await run(
+                text("# Plan"),
+                text("done"),
+                tool_call("r1", "read_thing"),
+                text('{"verdict": "pass"}'),
+            )
+    finally:
+        ThingTool.result = "the content"
+
+    assert outcome.session.messages[-1].text == "done"
+    tool_texts = [m.text for m in ScriptedModel.messages_seen[3] if m.role == "tool"]
+    [clipped] = tool_texts
+    assert clipped.startswith("abcde")
+    assert clipped.endswith("fghij")
+    assert "clipped 90 chars" in clipped
+    assert ThingTool.result not in clipped
+    [used] = [detail(e) for e in outcome.events if e.kind == "plan-loop.review_tool"]
+    assert used["chars"] == 100, "the event records the raw result size"
+
+
+async def test_an_unparsable_review_verdict_is_fail_open(tmp_path, monkeypatch):
+    """A verdict that carries no usable JSON is reported and the execution
+    reply commits, like a provider failure."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(loop_config={"finish_retries": 2}) as (_ctx, outcome, run):
+        await run(text("# Plan"), text("done"), text("not a verdict"))
+
+    assert outcome.session.messages[-1].text == "done"
+    assert reviews(outcome)[-1]["verdict"] == "error"
+    errors = [e for e in outcome.events if e.kind is EventKind.ERROR]
+    assert [detail(e)["category"] for e in errors] == ["finish_gate"]
+
+
+# --- the closing review -------------------------------------------------------------
+
+
+def closing_script(closing_reply: str, verdict: str) -> tuple[Message, ...]:
+    """The over-budget execution script: plan, two tool rounds, close, verdict."""
+    return (
+        text("# Plan\n1. do the thing"),
+        tool_call("t1", "read_thing"),
+        tool_call("t2", "read_thing"),
+        text(closing_reply),
+        text(verdict),
+    )
+
+
+async def test_a_closing_gaps_verdict_rejects_the_close(tmp_path, monkeypatch):
+    """A guard stop / round limit close is reviewed with ``closing=True``; gaps
+    reject it -- the reply never lands, the marker does, and no repair call
+    follows."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 1}
+    ) as (_ctx, outcome, run):
+        await run(
+            *closing_script(
+                "closing", '{"verdict": "gaps", "gaps": "the output is wrong"}'
+            )
+        )
+
+    assert outcome.failure is None
+    assert "closing" not in [m.text for m in outcome.session.messages]
+    assert outcome.session.messages[-1].text == "(round limit reached)"
+    assert [detail(e) for e in outcome.events if e.kind is EventKind.ROLLBACK] == [
+        {"reason": "review_rejected"}
+    ]
+    closing_reviews = reviews(outcome)
+    assert closing_reviews[-1]["verdict"] == "gaps"
+    assert closing_reviews[-1]["closing"] is True
+    assert len(ScriptedModel.messages_seen) == 5, "no repair call follows the rejection"
+    assert "# Plan" in plan_file(tmp_path).read_text(), "the plan file is untouched"
+
+
+async def test_a_closing_pass_commits_the_reply(tmp_path, monkeypatch):
+    """A closing review that passes commits the capilogue's reply as usual."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 1}
+    ) as (_ctx, outcome, run):
+        await run(*closing_script("closing", '{"verdict": "pass"}'))
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "closing"
+    assert not [e for e in outcome.events if e.kind is EventKind.ROLLBACK]
+    closing_reviews = reviews(outcome)
+    assert closing_reviews[-1]["verdict"] == "pass"
+    assert closing_reviews[-1]["closing"] is True
+    assert len(ScriptedModel.messages_seen) == 5
+
+
+async def test_a_plan_phase_close_is_not_captured(tmp_path, monkeypatch):
+    """A capilogue close while planning is not a plan: the trace records
+    ``skipped`` and no plan file is written."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 1}
+    ) as (_ctx, outcome, run):
+        await run(
+            tool_call("t1", "read_thing"),
+            tool_call("t2", "read_thing"),
+            text("I could not finish the plan"),
+        )
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "I could not finish the plan"
+    assert not (Path.cwd() / ".agents" / "plans").exists(), "no plan was captured"
+    [skipped] = reviews(outcome)
+    assert skipped["verdict"] == "skipped"
+    assert skipped["closing"] is True
+
+
+async def test_a_pending_phase_close_is_not_captured(tmp_path, monkeypatch):
+    """A close while the plan waits for approval is not a revised plan: the
+    plan file keeps the approved text and the trace records ``skipped``."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 1, "max_rounds": 1},
+        plan_config={"approval": "manual"},
+    ) as (_ctx, outcome, run):
+        await run(text("# Plan\n1. do the thing"))
+        written = plan_file(Path.cwd()).read_text()
+
+        outcome.session.append(Message.human("more"))
+        await run(
+            tool_call("t1", "read_thing"),
+            tool_call("t2", "read_thing"),
+            text("stopped while pending"),
+        )
+
+    assert outcome.session.messages[-1].text == "stopped while pending"
+    assert plan_file(Path.cwd()).read_text() == written, "the plan file is untouched"
+    [skipped] = reviews(outcome)
+    assert skipped["verdict"] == "skipped"
+    assert skipped["closing"] is True
+
+
+async def test_the_reviewer_may_not_start_a_background_job(tmp_path, monkeypatch):
+    """The reviewer inspects; it does not leave jobs running after the turn."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(loop_config={"finish_retries": 2}) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            text("done"),
+            tool_call("r1", "run_command", '{"command": "ls", "background": true}'),
+            text('{"verdict": "pass"}'),
+        )
+
+    assert outcome.session.messages[-1].text == "done"
+    assert CommandTool.ran_with == [], "the background call never ran"
+    [used] = [detail(e) for e in outcome.events if e.kind == "plan-loop.review_tool"]
+    assert used["allowed"] is False
+    assert "background" in used["reason"]
+    tool_texts = [m.text for m in ScriptedModel.messages_seen[3] if m.role == "tool"]
+    assert any("background" in text for text in tool_texts)
+
+
+async def test_an_unlisted_reviewer_tool_call_is_unknown(tmp_path, monkeypatch):
+    """A tool outside the reviewer's read-only/command set is not offered, so a
+    call to it answers as an unknown tool and never runs."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(loop_config={"finish_retries": 2}) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            text("done"),
+            tool_call("r1", "write_thing"),
+            text('{"verdict": "pass"}'),
+        )
+
+    assert outcome.session.messages[-1].text == "done"
+    assert WriteTool.ran_with == [], "the write tool never ran"
+    tool_texts = [m.text for m in ScriptedModel.messages_seen[3] if m.role == "tool"]
+    assert any(text.startswith("(unknown tool:") for text in tool_texts)
+
+
+async def test_a_review_can_use_more_than_one_tool_round(tmp_path, monkeypatch):
+    """The reviewer may inspect across two rounds; the last call is tool-less
+    and must answer."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2}, plan_config={"review_tool_rounds": 3}
+    ) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            text("done"),
+            tool_call("r1", "read_thing"),
+            tool_call("r2", "read_thing"),
+            text('{"verdict": "pass"}'),
+        )
+
+    assert outcome.session.messages[-1].text == "done"
+    assert ThingTool.ran_with == [{}, {}]
+    assert len([e for e in outcome.events if e.kind == "plan-loop.review_tool"]) == 2
+    assert ScriptedModel.tools_seen[2] is not None
+    assert ScriptedModel.tools_seen[3] is not None
+    assert ScriptedModel.tools_seen[4] is None, "the last call is tool-less"
+
+
+async def test_review_tool_char_zero_disables_clipping(tmp_path, monkeypatch):
+    """``review_tool_chars: 0`` feeds the full result back; the event still
+    records its raw size."""
+    monkeypatch.chdir(tmp_path)
+    try:
+        async with plan_assembly(
+            loop_config={"finish_retries": 2}, plan_config={"review_tool_chars": 0}
+        ) as (_ctx, outcome, run):
+            ThingTool.result = "y" * 500
+            await run(
+                text("# Plan"),
+                text("done"),
+                tool_call("r1", "read_thing"),
+                text('{"verdict": "pass"}'),
+            )
+    finally:
+        ThingTool.result = "the content"
+
+    assert outcome.session.messages[-1].text == "done"
+    [tool_message] = [
+        m for m in ScriptedModel.messages_seen[3] if m.role == "tool"
+    ]
+    assert tool_message.text == "y" * 500
+    [used] = [detail(e) for e in outcome.events if e.kind == "plan-loop.review_tool"]
+    assert used["chars"] == 500
+
+
+async def test_a_closing_review_ignores_a_spent_review_budget(tmp_path, monkeypatch):
+    """A natural gaps spends ``review_rounds``; the close is still reviewed,
+    because it cannot repair and is the last chance to reject."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 2},
+        plan_config={"review_rounds": 1},
+    ) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            tool_call("t1", "read_thing"),
+            text("first"),
+            text('{"verdict": "gaps", "gaps": "missing"}'),
+            tool_call("t2", "read_thing"),
+            tool_call("t3", "read_thing"),
+            text("closing"),
+            text('{"verdict": "pass"}'),
+        )
+
+    assert outcome.session.messages[-1].text == "closing"
+    assert [review["verdict"] for review in reviews(outcome)] == ["gaps", "pass"]
+    assert reviews(outcome)[-1]["closing"] is True
+
+
+async def test_a_closing_review_failure_fails_open(tmp_path, monkeypatch):
+    """A provider failure during the closing review is reported and the close
+    commits, like every other broken gate."""
+    from coco.api.errors import ProviderError
+
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 1}
+    ) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            tool_call("t1", "read_thing"),
+            tool_call("t2", "read_thing"),
+            text("closing"),
+            ProviderError("review boom"),
+        )
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "closing"
+    assert reviews(outcome)[-1]["verdict"] == "error"
+    assert reviews(outcome)[-1]["closing"] is True
+    errors = [e for e in outcome.events if e.kind is EventKind.ERROR]
+    assert [detail(e)["category"] for e in errors] == ["finish_gate"]
+
+
+async def test_a_closing_review_respects_review_false(tmp_path, monkeypatch):
+    """``review: false`` disables the closing review too; the close commits and
+    no review event is emitted."""
+    monkeypatch.chdir(tmp_path)
+    async with plan_assembly(
+        loop_config={"finish_retries": 2, "max_rounds": 1},
+        plan_config={"review": False},
+    ) as (_ctx, outcome, run):
+        await run(
+            text("# Plan"),
+            tool_call("t1", "read_thing"),
+            tool_call("t2", "read_thing"),
+            text("closing"),
+        )
+
+    assert outcome.session.messages[-1].text == "closing"
+    assert reviews(outcome) == []
+    assert len(ScriptedModel.messages_seen) == 4, "no closing review call"
+

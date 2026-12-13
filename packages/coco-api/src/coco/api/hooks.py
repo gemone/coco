@@ -179,17 +179,35 @@ class FinishSpec:
     order pluggy delivers them, taking the first non-``None`` as the answer;
     the coroutines after it are closed.
 
+    ``closing`` says which close the implementation judges. ``False`` is the
+    normal tool-less reply: a rejection sends the model back for another call,
+    bounded by the loop's ``finish_retries``. ``True`` is the capilogue's
+    closing reply -- the round budget is spent or a guard stopped the turn --
+    and a non-``None`` correction rejects the close: the reply does not land,
+    the turn closes on its marker (``(round limit reached)`` or
+    ``(work guard stopped)``), and no repair round follows, because there is
+    no budget left to repair with. pluggy passes only the parameters an
+    implementation declares, so an implementation that does not declare
+    ``closing`` is still consulted for the close, and its correction still
+    rejects it. An implementation that *does* declare ``closing`` must declare
+    it without a default: pluggy classifies a defaulted parameter as an unused
+    keyword and never delivers the caller's value, so ``closing: bool = False``
+    sees ``False`` even for a close. The same rule applies to this hookspec.
+
     The hook is fail-open: an implementation that raises is reported as an
     ``ERROR`` event with category ``finish_gate`` and the reply is accepted --
-    a broken gate must not hold a turn open. The capilogue's closing reply is
-    not consulted: the round budget is already spent, and rejecting the close
-    would contradict what the close is for. A hook with no implementations
+    a broken gate must not hold a turn open. A hook with no implementations
     accepts every reply.
     """
 
     @hookspec
     async def review_finish(
-        self, session: Session, spec: ModelSpec, reply: Message, model: Model
+        self,
+        session: Session,
+        spec: ModelSpec,
+        reply: Message,
+        model: Model,
+        closing: bool,  # no default: pluggy drops a defaulted hookspec param
     ) -> str | None:
         ...
 

@@ -8,8 +8,13 @@ plugin shapes one turn into three phases without changing the loop:
 - the first tool-less reply is captured as the plan and written to a project
   file; ``approval: auto`` continues the same turn into execution, while
   ``approval: manual`` ends the turn and waits for ``/execute``;
-- in execution a tool-less reply is offered to a review model call, whose
-  ``GAPS`` verdict rides the finish gate as one corrective round.
+- in execution a tool-less reply is offered to a bounded review tool loop,
+  whose ``GAPS`` verdict rides the finish gate as one corrective round; the
+  reviewer may inspect the actual deliverables with the turn's read-only tools
+  and statically allowed shell commands, bounded by its own call and tool
+  budgets;
+- the capilogue's closing reply is reviewed with ``closing=True``: gaps reject
+  the close, the marker lands, and no repair round follows.
 
 State is per session and lives in this process; a restart starts a fresh
 plan. The plan file is the durable artifact, under ``plan_dir`` relative to
@@ -22,12 +27,12 @@ import contextlib
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import msgspec
 from coco.agent.capabilities import Loop, Toolset
@@ -43,7 +48,7 @@ from coco.api.hooks import (
     TurnNotesSpec,
     hookimpl,
 )
-from coco.api.models import Event, Message, Provenance, Session
+from coco.api.models import Event, Message, Provenance, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Model, ModelSpec, complete_with_policy
 from coco.api.tools import Tool
@@ -85,23 +90,50 @@ _PLAN_TOOL_DENIAL = "the planning phase is read-only; reply with the plan first"
 #: The refusal a shell command that skipped the static allow rules gets.
 _PLAN_COMMAND_DENIAL = "the planning phase runs no shell commands; reply with the plan first"
 
-#: The review call's system prompt: a JSON verdict, nothing else.
+#: The review call's system prompt: a JSON verdict, nothing else. The
+#: reviewer is told to inspect the actual deliverables with the tools it was
+#: given and not to trust the candidate's account of them.
 _REVIEW_SYSTEM = """\
-You are the review phase of a coding agent. Decide whether the execution
-fulfilled the approved plan and the user's request. A clear, honest report of
-a blocker that the available tools cannot resolve is a pass. Answer with JSON
-only: {"verdict": "pass"} or {"verdict": "gaps", "gaps": "..."}."""
+You are the review phase of a coding agent. Judge whether the execution
+fulfilled the approved plan and the user's request from the actual
+deliverables: inspect files with the read-only tools provided and run checks
+with the statically allowed commands. Do not trust the candidate reply;
+verify it. A clear, honest report of a blocker that the available tools cannot
+resolve is a pass. Answer with JSON only: {"verdict": "pass"} or
+{"verdict": "gaps", "gaps": "..."}."""
 
-#: The review call's user prompt.
+#: The review system prompt when no tools are available: the reviewer judges
+#: the conversation, the plan and the candidate reply alone. Keeping the
+#: tool-free wording separate is what makes ``review_tools: false`` a real
+#: fallback rather than a call that never receives the tools it was promised.
+_REVIEW_SYSTEM_TEXT_ONLY = """\
+You are the review phase of a coding agent. Judge whether the execution
+fulfilled the approved plan and the user's request from the conversation, the
+plan and the candidate reply. A clear, honest report of a blocker that the
+available tools cannot resolve is a pass. Answer with JSON only:
+{"verdict": "pass"} or {"verdict": "gaps", "gaps": "..."}."""
+
+#: The review call's user prompt. It names the plan file so the reviewer can
+#: read it back when the plan text was clipped from its context.
 _REVIEW_PROMPT = """\
-Approved plan:
+Approved plan in {plan_path}:
 {plan}
 
 Candidate final reply:
 {reply}
 
-Review the conversation and the work against the plan and the user's request.
-Answer with the JSON verdict only."""
+Review the conversation, the plan and the actual work against the user's
+request. Answer with the JSON verdict only."""
+
+#: The closing review's extra line: the budget is spent, so gaps are a
+#: rejection, not a request for a repair round.
+_REVIEW_CLOSING = (
+    "\n\nThe turn's budget is spent; any gap that remains rejects this close."
+)
+
+#: The last review call carries no tools; it must answer instead of asking for
+#: another inspection.
+_REVIEW_LAST = "\n\nNo more tool calls are available; answer the JSON verdict now."
 
 #: The finish-gate correction a gaps verdict produces.
 _GAPS_CORRECTION = """\
@@ -125,6 +157,16 @@ class PlanConfig(Section, frozen=True):
     least 1) bounds the corrective rounds a review may demand. ``plan_dir``
     is the plan file directory, relative to the turn's working directory.
 
+    ``review_tools`` (default true) lets the reviewer inspect the actual
+    deliverables with the turn's read-only tools and run shell commands the
+    loop's static allow rules approve; false restores the single tool-less
+    call. ``review_tool_rounds`` (default 4, at least 1) is the reviewer's
+    total model-call budget -- the last call is tool-less and must answer the
+    verdict; ``review_tool_calls`` (default 8, at least 1) bounds the tool
+    attempts it may process; ``review_tool_chars`` (default 4000, at least 0)
+    clips one result fed back, and ``0`` disables the clip. The reviewer never
+    prompts a human and never starts a background job.
+
     ``instructions`` is deployment text appended to every phase note; the
     phase prompts themselves are the plugin's content, not configuration.
     ``review_retries`` and ``review_base_seconds`` configure the hidden review
@@ -144,6 +186,10 @@ class PlanConfig(Section, frozen=True):
     plan: bool = True
     review: bool = True
     review_rounds: Annotated[int, msgspec.Meta(ge=1)] = 1
+    review_tools: bool = True
+    review_tool_rounds: Annotated[int, msgspec.Meta(ge=1)] = 4
+    review_tool_calls: Annotated[int, msgspec.Meta(ge=1)] = 8
+    review_tool_chars: Annotated[int, msgspec.Meta(ge=0)] = 4000
     plan_dir: str = ".agents/plans"
     instructions: str = ""
     review_retries: Annotated[int, msgspec.Meta(ge=0)] = 1
@@ -242,6 +288,21 @@ def _parse_verdict(text: str) -> _Verdict:
     raise ValueError(f"review reply has no known verdict: {kind!r}")
 
 
+def _review_clip(text: str, limit: int) -> str:
+    """``text`` head-and-tail clipped for the reviewer; ``0`` disables the clip.
+
+    A local twin of the loop's ledger clip: the loop's helper is private, and
+    the reviewer's results are a different budget. Both edges survive, so a
+    check's summary or a file's closing lines reach the reviewer even when the
+    middle is dropped.
+    """
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    return f"{text[:head]}\n…(clipped {len(text) - head - tail} chars)\n{text[-tail:]}"
+
+
 class _PlanCommand:
     """``/plan [show]``: enter the plan phase, or print the recorded plan."""
 
@@ -286,6 +347,10 @@ class PlanLoop(Plugin):
     def __init__(self) -> None:
         self._cfg = PlanConfig()
         self._ctx: Context | None = None
+        #: The selected loop, cached in setup: the reviewer reads its
+        #: ``tool_policy`` and ``command_verdict``, which the ``Loop``
+        #: protocol does not declare.
+        self._loop: Loop | None = None
         self._states: dict[str, _State] = {}
         self._last_session: str | None = None
         #: The session whose turn is running. ``review_tool`` and
@@ -303,6 +368,10 @@ class PlanLoop(Plugin):
         """
         self._cfg = ctx.config(PlanConfig)
         self._ctx = ctx
+        # The reviewer reads the loop's public tool policy and static command
+        # rules; a loop implementation without them degrades to the read-only
+        # toolset and the single tool-less call.
+        self._loop = ctx.try_select(Loop, "simple")
         if not self._cfg.enabled:
             return
         ctx.register_hookspecs(TurnNotesSpec)
@@ -417,7 +486,12 @@ class PlanLoop(Plugin):
 
     @hookimpl(tryfirst=True)
     async def review_finish(
-        self, session: Session, spec: ModelSpec, reply: Message, model: Model
+        self,
+        session: Session,
+        spec: ModelSpec,
+        reply: Message,
+        model: Model,
+        closing: bool,
     ) -> str | None:
         """The finish gate: capture the plan, or review an execution reply.
 
@@ -425,11 +499,32 @@ class PlanLoop(Plugin):
         written to the plan file, and auto approval returns the correction
         that executes it in the same turn. Manual approval returns ``None``,
         so the plan commits as the turn's answer and waits for ``/execute``.
+
         In execution, a configured review call asks whether the plan was
         fulfilled; ``pass`` accepts, ``gaps`` spends one corrective round.
+
+        ``closing`` marks the capilogue's close. A close in the plan or
+        pending phase is never captured as a plan: the trace records
+        ``skipped`` and the close commits. An execution close is reviewed
+        whatever ``review_used`` spent, and its gaps are a rejection signal --
+        the loop rolls the close back and lands the marker. Closing reviews
+        spend no corrective round.
         """
         state = self._state_for(session)
         self._last_session = session.id
+        if closing:
+            if state.phase in ("plan", "pending"):
+                self._emit(
+                    "review",
+                    {"session": session.id, "verdict": "skipped", "closing": True},
+                )
+                return None
+            if not self._cfg.review:
+                return None
+            gaps = await self._review(
+                session, spec, reply, model, state, closing=True
+            )
+            return None if gaps is None else _fill(_GAPS_CORRECTION, gaps=gaps)
         if state.phase in ("plan", "pending"):
             return self._capture(session, reply, state)
         if not self._cfg.review or state.review_used >= self._cfg.review_rounds:
@@ -478,6 +573,146 @@ class PlanLoop(Plugin):
             return None
         return path
 
+    def _tool_policy(self, tool: Tool) -> str:
+        """The loop's permission policy for one tool, or the read-only default.
+
+        ``Loop`` does not declare ``tool_policy``; a loop implementation
+        without it degrades to the same default rule the shipped loop uses:
+        read-only tools are allowed, everything else needs approval.
+        """
+        policy_of = getattr(self._loop, "tool_policy", None)
+        if policy_of is not None:
+            return policy_of(tool.name, tool)
+        return "allow" if tool.read_only else "ask"
+
+    def _review_tools(self, session: Session, spec: ModelSpec) -> tuple[Tool, ...]:
+        """The tools the reviewer may call: read-only ones plus command tools.
+
+        The effective toolset is the loop's own -- ``tools_exclude`` already
+        applied -- so the reviewer sees the tools the turn could call. A tool
+        the permission policy denies is not offered at all. Only read-only
+        tools and tools taking a ``command`` argument are candidates: the
+        reviewer inspects the deliverables and runs the deployment's
+        statically allowed checks, nothing else. ``review_tools: false``
+        answers ``()`` and restores the single tool-less call; a loop with no
+        ``command_verdict`` gets the read-only half only.
+        """
+        ctx = self._ctx
+        if ctx is None or not self._cfg.review_tools:
+            return ()
+        toolset = ctx.try_select(Toolset)
+        if toolset is None:
+            return ()
+        command_verdict = getattr(self._loop, "command_verdict", None)
+        chosen: list[Tool] = []
+        for tool in toolset.tools(ctx, session, spec):
+            policy = self._tool_policy(tool)
+            if policy == "deny":
+                continue
+            if tool.read_only:
+                if policy == "allow":
+                    chosen.append(tool)
+                continue
+            if command_verdict is None:
+                continue
+            properties = tool.parameters.get("properties")
+            if isinstance(properties, Mapping) and "command" in properties:
+                chosen.append(tool)
+        return tuple(chosen)
+
+    def _review_denial(self, tool: Tool, arguments: Mapping[str, Any]) -> str | None:
+        """Why the reviewer may not run this call, or ``None`` when it may.
+
+        The reviewer runs only read-only tools and shell commands the loop's
+        static rules approve; the command tool's permission entry gates whether
+        it is offered at all, and the rule table gates each command. The rules
+        are a workflow constraint, not a sandbox -- a misdeclared ``read_only``
+        tool still runs, and quoting or expansion walks past a rule, as
+        everywhere else. A command no rule settles is refused, and so is every
+        ``background`` call: the reviewer starts no jobs.
+        """
+        policy = self._tool_policy(tool)
+        if policy == "deny":
+            return f"(denied: {tool.name} is denied by the permission policy)"
+        if arguments.get("background"):
+            return f"(denied: {tool.name} may not start a background job in review)"
+        if tool.read_only:
+            if policy != "allow":
+                return f"(denied: {tool.name} needs an approval the review does not give)"
+            return None
+        command = arguments.get("command")
+        if not isinstance(command, str):
+            return f"(denied: {tool.name} needs a command the review can check)"
+        verdict_of = getattr(self._loop, "command_verdict", None)
+        if verdict_of is None:
+            return f"(denied: {tool.name} has no static rule the review can consult)"
+        verdict = verdict_of(command)
+        if verdict is None:
+            return f"(denied: {tool.name} has no static allow rule)"
+        action, rule = verdict
+        if action == "deny":
+            return f"(denied: {tool.name} by rule {rule})"
+        return None
+
+    async def _review_call(
+        self, session: Session, call: ToolCall, tools: Sequence[Tool], used: int
+    ) -> str:
+        """One reviewer tool call, run under the review's read-only rules.
+
+        ``used`` is the attempt's 1-based position across the whole review;
+        past ``review_tool_calls`` the call does not resolve. An unknown tool,
+        malformed arguments, a refusal and a tool failure all come back as
+        result text so the reviewer can correct itself, never as an exception
+        out of the review. One ``plan-loop.review_tool`` event records every
+        attempt, allowed or not.
+        """
+        allowed = False
+        reason = ""
+        if used > self._cfg.review_tool_calls:
+            result = "(review tool call budget exhausted)"
+            reason = "review tool call budget"
+        else:
+            tool = next((candidate for candidate in tools if candidate.name == call.name), None)
+            if tool is None:
+                result = f"(unknown tool: {call.name})"
+                reason = "unknown tool"
+            else:
+                try:
+                    arguments = json.loads(call.arguments)
+                except ValueError as exc:
+                    result = f"(invalid arguments: {exc})"
+                    reason = "invalid arguments"
+                else:
+                    if not isinstance(arguments, dict):
+                        result = "(invalid arguments: the arguments must be a JSON object)"
+                        reason = "invalid arguments"
+                    else:
+                        denial = self._review_denial(tool, arguments)
+                        if denial is not None:
+                            result = denial
+                            reason = denial
+                        else:
+                            allowed = True
+                            try:
+                                result = str(await tool.run(arguments))
+                            except Exception as exc:
+                                result = f"(error: {exc})"
+        raw_chars = len(result)
+        result = _review_clip(result, self._cfg.review_tool_chars)
+        detail: dict[str, object] = {
+            "session": session.id,
+            "tool": call.name,
+            # The event keeps a short argument head regardless of the result
+            # clip, so a trace stays readable when the clip is off.
+            "args": _review_clip(call.arguments, 300),
+            "chars": raw_chars,
+            "allowed": allowed,
+        }
+        if reason:
+            detail["reason"] = reason
+        self._emit("review_tool", detail)
+        return result
+
     async def _review(
         self,
         session: Session,
@@ -485,49 +720,94 @@ class PlanLoop(Plugin):
         reply: Message,
         model: Model,
         state: _State,
+        *,
+        closing: bool = False,
     ) -> str | None:
         """Ask the review model about the candidate reply; gaps text or ``None``.
 
-        The call uses the turn's own adapter and a review-specific system
-        prompt, without tools and without streaming; its usage is outside the
-        loop's turn snapshot, like every other plugin-owned call.
+        The reviewer runs a bounded tool loop so it judges the actual
+        deliverables, not the candidate's account of them: each call sees the
+        conversation plus the review prompt, and a reply carrying tool calls
+        has them run under the review's read-only rules before the next call.
+        ``review_tool_rounds`` bounds the model calls, the last of which is
+        tool-less and must answer; ``review_tool_calls`` bounds the attempts
+        that may run; ``review_tool_chars`` clips one result fed back. The
+        commands are the loop's static allow rules, never its gate, tool
+        review or rule hooks: the reviewer inspects, it does not ask.
+
+        The calls go through ``complete_with_policy`` directly rather than the
+        loop's ``_complete``, so their model calls and usage stay outside the
+        turn's ``TurnSnapshot``, like every other plugin-owned call. A closing
+        review (``closing=True``) judges the capilogue's reply after the budget
+        is spent: its gaps are only a rejection signal, never a repair prompt.
         """
-        prompt = _fill(_REVIEW_PROMPT, plan=state.plan_text, reply=reply.text)
-        messages = [*session.messages, Message.context(prompt)]
-        # The turn's own spec, with only the review system prompt swapped in:
-        # generation caps and sampling stay the deployment's, so a provider's
-        # accepted parameter names are never guessed here.
-        review_spec = msgspec.structs.replace(spec, system=_REVIEW_SYSTEM)
-        try:
-            answer = await complete_with_policy(
-                model,
-                messages,
-                spec=review_spec,
-                retries=self._cfg.review_retries,
-                base_seconds=self._cfg.review_base_seconds,
-            )
-        except Exception as exc:
-            self._emit(
-                "review",
-                {"session": session.id, "verdict": "error", "text": str(exc)[:300]},
-            )
-            raise
-        try:
-            verdict = _parse_verdict(answer.text)
-        except ValueError as exc:
-            self._emit(
-                "review",
-                {"session": session.id, "verdict": "error", "text": str(exc)[:300]},
-            )
-            raise
-        self._emit(
-            "review",
-            {
-                "session": session.id,
-                "verdict": verdict.kind,
-                "round": state.review_used + 1,
-            },
+        path = str(state.plan_path) if state.plan_path is not None else "(none)"
+        prompt = _fill(
+            _REVIEW_PROMPT, plan=state.plan_text, plan_path=path, reply=reply.text
         )
+        if closing:
+            prompt = f"{prompt}{_REVIEW_CLOSING}"
+        messages = [*session.messages, Message.context(prompt)]
+        verdict: _Verdict | None = None
+        used = 0
+        try:
+            # Toolset enumeration is inside the guard: a broken contributor
+            # reports the review error instead of skipping the event.
+            tools = self._review_tools(session, spec)
+            # The turn's own spec, with only the review system prompt swapped
+            # in: generation caps and sampling stay the deployment's, so a
+            # provider's accepted parameter names are never guessed here. A
+            # review with no tools gets the tool-free prompt; the last call of
+            # a tool review is tool-less too and is told to answer.
+            review_spec = msgspec.structs.replace(
+                spec, system=_REVIEW_SYSTEM if tools else _REVIEW_SYSTEM_TEXT_ONLY
+            )
+            limit = self._cfg.review_tool_rounds if tools else 1
+            for index in range(limit):
+                last = index + 1 == limit
+                if last and tools:
+                    messages.append(Message.context(_REVIEW_LAST))
+                answer = await complete_with_policy(
+                    model,
+                    messages,
+                    spec=review_spec,
+                    tools=None if last else tools,
+                    retries=self._cfg.review_retries,
+                    base_seconds=self._cfg.review_base_seconds,
+                )
+                if not answer.tool_calls:
+                    verdict = _parse_verdict(answer.text)
+                    break
+                if last:
+                    raise ValueError("review kept calling tools after its budget")
+                messages.append(
+                    Message.agent(answer.text, tool_calls=answer.tool_calls)
+                )
+                for call in answer.tool_calls:
+                    used += 1
+                    result = await self._review_call(session, call, tools, used)
+                    messages.append(Message.tool(call.id, result))
+        except Exception as exc:
+            detail: dict[str, object] = {
+                "session": session.id,
+                "verdict": "error",
+                "text": str(exc)[:300],
+            }
+            if closing:
+                detail["closing"] = True
+            self._emit("review", detail)
+            raise
+        assert verdict is not None
+        detail = {
+            "session": session.id,
+            "verdict": verdict.kind,
+            "tool_calls": used,
+        }
+        if closing:
+            detail["closing"] = True
+        else:
+            detail["round"] = state.review_used + 1
+        self._emit("review", detail)
         return verdict.gaps or None
 
     # -- commands -----------------------------------------------------------

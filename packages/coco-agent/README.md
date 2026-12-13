@@ -76,8 +76,15 @@ the core never imports.
   takes another call; `None` accepts. The budget is `finish_retries` per
   attempt pair, and a gate that raises reports an `ERROR` with category
   `finish_gate` and accepts the reply -- fail-open, like the tool review. The
-  capilogue's closing reply is not consulted: the round budget is already
-  spent, and rejecting the close would contradict what the close is for. The
+  capilogue's closing reply is offered too, with `closing=True`: a non-empty
+  correction rejects the close -- the reply does not land, the turn's marker
+  (`(round limit reached)` or `(work guard stopped)`) does, and a
+  `ROLLBACK {reason: review_rejected}` records the verdict. No repair round
+  follows, and `finish_retries: 0` skips the closing consultation. An
+  implementation that does not declare `closing` is still consulted for the
+  close, because pluggy passes only declared parameters; an implementation
+  that does declare it must declare it without a default, since pluggy never
+  delivers a defaulted parameter. The
   turn emits `TURN_STARTED` (naming the session and model),
   `ASSISTANT_REASONING`, `ASSISTANT_DELTA`, `ASSISTANT_FINISHED`,
   `TOOL_STARTED`, `TOOL_FINISHED`, `GUARD` and `TURN_FINISHED` on one causal
@@ -266,28 +273,44 @@ the core never imports.
   the first tool-less reply is captured as the plan and written to
   `<plan_dir>/<session>.md`. `approval: auto` sends the plan into execution in
   the same turn through the finish gate; `approval: manual` commits the plan
-  as the turn's answer and waits for `/execute`. Execution's first tool-less
-  reply is offered to a review model call (`complete_with_policy`, no tools,
-  not streamed): `{"verdict": "pass"}` accepts, `{"verdict": "gaps"}` spends
-  one corrective round, and a broken or unparsable review is fail-open.
-  `/plan` re-enters planning, `/plan show` prints the recorded plan, and
-  `/execute` approves a manual plan. The plan file is the durable artifact;
-  the plugin's own state is per session and per process. Setup refuses an
-  assembly whose selected loop cannot fund the phases (`finish_retries` of
-  `1 + review_rounds` with auto approval, `review_rounds` with manual), and
-  refuses `strict_final_answer` while the plan phase is on. The review call
-  reuses the turn's generation parameters; it invents no provider-specific
-  cap key. The plan phase is a workflow constraint, not a sandbox: static
-  command allow rules and a misdeclared `read_only` tool can still run, and
-  the capilogue is never reviewed.
+  as the turn's answer and waits for `/execute`. Execution's tool-less reply
+  is offered to a bounded review loop (`complete_with_policy`, not streamed):
+  the reviewer inspects the actual deliverables with the turn's read-only
+  tools and runs only commands the loop's static allow rules approve, then
+  answers `{"verdict": "pass"}` or `{"verdict": "gaps", "gaps": "..."}`. A
+  `gaps` verdict spends one corrective round; a broken or unparsable review,
+  or one that keeps calling tools on its tool-less verdict call, is fail-open.
+  The tool-call budget feeds a refusal back to the reviewer and continues; the
+  model-call budget's last call is tool-less and must answer. The review's
+  model calls and token usage
+  stay outside the turn snapshot. The reviewer never prompts a human -- no
+  gate, no tool review and no command-rule hook -- and refuses
+  `background: true`. `review_tools: false` restores the single tool-less
+  call. The capilogue's closing reply is reviewed with `closing=True`: gaps
+  reject the close, the marker lands, and no repair round follows; a plan- or
+  pending-phase close is never captured as a plan (the trace records
+  `verdict: skipped`). `/plan` re-enters planning, `/plan show` prints the
+  recorded plan, and `/execute` approves a manual plan. The plan file is the
+  durable artifact; the plugin's own state is per session and per process.
+  Setup refuses an assembly whose selected loop cannot fund the phases
+  (`finish_retries` of `1 + review_rounds` with auto approval,
+  `review_rounds` with manual), and refuses `strict_final_answer` while the
+  plan phase is on. The review call reuses the turn's generation parameters;
+  it invents no provider-specific cap key. The plan phase is a workflow
+  constraint, not a sandbox: static command allow rules and a misdeclared
+  `read_only` tool can still run.
 
   | field | default | notes |
   |:---|:---|:---|
   | `enabled` | false | register the scenario's hooks and commands |
   | `approval` | `auto` | `auto` continues into execution; `manual` waits for `/execute` |
   | `plan` | true | run the read-only plan phase; false starts in execution |
-  | `review` | true | run the review model call before an execution reply commits |
+  | `review` | true | run the bounded review loop before an execution reply commits |
   | `review_rounds` | 1 | corrective rounds a gaps verdict may demand |
+  | `review_tools` | true | let the reviewer inspect deliverables with read-only tools and allowed commands |
+  | `review_tool_rounds` | 4 | total review model calls; the last is tool-less |
+  | `review_tool_calls` | 8 | review tool attempts that may run |
+  | `review_tool_chars` | 4000 | clip one review result; 0 disables |
   | `plan_dir` | `.agents/plans` | plan file directory, relative to the working directory |
   | `instructions` | `""` | deployment text appended to every phase note |
   | `review_retries` | 1 | rate-limit waits for the review call |

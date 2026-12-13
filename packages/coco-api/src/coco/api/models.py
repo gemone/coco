@@ -237,11 +237,11 @@ class EventKind(StrEnum):
     ``unparsed_tool_call``, ``round_limit``, ``finish_gate``); ``RETRY`` ``{reason, attempt}``,
     one corrective call about to replace a reply the ledger never keeps;
     ``ROLLBACK`` ``{reason}``, a forked attempt discarded instead of
-    committed -- the capilogue's empty reply (``empty_capilogue``) is its only
-    producer today; the incomplete-reply guard's discarded attempts leave only
-    ``CORRECTION``/``RETRY`` and, when the retry is rejected too, the turn's
-    marker. The scaffolding lives in the trace; the ledger keeps committed
-    turns only.
+    committed -- the capilogue's empty reply (``empty_capilogue``) and its
+    finish-gate rejection (``review_rejected``); the incomplete-reply guard's
+    discarded attempts leave only ``CORRECTION``/``RETRY`` and, when the retry
+    is rejected too, the turn's marker. The scaffolding lives in the trace;
+    the ledger keeps committed turns only.
 
     ``GUARD`` ``{action, reason, rounds, model_calls, tool_calls,
     elapsed_seconds, no_progress_streak, max_repeat, input_tokens,
