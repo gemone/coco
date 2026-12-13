@@ -8,6 +8,7 @@ bus -- and the tests pin that the wiring holds end to end.
 import base64
 import gc
 import json
+import shlex
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -2320,12 +2321,18 @@ class ThingTool:
     result: ClassVar[str] = "the content"
     raises: ClassVar[type[BaseException] | None] = None
     ran_with: ClassVar[list[dict[str, Any]]] = []
+    #: Paths this stub reports as absent, so a plan-artifact measurement can
+    #: exercise the reader-failure path.
+    missing: ClassVar[set[str]] = set()
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         type(self).ran_with.append(dict(arguments))
         raises = type(self).raises
         if raises is not None:
             raise raises("boom")
+        path = arguments.get("path")
+        if isinstance(path, str) and path in type(self).missing:
+            raise FileNotFoundError(path)
         return type(self).result
 
 
@@ -2476,6 +2483,17 @@ class StrictTools(ToolPlugin):
         return [StrictTools.strict_thing]
 
 
+def _measured_path(command: str) -> str | None:
+    """The path of the harness's ``wc -c -- <path>`` measurement, else ``None``."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if tokens[:3] == ["wc", "-c", "--"] and len(tokens) == 4:
+        return tokens[3]
+    return None
+
+
 class CommandTool:
     """A shell-command stub in ``run_command``'s shape -- the loop's command
     rules key on the command argument, and its schema is ``run_command``'s
@@ -2500,10 +2518,38 @@ class CommandTool:
     aliases: Mapping[str, str] = MappingProxyType({"work_path": "cwd", "workdir": "cwd", "pwd": "cwd"})
     read_only = False
     ran_with: ClassVar[list[dict[str, Any]]] = []
+    #: The plain answer; tests may script an exit marker per raw check by
+    #: mapping the check text to its exit code.
+    result: ClassVar[str] = "ran"
+    exits: ClassVar[dict[str, int]] = {}
+    #: A ``wc -c`` measurement answers in the real ``run_command`` shape -- an
+    #: ``exit`` head, then a ``stdout:`` section. ``sizes`` maps a measured
+    #: path to its byte count; the default is the reader stub's answer length.
+    sizes: ClassVar[dict[str, int]] = {}
+    missing: ClassVar[set[str]] = set()
+    default_size: ClassVar[int | None] = None
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         CommandTool.ran_with.append(dict(arguments))
-        return "ran"
+        command = arguments.get("command")
+        if isinstance(command, str):
+            path = _measured_path(command)
+            if path is not None:
+                if path in CommandTool.missing:
+                    return (
+                        "exit 1 (in /work)\n"
+                        f"stderr:\nwc: {path}: No such file or directory"
+                    )
+                size = CommandTool.sizes.get(path)
+                if size is None:
+                    size = CommandTool.default_size
+                if size is None:
+                    size = len(ThingTool.result.encode("utf-8"))
+                return f"exit 0 (in /work)\nstdout:\n{size}"
+            for check, code in CommandTool.exits.items():
+                if check in command:
+                    return f"{CommandTool.result}\n__exit__:{code}"
+        return CommandTool.result
 
 
 class CommandTools(ToolPlugin):
