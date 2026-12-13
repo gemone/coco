@@ -11,6 +11,7 @@ import pytest
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
 from coco.api.models import Session
+from coco.api.provider import ModelSpec
 from coco.context import SystemContext
 
 from conftest import assembly, plan_of, real_ctx
@@ -23,7 +24,9 @@ async def system(root: Path, **section: object) -> str:
     app = AppConfig(plugin_config={"SystemContext": dict(section)})
     async with assembly(plan_of(SystemContext, config=app), config=app) as (ctx, asm):
         await asm.setup_all()
-        [fragment] = ctx.hook.system_context(root=root, session=Session(id="t"))
+        [fragment] = ctx.hook.system_context(
+            root=root, session=Session(id="t"), spec=ModelSpec(id="test")
+        )
     return fragment
 
 
@@ -66,14 +69,37 @@ async def test_extra_instructions_follow_the_base(tmp_path):
     assert fragment.index("You are coco") < fragment.index("Always answer in Chinese.")
 
 
+async def test_the_minimal_variant_is_mechanics_alone(tmp_path):
+    """``variant: minimal`` swaps the work-style brief for the mechanics-only
+    one: the working directory still names itself, and the default's work
+    rules do not ride along."""
+    fragment = await system(tmp_path, variant="minimal")
+
+    assert fragment.startswith("You are coco, a coding agent.")
+    assert str(tmp_path) in fragment
+    assert "The system prompt you are reading is rebuilt for each turn" in fragment
+    assert "Work in small, verifiable steps" not in fragment
+
+
+async def test_minimal_extra_instructions_still_follow(tmp_path):
+    """The variant changes the standing instructions only; ``instructions``
+    is appended to either one."""
+    fragment = await system(tmp_path, variant="minimal", instructions="Answer in Chinese.")
+
+    assert "Answer in Chinese." in fragment
+    assert fragment.index("You are coco") < fragment.index("Answer in Chinese.")
+    assert "The system prompt you are reading is rebuilt for each turn" in fragment
+
+
 @pytest.mark.parametrize(
     ("section", "detail"),
     [
         ({"instructions": 7}, "$.instructions"),
+        ({"variant": "tiny"}, "$.variant"),
         ({"files": ["AGENTS.md"]}, "unknown field `files`"),
         ({"max_chars": 20000}, "unknown field `max_chars`"),
     ],
-    ids=["instructions-as-number", "files-key", "max-chars-key"],
+    ids=["instructions-as-number", "unknown-variant", "files-key", "max-chars-key"],
 )
 def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, detail: str):
     """The section converts through ``ContextConfig`` before any setup: a

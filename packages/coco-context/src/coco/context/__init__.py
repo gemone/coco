@@ -4,14 +4,16 @@ The contract -- ``coco.api.hooks.SystemSpec.system_context`` -- is context
 composition, not any one source: the loop joins every implementation's
 fragment into the turn's system prompt. This plugin contributes the standing
 instructions that describe the agent's job, with the deployment's own
-``instructions`` text appended when one is configured. The guidance files --
-the project's and the operator's ``AGENTS.md`` / ``CLAUDE.md``, the
+``instructions`` text appended when one is configured. Two variants ship:
+the default work-style brief and a minimal, mechanics-only one. The guidance
+files -- the project's and the operator's ``AGENTS.md`` / ``CLAUDE.md``, the
 instruction directories -- are the ``instruction`` plugin's fragment.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from coco.api.config import Section
 from coco.api.context import Context
@@ -36,15 +38,38 @@ reasoning -- the thinking text is not the deliverable. Ask before an action \
 you cannot undo. Answer the question that was asked; length is not \
 thoroughness."""
 
+#: The minimal variant: the same standing role said in mechanics alone. It
+#: names the identity, the working directory, how a tool call behaves, and
+#: where the turn ends. Work style, tool choice and runtime reminders stay
+#: out -- a deployment choosing this variant has its own prompt for those.
+_MINIMAL = """\
+You are coco, a coding agent. You work in {root} and act through the tools you \
+are given.
+
+Each tool call takes a name and a JSON object of arguments, and returns a text \
+result. A failed call returns an error as its result; you can correct the call \
+and try again. Every call and its result stay in the conversation for the rest \
+of the turn, and the conversation is replayed to you on every model call.
+
+The system prompt you are reading is rebuilt for each turn and is not part of \
+the conversation.
+
+Continue until the task is complete, then stop and report what you did. If a \
+request needs information or a capability you do not have, say so plainly \
+rather than guessing."""
+
 
 class ContextConfig(Section, frozen=True):
     """The ``context`` section: the deployment's own text after the brief.
 
-    ``instructions`` is extra text appended to the standing instructions
-    (default ""), the place for deployment-specific rules that do not belong
-    in a guidance file.
+    ``variant`` selects the standing instructions: ``"default"`` is the
+    shipped work-style brief, ``"minimal"`` the mechanics-only one. Both name
+    the working directory. ``instructions`` is extra text appended to the
+    chosen instructions (default ""), the place for deployment-specific rules
+    that do not belong in a guidance file.
     """
 
+    variant: Literal["default", "minimal"] = "default"
     instructions: str = ""
 
 
@@ -71,9 +96,10 @@ class SystemContext(Plugin):
 
     @hookimpl
     def system_context(self, root: Path, session: Session) -> str:
-        """The turn's fragment: the standing instructions over ``root``, then
-        the configured extra text when there is one."""
-        parts = [_BASE.format(root=root)]
+        """The turn's fragment: the selected standing instructions over
+        ``root``, then the configured extra text when there is one."""
+        base = _MINIMAL if self._cfg.variant == "minimal" else _BASE
+        parts = [base.format(root=root)]
         extra = self._cfg.instructions.strip()
         if extra:
             parts.append(extra)
