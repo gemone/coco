@@ -15,6 +15,11 @@ skipped and reported once, per its content, as an ``ERROR`` event: a broken
 skill is context, never a reason the turn cannot run. Every body is headed by
 the skill's base directory, and relative paths in it resolve against that
 directory.
+
+Every load leaves a ``skill.loaded`` event naming the skill and its file, and
+the session when a turn's tool made the call; ``/skills check`` reports the
+advisory rubric's missing dimensions without refusing a skill or changing the
+catalogue.
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ from coco.api.commands import CommandsSpec
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import SystemSpec, hookimpl
-from coco.api.models import Event, EventKind
+from coco.api.models import Event, EventKind, Session
 from coco.api.plugin import Plugin
 from coco.api.text import clip
 from coco.api.tools import ToolsSpec
@@ -60,6 +65,52 @@ _BODY_CLIPPED = "\n…(clipped)"
 #: A skill name is one token: no whitespace, colon or slash, so a name can
 #: never inject an extra catalogue line.
 _NAME = re.compile(r"[^\s/:]+")
+
+#: Bodies shorter than this are not judged by the advisory rubric: a short
+#: skill cannot carry every dimension, and the absence says nothing.
+_RUBRIC_MIN_CHARS = 200
+
+#: Failure-mechanism cues: the body says where the task goes wrong. Bare
+#: ``if``/``when`` are not cues -- they appear in ordinary instructions.
+_FAILURE_CUES = re.compile(
+    r"\b(?:fails?|failed|failure|error|errors|breaks?|broken|otherwise|"
+    r"edge case|mistake|wrong)\b",
+    re.IGNORECASE,
+)
+
+#: Executable-remedy cues: a fenced block, a numbered step, or a command head
+#: the operator can run.
+_REMEDY_FENCE = re.compile(r"```")
+_REMEDY_STEP = re.compile(r"(?m)^\s*\d+[.)]\s+\S")
+_REMEDY_COMMAND = re.compile(
+    r"\b(?:pytest|uv|pip|npm|pnpm|yarn|cargo|git|docker|curl|"
+    r"python3?|node|ruff|pyright|mypy|sed|grep|jq)\b",
+    re.IGNORECASE,
+)
+
+#: High-risk actions and the words that name their alternative.
+_RISK = re.compile(
+    r"\brm\s+-rf\b|--force\b|\bforce[- ]push\b|\bdelete\b|\bdrop table\b|"
+    r"\btruncate\b|\boverwrite\b|\breset --hard\b|\bchmod\s+777\b",
+    re.IGNORECASE,
+)
+_ALTERNATIVE = re.compile(
+    r"\binstead\b|\bavoid\b|\bdo not\b|\bdon't\b|\bnever\b|\brather than\b|"
+    r"\bonly if\b|\bback up\b|\bprefer\b|\bsafe(?:ly)?\b",
+    re.IGNORECASE,
+)
+
+#: The advisory warnings ``/skills check`` shows, one per missing dimension:
+#: what is missing, then what to add.
+_MISSING_FAILURE = (
+    "does not say where the task fails; name the step that breaks and what it looks like"
+)
+_MISSING_REMEDY = (
+    "gives no executable remedy; add the command, code block or numbered step that fixes it"
+)
+_MISSING_RISK = (
+    "names no high-risk action; name the dangerous action and the safe alternative"
+)
 
 
 class SkillConfig(Section, frozen=True):
@@ -116,11 +167,17 @@ class _Skill:
 
 @dataclass(frozen=True)
 class _Parsed:
-    """A file's parse: the skill and its body, or the reason it was refused."""
+    """A file's parse: the skill and its body, or the reason it was refused.
+
+    ``warnings`` is the advisory rubric's answer for a body long enough to
+    judge; an empty tuple means every dimension is present, or the body is
+    too short to judge.
+    """
 
     skill: _Skill | None = None
     body: str = ""
     problem: str = ""
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -150,6 +207,33 @@ def _split(text: str) -> tuple[str | None, str]:
 def _any(name: str, patterns: Iterable[str]) -> bool:
     """Whether any fnmatch pattern matches the name."""
     return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
+
+
+def _warnings(body: str) -> tuple[str, ...]:
+    """The advisory rubric's missing dimensions for one body.
+
+    Three checks, each a shape rather than a wording: a failure mechanism
+    (where the task goes wrong), an executable remedy (a command, code block
+    or numbered step), and a high-risk action named together with its
+    alternative. A body under :data:`_RUBRIC_MIN_CHARS` is not judged -- a
+    short skill cannot carry every dimension, and the absences say nothing.
+    The result is advice for ``/skills check``; it never refuses a file or
+    changes the catalogue.
+    """
+    if len(body.strip()) < _RUBRIC_MIN_CHARS:
+        return ()
+    missing: list[str] = []
+    if _FAILURE_CUES.search(body) is None:
+        missing.append(_MISSING_FAILURE)
+    if not (
+        _REMEDY_FENCE.search(body)
+        or _REMEDY_STEP.search(body)
+        or _REMEDY_COMMAND.search(body)
+    ):
+        missing.append(_MISSING_REMEDY)
+    if not (_RISK.search(body) and _ALTERNATIVE.search(body)):
+        missing.append(_MISSING_RISK)
+    return tuple(missing)
 
 
 def _parse(path: Path, text: str) -> _Parsed:
@@ -184,6 +268,7 @@ def _parse(path: Path, text: str) -> _Parsed:
             base=path.parent,
         ),
         body=body,
+        warnings=_warnings(body),
     )
 
 
@@ -220,8 +305,9 @@ class _SkillTool:
     }
     read_only = True
 
-    def __init__(self, plugin: Skills) -> None:
+    def __init__(self, plugin: Skills, session: Session) -> None:
         self._plugin = plugin
+        self._session = session
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         """The named skill's body, or a ``ValueError`` naming what is available."""
@@ -233,14 +319,15 @@ class _SkillTool:
             raise ValueError(f"unknown skill {name!r}; available skills: {available}")
         extra = arguments.get("arguments")
         body = self._plugin._body(skill, extra if isinstance(extra, str) else "")
+        self._plugin._announce(skill, self._session)
         return f"# skill: {skill.name}\nbase: {skill.base}\n\n{body}"
 
 
 class _SkillsCommand:
-    """``/skills``: the catalogue, one line per skill with its file path."""
+    """``/skills [check]``: the catalogue, or the rubric's advice per skill."""
 
     name = "skills"
-    summary = "list the available skills"
+    summary = "list the available skills, or check them with `check`"
 
     def __init__(self, plugin: Skills) -> None:
         self._plugin = plugin
@@ -249,6 +336,11 @@ class _SkillsCommand:
         skills = self._plugin._discover(Path.cwd())
         if not skills:
             return "no skills found"
+        parts = arguments.strip().split(maxsplit=1)
+        if parts and parts[0] == "check":
+            if len(parts) > 1:
+                return "usage: /skills [check]"
+            return self._plugin._check(skills)
         return "\n".join(
             f"- {skill.name}: {skill.description} ({skill.path})"
             for skill in sorted(skills.values(), key=lambda item: item.name)
@@ -273,6 +365,7 @@ class _SkillCommand:
         if skill is None:
             return f"unknown skill {name!r}; run /skills to list the available skills"
         self._plugin._loaded = _note(skill, self._plugin._body(skill, extra))
+        self._plugin._announce(skill, None)
         return f"skill {skill.name} queued; it loads with your next message"
 
 
@@ -334,9 +427,11 @@ class Skills(Plugin):
         return "\n\n".join(parts) if parts else None
 
     @hookimpl
-    def tools(self) -> tuple[_SkillTool]:
-        """The on-demand loader; discovery runs again on every call."""
-        return (_SkillTool(self),)
+    def tools(self, session: Session) -> tuple[_SkillTool]:
+        """The on-demand loader, bound to the turn's session; discovery runs
+        again on every call. The session rides the load's ``skill.loaded``
+        event, so a consumer can join it to the turn's close."""
+        return (_SkillTool(self, session),)
 
     @hookimpl
     def commands(self) -> tuple[_SkillsCommand, _SkillCommand]:
@@ -388,6 +483,37 @@ class Skills(Plugin):
             path = Path(raw).expanduser()
             roots.append(path if path.is_absolute() else root / path)
         return roots
+
+    def _check(self, skills: Mapping[str, _Skill]) -> str:
+        """``/skills check``: the advisory rubric's answer, one skill per block.
+
+        A clean skill is one line; a skill with missing dimensions lists them
+        beneath its name. A body under the rubric's floor is named as not
+        judged, and a file that cannot be read or parsed is named as such --
+        an unreadable skill is not a clean one. Read from the stat cache, so
+        the check costs a parse per changed file, not per invocation. It never
+        refuses a skill and never changes the catalogue.
+        """
+        lines: list[str] = []
+        for skill in sorted(skills.values(), key=lambda item: item.name):
+            parsed = self._load(skill.path)
+            if parsed is None:
+                lines.append(f"- {skill.name}: could not be read")
+                continue
+            if parsed.problem:
+                lines.append(f"- {skill.name}: invalid — {parsed.problem}")
+                continue
+            if len(parsed.body.strip()) < _RUBRIC_MIN_CHARS:
+                lines.append(
+                    f"- {skill.name}: not judged (under {_RUBRIC_MIN_CHARS} characters)"
+                )
+                continue
+            if not parsed.warnings:
+                lines.append(f"- {skill.name}: ok")
+                continue
+            lines.append(f"- {skill.name}:")
+            lines.extend(f"  - {warning}" for warning in parsed.warnings)
+        return "\n".join(lines)
 
     def _catalogue(self, skills: Iterable[_Skill]) -> str | None:
         """The entry lines joined, clipped to the configured budget.
@@ -464,6 +590,21 @@ class Skills(Plugin):
                     },
                 )
             )
+
+    def _announce(self, skill: _Skill, session: Session | None) -> None:
+        """One ``skill.loaded`` event for a body that left its file.
+
+        ``session`` names the conversation a tool load belongs to; a body the
+        operator queued with ``/skill`` carries no session, since no turn owns
+        it. The event is best-effort -- a bus that refuses must never cost
+        the load. Emitted inside the loop's turn its ``trace_id`` is the
+        turn's, so a consumer joins it to that turn's other events.
+        """
+        detail: dict[str, Any] = {"name": skill.name, "path": str(skill.path)}
+        if session is not None:
+            detail["session"] = session.id
+        if self._ctx is not None:
+            self._ctx.try_emit(Event(kind="skill.loaded", detail=detail))
 
     def _body(self, skill: _Skill, arguments: str) -> str:
         """One skill's body with its arguments filled and its cap applied.

@@ -20,7 +20,9 @@ from coco.api.models import Event, EventKind, Session
 from coco.api.provider import ModelSpec
 from coco.core.bus import EventBus
 from coco.core.context import RealContext
-from coco.skill import Skills
+from coco.skill import Skills, _warnings
+
+import coco.skill as skill_module
 
 from conftest import assembly, plan_of, real_ctx
 
@@ -93,7 +95,11 @@ def fragment(ctx: RealContext, root: Path) -> str | None:
 
 async def call(ctx: RealContext, arguments: dict) -> str:
     """The ``skill`` tool's result for one argument object."""
-    tools = {tool.name: tool for batch in ctx.hook.tools() for tool in batch}
+    tools = {
+        tool.name: tool
+        for batch in ctx.hook.tools(session=SESSION, spec=SPEC)
+        for tool in batch
+    }
     return await tools["skill"].run(arguments)
 
 
@@ -557,6 +563,258 @@ async def test_a_changed_file_is_read_again(tmp_path, monkeypatch):
 
     assert first.endswith("FIRST BODY")
     assert second.endswith("SECOND BODY")
+
+
+# --- the quality rubric ------------------------------------------------------
+
+#: A body over the rubric's minimum length with every dimension present.
+_COMPLETE = (
+    "When the record does not match, stop and compare the two lists by hand. "
+    "The index error always shows up as a stale row. "
+    "Never force push the archive branch; use instead a fresh branch. "
+    "`git status` shows what moved, and `git diff` shows the change. "
+    "Read both sheets twice and note every mismatch in the margin. "
+    "1. Compare the first sheet with the second.\n"
+    "2. Record every difference in the margin.\n"
+    "The review is calm and ordered from start to finish."
+)
+
+#: No failure cue: the body describes a process that never goes wrong.
+_NO_FAILURE = (
+    "Use the record checklist before you archive anything. "
+    "`git status` shows the moved files. "
+    "```\nls\n```\n"
+    "The archive is safe once the index matches. "
+    "Never force push the archive branch; use instead a fresh branch. "
+    "Re-read the record sheet after the copy. "
+    "Keep the checklist beside the archive for the next pass. "
+    "The process is calm and ordered from start to finish."
+)
+
+#: No executable remedy: prose only, with no command, code or numbered step.
+_NO_REMEDY = (
+    "When the record does not match, stop and compare the two lists by hand. "
+    "The index error always shows up as a stale row. "
+    "Never force push the archive branch; use instead a fresh branch. "
+    "Read both sheets twice and note every mismatch in the margin. "
+    "Compare the first sheet with the second before the archive closes. "
+    "The review is calm and ordered from start to finish."
+)
+
+#: No high-risk action named, so no alternative either.
+_NO_RISK = (
+    "When the record does not match, stop and compare the two lists by hand. "
+    "The index error always shows up as a stale row. "
+    "`git status` shows what moved, and `git diff` shows the change. "
+    "Read both sheets twice and note every mismatch in the margin. "
+    "Compare the first sheet with the second before the archive closes. "
+    "The review is calm and ordered from start to finish."
+)
+
+
+def test_a_complete_skill_has_no_warnings():
+    """A body naming the failure, the remedy and the risky action with its
+    alternative passes every dimension."""
+    assert _warnings(_COMPLETE) == ()
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        (_NO_FAILURE, "does not say where the task fails"),
+        (_NO_REMEDY, "gives no executable remedy"),
+        (_NO_RISK, "names no high-risk action"),
+    ],
+    ids=["failure", "remedy", "risk"],
+)
+def test_each_missing_dimension_is_reported(body: str, missing: str):
+    """Each check reports its own dimension and only its own: the other two
+    are present in every body."""
+    warnings = _warnings(body)
+
+    assert len(warnings) == 1
+    assert missing in warnings[0]
+
+
+def test_a_short_body_is_not_judged():
+    """A body under the rubric's minimum is skipped: a short skill cannot
+    carry every dimension, and the absences would be noise."""
+    assert _warnings("A short skill with nothing else.") == ()
+
+
+def test_ordinary_instruction_words_are_not_rubric_cues():
+    """``when``, ``if`` and ``make sure`` are ordinary prose: they name no
+    failure mechanism and no executable remedy."""
+    body = (
+        "When prompted, make sure the record is saved before the archive. "
+        "Keep the checklist beside the archive and re-read it after the copy. "
+        "The process stays calm and ordered from start to finish. " * 3
+    )
+
+    warnings = _warnings(body)
+
+    assert any(warning.startswith("does not say where the task fails") for warning in warnings)
+    assert any(warning.startswith("gives no executable remedy") for warning in warnings)
+
+
+async def test_the_check_command_names_a_short_body_as_unjudged(tmp_path, monkeypatch):
+    """A body under the floor is reported as not judged, not as ``ok``."""
+    monkeypatch.chdir(tmp_path)
+    skill(
+        project_skills(tmp_path),
+        "tiny",
+        skill_md("TINY", body="A tiny skill with no room for detail."),
+    )
+
+    async with plugin() as ctx:
+        out = await command(ctx, "skills", "check")
+
+    assert out == "- tiny: not judged (under 200 characters)"
+
+
+async def test_check_refuses_extra_arguments(tmp_path, monkeypatch):
+    """``/skills check`` takes no second token: an extra one is a usage error
+    rather than a silent catalogue listing."""
+    monkeypatch.chdir(tmp_path)
+    skill(project_skills(tmp_path), "clean", skill_md("CLEAN", body=_COMPLETE))
+
+    async with plugin() as ctx:
+        out = await command(ctx, "skills", "check now")
+
+    assert out == "usage: /skills [check]"
+
+
+async def test_the_check_command_lists_missing_dimensions(tmp_path, monkeypatch):
+    """``/skills check`` names each skill once; a clean skill is ``ok`` and
+    the others list their missing dimensions beneath the name."""
+    monkeypatch.chdir(tmp_path)
+    skill(project_skills(tmp_path), "clean", skill_md("CLEAN", body=_COMPLETE))
+    skill(
+        project_skills(tmp_path),
+        "thin",
+        skill_md("THIN", body="A calm process with words and nothing else. " * 8),
+    )
+
+    async with plugin() as ctx:
+        out = await command(ctx, "skills", "check")
+
+    assert out == (
+        "- clean: ok\n"
+        "- thin:\n"
+        "  - does not say where the task fails; name the step that breaks and what it looks like\n"
+        "  - gives no executable remedy; add the command, code block or numbered step that fixes it\n"
+        "  - names no high-risk action; name the dangerous action and the safe alternative"
+    )
+
+
+async def test_the_check_command_leaves_the_catalogue_unchanged(tmp_path, monkeypatch):
+    """The rubric advises; it never refuses a file or alters what ``/skills``
+    lists."""
+    monkeypatch.chdir(tmp_path)
+    path = skill(
+        project_skills(tmp_path),
+        "thin",
+        skill_md("THIN", body="A calm process with words and nothing else. " * 8),
+    )
+
+    async with plugin() as ctx:
+        listing = await command(ctx, "skills")
+        checked = await command(ctx, "skills", "check")
+
+    assert listing == f"- thin: THIN ({path})"
+    assert checked is not None and "does not say where the task fails" in checked
+
+
+async def test_the_rubric_is_computed_once_per_unchanged_file(tmp_path, monkeypatch):
+    """The parse cache keyed by file stat carries the warnings with it: two
+    listings of an unchanged tree compute the rubric once."""
+    monkeypatch.chdir(tmp_path)
+    skill(project_skills(tmp_path), "clean", skill_md("CLEAN", body=_COMPLETE))
+    calls: list[str] = []
+    original = skill_module._warnings
+
+    def counted(body: str) -> tuple[str, ...]:
+        calls.append(body)
+        return original(body)
+
+    monkeypatch.setattr(skill_module, "_warnings", counted)
+
+    async with plugin() as ctx:
+        await command(ctx, "skills", "check")
+        await command(ctx, "skills", "check")
+
+    assert len(calls) == 1
+
+
+# --- load attribution --------------------------------------------------------
+
+
+async def test_the_tool_announces_the_skill_with_its_session(tmp_path, monkeypatch):
+    """A successful tool load emits one ``skill.loaded`` naming the skill, its
+    file and the conversation the call belongs to."""
+    monkeypatch.chdir(tmp_path)
+    path = skill(project_skills(tmp_path), "pdf", skill_md("PDF"))
+    bus = EventBus()
+    seen: list[Event] = []
+
+    async def record(event: Event) -> None:
+        seen.append(event)
+
+    bus.subscribe(record, kinds=["skill.loaded"])
+
+    async with plugin(bus=bus) as ctx:
+        await call(ctx, {"name": "pdf"})
+        await bus.drain()
+
+    [event] = seen
+    assert event.kind == "skill.loaded"
+    assert event.detail == {
+        "name": "pdf",
+        "path": str(path),
+        "session": SESSION.id,
+    }
+
+
+async def test_an_unknown_skill_announces_nothing(tmp_path, monkeypatch):
+    """A refused name raises before any body leaves its file, so no event
+    claims a load that did not happen."""
+    monkeypatch.chdir(tmp_path)
+    skill(project_skills(tmp_path), "pdf", skill_md("PDF"))
+    bus = EventBus()
+    seen: list[Event] = []
+
+    async def record(event: Event) -> None:
+        seen.append(event)
+
+    bus.subscribe(record, kinds=["skill.loaded"])
+
+    async with plugin(bus=bus) as ctx:
+        with pytest.raises(ValueError):
+            await call(ctx, {"name": "nope"})
+        await bus.drain()
+
+    assert seen == []
+
+
+async def test_the_skill_command_announces_without_a_session(tmp_path, monkeypatch):
+    """``/skill`` is the operator's door, not a turn's: the same event rides
+    without a session key."""
+    monkeypatch.chdir(tmp_path)
+    path = skill(project_skills(tmp_path), "pdf", skill_md("PDF"))
+    bus = EventBus()
+    seen: list[Event] = []
+
+    async def record(event: Event) -> None:
+        seen.append(event)
+
+    bus.subscribe(record, kinds=["skill.loaded"])
+
+    async with plugin(bus=bus) as ctx:
+        await command(ctx, "skill", "pdf")
+        await bus.drain()
+
+    [event] = seen
+    assert event.detail == {"name": "pdf", "path": str(path)}
 
 
 # --- the commands ------------------------------------------------------------

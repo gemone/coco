@@ -52,7 +52,9 @@ The catalogue is `SystemSpec.system_context`'s fragment. It is the model's
 index, sorted by skill name, and is re-read every turn. A body queued by
 `/skill` joins the same fragment on the next turn.
 
-The `skill` tool (`ToolsSpec.tools`) loads one body by name. Its result is
+The `skill` tool (contributed through `ToolsSpec.tools`; the implementation
+declares only the session, which it needs to attribute the load) loads one
+body by name. Its result is
 headed `# skill: <name>` and `base: <directory>`, so the model can resolve the
 relative paths the instructions mention. `read_only` keeps the call out of the
 review and approval paths. The body is capped, and `$ARGUMENTS` is filled only
@@ -64,6 +66,30 @@ into the next turn's system fragment. The command reads the body itself, so
 the hook stays pure memory; the fragment renders it once, it rides every call
 of that turn -- retries included -- and it never reaches the ledger or the
 session store.
+
+Every successful load emits one `skill.loaded` event (a plugin event, not a
+core kind): `{name, path}`, plus `session` when a turn's tool made the call.
+`/skill` is the operator's door and carries no session. Emitted inside a
+turn, the event inherits that turn's `turn-N` trace, so a consumer can join
+`(trace_id, session)` to `TURN_FINISHED` and `GUARD`. The event is
+best-effort: a bus that refuses never costs the load.
+
+## Quality check
+
+`/skills check` reports an advisory rubric per skill, leaving `/skills` and the
+catalogue untouched. Three dimensions are checked, each for a body of at least
+200 characters (a shorter body is not judged):
+
+- a failure mechanism -- the body says where the task goes wrong;
+- an executable remedy -- a command, code block or numbered step;
+- a high-risk action -- the body names the dangerous action, and says what to
+  do instead.
+
+The result is cached with the parse by `(path, mtime, size)`, so an unchanged
+file is judged once. A body under 200 characters is reported as not judged,
+and a file that cannot be read or parsed is named as such rather than shown as
+clean. A missing dimension is advice, never a refusal: the skill
+still lists and loads, and no `ERROR` is emitted for it.
 
 ## Configuration
 
