@@ -10,16 +10,18 @@ must agree on.
 """
 
 import pytest
-from coco.agent.loop import AgentLoop, _BUILTIN_ALLOWS, _module_form, _subcommands
+from coco.agent.loop import AgentLoop, CommandRule, _BUILTIN_ALLOWS, _module_form, _subcommands
 from coco.api.shells import (
     SEPARATORS,
     Segment,
     blanked,
     family,
     invocation,
+    invoked_views,
     segments,
     shell_executable,
     shell_name,
+    shell_path,
     shell_syntax,
     shell_text,
 )
@@ -52,12 +54,17 @@ def test_the_configured_shell_wins_over_the_platform(monkeypatch: pytest.MonkeyP
 
 
 def test_a_shell_path_reads_as_its_family() -> None:
-    """A path is matched on its basename, POSIX or Windows spelling, so a
-    configured binary names the family whose row and invocation it gets."""
+    """A path is matched on its casefolded basename, POSIX or Windows
+    spelling, with a trailing ``.exe`` dropped, so a configured binary names
+    the family whose row and invocation it gets."""
     assert family("/opt/pwsh-bin-7.6/pwsh") == "powershell"
     assert family("C:\\Program Files\\PowerShell\\7\\pwsh.exe") == "powershell"
+    assert family("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE") == "powershell"
+    assert family("PWSH.EXE") == "powershell"
+    assert family("PowerShell.EXE") == "powershell"
     assert family("/bin/zsh") == "bash"
     assert family("bash") == "bash"
+    assert family("BASH.EXE") == "bash"
     assert family("powershell") == "powershell"
 
 
@@ -75,7 +82,9 @@ def test_the_configured_path_is_the_started_executable(monkeypatch: pytest.Monke
     import shutil
 
     monkeypatch.setenv("COCO_SHELL", "bash")
-    bash = shutil.which("bash") or "bash"
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not on PATH on this host")
     assert shell_executable() == bash
     assert invocation("bash", "echo hi", shell_executable()) == [bash, "-c", "echo hi"]
 
@@ -88,10 +97,76 @@ def test_the_configured_path_is_the_started_executable(monkeypatch: pytest.Monke
 def test_the_unconfigured_shell_keeps_its_plain_name(monkeypatch: pytest.MonkeyPatch) -> None:
     """Nothing configured: the family's own name, for ``PATH`` to resolve."""
     monkeypatch.delenv("COCO_SHELL", raising=False)
+    monkeypatch.setattr("coco.api.shells.shutil.which", lambda name: None)
     monkeypatch.setattr("os.name", "posix")
     assert shell_executable() == "bash"
     monkeypatch.setattr("os.name", "nt")
     assert shell_executable() == "powershell"
+
+
+def test_default_powershell_falls_back_to_pwsh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unconfigured PowerShell prefers ``powershell`` and falls back to
+    ``pwsh`` when that is absent -- never a bare name the box cannot exec."""
+    monkeypatch.delenv("COCO_SHELL", raising=False)
+    monkeypatch.setattr("os.name", "nt")
+    found = {"pwsh": "/fake/pwsh"}
+    monkeypatch.setattr("coco.api.shells.shutil.which", lambda name: found.get(name))
+    assert shell_path() == "/fake/pwsh"
+    assert shell_executable() == "pwsh"
+
+    found["powershell"] = "/fake/powershell.exe"
+    assert shell_path() == "/fake/powershell.exe"
+    assert shell_executable() == "powershell"
+
+
+def test_bash_default_never_falls_back_to_pwsh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bash default ignores a stray ``pwsh`` on ``PATH``: the fallback is
+    PowerShell's alone."""
+    monkeypatch.delenv("COCO_SHELL", raising=False)
+    monkeypatch.setattr("os.name", "posix")
+    monkeypatch.setattr(
+        "coco.api.shells.shutil.which", lambda name: "/fake/pwsh" if name == "pwsh" else None
+    )
+    assert shell_path() == "bash"
+    assert shell_executable() == "bash"
+
+
+def test_the_powershell_pwsh_fallback_is_not_windows_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fallback is the family's own: whenever the session shell is
+    PowerShell and ``powershell`` is absent, ``pwsh`` is chosen, whatever
+    the platform."""
+    monkeypatch.delenv("COCO_SHELL", raising=False)
+    monkeypatch.setattr("os.name", "posix")
+    monkeypatch.setattr("coco.api.shells.shell_name", lambda: "powershell")
+    monkeypatch.setattr(
+        "coco.api.shells.shutil.which", lambda name: "/fake/pwsh" if name == "pwsh" else None
+    )
+    assert shell_path() == "/fake/pwsh"
+    assert shell_executable() == "pwsh"
+
+
+def test_windows_a_configured_path_checks_pathext_not_os_access(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A configured Windows path is judged by ``PATHEXT``, not the unreliable
+    ``os.access(X_OK)``; an extensionless file is refused."""
+    monkeypatch.setattr("os.name", "nt")
+    monkeypatch.setattr("coco.api.shells.shutil.which", lambda name: None)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("os.access(X_OK) is unreliable on Windows")
+
+    monkeypatch.setattr("coco.api.shells.os.access", forbidden)
+    found = tmp_path / "pwsh.EXE"
+    found.write_text("")
+    monkeypatch.setenv("COCO_SHELL", str(found))
+    assert shell_path() == str(found)
+
+    plain = tmp_path / "pwsh"
+    plain.write_text("")
+    monkeypatch.setenv("COCO_SHELL", str(plain))
+    with pytest.raises(ValueError, match="no such executable"):
+        shell_path()
 
 
 def test_the_invocations_carry_no_shell_startup() -> None:
@@ -103,7 +178,7 @@ def test_the_invocations_carry_no_shell_startup() -> None:
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Get-Content x",
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Content x",
     ]
 
 
@@ -129,9 +204,10 @@ async def test_the_powershell_row_splits_without_an_ampersand() -> None:
     ]
 
 
-async def test_a_powershell_command_walks_the_ps_builtins() -> None:
+async def test_a_powershell_command_walks_the_ps_builtins(monkeypatch: pytest.MonkeyPatch) -> None:
     """With the platform speaking PowerShell, the cmdlet inspection set
     approves a read and leaves an unlisted head to the gate."""
+    monkeypatch.setenv("COCO_SHELL", "powershell")
     loop = AgentLoop()
     loop._shell = "powershell"
     loop._allows = ()
@@ -211,6 +287,119 @@ def test_a_comment_drops_like_the_shell_drops_it() -> None:
     assert tuple(s.text for s in segments("# whole line\nls")) == ("ls",)
 
 
+def test_a_comment_starts_at_a_token_boundary() -> None:
+    """An unquoted ``#`` begins a comment at line start, after whitespace,
+    and after a token-breaking character (``;``, ``|``, ``&``); a ``#``
+    inside a word stays text, in both families."""
+    for shell in ("bash", "powershell"):
+        assert blanked("echo a;# c", shell=shell) == "echo a;   "
+        assert blanked("echo a |# c", shell=shell) == "echo a |   "
+        assert blanked("echo a &# c", shell=shell) == "echo a &   "
+        assert blanked("echo a#b", shell=shell) == "echo a#b"
+    assert [s.text for s in segments("echo a;# c\nls")] == ["echo a", "ls"]
+    assert [s.text for s in segments("echo a |# c\nls", shell="powershell")] == ["echo a", "ls"]
+    assert [s.text for s in segments("echo a &# c\nls", shell="powershell")] == ["echo a &", "ls"]
+
+
+def test_the_splitter_drops_only_the_commented_line() -> None:
+    """A comment drops its own line only: the command on the next line is
+    still split and meets the rules."""
+    assert _subcommands("ls # c\nrm x") == ["ls", "rm x"]
+    assert _subcommands("ls # c\nrm x", shell="powershell") == ["ls", "rm x"]
+    assert _subcommands("ls;#c\npwd") == ["ls", "pwd"]
+    assert _subcommands("ls |#c\npwd", shell="powershell") == ["ls", "pwd"]
+    assert _subcommands("ls &#c\npwd") == ["ls", "pwd"]
+    assert _subcommands("ls &#c\npwd", shell="powershell") == ["ls &", "pwd"]
+    assert _subcommands("echo a#b") == ["echo a#b"]
+
+
+def test_powershell_invoked_views_strip_operator_and_first_token_quotes() -> None:
+    """The invoked view strips a leading call/dot-source operator and the
+    first token's quotes; the raw view stays present and bash has only its
+    raw view."""
+    assert invoked_views("& Remove-Item -Recurse C:\\x", shell="powershell") == (
+        "& Remove-Item -Recurse C:\\x",
+        "Remove-Item -Recurse C:\\x",
+    )
+    assert invoked_views("& 'Remove-Item' -Recurse C:\\x", shell="powershell") == (
+        "& 'Remove-Item' -Recurse C:\\x",
+        "Remove-Item -Recurse C:\\x",
+    )
+    assert invoked_views('. "Remove-Item" -Recurse C:\\x', shell="powershell") == (
+        '. "Remove-Item" -Recurse C:\\x',
+        "Remove-Item -Recurse C:\\x",
+    )
+    assert invoked_views("& git push --force", shell="powershell") == (
+        "& git push --force",
+        "git push --force",
+    )
+    assert invoked_views("Get-Item x", shell="powershell") == ("Get-Item x",)
+    assert invoked_views("& Remove-Item -Recurse", shell="bash") == ("& Remove-Item -Recurse",)
+
+
+async def test_a_multiline_comment_keeps_the_next_line_in_the_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``#`` comment hides only its line: a destructive command on the
+    next line still denies, and a harmless one still allows."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    loop = AgentLoop()
+    loop._shell = "bash"
+    loop._allows = ()
+    loop._denies = (CommandRule(command="rm:*"),)
+    assert loop._command_verdict("echo ok # c\nrm x") == ("deny", "rm:*")
+    assert loop._command_verdict("echo ok # rm x\npwd") == ("allow", "echo:*")
+
+    monkeypatch.setenv("COCO_SHELL", "powershell")
+    ps = AgentLoop()
+    ps._shell = "powershell"
+    ps._allows = ()
+    ps._denies = (CommandRule(command="Remove-Item:*"),)
+    assert ps._command_verdict("Get-Content a # c\nRemove-Item x") == ("deny", "Remove-Item:*")
+    assert ps._command_verdict("Get-Content a # Remove-Item x\nGet-Location") == (
+        "allow",
+        "Get-Content:*",
+    )
+
+
+async def test_powershell_rules_match_invoked_views_and_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PowerShell rules match the invoked view after stripping ``&``/``.``
+    and first-token quotes, and compare case-insensitively; bash keeps its
+    case-sensitive raw view."""
+    monkeypatch.setenv("COCO_SHELL", "powershell")
+    loop = AgentLoop()
+    loop._shell = "powershell"
+    loop._allows = ()
+    loop._denies = (
+        CommandRule(command="Remove-Item:*"),
+        CommandRule(command="git push:*"),
+    )
+    for command in (
+        "& Remove-Item -Recurse C:\\x",
+        "& 'Remove-Item' -Recurse C:\\x",
+        ". Remove-Item -Recurse C:\\x",
+        "remove-item -recurse C:\\x",
+        "& git push --force",
+    ):
+        expected = "git push:*" if "git push" in command else "Remove-Item:*"
+        assert loop._command_verdict(command) == ("deny", expected), command
+
+    loop._denies = ()
+    assert loop._command_verdict("get-content x") == ("allow", "Get-Content:*")
+    assert loop._command_verdict("GET-CONTENT x") == ("allow", "Get-Content:*")
+    assert loop._command_verdict("& Get-Location") == ("allow", "Get-Location")
+    assert loop._command_verdict("& 'Get-Location'") == ("allow", "Get-Location")
+
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    bash = AgentLoop()
+    bash._shell = "bash"
+    bash._allows = (CommandRule(command="echo:*"),)
+    bash._denies = ()
+    assert bash._command_verdict("ECHO hi") is None
+
+
 def test_the_look_alikes_blank_whole() -> None:
     """``2>&1`` and a redirect onto ``/dev/null`` move a stream, not a file:
     ``shell_syntax`` blanks them, so neither ``&`` nor ``>`` cuts the line."""
@@ -243,6 +432,86 @@ def test_shell_text_keeps_the_quotes() -> None:
 
 def test_a_segment_defaults_to_unpiped() -> None:
     assert Segment("git push") == Segment("git push", piped=False)
+
+
+def test_powershell_segments_keep_the_call_operator_whole() -> None:
+    """PowerShell splits on ``;``, ``|``, ``&&``, ``||`` and newlines, while
+    a top-level ``&`` is the call operator and stays part of its segment."""
+    assert [s.text for s in segments("& 'C:\\x.exe' arg; Get-Item y | Measure-Object", shell="powershell")] == [
+        "& 'C:\\x.exe' arg",
+        "Get-Item y",
+        "Measure-Object",
+    ]
+    assert [s.text for s in segments("Get-Content a & Get-Content b", shell="powershell")] == [
+        "Get-Content a & Get-Content b"
+    ]
+    assert [(s.text, s.piped) for s in segments("a && b || c | d\ne", shell="powershell")] == [
+        ("a", False),
+        ("b", False),
+        ("c", False),
+        ("d", True),
+        ("e", False),
+    ]
+    # The bash row still cuts on ``&`` by default.
+    assert [s.text for s in segments("a & b")] == ["a", "b"]
+    assert [s.text for s in segments("a & b", shell="bash")] == ["a", "b"]
+
+
+def test_powershell_segments_follow_powershell_lexing() -> None:
+    """PowerShell quoting, backtick escapes and comments are their own rules:
+    ``''`` inside single quotes and a backtick-escaped byte are text, while
+    backslash is ordinary and does not escape a separator."""
+    assert [s.text for s in segments("Write-Output 'it''s; fine'; echo ok", shell="powershell")] == [
+        "Write-Output 'it''s; fine'",
+        "echo ok",
+    ]
+    assert [s.text for s in segments('Write-Output "a `"; b"', shell="powershell")] == [
+        'Write-Output "a `"; b"',
+    ]
+    assert [s.text for s in segments("echo a`;b; echo c", shell="powershell")] == [
+        "echo a`;b",
+        "echo c",
+    ]
+    assert [s.text for s in segments("echo `#not-a-comment; echo ok", shell="powershell")] == [
+        "echo `#not-a-comment",
+        "echo ok",
+    ]
+    assert [s.text for s in segments("echo a\\; b", shell="powershell")] == ["echo a\\", "b"]
+    assert [s.text for s in segments("echo ok # ; rm x", shell="powershell")] == ["echo ok"]
+    assert tuple(s.text for s in segments("# whole line\nls", shell="powershell")) == ("ls",)
+    assert blanked("Write-Output 'it''s; fine'", shell="powershell") == "Write-Output" + " " * (
+        len("Write-Output 'it''s; fine'") - len("Write-Output")
+    )
+
+
+def test_powershell_null_stream_redirects_are_harmless() -> None:
+    """PowerShell's ``$null`` is its NUL: ``2>$null`` and ``>$null`` (any
+    case) blank whole like ``2>&1``; the bash row leaves them syntax."""
+    assert shell_syntax("Get-Item x 2>$null", shell="powershell") == "Get-Item x" + " " * 8
+    assert shell_syntax("Get-Item x >$null", shell="powershell") == "Get-Item x" + " " * 7
+    assert shell_syntax("Get-Item x 2>$NULL", shell="powershell") == "Get-Item x" + " " * 8
+    assert shell_syntax("Get-Item x 2>&1", shell="powershell") == "Get-Item x" + " " * 5
+    assert tuple(s.text for s in segments("Get-Item x 2>$null", shell="powershell")) == ("Get-Item x",)
+    assert tuple(
+        s.text for s in segments("git push 2>$null --force", shell="powershell")
+    ) == ("git push" + " " * 9 + "--force",)
+    assert shell_syntax("Get-Item x 2>$null") == "Get-Item x 2>$null"
+    assert tuple(s.text for s in segments("Get-Item x 2>$null")) == ("Get-Item x 2>$null",)
+
+
+async def test_a_powershell_harmless_null_redirect_keeps_an_allow_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loop's rule layer dispatches its redirect strip by shell: PowerShell
+    ``2>$null``/``>$null`` strip, a writing redirect still disqualifies."""
+    monkeypatch.setenv("COCO_SHELL", "powershell")
+    loop = AgentLoop()
+    loop._shell = "powershell"
+    loop._allows = ()
+    loop._denies = ()
+    assert loop._command_verdict("Get-Content notes.txt 2>$null") == ("allow", "Get-Content:*")
+    assert loop._command_verdict("Get-Content notes.txt >$null") == ("allow", "Get-Content:*")
+    assert loop._command_verdict("Get-Content notes.txt > out.txt") is None
+    # PowerShell backtick escaping reaches the loop splitter too.
+    assert _subcommands("echo a`;b; echo c", shell="powershell") == ["echo a`;b", "echo c"]
 
 
 def test_the_docs_row_is_the_shell_s_own_lookup(monkeypatch: pytest.MonkeyPatch) -> None:

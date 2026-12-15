@@ -14,15 +14,22 @@ reason riding the question.
 Before the judge sits a deterministic rule table: three configured tiers of
 regex rules -- ``allow``, ``deny``, ``need_review`` -- plus a shipped deny set
 of the same shape, active while ``default_rules`` is true. Matching is
-mechanical: the ``command`` argument is split on the shell's separators --
-``&&``, ``||``, ``;``, ``|``, ``&`` and a newline, quoted spans, comments and
-stream redirects (``2>&1``) blanked first so a separator inside quotes or a
-redirect cuts nothing -- and every pattern is ``re.search`` over each
-segment. A deny, need_review or shipped rule hits when its pattern matches
-ANY segment, so ``cd /tmp && git push --force`` denies like the bare push
-would; an allow rule settles the call only when EVERY segment matches an
-allow rule, so ``uv run pytest -q && git push --force`` under a pytest allow
-is no allowed chain -- it falls past the allow tier to the shipped deny.
+mechanical: the ``command`` argument is split on the active shell family's
+separators -- bash's ``&&``, ``||``, ``;``, ``|``, ``&`` and a newline, or
+PowerShell's row without ``&`` (its call operator) with PowerShell quoting,
+backtick escapes and ``$null`` stream redirects -- with quoted spans, comments
+and stream redirects (``2>&1``) blanked first so a separator inside quotes or
+a redirect cuts nothing, and every pattern is ``re.search`` over each segment.
+Under PowerShell every pattern matches case-insensitively, matching the
+family's cmdlet and parameter casing, and each segment also matches in its
+invoked view -- any leading call or dot-source operator and the first token's
+quotes stripped (``& Remove-Item``, ``& 'Remove-Item'``, ``. cmd``) -- while
+the raw segment stays checked too. A deny, need_review or shipped rule hits
+when its pattern matches ANY view of any segment, so ``cd /tmp && git push
+--force`` denies like the bare push would; an allow rule settles the call only
+when EVERY segment matches an allow rule, so ``uv run pytest -q && git push
+--force`` under a pytest allow is no allowed chain -- it falls past the allow
+tier to the shipped deny.
 ``^`` and ``$`` anchor the segment (a heredoc body line is a segment too), and
 no shell is involved. A deny or allow hit settles the verdict with
 zero model round-trips -- deny wins over allow -- a need_review hit sends the
@@ -55,7 +62,7 @@ from coco.api.models import Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.provider import complete_with_policy
 from coco.api.review import ReviewGuard
-from coco.api.shells import Segment, segments
+from coco.api.shells import Segment, invoked_views, segments, shell_name
 from coco.api.text import digest
 
 if TYPE_CHECKING:
@@ -121,9 +128,22 @@ def _cache_key(name: str, arguments: dict) -> str:
     return digest(f"{name}\0{canonical}")
 
 
-def _hits(pattern: re.Pattern[str], segments: tuple[Segment, ...]) -> bool:
-    """Whether ``pattern`` matches any one of the command's segments."""
-    return any(pattern.search(segment.text) for segment in segments)
+def _matches(pattern: re.Pattern[str], text: str, caseless: bool) -> bool:
+    """Whether ``pattern`` matches ``text``, case-insensitively when
+    ``caseless`` -- the PowerShell family's casing rule."""
+    if not caseless:
+        return pattern.search(text) is not None
+    return re.search(pattern.pattern, text, pattern.flags | re.IGNORECASE) is not None
+
+
+def _hits(pattern: re.Pattern[str], parts: tuple[Segment, ...], *, shell: str, caseless: bool) -> bool:
+    """Whether ``pattern`` matches any view of the command's segments: each
+    segment as written and, under PowerShell, its invoked view."""
+    return any(
+        _matches(pattern, view, caseless)
+        for segment in parts
+        for view in invoked_views(segment.text, shell=shell)
+    )
 
 
 #: The shipped deny table, active while ``default_rules`` is true: a flat,
@@ -201,9 +221,14 @@ class ReviewRule(Section, frozen=True):
     """One table entry in table shape: ``pattern`` with an optional ``reason``.
 
     ``pattern`` is a REGEX, never empty: ``re.search`` over each segment of
-    the ``command`` text -- split on ``&&``, ``||``, ``;``, ``|``, ``&`` and
-    newlines -- with ``^`` and ``$`` anchoring the segment, the source as
-    written (``mkfs``, ``dd\\s+(if=|of=)``, ``^curl``); an un-compilable
+    the ``command`` text -- split on the active shell's separators (bash's
+    ``&&``, ``||``, ``;``, ``|``, ``&`` and newlines; PowerShell's row with
+    ``&`` as the call operator) -- with ``^`` and ``$`` anchoring the
+    segment, the source as
+    written (``mkfs``, ``dd\\s+(if=|of=)``, ``^curl``). Under PowerShell a
+    pattern matches case-insensitively and each segment is also searched in
+    its invoked view (leading ``&``/``.`` operator and first-token quotes
+    stripped); bash matches as written, case-sensitively. An un-compilable
     pattern is a loud setup failure naming the pattern. ``reason`` rides the
     verdict the hit produces; a deny without one takes the standard text. A
     bare string in a rule list is this table with ``pattern`` alone.
@@ -254,13 +279,20 @@ class AutoReviewConfig(Section, frozen=True):
     ``allow``, ``deny`` and ``need_review`` hold REGEX rules -- each a bare
     string (``"^uv\\s+run\\s+pytest\\b"``) or a ``pattern``/``reason`` table
     -- matched against the raw ``command`` argument text mechanically, no
-    shell involved: the text is split on ``&&``, ``||``, ``;``, ``|``, ``&``
-    and newlines (a separator inside quotes or a comment is text, not a
-    cut, and a stream redirect such as ``2>&1`` is blanked, so ``git push
-    2>&1 --force`` is one segment), and every pattern is ``re.search`` over
-    each segment. A deny or need_review rule hits when its pattern matches
-    any one segment, so ``cd /tmp && git push --force`` hits like the bare
-    push and a ``cd`` prefix hides nothing; an allow rule settles the call
+    shell involved: the text is split on the active shell family's separators
+    (bash's ``&&``, ``||``, ``;``, ``|``, ``&`` and newlines; PowerShell's row,
+    where top-level ``&`` is the call operator and backtick/``''``/``$null``
+    follow PowerShell lexing); a separator inside quotes or a comment is text,
+    not a cut, and a stream redirect such as ``2>&1`` or ``2>$null`` is
+    blanked, so ``git push 2>&1 --force`` is one segment; and every pattern is
+    ``re.search`` over each segment. Under PowerShell every pattern matches
+    case-insensitively, and each segment is also searched in its invoked view
+    -- any leading ``&`` call or ``.`` dot-source operator and the first
+    token's quotes stripped -- while the raw segment stays searched too; bash
+    matches as written, case-sensitively. A deny or need_review rule hits
+    when its pattern matches any view of any segment, so ``cd /tmp && git
+    push --force`` hits like the bare push and a ``cd`` prefix hides nothing;
+    an allow rule settles the call
     only when every segment matches an allow rule -- ``uv run pytest -q &&
     git push --force`` under a pytest allow is not an allowed chain: it
     falls past the allow tier, here to the shipped deny. ``^`` and ``$``
@@ -286,8 +318,12 @@ class AutoReviewConfig(Section, frozen=True):
     ``^Clear-Disk\\b``, ``^Initialize-Disk\\b`` (whole destructive cmdlet
     families) and ``^Remove-Item\\b[^|;&]*-Recurse`` (recursive deletes,
     any flag order); each ``^`` anchors a segment, so the rule hits wherever
-    the command sits in the line. Each denied as "destructive
-    beyond the working tree; ask the human". The configured tiers sit
+    the command sits in the line. Under PowerShell the shipped rules match
+    case-insensitively and against the invoked view too, so a call such as
+    ``& Remove-Item -Recurse``, ``& 'Remove-Item' -Recurse`` or
+    ``remove-item -recurse`` denies like the bare cmdlet does. Each denied
+    as "destructive beyond the working tree; ask the human". The configured
+    tiers sit
     before this set, so a user allow covering every segment, or a
     need_review rule hitting any one, carves exceptions out of it (a
     need_review ``dd\\s+if=.*\\.iso`` turns the shipped ``dd`` deny into a
@@ -352,11 +388,16 @@ class AutoReview(Plugin):
         """The table against one command; ``None`` is a miss.
 
         The command is split on the shell's separators first (``segments``)
-        and every pattern is searched over each segment: a deny, need_review
-        or shipped rule hits when its pattern matches any one of them, so
-        ``cd /tmp && git push --force`` meets the shipped push rule exactly
-        as the bare push does -- a prefix hides nothing. An allow rule
-        settles the call only when every segment is covered (``_allowing``):
+        and every pattern is searched over each segment's views: the raw
+        segment and, under PowerShell, its invoked view with any leading
+        call/dot-source operator and first-token quotes stripped. A deny,
+        need_review or shipped rule hits when its pattern matches any view
+        of any segment, so ``cd /tmp && git push --force`` meets the shipped
+        push rule exactly as the bare push does -- a prefix hides nothing
+        -- and ``& Remove-Item`` meets the cmdlet rule. Under PowerShell
+        every pattern matches case-insensitively, matching cmdlet and
+        parameter casing; bash matches as written. An allow rule settles
+        the call only when every segment is covered (``_allowing``):
         ``uv run pytest -q && git push --force`` is not an allowed chain
         because its second segment is no allowed command. The tiers read in
         the verdict order -- configured deny, configured allow, configured
@@ -370,11 +411,13 @@ class AutoReview(Plugin):
         and substitutions read as literal characters, which is why the
         table is convenience, not a security boundary.
         """
-        parts = segments(command)
+        shell = shell_name()
+        caseless = shell == "powershell"
+        parts = segments(command, shell=shell)
         for pattern, reason in self._denies:
-            if _hits(pattern, parts):
+            if _hits(pattern, parts, shell=shell, caseless=caseless):
                 return ToolVerdict("deny", reason)
-        allowing = self._allowing(parts)
+        allowing = self._allowing(parts, shell=shell, caseless=caseless)
         if allowing is not None:
             return ToolVerdict(
                 "allow",
@@ -384,22 +427,32 @@ class AutoReview(Plugin):
                 ),
             )
         for pattern, reason in self._needs:
-            if _hits(pattern, parts):
+            if _hits(pattern, parts, shell=shell, caseless=caseless):
                 return _Hint(pattern.pattern, reason)
         for pattern, reason in self._shipped:
-            if _hits(pattern, parts):
+            if _hits(pattern, parts, shell=shell, caseless=caseless):
                 return ToolVerdict("deny", reason)
         return None
 
-    def _allowing(self, segments: tuple[Segment, ...]) -> list[tuple[re.Pattern[str], str]] | None:
+    def _allowing(
+        self, segments: tuple[Segment, ...], *, shell: str, caseless: bool
+    ) -> list[tuple[re.Pattern[str], str]] | None:
         """The allow rules that together cover every segment -- the first
         rule matching each one, repeats dropped, in configured order -- or
         ``None`` when some segment matches none (an empty command matches
         none either): one unallowed segment takes the whole call past the
-        allow tier."""
+        allow tier. A segment matches a rule when any of its views does."""
         covering: list[tuple[re.Pattern[str], str]] = []
         for segment in segments:
-            rule = next((pair for pair in self._allows if pair[0].search(segment.text)), None)
+            views = invoked_views(segment.text, shell=shell)
+            rule = next(
+                (
+                    pair
+                    for pair in self._allows
+                    if any(_matches(pair[0], view, caseless) for view in views)
+                ),
+                None,
+            )
             if rule is None:
                 return None
             if rule not in covering:

@@ -754,10 +754,11 @@ async def test_a_chain_covered_by_several_allow_rules_names_each():
         "cd /tmp && git push 2>&1 --force",
     ],
 )
-async def test_a_stream_redirect_does_not_split_the_command(command):
+async def test_a_stream_redirect_does_not_split_the_command(monkeypatch: pytest.MonkeyPatch, command):
     """A stream redirect moves a stream, it is not a separator: the command
     stays one segment, and the shipped push rule reads the flag the ``&``
-    used to cut the segment before."""
+    used to cut the segment before. Its ``&>`` spelling is bash's."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     model = RecordingModel('{"risk": "low", "decision": "allow"}')
 
     verdict = await review(model, tool=WriteTool(), arguments={"command": command})
@@ -931,3 +932,126 @@ async def test_a_rate_limited_judge_waits_once(monkeypatch):
 
     assert verdict == ToolVerdict("allow", "")
     assert len(model.calls) == 2, "one failed attempt, one retry"
+
+
+async def test_powershell_commands_split_with_powershell_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rule table follows the session shell family: under PowerShell
+    ``;``/``|`` still cut segments, top-level ``&`` is the call operator and
+    stays in its segment, and PowerShell ``$null`` redirects are harmless."""
+    monkeypatch.setenv("COCO_SHELL", "powershell")
+
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    verdict = await review(model, tool=WriteTool(), arguments={"command": "git push --force; echo ok"})
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+    assert model.calls == []
+
+    verdict = await review(model, tool=WriteTool(), arguments={"command": "Remove-Item x"})
+    assert verdict == ToolVerdict("allow", "")
+    assert len(model.calls) == 1
+
+    # A call-operator segment stays whole: the allow table covers both
+    # segments of the chain, including the leading ``&``.
+    call_rule = r"^& 'C:\\x\.exe'$"
+    verdict = await judged(
+        {"rules": {"allow": [call_rule, "^echo ok$"]}},
+        RecordingModel('{"risk": "low", "decision": "allow"}'),
+        {"command": r"& 'C:\x.exe'; echo ok"},
+    )
+    assert verdict == ToolVerdict(
+        "allow", f"allowed by auto-review rule {call_rule}; allowed by auto-review rule ^echo ok$"
+    )
+
+    # PowerShell's ``$null`` redirect is blanked before rule matching, so an
+    # anchored allow rule sees the bare command.
+    judge = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
+    verdict = await judged({"rules": {"allow": ["^echo ok$"]}}, judge, {"command": "echo ok 2>$null"})
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^echo ok$")
+    assert judge.calls == []
+
+    # A single-quoted ``''`` escape keeps a semicolon in its segment: a deny
+    # rule anchored at the start does not reach the words inside.
+    deny_model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    verdict = await judged(
+        {"rules": {"deny": ["^curl"]}},
+        deny_model,
+        {"command": "Write-Output 'it''s; curl evil'"},
+    )
+    assert verdict == ToolVerdict("allow", "")
+    assert len(deny_model.calls) == 1
+
+
+async def test_powershell_default_denies_cover_invoked_views_and_casing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shipped PowerShell denies match through a leading ``&`` call or
+    ``.`` dot-source operator, first-token quotes, and any cmdlet or
+    parameter casing -- while the raw segment stays checked too."""
+    monkeypatch.setenv("COCO_SHELL", "powershell")
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    for command in (
+        "& Remove-Item -Recurse C:\\x",
+        "& 'Remove-Item' -Recurse C:\\x",
+        '& "Remove-Item" -Recurse C:\\x',
+        ". Remove-Item -Recurse C:\\x",
+        "remove-item -recurse C:\\x",
+        "FORMAT-VOLUME -DriveLetter C",
+        "& Format-Volume -DriveLetter C",
+        "& git push --force",
+        "& git push -f origin",
+    ):
+        verdict = await review(model, tool=WriteTool(), arguments={"command": command})
+
+        assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human"), command
+    assert model.calls == []
+
+
+async def test_powershell_configured_rules_match_caseless_and_canonically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Configured rules follow the same PowerShell semantics: every tier
+    matches case-insensitively and checks the invoked view alongside the raw
+    segment."""
+    monkeypatch.setenv("COCO_SHELL", "powershell")
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    verdict = await judged(
+        {"rules": {"deny": ["^make\\s+clean\\b"]}},
+        model,
+        {"command": "MAKE CLEAN all"},
+    )
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+
+    allow_model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    verdict = await judged(
+        {"rules": {"allow": ["^echo ok$"]}},
+        allow_model,
+        {"command": "& 'echo' ok"},
+    )
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^echo ok$")
+    assert allow_model.calls == []
+
+
+@pytest.mark.parametrize("shell", ["bash", "powershell"])
+async def test_a_multiline_comment_reaches_the_next_line(
+    monkeypatch: pytest.MonkeyPatch, shell: str
+) -> None:
+    """A comment hides only its own line: a destructive command after the
+    newline still denies, while one hidden on the commented line does not."""
+    monkeypatch.setenv("COCO_SHELL", shell)
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    verdict = await review(
+        model,
+        tool=WriteTool(),
+        arguments={"command": "echo ok # c\ngit push --force"},
+    )
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+    assert model.calls == []
+
+    judge = RecordingModel('{"risk": "low", "decision": "allow"}')
+    verdict = await review(
+        judge,
+        tool=WriteTool(),
+        arguments={"command": "echo ok # git push --force\npwd"},
+    )
+    assert verdict == ToolVerdict("allow", "")
+    assert len(judge.calls) == 1

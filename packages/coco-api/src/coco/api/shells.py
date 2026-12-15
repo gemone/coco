@@ -24,6 +24,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+#: The host path flavour, bound at import so a test patching ``os.name`` to
+#: exercise Windows branches on POSIX still stats the host's own paths.
+_PATH: type[Path] = type(Path())
+
 #: The shells ``COCO_SHELL`` may name, by family: the names and the executable
 #: basenames that speak that family's language. The POSIX shells are one
 #: family -- they agree on ``-c``, on the separators and on the quoting the
@@ -53,16 +57,23 @@ _INVOCATIONS: Mapping[str, tuple[str, ...]] = {
     "powershell": ("powershell", "-NoProfile", "-NonInteractive", "-Command"),
 }
 
+#: PowerShell 5.1 writes its redirected stdout in the console OEM code page;
+#: switching the console output encoding to UTF-8 first keeps PowerShell and
+#: native child output decodable as UTF-8 by the host.
+_POWERSHELL_UTF8 = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+
 
 def family(shell: str) -> str:
     """The family a configured shell belongs to: ``bash`` or ``powershell``.
 
     ``shell`` is a family name, an executable's basename (``zsh``, ``pwsh``)
     or a path to either; an unknown one raises ``ValueError`` naming the
-    supported families. Matching is on the basename, so ``/opt/pwsh-bin-7.6/pwsh``
-    reads as ``powershell``.
+    supported families. Matching is on the casefolded basename with a
+    trailing ``.exe`` dropped, so ``/opt/pwsh-bin-7.6/pwsh``,
+    ``C:\\Program Files\\PowerShell\\7\\PowerShell.EXE`` and ``PWSH.EXE``
+    all read as their family.
     """
-    base = re.split(r"[\\/]", shell.strip())[-1].removesuffix(".exe")
+    base = re.split(r"[\\/]", shell.strip())[-1].casefold().removesuffix(".exe")
     if base in SEPARATORS:
         return base
     for name, executables in SHELLS.items():
@@ -98,18 +109,21 @@ def shell_path() -> str:
     A configured name resolves through ``shutil.which`` (``pwsh`` on
     ``PATH``); a configured path that is not an executable file raises
     ``ValueError``, so a bad setting fails where it is read instead of
-    turning every command into an exec error. An unset variable and an
-    unsupported name alike fall back to the platform shell, or raise
-    ``ValueError`` when that shell is not installed either.
+    turning every command into an exec error. On Windows the extension is
+    checked against ``PATHEXT`` (or ``shutil.which``) instead of the
+    unreliable ``os.access(X_OK)``. An unset variable and an unsupported
+    name alike fall back to the platform shell -- when that shell is
+    PowerShell, ``pwsh`` covers a box without ``powershell`` -- or raise
+    ``ValueError`` when no shell is installed either.
     """
     configured = _configured()
     if not configured:
-        return _on_path(str(Path(_INVOCATIONS[shell_name()][0])))
+        return _on_path(shell_name())
     family(configured)  # a name outside the table is a configuration error
     found = shutil.which(configured)
     if found is None:
-        path = Path(configured).expanduser()
-        if path.is_file() and os.access(path, os.X_OK):
+        path = _PATH(configured).expanduser()
+        if _executable(path):
             return str(path)
         raise ValueError(f"COCO_SHELL {configured!r}: no such executable")
     return found
@@ -117,17 +131,58 @@ def shell_path() -> str:
 
 def shell_executable() -> str:
     """The executable to start: ``COCO_SHELL``'s resolved path when one is
-    configured, otherwise the family's plain name (``bash``, ``powershell``)
-    for the platform's ``PATH`` to resolve."""
+    configured, otherwise the family's plain name (``bash``,
+    ``powershell``, or ``pwsh`` when PowerShell has no ``powershell`` on
+    ``PATH``) for the platform's ``PATH`` to resolve."""
     if _configured():
         return shell_path()
-    return _INVOCATIONS[shell_name()][0]
+    name = shell_name()
+    names = _platform_names(name)
+    if len(names) == 1:
+        return names[0]
+    return next((candidate for candidate in names if shutil.which(candidate) is not None), names[0])
 
 
-def _on_path(executable: str) -> str:
-    """``executable`` found on ``PATH``, or its bare name when it is not --
-    the platform's own exec error names the missing shell then."""
-    return shutil.which(executable) or executable
+def _platform_names(name: str) -> tuple[str, ...]:
+    """The default executable names for one unconfigured shell family, in
+    preference order: PowerShell prefers ``powershell`` and falls back to
+    ``pwsh`` whenever ``powershell`` is absent; every other family has its
+    one name."""
+    primary = _INVOCATIONS[name][0]
+    if name == "powershell":
+        return (primary, "pwsh")
+    return (primary,)
+
+
+def _executable(path: Path) -> bool:
+    """Whether ``path`` is an executable file: on POSIX, ``os.access`` says
+    why; on Windows, an extension in ``PATHEXT`` -- ``os.access(X_OK)`` is
+    unreliable there, reporting every readable file executable."""
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        suffix = path.suffix.casefold()
+        pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        extensions = {
+            item.strip().casefold() if item.strip().startswith(".") else f".{item.strip().casefold()}"
+            for item in pathext.split(";")
+            if item.strip()
+        }
+        return suffix in extensions
+    return os.access(path, os.X_OK)
+
+
+def _on_path(name: str) -> str:
+    """The platform shell for ``name`` found on ``PATH``, preferring the
+    family's default binary and falling back to ``pwsh`` for an unconfigured
+    PowerShell; its bare default name when not found -- the platform's own
+    exec error names the missing shell then."""
+    names = _platform_names(name)
+    for candidate in names:
+        found = shutil.which(candidate)
+        if found is not None:
+            return found
+    return names[0]
 
 
 def invocation(name: str, command: str, executable: str | None = None) -> list[str]:
@@ -140,6 +195,8 @@ def invocation(name: str, command: str, executable: str | None = None) -> list[s
     argv = list(_INVOCATIONS[name])
     if executable is not None:
         argv[0] = executable
+    if name == "powershell" and not command.startswith(_POWERSHELL_UTF8):
+        command = _POWERSHELL_UTF8 + command
     return [*argv, command]
 
 
@@ -151,15 +208,51 @@ def invocation(name: str, command: str, executable: str | None = None) -> list[s
 #: write operator they spell.
 ALIKE = re.compile(r"[0-9]?(?:>&|<&)[0-9-]|[0-9&]?>>?[ \t]?/dev/null|&(?=>)|(?<=>)\|")
 
+#: PowerShell's redirect likening: ``2>&1`` and any stream redirect onto
+#: ``$null`` (``2>$null``, ``>$null``) only move a stream -- ``$null`` is the
+#: family's NUL -- so they blank whole. The variable matching is
+#: case-insensitive as PowerShell variables are. ``&`` is left alone: at top
+#: level it is the call operator, not a redirect prefix.
+_POWERSHELL_ALIKE = re.compile(
+    r"[0-9*]?>&[0-9]|[0-9*]?>>?[ \t]*\$null",
+    re.IGNORECASE,
+)
 
-def blanked(command: str, quotes: str = "'\"") -> str:
+#: The likening pattern per shell family (``shell_syntax``).
+_LIKEN: Mapping[str, re.Pattern[str]] = {
+    "bash": ALIKE,
+    "powershell": _POWERSHELL_ALIKE,
+}
+
+#: Characters that end a shell word: after one, an unquoted ``#`` begins a
+#: comment. Whitespace is checked separately; these are the metacharacters
+#: both families read as token boundaries (``;``/``&``/``|`` separate
+#: commands, parentheses and braces open a construct, ``<``/``>`` start a
+#: redirection). A ``#`` inside a word (``echo a#b``) stays text.
+TOKEN_BREAKS = frozenset(";&|()<>{}")
+
+
+def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     """``command``'s characters with what the shell takes as text -- the
-    spans ``quotes`` opens, the body of an ``((...))`` arithmetic expansion,
-    a comment -- replaced by spaces. ``quotes`` names the quote characters
-    read as text; a quote outside it still holds its span together (a ``'``
-    inside ``"…"`` opens nothing)."""
+    spans ``quotes`` opens, the body of a bash ``((...))`` arithmetic
+    expansion, a comment -- replaced by spaces. ``quotes`` names the quote
+    characters read as text; a quote outside it still holds its span
+    together (a ``'`` inside ``"…"`` opens nothing). An unquoted ``#`` at a
+    word start (line start, after whitespace, or after a token-breaking
+    character such as ``;``, ``|`` or ``&``) begins a comment to the end of
+    its line; ``echo a#b`` keeps its ``#`` as text.
+
+    ``shell`` selects the family's lexing: bash reads ``\\`` as the escape
+    and a double-quoted ``\\"`` as an escaped quote; PowerShell reads a
+    backtick as the escape, ``''``/``""`` inside a single/double-quoted span
+    as a literal quote, and leaves ``\\`` an ordinary character (the default
+    is bash, keeping existing callers on the POSIX rules).
+    """
+    if family(shell) == "powershell":
+        return _blanked_powershell(command, quotes)
     chars = list(command)
     index, size = 0, len(command)
+    at_token_start = True
 
     def blank(start: int, stop: int) -> None:
         chars[start:stop] = " " * (stop - start)
@@ -168,6 +261,7 @@ def blanked(command: str, quotes: str = "'\"") -> str:
         char = command[index]
         if char == "\\" and index + 1 < size:
             index += 2
+            at_token_start = False
             continue
         if char in "'\"":
             end = index + 1
@@ -182,12 +276,14 @@ def blanked(command: str, quotes: str = "'\"") -> str:
             if char in quotes:
                 blank(index, end)
             index = end
+            at_token_start = False
             continue
-        if char == "#" and (index == 0 or command[index - 1].isspace()):
+        if char == "#" and at_token_start:
             end = command.find("\n", index)
             end = size if end == -1 else end
             blank(index, end)
             index = end
+            at_token_start = True
             continue
         if command.startswith("((", index):
             depth, end = 2, index + 2
@@ -199,32 +295,161 @@ def blanked(command: str, quotes: str = "'\"") -> str:
                 end += 1
             blank(index, end)
             index = end
+            at_token_start = False
             continue
+        at_token_start = char.isspace() or char in TOKEN_BREAKS
         index += 1
     return "".join(chars)
 
 
-def shell_syntax(command: str, quotes: str = "'\"") -> str:
+def _blanked_powershell(command: str, quotes: str) -> str:
+    """PowerShell's ``blanked`` view: backtick escapes (unquoted and inside a
+    double-quoted span), doubled quotes inside a quoted span, ``#`` comments,
+    and no backslash, ``$()`` or backtick-substitution lexing."""
+    chars = list(command)
+    index, size = 0, len(command)
+    at_token_start = True
+
+    def blank(start: int, stop: int) -> None:
+        chars[start:stop] = " " * (stop - start)
+
+    while index < size:
+        char = command[index]
+        if char == "`" and index + 1 < size:
+            index += 2
+            at_token_start = False
+            continue
+        if char == "'":
+            end = index + 1
+            while end < size:
+                if command[end] == "'":
+                    if end + 1 < size and command[end + 1] == "'":
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                end += 1
+            if char in quotes:
+                blank(index, end)
+            index = end
+            at_token_start = False
+            continue
+        if char == '"':
+            end = index + 1
+            while end < size:
+                here = command[end]
+                if here == "`" and end + 1 < size:
+                    end += 2
+                    continue
+                if here == '"':
+                    if end + 1 < size and command[end + 1] == '"':
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                end += 1
+            if char in quotes:
+                blank(index, end)
+            index = end
+            at_token_start = False
+            continue
+        if char == "#" and at_token_start:
+            end = command.find("\n", index)
+            end = size if end == -1 else end
+            blank(index, end)
+            index = end
+            at_token_start = True
+            continue
+        at_token_start = char.isspace() or char in TOKEN_BREAKS
+        index += 1
+    return "".join(chars)
+
+
+def shell_syntax(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     """``command`` with what the shell takes as text -- quoted spans, the body
-    of an ``((...))`` arithmetic expansion, a comment -- blanked to spaces,
-    and the shell's look-alikes made alike (``ALIKE``, read off the view
-    with every quote blanked, so a quoted ``2>&1`` stays text): length
-    preserved, what remains is the shell's own syntax. ``quotes`` names the
-    quote characters read as text; a quote outside it still holds its span
-    together (a ``'`` inside ``"…"`` opens nothing)."""
-    chars = list(blanked(command, quotes))
-    full = chars if quotes == "'\"" else list(blanked(command, "'\""))
-    for match in ALIKE.finditer("".join(full)):
+    of a bash ``((...))`` arithmetic expansion, a comment -- blanked to
+    spaces, and the family's look-alikes made alike (``ALIKE`` for bash,
+    ``$null``/redirect likening for PowerShell, read off the view with every
+    quote blanked, so a quoted ``2>&1`` stays text): length preserved, what
+    remains is the shell's own syntax. ``quotes`` names the quote characters
+    read as text; a quote outside it still holds its span together (a ``'``
+    inside ``"…"`` opens nothing)."""
+    name = family(shell)
+    chars = list(blanked(command, quotes, shell=name))
+    full = chars if quotes == "'\"" else list(blanked(command, "'\"", shell=name))
+    for match in _LIKEN[name].finditer("".join(full)):
         start, stop = match.span()
         chars[start:stop] = " " * (stop - start)
     return "".join(chars)
 
 
-def shell_text(command: str) -> str:
+def shell_text(command: str, shell: str = "bash") -> str:
     """``command`` as the tokenizer reads it: ``shell_syntax``'s blanking
     and likening with the quotes kept in place, so the words come out as
     the shell splits them and a comment or a stream redirect is gone."""
-    return shell_syntax(command, "")
+    return shell_syntax(command, "", shell=shell)
+
+
+def invoked_views(text: str, shell: str = "bash") -> tuple[str, ...]:
+    """The rule-matching views of one command segment.
+
+    Bash answers the segment as written: its spelling is its own vocabulary.
+    PowerShell answers the segment as written plus, when different, the
+    canonical view with any leading call or dot-source operator (``& cmd``,
+    ``. cmd``) and the quotes around the first token (``& 'Remove-Item'
+    ...``) stripped. A rule is tested against every view, so a rule written
+    for either spelling matches and an operator-shaped rule still sees the
+    raw segment. Only the first token is unquoted: later arguments keep
+    their quoting as written.
+    """
+    name = family(shell)
+    if name != "powershell":
+        return (text,)
+    canonical = _powershell_invoked(text)
+    return (text,) if canonical == text else (text, canonical)
+
+
+def _powershell_invoked(text: str) -> str:
+    """``text`` without a leading PowerShell call/dot-source operator and
+    the quotes around its first token, or ``text`` unchanged when neither is
+    present."""
+    rest = text.strip()
+    changed = rest != text
+    while len(rest) >= 2 and rest[0] in "&." and (
+        rest[1].isspace() or (rest[0] == "&" and rest[1] in "'\"")
+    ):
+        rest = rest[1:].lstrip()
+        changed = True
+    unquoted = _unquote_first_token(rest)
+    if unquoted != rest:
+        changed = True
+        rest = unquoted
+    return rest if changed else text
+
+
+def _unquote_first_token(text: str) -> str:
+    """``text`` with its first token's surrounding quotes removed, when that
+    token is wholly quoted and ends at a word boundary; otherwise unchanged.
+    A doubled quote inside the token is the family's literal quote."""
+    if not text or text[0] not in "'\"":
+        return text
+    quote = text[0]
+    chars: list[str] = []
+    index = 1
+    while index < len(text):
+        char = text[index]
+        if char == quote:
+            if index + 1 < len(text) and text[index + 1] == quote:
+                chars.append(quote)
+                index += 2
+                continue
+            rest = text[index + 1 :]
+            if not rest or rest[0].isspace():
+                return "".join(chars) + rest
+            return text
+        chars.append(char)
+        index += 1
+    return text
 
 
 @dataclass(frozen=True)
@@ -236,23 +461,32 @@ class Segment:
     piped: bool = False
 
 
-def segments(command: str) -> tuple[Segment, ...]:
-    """The line split on bash's separators, quote-aware: a separator inside
-    quotes is text.
+def segments(command: str, shell: str = "bash") -> tuple[Segment, ...]:
+    """The line split on ``shell``'s separators, quote-aware: a separator
+    inside quotes is text.
 
     The separators are read off ``shell_syntax``'s view -- quoted spans,
     arithmetic and comments blanked, stream redirects and the write-redirect
     spellings likened, length preserved -- and each segment is cut out of the
-    text with the quotes kept (``shell_text``). Empty segments drop. A line
-    with one segment is a single command.
+    text with the quotes kept (``shell_text``). The family defaults to bash,
+    so existing callers keep the POSIX row; PowerShell's row has no ``&``
+    (top-level it is the call operator) and reads backtick escapes and
+    doubled single quotes instead. Empty segments drop. A line with one
+    segment is a single command.
     """
-    view = shell_syntax(command)
-    text = shell_text(command)
+    name = family(shell)
+    view = shell_syntax(command, shell=name)
+    text = shell_text(command, shell=name)
+    separators = SEPARATORS[name]
+    escape = "`" if name == "powershell" else "\\"
     parts: list[Segment] = []
     start, index, piped = 0, 0, False
     while index < len(view):
+        if view[index] == escape and index + 1 < len(view):
+            index += 2
+            continue
         separator = next(
-            (candidate for candidate in SEPARATORS["bash"] if view.startswith(candidate, index)),
+            (candidate for candidate in separators if view.startswith(candidate, index)),
             None,
         )
         if separator is None:

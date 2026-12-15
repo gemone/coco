@@ -33,7 +33,7 @@ from coco.api.hooks import (
     TurnVerdict,
 )
 from coco.api.models import Event, EventKind, Message, Provenance, Session, ToolCall
-from coco.api.shells import SEPARATORS, shell_name
+from coco.api.shells import SEPARATORS, TOKEN_BREAKS, family, invoked_views, shell_name
 from coco.api.plugin import Plugin
 from coco.api.provider import (
     DeltaCoalescer,
@@ -327,30 +327,62 @@ _BUILTIN_ALLOWS: Mapping[str, tuple[CommandRule, ...]] = {
     ),
 }
 
-#: Redirects that only move a stream out of the way: they write nothing the rule
-#: could not see. Stripped from the line before the split -- the splitter would
-#: otherwise cut ``2>&1`` at its ``&`` -- so the strip edits only the matching
-#: view; every other redirect, an input redirection or a substitution still
-#: disqualifies the allow match.
-_HARMLESS_REDIRECTS = re.compile(r"(?:2>&1|2>[ \t]?/dev/null|&>[ \t]?/dev/null|>[ \t]?/dev/null)(?=\s|$)")
+#: Redirects that only move a stream out of the way, one row per shell family:
+#: they write nothing the rule could not see. Stripped from the line before the
+#: split -- the splitter would otherwise cut ``2>&1`` at its ``&`` -- so the
+#: strip edits only the matching view; every other redirect, an input
+#: redirection or a substitution still disqualifies the allow match. PowerShell
+#: reads ``2>&1``/``*>&1`` and any redirect onto ``$null`` (``2>$null``,
+#: ``>$null``, its NUL) as the same harmless stream move.
+_HARMLESS_REDIRECTS: Mapping[str, re.Pattern[str]] = {
+    "bash": re.compile(
+        r"(?:2>&1|2>[ \t]?/dev/null|&>[ \t]?/dev/null|>[ \t]?/dev/null)(?=\s|[;|&)]|$)"
+    ),
+    "powershell": re.compile(
+        r"(?:[0-9*]?>&[0-9]|[0-9*]?>>?[ \t]*\$null)(?=\s|[;|&)]|$)",
+        re.IGNORECASE,
+    ),
+}
 
 
-def _subcommands(command: str, separators: tuple[str, ...] | None = None) -> list[str]:
+def _subcommands(command: str, separators: tuple[str, ...] | None = None, shell: str | None = None) -> list[str]:
     """The compound command split on one shell's separator row, quote-aware.
 
     Separators inside single or double quotes are text; an escaped byte is
     text (``find -exec x \\;`` stays one command); a ``$()`` or backtick body
     is opaque -- skipped whole, and it marks its subcommand as
-    substitution-bearing; an unquoted ``#`` after whitespace begins a
-    comment and the rest of the line drops, matching what the shell itself
-    would run. Empty parts drop, parts strip. The separator row is the
-    platform shell's (``coco.api.shells``).
+    substitution-bearing; an unquoted ``#`` at the start of a word (line
+    start, after whitespace, or after a token-breaking character such as
+    ``;``, ``|`` or ``&``) begins a comment that drops only its own line,
+    matching what the shell itself would run. Empty parts drop, parts strip.
+    The separator row and the lexing rule are the family's
+    (``coco.api.shells``): PowerShell reads a backtick as the escape,
+    ``''``/``""`` inside quotes as a literal quote, and no backslash,
+    ``$()`` or backtick-substitution lexing.
     """
+    if shell is not None:
+        name = family(shell)
+    elif separators is None:
+        name = shell_name()
+    else:
+        name = next(
+            (row_name for row_name, row in SEPARATORS.items() if row == separators),
+            "bash",
+        )
     if separators is None:
-        separators = SEPARATORS[shell_name()]
+        separators = SEPARATORS[name]
+    if name == "powershell":
+        return _powershell_subcommands(command, separators)
+    return _bash_subcommands(command, separators)
+
+
+def _bash_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
+    """The bash-family splitter: backslash escapes, ``$()``/backtick bodies
+    opaque, comments and the row's separators."""
     subs: list[str] = []
     current: list[str] = []
     index, size = 0, len(command)
+    at_token_start = True
 
     def flush() -> None:
         part = "".join(current).strip()
@@ -363,6 +395,7 @@ def _subcommands(command: str, separators: tuple[str, ...] | None = None) -> lis
         if char == "\\" and index + 1 < size:
             current.append(command[index : index + 2])
             index += 2
+            at_token_start = False
             continue
         if char in _QUOTES:
             current.append(char)
@@ -377,6 +410,7 @@ def _subcommands(command: str, separators: tuple[str, ...] | None = None) -> lis
                 index += 1
                 if here == char:
                     break
+            at_token_start = False
             continue
         if command.startswith("$(", index):
             depth, end = 1, index + 2
@@ -388,21 +422,109 @@ def _subcommands(command: str, separators: tuple[str, ...] | None = None) -> lis
                 end += 1
             current.append(command[index:end])
             index = end
+            at_token_start = False
             continue
         if char == "`":
             end = command.find("`", index + 1)
             end = size if end == -1 else end + 1
             current.append(command[index:end])
             index = end
+            at_token_start = False
             continue
-        if char == "#" and (not current or current[-1].isspace()):
-            break
+        if char == "#" and at_token_start:
+            # A comment drops its own line only: the next line is a new
+            # subcommand and still meets the rules.
+            end = command.find("\n", index)
+            index = size if end == -1 else end
+            at_token_start = True
+            continue
         separator = next((s for s in separators if command.startswith(s, index)), None)
         if separator is not None:
             flush()
             index += len(separator)
+            at_token_start = True
             continue
         current.append(char)
+        at_token_start = char.isspace() or char in TOKEN_BREAKS
+        index += 1
+    flush()
+    return subs
+
+
+def _powershell_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
+    """The PowerShell-family splitter: backtick escapes, doubled quotes
+    inside a quoted span, comments and the row's separators -- no bash
+    backslash, ``$()`` or backtick-substitution lexing."""
+    subs: list[str] = []
+    current: list[str] = []
+    index, size = 0, len(command)
+    at_token_start = True
+
+    def flush() -> None:
+        part = "".join(current).strip()
+        if part:
+            subs.append(part)
+        current.clear()
+
+    while index < size:
+        char = command[index]
+        if char == "`" and index + 1 < size:
+            current.append(command[index : index + 2])
+            index += 2
+            at_token_start = False
+            continue
+        if char == "'":
+            current.append(char)
+            index += 1
+            while index < size:
+                here = command[index]
+                if here == "'":
+                    if index + 1 < size and command[index + 1] == "'":
+                        current.append(command[index : index + 2])
+                        index += 2
+                        continue
+                    current.append(here)
+                    index += 1
+                    break
+                current.append(here)
+                index += 1
+            at_token_start = False
+            continue
+        if char == '"':
+            current.append(char)
+            index += 1
+            while index < size:
+                here = command[index]
+                if here == "`" and index + 1 < size:
+                    current.append(command[index : index + 2])
+                    index += 2
+                    continue
+                if here == '"':
+                    if index + 1 < size and command[index + 1] == '"':
+                        current.append(command[index : index + 2])
+                        index += 2
+                        continue
+                    current.append(here)
+                    index += 1
+                    break
+                current.append(here)
+                index += 1
+            at_token_start = False
+            continue
+        if char == "#" and at_token_start:
+            # Comments are line-scoped: the next line is a new subcommand.
+            end = command.find("\n", index)
+            index = size if end == -1 else end
+            at_token_start = True
+            continue
+        separator = next((s for s in separators if command.startswith(s, index)), None)
+        if separator is not None:
+            flush()
+            index += len(separator)
+            at_token_start = True
+            continue
+        current.append(char)
+        at_token_start = char.isspace() or char in TOKEN_BREAKS
         index += 1
     flush()
     return subs
@@ -423,11 +545,16 @@ def _module_form(sub: str) -> str:
     return sub
 
 
-def _rule_matches(rule: str, sub: str) -> bool:
+def _rule_matches(rule: str, sub: str, *, caseless: bool = False) -> bool:
     """One rule head against one subcommand: ``x:*`` admits the bare ``x``
-    and the head with arguments; a rule without it is exact. These rules are
-    convenience, not a security boundary -- quoting, expansions and anything
-    the splitter cannot see walk straight past them."""
+    and the head with arguments; a rule without it is exact. ``caseless``
+    matches under PowerShell, whose cmdlets and parameters are
+    case-insensitive. These rules are convenience, not a security boundary
+    -- quoting, expansions and anything the splitter cannot see walk
+    straight past them."""
+    if caseless:
+        rule = rule.casefold()
+        sub = sub.casefold()
     if rule.endswith(":*"):
         base = rule[:-2]
         return sub == base or sub.startswith(f"{base} ")
@@ -457,12 +584,14 @@ def _resolve(target: str, cwd: Path | None) -> Path | None:
     return Path(os.path.normpath(path))
 
 
-def _walk_dirs(sub: str, cwd: Path | None) -> Path | None:
+def _walk_dirs(sub: str, cwd: Path | None, *, caseless: bool = False) -> Path | None:
     """The directory one subcommand leaves the walk in: ``cd x`` moves,
     anything else keeps it. Bare ``cd`` goes home; ``cd -`` and an
     unresolvable target answer ``None`` -- the walk continues, but no
-    path-scoped rule can match until the next resolvable ``cd``."""
-    if not sub.startswith("cd ") and sub != "cd":
+    path-scoped rule can match until the next resolvable ``cd``.
+    ``caseless`` reads ``cd`` case-insensitively under PowerShell."""
+    head = sub.casefold() if caseless else sub
+    if not head.startswith("cd ") and head != "cd":
         return cwd
     target = sub[3:].strip()
     if not target:
@@ -920,9 +1049,14 @@ class LoopConfig(Section, frozen=True):
     ``command``/``path`` table (see ``CommandRule``): the compound command
     splits on the shell's separator row, quote-aware, every subcommand must
     match an allow rule in its own directory, and any deny match refuses --
-    deny first, even under an ``allow`` policy. ``builtin_rules`` (default
-    true) adds the built-in read-only inspection set to the allow side;
-    false leaves only the configured rules. The rules sit before the review
+    deny first, even under an ``allow`` policy. Under PowerShell a
+    subcommand also matches in its invoked view -- any leading call or
+    dot-source operator and the first token's quotes stripped -- and every
+    rule matches case-insensitively, as PowerShell cmdlets and parameters
+    are; bash matches as written, case-sensitively. ``builtin_rules``
+    (default true) adds the built-in read-only inspection set to the allow
+    side; false leaves only the configured rules. The rules sit before the
+    review
     -- an allow rule is the approval, a deny refuses without a reviewer
     round-trip -- and are convenience, not a security boundary: the built-in
     set admits ``pylint --init-hook`` the way ``sed -n:*`` already could, so
@@ -1061,6 +1195,7 @@ class AgentLoop(Plugin, Loop):
         self._tools_exclude: frozenset[str] = frozenset()
         self._tool_guidance = True
         self._permissions: dict[str, str] = {}
+        self._shell: str | None = None
         self._allows: tuple[CommandRule, ...] = ()
         self._denies: tuple[CommandRule, ...] = ()
         self._builtin_rules = True
@@ -2313,36 +2448,51 @@ class AgentLoop(Plugin, Loop):
         directory, allow when every subcommand matches an allow rule in its
         own. The walk tracks ``cd`` -- ``cd /tmp && rm x`` evaluates ``rm``
         under /tmp -- and an unresolvable directory matches nothing scoped.
-        Each subcommand matches the rules in two views, raw and module form
-        -- ``python -m pytest`` matches the ``pytest:*`` heads as ``pytest``
-        and still matches ``python:*`` raw, deny and allow alike; only the
-        rules' view changes, the command that runs and the rule hooks keep
-        what the model wrote. The harmless stream moves (``2>&1``,
-        ``>/dev/null`` and friends) are stripped from the line before the
-        split -- the splitter would cut ``2>&1`` at its ``&`` -- so they no
-        longer disqualify an allow match; a redirect that writes a file, an
-        input redirection or a substitution still does: process
-        substitution ``<(...)`` runs a command. ``None`` falls through to
-        the rule hooks, review and the gate."""
-        subs = _subcommands(_HARMLESS_REDIRECTS.sub("", command))
+        Each subcommand matches the rules in its views: the raw form,
+        ``python -m``'s module form -- ``python -m pytest`` matches the
+        ``pytest:*`` heads as ``pytest`` and still matches ``python:*`` raw
+        -- and, under PowerShell, the invoked form that strips a leading
+        call or dot-source operator and the first token's quotes (``&
+        Remove-Item ...``, ``& 'Remove-Item' ...``, ``. cmd``), deny and
+        allow alike. Rules match case-insensitively under PowerShell, whose
+        cmdlets and parameters are caseless, and case-sensitively under
+        bash. Only the rules' view changes, the command that runs and the
+        rule hooks keep what the model wrote. The harmless stream moves
+        (``2>&1``, ``>/dev/null`` and friends; under PowerShell ``2>&1`` and
+        ``2>$null``) are stripped from the line before the split -- the
+        splitter would cut ``2>&1`` at its ``&`` -- so they no longer
+        disqualify an allow match; a redirect that writes a file, an input
+        redirection or a substitution still does: process substitution
+        ``<(...)`` runs a command. ``None`` falls through to the rule hooks,
+        review and the gate."""
+        name = self._shell or shell_name()
+        caseless = name == "powershell"
+        subs = _subcommands(_HARMLESS_REDIRECTS[name].sub("", command), shell=name)
         home = Path.cwd()
         cwd: Path | None = home
         first = ""
         for sub in subs:
-            module = _module_form(sub)
-            forms = (sub, module) if module != sub else (sub,)
+            views: list[str] = []
+            for base in invoked_views(sub, shell=name):
+                if base not in views:
+                    views.append(base)
+            for base in tuple(views):
+                module = _module_form(base)
+                if module not in views:
+                    views.append(module)
+            forms = tuple(views)
             for rule in self._denies:
-                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path or None, cwd, home):
+                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, cwd, home):
                     return "deny", rule.command
             if ">" in sub or "<" in sub or "$(" in sub or "`" in sub:
                 return None
-            for rule in (*self._allows, *(_BUILTIN_ALLOWS[self._shell] if self._builtin_rules else ())):
-                if any(_rule_matches(rule.command, form) for form in forms) and _in_scope(rule.path or None, cwd, home):
+            for rule in (*self._allows, *(_BUILTIN_ALLOWS[name] if self._builtin_rules else ())):
+                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, cwd, home):
                     first = first or rule.command
                     break
             else:
                 return None
-            cwd = _walk_dirs(sub, cwd)
+            cwd = _walk_dirs(sub, cwd, caseless=caseless)
         return ("allow", first) if first else None
 
     async def _command_hook(self, ctx: Context, call: ToolCall, tool: Tool, arguments: dict[str, Any], command: str) -> str | _Plan | None:
