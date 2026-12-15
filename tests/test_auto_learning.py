@@ -95,13 +95,17 @@ def test_the_store_appends_each_record_once(tmp_path):
     assert restarted.append([_record()]) == 0, "ids survive a restart"
 
 
-def test_the_store_writes_its_gitignore_once(tmp_path):
+def test_store_keeps_one_managed_gitignore_block(tmp_path):
     store = Store(tmp_path)
     store.load()
 
-    assert (tmp_path / ".gitignore").read_text(encoding="utf-8") == (
-        "records.jsonl\nstate.json\n*.tmp\n"
+    data = (tmp_path / ".gitignore").read_bytes()
+    assert data == (
+        b"# >>> coco auto-learning managed >>>\n*\n"
+        b"# <<< coco auto-learning managed <<<\n"
     )
+    assert data.count(b"# >>> coco auto-learning managed >>>") == 1
+    assert data.count(b"# <<< coco auto-learning managed <<<") == 1
 
 
 def test_pending_stops_at_the_summary_cursor(tmp_path):
@@ -288,6 +292,26 @@ def store_of(plugin: AutoLearning) -> Store:
     """The store a set-up plugin owns; setup always assigns it."""
     assert plugin._store is not None
     return plugin._store
+
+
+async def test_an_unreadable_gitignore_does_not_fail_setup(tmp_path, monkeypatch):
+    root = tmp_path / "coco"
+    root.mkdir(parents=True)
+    gitignore = root / ".gitignore"
+    gitignore.write_bytes(b"mine.txt\n")
+    original = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == gitignore:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    async with running(root) as (plugin, _, _, _):
+        assert store_of(plugin).root == root
+    monkeypatch.undo()
+
+    assert gitignore.read_bytes() == b"mine.txt\n"
 
 
 async def test_a_distillation_merges_captured_records_and_advances_the_cursor(tmp_path):

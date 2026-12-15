@@ -20,12 +20,38 @@ working tree, so each project has its own):
 
 | File | Contents |
 | --- | --- |
-| `memory.md` | The compiled memory: `decisions`, `conventions`, `preferences`, `facts`, one bullet per note. Plain markdown; edit it freely, and commit it if the project wants shared memory. |
+| `memory.md` | The compiled memory: `decisions`, `conventions`, `preferences`, `facts`, one bullet per note. Plain markdown; edit it freely. The directory's managed ignore hides untracked entries only; an already tracked `memory.md` stays tracked. |
 | `records.jsonl` | The operator's captured messages, one line each, bounded to the newest `max_records`. Carries a stable id, so a message is never stored twice. Gitignored by the plugin. |
 | `state.json` | The summary cursor and the last summary time. Gitignored by the plugin. |
 
 Credentials are redacted from every record and from every model-written note
 before either lands. The plugin never writes outside its root.
+
+The store manages a `.gitignore` inside its own root, as raw bytes with no
+UTF-8 decoding, so user rules that are not UTF-8 are preserved exactly. Its
+managed block is a pair of marker comments wrapping `*`, so every untracked
+entry under the directory, the `.gitignore` itself included, stays out of
+`git status`. Only a complete, contiguous block matching that shape is
+removed; user content outside the block is kept byte-for-byte. A block is one
+opening marker, managed rule lines (`*` and the legacy rules), and a closing
+marker. An isolated marker or a marker pair containing user rules is left
+alone, and the managed block is appended at the end, after the user rules.
+Repeated loads leave the file byte-identical, and multiple complete blocks
+collapse to one.
+
+A missing file is created exclusively; if another writer wins that race, its
+content is re-read and merged. Any other read failure (permissions, a read-only
+mount, another `OSError`) leaves the file untouched — a failed read is never
+treated as an empty file — and never fails `load()`. New content is appended
+after user rules with one line separator inserted only when needed, using the
+file's own newline style; the rest of the file is not reformatted.
+
+Migration: a store directory from an earlier version whose `.gitignore` is
+exactly the old unmarked rule list (`records.jsonl`, `state.json`, `*.tmp`)
+has that list replaced by the managed block on its next `load()`. If the old
+rules are mixed with user rules, both are kept and the managed block is
+appended. The plugin writes no project-root `.gitignore`, runs no git command,
+and never untracks an already tracked file.
 
 ## What it captures
 

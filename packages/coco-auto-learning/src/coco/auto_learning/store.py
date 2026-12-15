@@ -24,11 +24,12 @@ repository.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
 
-from coco.api.files import atomic_write
+from coco.api.files import atomic_write, atomic_write_bytes
 from coco.api.text import digest
 
 from coco.auto_learning.records import Record
@@ -38,11 +39,119 @@ from coco.auto_learning.text import clip, redact
 #: as absent -- cursors are a cache, never the record of truth.
 _VERSION = 1
 
-#: The raw log and the cursors are local state, not project knowledge;
-#: ``memory.md`` is the file a project commits. The store writes this
-#: ``.gitignore`` once, so a repository never publishes transcript excerpts by
-#: accident.
-_GITIGNORE = "records.jsonl\nstate.json\n*.tmp\n"
+#: The store's managed section in its own ``.gitignore``. Everything under the
+#: root is local state: raw records, cursors and the ``.gitignore`` itself. The
+#: directory stays out of ``git status`` as untracked entries; already tracked
+#: files stay tracked. User rules outside the section are preserved
+#: byte-for-byte, including rules that are not UTF-8.
+_MANAGED_BEGIN = b"# >>> coco auto-learning managed >>>"
+_MANAGED_END = b"# <<< coco auto-learning managed <<<"
+_MANAGED_RULE = b"*"
+#: Rules the store owns inside a managed block, including the pre-marker
+#: layout's exact rules so an old store migrates to the managed block.
+_LEGACY_RULES = frozenset({b"records.jsonl", b"state.json", b"*.tmp"})
+_MANAGED_RULES = _LEGACY_RULES | {_MANAGED_RULE}
+
+
+def _split_lines(data: bytes) -> list[bytes]:
+    """Split ``data`` on CRLF, LF or CR, keeping each line's ending intact."""
+    lines: list[bytes] = []
+    start = 0
+    index = 0
+    length = len(data)
+    while index < length:
+        byte = data[index]
+        if byte == 0x0D:
+            index += 2 if index + 1 < length and data[index + 1] == 0x0A else 1
+            lines.append(data[start:index])
+            start = index
+        elif byte == 0x0A:
+            index += 1
+            lines.append(data[start:index])
+            start = index
+        else:
+            index += 1
+    if start < length:
+        lines.append(data[start:])
+    return lines
+
+
+def _body(line: bytes) -> bytes:
+    """A line without its ending, for marker and rule comparison only."""
+    return line.rstrip(b"\r\n").strip()
+
+
+def _strip_managed_blocks(lines: list[bytes]) -> tuple[list[bytes], int]:
+    """Remove complete managed blocks, leaving every other byte in place.
+
+    A block is complete only when an opening marker is followed by at least
+    one managed rule line and then the closing marker, all contiguous. An
+    unmatched marker or a block holding user rules is ordinary user content.
+    """
+    kept: list[bytes] = []
+    removed = 0
+    index = 0
+    count = len(lines)
+    while index < count:
+        if _body(lines[index]) == _MANAGED_BEGIN:
+            end = index + 1
+            while end < count and _body(lines[end]) in _MANAGED_RULES:
+                end += 1
+            if (
+                end > index + 1
+                and end < count
+                and _body(lines[end]) == _MANAGED_END
+            ):
+                removed += 1
+                index = end + 1
+                continue
+        kept.append(lines[index])
+        index += 1
+    return kept, removed
+
+
+def _is_legacy_only(lines: list[bytes]) -> bool:
+    """Whether the content is just the pre-marker rule list."""
+    rules = [body for body in (_body(line) for line in lines) if body]
+    return bool(rules) and all(rule in _LEGACY_RULES for rule in rules)
+
+
+def _newline_style(data: bytes) -> bytes:
+    """The line ending a new managed block uses: the file's own, or LF."""
+    if b"\r\n" in data:
+        return b"\r\n"
+    if b"\r" in data and b"\n" not in data:
+        return b"\r"
+    return b"\n"
+
+
+def _managed_block(newline: bytes) -> bytes:
+    return newline.join((_MANAGED_BEGIN, _MANAGED_RULE, _MANAGED_END)) + newline
+
+
+def _merge_gitignore(data: bytes) -> bytes:
+    """Keep the user's rules byte-for-byte and place the managed block last.
+
+    Complete managed blocks are removed wherever they stand; one fresh block
+    is appended at the end so ``*`` always wins over the user's earlier rules
+    and repeated calls converge on the same bytes. Non-UTF-8 content needs no
+    decoding. The old unmarked rule list, when it is the whole file, is
+    replaced by the managed block; mixed with user rules, it is kept and the
+    block is appended. A line separator precedes the block only when the kept
+    content does not already end with one.
+    """
+    lines = _split_lines(data)
+    kept, _ = _strip_managed_blocks(lines)
+    if _is_legacy_only(kept):
+        kept = []
+    newline = _newline_style(data)
+    block = _managed_block(newline)
+    if not kept:
+        return block
+    prefix = b"".join(kept)
+    if not prefix.endswith((b"\r", b"\n")):
+        prefix += newline
+    return prefix + block
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -115,15 +224,40 @@ class Store:
         return state
 
     def _ignore(self) -> None:
-        """Write the store's own ``.gitignore`` once, so raw records and
-        cursors never travel with the repository that carries ``memory.md``."""
+        """Refresh the store's own ``.gitignore`` so the whole directory stays
+        out of version control, while preserving user rules outside the
+        managed block.
+
+        Only a missing file is created, exclusively so a concurrent writer is
+        detected and its content re-read and merged. Any other read failure
+        (permissions, a read-only mount, another ``OSError``) leaves the file
+        untouched: a failure to read is never treated as empty content.
+        """
         try:
             self.root.mkdir(parents=True, exist_ok=True)
-            ignore = self.root / ".gitignore"
-            if not ignore.exists():
-                ignore.write_text(_GITIGNORE, encoding="utf-8")
         except OSError:
-            pass
+            return
+        ignore = self.root / ".gitignore"
+        try:
+            existing = ignore.read_bytes()
+        except FileNotFoundError:
+            try:
+                with ignore.open("xb") as handle:
+                    handle.write(_merge_gitignore(b""))
+                return
+            except FileExistsError:
+                try:
+                    existing = ignore.read_bytes()
+                except OSError:
+                    return
+            except OSError:
+                return
+        except OSError:
+            return
+        updated = _merge_gitignore(existing)
+        if updated != existing:
+            with contextlib.suppress(OSError):
+                atomic_write_bytes(ignore, updated)
 
     @property
     def state(self) -> dict[str, Any]:
