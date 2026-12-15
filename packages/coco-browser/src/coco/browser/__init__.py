@@ -21,6 +21,7 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 import threading
 from collections import deque
 from contextlib import suppress
@@ -49,8 +50,80 @@ from coco.api.tools import Tool, ToolPlugin
 #: The actions the tool accepts, in the order its error names them.
 _ACTIONS = ("open", "eval", "console", "close")
 
-#: The executables an empty ``executable`` searches, in order.
+#: The executables an empty ``executable`` searches on Linux PATH, in order.
 _CHROMES = ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser")
+
+#: The macOS application binaries an empty ``executable`` searches, in order.
+_MAC_CHROMES = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+)
+
+#: The Windows executables an empty ``executable`` searches on PATH, in order.
+_WINDOWS_CHROMES = ("chrome.exe", "msedge.exe")
+
+
+def _windows_env(name: str, default: str) -> str:
+    """A Windows environment value by its conventional or uppercase name."""
+    return os.environ.get(name.upper()) or os.environ.get(name) or default
+
+
+def _windows_paths() -> tuple[str, ...]:
+    """The common Windows install locations, Chrome first, Edge second."""
+    roots = (
+        Path(_windows_env("ProgramFiles", r"C:\Program Files")),
+        Path(_windows_env("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+    )
+    local = Path(
+        _windows_env("LocalAppData", str(Path.home() / "AppData" / "Local"))
+    )
+    chrome = [
+        str(root / "Google" / "Chrome" / "Application" / "chrome.exe")
+        for root in roots
+    ]
+    chrome.append(str(local / "Google" / "Chrome" / "Application" / "chrome.exe"))
+    edge = [
+        str(root / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+        for root in roots
+    ]
+    edge.append(str(local / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
+    return tuple(chrome + edge)
+
+
+def _candidates() -> tuple[str, ...]:
+    """The browser candidates an empty ``executable`` searches, in order."""
+    if sys.platform == "win32":
+        return _WINDOWS_CHROMES + _windows_paths()
+    if sys.platform == "darwin":
+        return _MAC_CHROMES
+    return _CHROMES
+
+
+def _is_executable_file(path: Path) -> bool:
+    """Whether ``path`` is an executable file.
+
+    Windows has no POSIX execute bit: an existing file is launchable. Elsewhere
+    existence also needs the execute permission.
+    """
+    if not path.is_file():
+        return False
+    if sys.platform == "win32":
+        return True
+    return os.access(path, os.X_OK)
+
+
+def _resolve_explicit(value: str, label: str) -> str:
+    """A configured or environment-provided browser: a path as written, or a
+    bare name resolved on PATH, which must be an executable file."""
+    path = Path(value)
+    if _is_executable_file(path):
+        return value
+    if os.sep not in value and (os.altsep is None or os.altsep not in value):
+        found = shutil.which(value)
+        if found is not None:
+            return found
+    raise RuntimeError(f"browser: {label} {value!r} is not an executable file")
+
 
 #: The answer when no console entry is waiting.
 _NO_MESSAGES = "(browser console: no messages)"
@@ -68,11 +141,16 @@ _GUIDANCE = (
 class BrowserConfig(Section, frozen=True):
     """The ``browser`` section: which Chromium, how it runs, and how much is shown.
 
-    ``executable`` is the browser binary (default ""): empty searches
-    ``google-chrome-stable``, ``google-chrome``, ``chromium`` and
-    ``chromium-browser`` on PATH, in that order, and falls back to Playwright's
-    bundled Chromium. A configured path is used as written; a path that is not
-    an executable file is a tool error naming it.
+    ``executable`` is the browser binary (default ""): empty checks the
+    ``COCO_BROWSER`` environment variable first, then the platform's Chrome or
+    Chromium candidates, and falls back to Playwright's bundled Chromium. On
+    Linux the candidates are ``google-chrome-stable``, ``google-chrome``,
+    ``chromium`` and ``chromium-browser`` on PATH; on macOS the system Chrome
+    and Chromium application binaries; on Windows ``chrome.exe`` and
+    ``msedge.exe`` on PATH and under the usual Program Files and LocalAppData
+    locations, in that order. A configured path is used as written; a path
+    that is not an executable file is a tool error naming it. On Windows
+    existence suffices for that check; elsewhere the execute bit is required.
 
     ``headless`` runs the browser without a window (default true).
 
@@ -356,17 +434,20 @@ class BrowserTool:
         return pages[0] if pages else await self._context.new_page()
 
     def _executable(self) -> str | None:
-        """The browser binary: the configured path as written, or the first
-        PATH match; ``None`` lets Playwright use its bundled Chromium."""
+        """The browser binary: the configured path as written, the
+        ``COCO_BROWSER`` override, or the first platform candidate; ``None``
+        lets Playwright use its bundled Chromium."""
         if self._cfg.executable:
-            path = Path(self._cfg.executable)
-            if not path.is_file() or not os.access(path, os.X_OK):
-                raise RuntimeError(
-                    f"browser: executable {self._cfg.executable!r} is not an executable file"
-                )
-            return self._cfg.executable
-        for name in _CHROMES:
-            found = shutil.which(name)
+            return _resolve_explicit(self._cfg.executable, "executable")
+        override = os.environ.get("COCO_BROWSER", "")
+        if override:
+            return _resolve_explicit(override, "COCO_BROWSER")
+        for candidate in _candidates():
+            if os.sep in candidate or (os.altsep is not None and os.altsep in candidate):
+                if _is_executable_file(Path(candidate)):
+                    return candidate
+                continue
+            found = shutil.which(candidate)
             if found is not None:
                 return found
         return None
@@ -377,7 +458,7 @@ class BrowserTool:
         if path is None:
             return RuntimeError(
                 "browser: no Chrome executable found -- looked for "
-                f"{', '.join(_CHROMES)} on PATH and Playwright's bundled Chromium "
+                f"{', '.join(_candidates())} and Playwright's bundled Chromium "
                 "is unavailable; set browser.executable or run 'playwright install chromium'"
             )
         return RuntimeError(f"browser: cannot launch {path}: {error}")

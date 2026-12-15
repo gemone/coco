@@ -8,11 +8,14 @@ is installed. Every page and profile lives under ``tmp_path``.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
 from pathlib import Path
 
 import anyio
 import pytest
+import coco.browser as browser_mod
 from coco.api.config import AppConfig
 from coco.api.models import Session
 from coco.api.provider import ModelSpec
@@ -25,8 +28,17 @@ pytestmark = pytest.mark.anyio
 SESSION = Session(id="session")
 SPEC = ModelSpec(id="scripted")
 
+
+def _detect_chrome() -> str | None:
+    """The browser the integration tests drive, or ``None`` to skip them."""
+    try:
+        return BrowserTool()._executable()
+    except RuntimeError:
+        return None
+
+
 #: The Chrome the integration tests will drive, or ``None`` to skip them.
-CHROME = shutil.which("google-chrome-stable") or shutil.which("chromium")
+CHROME = _detect_chrome()
 
 needs_chrome = pytest.mark.skipif(
     CHROME is None,
@@ -113,6 +125,128 @@ async def test_an_unknown_action_is_refused_before_any_browser_starts():
     typo answers immediately instead of launching Chrome."""
     with pytest.raises(ValueError, match="action must be one of"):
         await BrowserTool().run({"action": "explode"})
+
+
+# --- browser discovery --------------------------------------------------------
+
+
+def test_coco_browser_env_overrides_platform_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A set COCO_BROWSER names the browser and bypasses the platform search."""
+    fake = tmp_path / "my-chrome"
+    fake.write_text("", encoding="utf-8")
+    if sys.platform != "win32":
+        fake.chmod(0o755)
+    monkeypatch.setenv("COCO_BROWSER", str(fake))
+
+    def fail(name: str) -> str:
+        raise AssertionError(f"platform search must not run for {name}")
+
+    monkeypatch.setattr(browser_mod.shutil, "which", fail)
+
+    assert BrowserTool()._executable() == str(fake)
+
+
+def test_coco_browser_env_resolves_a_bare_name_on_path(monkeypatch: pytest.MonkeyPatch):
+    """A bare COCO_BROWSER value is looked up on PATH like a program name."""
+    monkeypatch.setenv("COCO_BROWSER", "coco-test-chrome")
+
+    def fake_which(name: str) -> str | None:
+        return "/opt/coco-test-chrome" if name == "coco-test-chrome" else None
+
+    monkeypatch.setattr(browser_mod.shutil, "which", fake_which)
+
+    assert BrowserTool()._executable() == "/opt/coco-test-chrome"
+
+
+def test_coco_browser_env_missing_file_is_a_tool_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An explicit env override that is not an executable file fails loudly."""
+    monkeypatch.setenv("COCO_BROWSER", str(tmp_path / "missing-chrome"))
+
+    with pytest.raises(RuntimeError, match=r"COCO_BROWSER .* is not an executable file"):
+        BrowserTool()._executable()
+
+
+def test_configured_executable_wins_over_coco_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Explicit configuration takes precedence over the environment override."""
+    configured = tmp_path / "configured"
+    override = tmp_path / "override"
+    for path in (configured, override):
+        path.write_text("", encoding="utf-8")
+        if sys.platform != "win32":
+            path.chmod(0o755)
+    monkeypatch.setenv("COCO_BROWSER", str(override))
+
+    tool = BrowserTool(BrowserConfig(executable=str(configured)))
+
+    assert tool._executable() == str(configured)
+
+
+def test_linux_candidates_follow_the_documented_path_order(monkeypatch: pytest.MonkeyPatch):
+    """Linux searches the four PATH names in order and stops at the first match."""
+    monkeypatch.setattr(browser_mod.sys, "platform", "linux")
+    monkeypatch.delenv("COCO_BROWSER", raising=False)
+    seen: list[str] = []
+
+    def fake_which(name: str) -> str | None:
+        seen.append(name)
+        return "/usr/bin/chromium" if name == "chromium" else None
+
+    monkeypatch.setattr(browser_mod.shutil, "which", fake_which)
+
+    assert BrowserTool()._executable() == "/usr/bin/chromium"
+    assert seen == ["google-chrome-stable", "google-chrome", "chromium"]
+
+
+def test_macos_candidates_are_the_application_binaries_in_order(monkeypatch: pytest.MonkeyPatch):
+    """macOS checks the Chrome and Chromium application binaries in order."""
+    monkeypatch.setattr(browser_mod.sys, "platform", "darwin")
+    monkeypatch.delenv("COCO_BROWSER", raising=False)
+    checked: list[str] = []
+
+    def fake_is_executable(path: Path) -> bool:
+        text = str(path).replace("\\", "/")
+        checked.append(text)
+        return text == browser_mod._MAC_CHROMES[1]
+
+    def fail_which(name: str) -> str:
+        raise AssertionError(f"macOS must not search PATH for {name}")
+
+    monkeypatch.setattr(browser_mod, "_is_executable_file", fake_is_executable)
+    monkeypatch.setattr(browser_mod.shutil, "which", fail_which)
+
+    assert BrowserTool()._executable() == browser_mod._MAC_CHROMES[1]
+    assert checked == list(browser_mod._MAC_CHROMES)
+
+
+def test_windows_searches_exe_names_and_program_files_without_posix_x_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Windows checks chrome.exe then msedge.exe on PATH, then the common
+    Program Files and LocalAppData installs. Existence alone counts: a file
+    without a POSIX execute bit is accepted and os.access is never consulted."""
+    monkeypatch.setattr(browser_mod.sys, "platform", "win32")
+    monkeypatch.delenv("COCO_BROWSER", raising=False)
+    program_files = tmp_path / "Program Files"
+    monkeypatch.setenv("ProgramFiles", str(program_files))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "Program Files (x86)"))
+    monkeypatch.setenv("LocalAppData", str(tmp_path / "LocalAppData"))
+    chrome = program_files / "Google" / "Chrome" / "Application" / "chrome.exe"
+    chrome.parent.mkdir(parents=True)
+    chrome.write_text("", encoding="utf-8")
+
+    seen: list[str] = []
+
+    def fake_which(name: str) -> None:
+        seen.append(name)
+
+    def fail_access(*args: object, **kwargs: object) -> bool:
+        raise AssertionError("Windows must not call os.access")
+
+    monkeypatch.setattr(browser_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(browser_mod.os, "access", fail_access)
+
+    assert BrowserTool()._executable() == str(chrome)
+    assert seen == ["chrome.exe", "msedge.exe"]
 
 
 # --- a live page --------------------------------------------------------------
