@@ -2,8 +2,10 @@
 
 A file is decoded once into a :class:`TextFile` -- the raw bytes, the decoded
 text in its LF view, the codec, the BOM, a display name and the line-ending
-style. Detection is ordered and strict: a UTF-8, UTF-16 LE or UTF-16 BE BOM
-selects that codec and the BOM stays out of the text; otherwise strict UTF-8
+style. Detection is ordered and strict: a UTF-8, UTF-32 LE or UTF-32 BE, or
+UTF-16 LE or UTF-16 BE BOM selects that codec and the BOM stays out of the
+text; the UTF-32 BOMs are tested before the UTF-16 ones because a UTF-32 LE
+BOM begins with the UTF-16 LE BOM. Otherwise strict UTF-8
 is tried; a text that fails UTF-8 is judged binary when it carries NUL bytes
 or a high share of non-text control bytes, and otherwise falls back to
 Latin-1 only when re-encoding reproduces the original bytes exactly (and the
@@ -31,6 +33,9 @@ from typing import Literal
 #: BOM bytes, codec and display name, in detection order.
 _BOMS: tuple[tuple[bytes, str, str], ...] = (
     (b"\xef\xbb\xbf", "utf-8", "UTF-8"),
+    # A UTF-32 LE BOM starts with the UTF-16 LE BOM, so these come first.
+    (b"\xff\xfe\x00\x00", "utf-32-le", "UTF-32 LE"),
+    (b"\x00\x00\xfe\xff", "utf-32-be", "UTF-32 BE"),
     (b"\xff\xfe", "utf-16-le", "UTF-16 LE"),
     (b"\xfe\xff", "utf-16-be", "UTF-16 BE"),
 )

@@ -482,6 +482,73 @@ async def test_invalid_utf16_payload_raises_undecodable(
     assert path.read_bytes() == raw
 
 
+@pytest.mark.parametrize(
+    ("codec", "bom", "name"),
+    [
+        ("utf-32-le", b"\xff\xfe\x00\x00", "le32.txt"),
+        ("utf-32-be", b"\x00\x00\xfe\xff", "be32.txt"),
+    ],
+)
+async def test_utf32_boms_are_detected_before_utf16_and_round_trip(
+    tmp_path, monkeypatch, codec, bom, name
+):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / name
+    text = "alpha\nbeta\n"
+    raw = bom + text.encode(codec)
+    path.write_bytes(raw)
+
+    out = await builtin.ReadFile().run({"path": name})
+    assert "﻿" not in out
+    assert out == f"alpha\nbeta\n{raw_footer(raw, text)}"
+
+    edited = await builtin.EditFile().run(
+        {"path": name, "old_string": "beta", "new_string": "gamma"}
+    )
+    landed = bom + "alpha\ngamma\n".encode(codec)
+    assert path.read_bytes() == landed
+    assert path.read_bytes().count(bom) == 1
+    assert edited.endswith(raw_footer(landed, "alpha\ngamma\n"))
+
+    token = footer_digest(edited)
+    await builtin.WriteFile().run(
+        {"path": name, "content": "new\n", "expected_digest": token}
+    )
+    assert path.read_bytes() == bom + "new\n".encode(codec)
+    assert path.read_bytes().count(bom) == 1
+
+
+@pytest.mark.parametrize(
+    ("bom", "label"),
+    [(b"\xff\xfe\x00\x00", "UTF-32 LE"), (b"\x00\x00\xfe\xff", "UTF-32 BE")],
+)
+async def test_invalid_utf32_payload_raises_undecodable(
+    tmp_path, monkeypatch, bom, label
+):
+    monkeypatch.chdir(tmp_path)
+    raw = bom + b"A\x00B"  # payload length not a multiple of four
+    path = tmp_path / "broken.txt"
+    path.write_bytes(raw)
+
+    with pytest.raises(UndecodableError) as refused:
+        await builtin.ReadFile().run({"path": "broken.txt"})
+    message = str(refused.value)
+    assert "broken.txt" in message
+    assert label in message
+    assert path.read_bytes() == raw
+
+
+async def test_bomless_utf32_stays_binary_and_is_never_sniffed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    raw = "alpha\n".encode("utf-32-le")  # UTF-8 fails; the NULs read as binary
+    path = tmp_path / "nosniff.txt"
+    path.write_bytes(raw)
+
+    with pytest.raises(BinaryFileError, match="NUL"):
+        await builtin.ReadFile().run({"path": "nosniff.txt"})
+    assert path.read_bytes() == raw
+
+
 async def test_control_byte_share_decides_binary_versus_text(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     at_threshold = b"abc\xff\x01defgh"  # 1 control in 10 bytes: allowed
