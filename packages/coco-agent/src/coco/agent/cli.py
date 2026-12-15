@@ -7,6 +7,7 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 """
 
 import os
+import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -197,6 +198,26 @@ def _restart_argv(profile: str, session: str | None) -> list[str]:
     return argv
 
 
+def _restart(profile: str, session: str | None) -> None:
+    """Replace this process with the restarted command line, or run it as a
+    child when the platform cannot exec it in place.
+
+    ``os.execvp`` is the POSIX path. On Windows a launcher shim (``.cmd`` or a
+    console-script wrapper) can make it raise ``OSError``; there the command
+    runs through ``subprocess.run`` and its exit status becomes ours. If even
+    that cannot start, the failure is reported like any other startup error.
+    """
+    argv = _restart_argv(profile, session)
+    try:
+        os.execvp(argv[0], argv)
+    except OSError:
+        try:
+            done = subprocess.run(argv)
+        except OSError as exc:
+            _fail(CocoError(f"cannot restart with profile {profile!r}: {exc}"))
+        raise SystemExit(done.returncode) from None
+
+
 def _launch(
     profile: str | None,
     *,
@@ -230,7 +251,7 @@ def _launch(
             backend="trio",
         )
     except _ProfileRestart as switch:
-        os.execvp(sys.argv[0], _restart_argv(switch.profile, switch.session))
+        _restart(switch.profile, switch.session)
     except CocoError as exc:
         _fail(exc)
     except BaseExceptionGroup as group:
