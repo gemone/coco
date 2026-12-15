@@ -16,15 +16,18 @@ atomic swap for an inode several names already share -- but that is the trade
 taken because other names silently keeping stale content is the worse
 inconsistency. The inode, its mode and its metadata all survive.
 
-Text writes are the text's UTF-8 bytes with its line endings unchanged: no
-``os.linesep`` translation happens on any platform, so a file written here
-holds LF wherever the process runs. The digest streams the bytes in 64 KiB
-chunks, so a large file costs no memory.
+Text writes are the text's UTF-8 bytes with platform-native line endings: when
+``os.linesep`` is not LF, each lone LF is translated to ``os.linesep`` (CRLF on
+Windows); an existing CRLF is never doubled and a lone CR is left alone. On
+POSIX, where the separator is LF, text bytes are written unchanged.
+``atomic_write_bytes`` always writes bytes as given. The digest streams the
+bytes in 64 KiB chunks, so a large file costs no memory.
 """
 
 import contextlib
 import hashlib
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -53,16 +56,22 @@ def _inode_lock(st_dev: int, st_ino: int) -> threading.Lock:
 def _preserve_metadata(source: Path, staged: Path, info: os.stat_result) -> None:
     """Copy what a temp-file replace would otherwise lose from ``source``.
 
-    Best-effort: owner and group via ``os.chown`` (skipped when the platform or
-    the process lacks the right), then the mode, then extended attributes when
-    the platform has them. A refused or unsupported piece is skipped; the
-    bytes and the mode are what the caller asked for either way.
+    On POSIX this preserves the owner and group via ``os.chown`` (skipped when
+    the platform or the process lacks the right), then the mode, then extended
+    attributes when the platform has them. A refused or unsupported piece is
+    skipped. On Windows mode, owner and xattrs are POSIX concepts: the content
+    and the writable bit are best-effort, and a refused ``os.chmod`` is
+    skipped rather than failing the write.
     """
     if hasattr(os, "chown"):
         with contextlib.suppress(OSError):
             os.chown(staged, info.st_uid, info.st_gid)
     # After chown, which may clear setuid/setgid bits on some systems.
-    staged.chmod(stat.S_IMODE(info.st_mode))
+    if os.name == "nt":
+        with contextlib.suppress(OSError):
+            staged.chmod(stat.S_IMODE(info.st_mode))
+    else:
+        staged.chmod(stat.S_IMODE(info.st_mode))
     if all(hasattr(os, name) for name in ("listxattr", "getxattr", "setxattr")):
         try:
             names = os.listxattr(source)
@@ -80,7 +89,11 @@ def _overwrite_inode(path: Path, data: bytes, info: os.stat_result) -> None:
     checked against the stat ``info`` taken earlier; a target swapped in
     between is refused rather than written. The caller holds the inode's lock.
     """
-    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     fd = os.open(path, flags)
     try:
         opened = os.fstat(fd)
@@ -165,15 +178,32 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def _platform_newlines(text: str, linesep: str | None = None) -> str:
+    """Rewrite lone LF line endings in ``text`` as ``linesep``.
+
+    ``linesep`` defaults to the module's :data:`os.linesep`. Existing CRLF
+    endings are never doubled and a lone CR is left unchanged. When the
+    separator is LF, ``text`` is returned unchanged.
+    """
+    separator = os.linesep if linesep is None else linesep
+    if separator == "\n":
+        return text
+    return re.sub(r"(?<!\r)\n", lambda _match: separator, text)
+
+
 def atomic_write(path: Path, data: str) -> None:
-    """Write ``data`` to ``path`` as UTF-8 with no line-ending translation.
+    """Write ``data`` to ``path`` as UTF-8 with platform-native line endings.
+
+    When ``os.linesep`` is not LF, lone LF endings are translated to it (CRLF
+    on Windows); an existing CRLF is not doubled and a lone CR stays CR. On
+    POSIX, where the separator is LF, the text's bytes are written unchanged.
 
     Parent directories are created. An existing file keeps its mode, owner,
     group and extended attributes (best-effort for the last three); a new one
     is 0600. The two write paths and their durability guarantees are those of
     :func:`atomic_write_bytes`.
     """
-    atomic_write_bytes(path, data.encode("utf-8"))
+    atomic_write_bytes(path, _platform_newlines(data).encode("utf-8"))
 
 
 def file_digest(path: Path, *, length: int | None = None) -> str:

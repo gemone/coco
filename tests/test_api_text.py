@@ -8,8 +8,31 @@ import time
 from pathlib import Path
 
 import pytest
-from coco.api.files import atomic_write, atomic_write_bytes, file_digest
+from coco.api.files import (
+    _platform_newlines,
+    atomic_write,
+    atomic_write_bytes,
+    file_digest,
+)
 from coco.api.text import clip, digest
+
+POSIX_MODES = pytest.mark.skipif(
+    os.name == "nt", reason="POSIX file modes are not meaningful on Windows"
+)
+NEEDS_CHOWN = pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "chown"),
+    reason="owner/group preservation uses POSIX os.chown",
+)
+
+
+def link_or_skip(source: Path, destination: Path) -> None:
+    """Create a hard link, or skip when the platform cannot."""
+    if not hasattr(os, "link"):
+        pytest.skip("hard links are not supported on this platform")
+    try:
+        os.link(source, destination)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"hard links are unusable here: {exc}")
 
 
 def test_clip_leaves_short_and_equal_text_alone():
@@ -64,6 +87,7 @@ def test_atomic_write_overwrite_leaves_no_stale_content(tmp_path: Path):
     assert target.read_text(encoding="utf-8") == "new\n"
 
 
+@POSIX_MODES
 def test_atomic_write_keeps_an_existing_files_mode(tmp_path: Path):
     """The rewritten file keeps the mode it already had."""
     target = tmp_path / "file.yaml"
@@ -73,6 +97,7 @@ def test_atomic_write_keeps_an_existing_files_mode(tmp_path: Path):
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
 
+@POSIX_MODES
 def test_atomic_write_creates_a_private_file(tmp_path: Path):
     """A new file is 0600."""
     target = tmp_path / "file.yaml"
@@ -80,14 +105,40 @@ def test_atomic_write_creates_a_private_file(tmp_path: Path):
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
+def test_platform_newlines_translates_lone_lf_and_keeps_crlf_and_cr():
+    """The helper converts lone LF to the requested separator only."""
+    assert _platform_newlines("a\nb\r\nc\rd\ne", "\r\n") == "a\r\nb\r\nc\rd\r\ne"
+    assert _platform_newlines("a\nb\r\nc\rd\ne", "\n") == "a\nb\r\nc\rd\ne"
+
+
+def test_atomic_write_uses_platform_native_line_endings_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """When the platform separator is CRLF, lone LF is converted once."""
+    monkeypatch.setattr(os, "linesep", "\r\n")
+    target = tmp_path / "file.yaml"
+    atomic_write(target, "a\nb\r\nc\rd\n")
+    assert target.read_bytes() == b"a\r\nb\r\nc\rd\r\n"
+
+
+def test_atomic_write_keeps_lf_on_posix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The POSIX separator leaves LF, existing CRLF and lone CR untouched."""
+    monkeypatch.setattr(os, "linesep", "\n")
+    target = tmp_path / "file.yaml"
+    atomic_write(target, "a\nb\r\nc\rd\n")
+    assert target.read_bytes() == b"a\nb\r\nc\rd\n"
+
+
 def test_atomic_write_stages_bytes_without_line_ending_translation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """The staged file is opened in binary mode, so no platform translates LF.
+    """The staged file is opened in binary mode, so the platform policy is
+    applied once by the text helper and not again by text-mode translation.
 
-    A text-mode handle on Windows would rewrite every LF as CRLF; asserting the
-    mode catches that regression even on a Linux test run. The bytes check pins
-    the text's own endings, mixed ones included.
+    A text-mode handle on Windows would rewrite every LF as CRLF a second time;
+    asserting the mode catches that regression even on a Linux test run. The
+    bytes check matches the active platform line-ending policy, mixed endings
+    included.
     """
     modes: list[str] = []
     real_fdopen = os.fdopen
@@ -102,9 +153,10 @@ def test_atomic_write_stages_bytes_without_line_ending_translation(
 
     assert modes, "the write stages its bytes through os.fdopen"
     assert all("b" in mode and "t" not in mode for mode in modes)
-    assert target.read_bytes() == b"a\r\nb\n"
+    assert target.read_bytes() == _platform_newlines("a\r\nb\n").encode("utf-8")
 
 
+@NEEDS_CHOWN
 def test_atomic_write_copies_owner_and_group_when_allowed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -127,6 +179,7 @@ def test_atomic_write_copies_owner_and_group_when_allowed(
     assert target.read_text(encoding="utf-8") == "new\n"
 
 
+@NEEDS_CHOWN
 def test_atomic_write_survives_a_refused_chown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -165,9 +218,10 @@ def test_atomic_write_bytes_keeps_hardlinks_on_one_inode(tmp_path: Path):
     """A multiply-linked file is rewritten in place: both names see the bytes."""
     first = tmp_path / "a.txt"
     first.write_bytes(b"old\n")
-    first.chmod(0o640)
+    if os.name != "nt":
+        first.chmod(0o640)
     second = tmp_path / "b.txt"
-    os.link(first, second)
+    link_or_skip(first, second)
     inode = first.stat().st_ino
 
     atomic_write_bytes(first, b"new\n")
@@ -177,7 +231,8 @@ def test_atomic_write_bytes_keeps_hardlinks_on_one_inode(tmp_path: Path):
     assert first.stat().st_ino == inode
     assert second.stat().st_ino == inode
     assert first.stat().st_nlink == 2
-    assert stat.S_IMODE(first.stat().st_mode) == 0o640
+    if os.name != "nt":
+        assert stat.S_IMODE(first.stat().st_mode) == 0o640
 
 
 def test_atomic_write_bytes_rewrites_each_hardlink_name_in_sequence(tmp_path: Path):
@@ -185,7 +240,7 @@ def test_atomic_write_bytes_rewrites_each_hardlink_name_in_sequence(tmp_path: Pa
     first = tmp_path / "a.txt"
     first.write_bytes(b"start\n")
     second = tmp_path / "b.txt"
-    os.link(first, second)
+    link_or_skip(first, second)
     inode = first.stat().st_ino
 
     atomic_write_bytes(first, b"a longer first body\n")
@@ -204,7 +259,7 @@ def test_atomic_write_bytes_leaves_a_hardlinked_file_whole_when_staging_fails(
     first = tmp_path / "a.txt"
     first.write_bytes(b"old body\n")
     second = tmp_path / "b.txt"
-    os.link(first, second)
+    link_or_skip(first, second)
 
     def refuse(fd: int) -> None:
         raise OSError("fsync refused")
@@ -225,7 +280,7 @@ def test_atomic_write_bytes_refuses_an_inode_swapped_before_the_open(
     first = tmp_path / "a.txt"
     first.write_bytes(b"old\n")
     second = tmp_path / "b.txt"
-    os.link(first, second)
+    link_or_skip(first, second)
     other = tmp_path / "other.txt"
     other.write_bytes(b"other\n")
 
@@ -255,7 +310,7 @@ def test_atomic_write_bytes_serializes_concurrent_in_place_writes(
     first = tmp_path / "a.txt"
     first.write_bytes(b"old\n")
     second = tmp_path / "b.txt"
-    os.link(first, second)
+    link_or_skip(first, second)
     inode = first.stat().st_ino
 
     payloads = {"a": b"A" * 200_000, "b": b"B" * 200_000}

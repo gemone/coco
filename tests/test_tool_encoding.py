@@ -9,19 +9,28 @@ replaced, and digests follow raw bytes rather than the decoded view.
 
 import errno
 import hashlib
+import os
 import stat
 from pathlib import Path
 
 import pytest
 from coco.tools import builtin
 from coco.tools.textfile import (
+    EOL_CRLF,
+    EOL_LF,
     BinaryFileError,
     MixedLineEndingError,
     UndecodableError,
     UnencodableError,
+    default_eol,
 )
 
 pytestmark = pytest.mark.anyio
+
+
+def platform_newline() -> bytes:
+    """The newline a new file or inserted line uses on this platform."""
+    return b"\r\n" if default_eol() == EOL_CRLF else b"\n"
 
 
 def raw_footer(raw: bytes, text: str) -> str:
@@ -285,7 +294,7 @@ async def test_cr_only_and_no_eol_files_keep_their_shape(tmp_path, monkeypatch):
     await builtin.EditFile().run(
         {"path": "bare.txt", "old_string": "abc", "new_string": "a\nb"}
     )
-    assert bare_path.read_bytes() == b"a\nb"
+    assert bare_path.read_bytes() == b"a" + platform_newline() + b"b"
 
     no_trailing = tmp_path / "nostrail.txt"
     no_trailing.write_bytes(b"a\r\nb")
@@ -296,6 +305,78 @@ async def test_cr_only_and_no_eol_files_keep_their_shape(tmp_path, monkeypatch):
 
     created = tmp_path / "new.txt"
     await builtin.WriteFile().run({"path": "new.txt", "content": "a\r\nb\r\n"})
+    assert created.read_bytes() == (
+        b"a" + platform_newline() + b"b" + platform_newline()
+    )
+
+
+def test_default_eol_follows_the_platform_separator(monkeypatch):
+    """The platform default is CRLF only for a CRLF separator, else LF."""
+    monkeypatch.setattr(os, "linesep", "\r\n")
+    assert default_eol() == EOL_CRLF
+    monkeypatch.setattr(os, "linesep", "\n")
+    assert default_eol() == EOL_LF
+
+
+async def test_new_files_and_no_eol_insertions_use_the_platform_default_eol(
+    tmp_path, monkeypatch
+):
+    """With a CRLF platform separator, a new file and the first newline
+    inserted into an EOL_NONE file both land as CRLF."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "linesep", "\r\n")
+
+    created = tmp_path / "new.txt"
+    await builtin.WriteFile().run(
+        {"path": "new.txt", "content": "a\r\nb\n"}
+    )
+    assert created.read_bytes() == b"a\r\nb\r\n"
+
+    bare = tmp_path / "bare.txt"
+    bare.write_bytes(b"abc")
+    await builtin.EditFile().run(
+        {"path": "bare.txt", "old_string": "abc", "new_string": "a\nb"}
+    )
+    assert bare.read_bytes() == b"a\r\nb"
+
+
+async def test_existing_single_eol_files_keep_their_endings_under_crlf_platform(
+    tmp_path, monkeypatch
+):
+    """The platform default never rewrites an existing LF, CRLF or CR file."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "linesep", "\r\n")
+
+    lf = tmp_path / "lf.txt"
+    lf.write_bytes(b"one\ntwo\n")
+    await builtin.EditFile().run(
+        {"path": "lf.txt", "old_string": "two", "new_string": "TWO\nTHREE"}
+    )
+    assert lf.read_bytes() == b"one\nTWO\nTHREE\n"
+
+    crlf = tmp_path / "crlf.txt"
+    crlf.write_bytes(b"one\r\ntwo\r\n")
+    await builtin.EditFile().run(
+        {"path": "crlf.txt", "old_string": "two", "new_string": "TWO\nTHREE"}
+    )
+    assert crlf.read_bytes() == b"one\r\nTWO\r\nTHREE\r\n"
+
+    cr = tmp_path / "cr.txt"
+    cr.write_bytes(b"one\rtwo\r")
+    await builtin.EditFile().run(
+        {"path": "cr.txt", "old_string": "two", "new_string": "TWO\nTHREE"}
+    )
+    assert cr.read_bytes() == b"one\rTWO\rTHREE\r"
+
+
+async def test_posix_new_file_keeps_lf_even_for_crlf_input(tmp_path, monkeypatch):
+    """With the POSIX separator, normalized CRLF input lands as LF."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "linesep", "\n")
+    created = tmp_path / "posix.txt"
+    await builtin.WriteFile().run(
+        {"path": "posix.txt", "content": "a\r\nb\r\n"}
+    )
     assert created.read_bytes() == b"a\nb\n"
 
 
@@ -575,14 +656,19 @@ async def test_after_write_notes_keep_oserror_type_errno_and_message(
     def notify(**facts: object) -> list[str | None]:
         return ["note: inspect the directory"]
 
-    with pytest.raises(IsADirectoryError) as refused:
+    with pytest.raises(OSError) as refused:
         await builtin.WriteFile(notify=notify).run(
             {"path": "adir", "content": "x\n"}
         )
     error = refused.value
-    assert error.errno == errno.EISDIR
+    if os.name == "nt":
+        assert isinstance(error, PermissionError)
+        assert error.errno == errno.EACCES
+    else:
+        assert isinstance(error, IsADirectoryError)
+        assert error.errno == errno.EISDIR
     assert "note: inspect the directory" in str(error)
-    assert isinstance(error.__cause__, IsADirectoryError)
+    assert type(error.__cause__) is type(error)
     assert directory.is_dir()
 
 
@@ -592,19 +678,25 @@ async def test_writes_keep_symlink_target_mode_and_create_new_files_0600(
     monkeypatch.chdir(tmp_path)
     target = tmp_path / "real.txt"
     target.write_text("alpha\n")
-    target.chmod(0o640)
+    if os.name != "nt":
+        target.chmod(0o640)
     link = tmp_path / "link.txt"
-    link.symlink_to(target)
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks are unusable here: {exc}")
 
     await builtin.EditFile().run(
         {"path": "link.txt", "old_string": "alpha", "new_string": "beta"}
     )
 
     assert link.is_symlink()
-    assert link.readlink() == target
+    assert link.samefile(target)
     assert target.read_text() == "beta\n"
-    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
     created = tmp_path / "new.txt"
     await builtin.WriteFile().run({"path": "new.txt", "content": "x\n"})
-    assert stat.S_IMODE(created.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(created.stat().st_mode) == 0o600

@@ -7,11 +7,12 @@ the two tools use, so one scenario often checks both: a directory pruned for
 tool does the same under the other.
 """
 
+import os
 import threading
 from pathlib import Path
 
 import pytest
-from coco.tools import builtin
+from coco.tools import builtin, ignore
 
 pytestmark = pytest.mark.anyio
 
@@ -19,6 +20,58 @@ pytestmark = pytest.mark.anyio
 def seed(directory: Path, name: str = "file.txt", text: str = "needle\n") -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / name).write_text(text)
+
+
+def symlink_or_skip(link: Path, target: Path, *, directory: bool = False) -> None:
+    """Create a symlink, or skip when the platform cannot."""
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks are unusable here: {exc}")
+
+
+class _FakeEntry:
+    """Minimal ``os.DirEntry`` stand-in for junction-walk tests."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        is_file: bool = False,
+        is_dir: bool = False,
+        is_symlink: bool = False,
+        is_junction: bool = False,
+    ) -> None:
+        self.name = name
+        self._is_file = is_file
+        self._is_dir = is_dir
+        self._is_symlink = is_symlink
+        self._is_junction = is_junction
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return self._is_file
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return self._is_dir
+
+    def is_symlink(self) -> bool:
+        return self._is_symlink
+
+    def is_junction(self) -> bool:
+        return self._is_junction
+
+
+class _FakeScandir:
+    """Context manager matching ``os.scandir`` over fixed entries."""
+
+    def __init__(self, entries: list[_FakeEntry]) -> None:
+        self._entries = entries
+
+    def __enter__(self):
+        return iter(self._entries)
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
 
 
 async def test_hard_ignored_directories_do_not_fill_the_caps(tmp_path, monkeypatch):
@@ -38,6 +91,73 @@ async def test_hard_ignored_directories_do_not_fill_the_caps(tmp_path, monkeypat
 
     assert await builtin.Glob().run({"pattern": "**/*.py"}) == "src/app.py"
     assert await builtin.Grep().run({"pattern": "needle"}) == "src/app.py:1: needle"
+
+
+async def test_windows_hard_ignored_directories_match_case_insensitively(
+    tmp_path, monkeypatch
+):
+    """Under Windows semantics, ``Build`` and ``.VENV`` are hard ignored."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ignore, "_WINDOWS", True)
+    seed(tmp_path / "Build", "drop.py")
+    seed(tmp_path / ".VENV", "drop.py")
+    seed(tmp_path / "src", "app.py")
+
+    assert await builtin.Glob().run({"pattern": "**/*.py"}) == "src/app.py"
+    assert await builtin.Grep().run({"pattern": "needle"}) == "src/app.py:1: needle"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX names are case-sensitive")
+async def test_posix_hard_ignored_directories_stay_case_sensitive(
+    tmp_path, monkeypatch
+):
+    """With POSIX semantics, only the exact lower-case names are pruned."""
+    probe = tmp_path / "CaseProbe"
+    probe.write_text("probe", encoding="utf-8")
+    if (tmp_path / "caseprobe").exists():
+        pytest.skip("requires a case-sensitive filesystem")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ignore, "_WINDOWS", False)
+    seed(tmp_path / "Build", "keep.py")
+    seed(tmp_path / "build", "drop.py")
+
+    assert await builtin.Glob().run({"pattern": "**/*.py"}) == "Build/keep.py"
+
+
+def test_directory_junctions_are_not_entered_or_listed(tmp_path, monkeypatch):
+    """A junction is skipped like a directory symlink: never entered or listed,
+    even if a stat would call it a directory or a file."""
+    root = tmp_path / "root"
+    root.mkdir()
+    entries = [
+        _FakeEntry("real.txt", is_file=True),
+        _FakeEntry("jdir", is_dir=True, is_file=True, is_junction=True),
+        _FakeEntry("ldir", is_dir=True, is_symlink=True),
+    ]
+    visited: list[Path] = []
+
+    def fake_scandir(path):
+        visited.append(Path(path))
+        return _FakeScandir(entries if Path(path) == root else [])
+
+    monkeypatch.setattr(ignore.os, "scandir", fake_scandir)
+    assert list(ignore.walk_files(root)) == [root / "real.txt"]
+    assert visited == [root], "a junction is never entered"
+
+
+def test_an_explicit_junction_root_is_entered_once(tmp_path, monkeypatch):
+    """The walk never inspects the root's own entry type, so a root that is a
+    junction is entered once like a symlinked root."""
+    root = tmp_path / "junction-root"
+    visited: list[Path] = []
+
+    def fake_scandir(path):
+        visited.append(Path(path))
+        return _FakeScandir([_FakeEntry("top.txt", is_file=True)])
+
+    monkeypatch.setattr(ignore.os, "scandir", fake_scandir)
+    assert list(ignore.walk_files(root)) == [root / "top.txt"]
+    assert visited == [root]
 
 
 async def test_a_root_gitignore_ignores_files_and_directories(tmp_path, monkeypatch):
@@ -159,9 +279,9 @@ async def test_directory_symlinks_are_not_followed_and_file_symlinks_stay_readab
     while a link to a file is still a searchable file."""
     monkeypatch.chdir(tmp_path)
     seed(tmp_path / "target", "inner.txt")
-    (tmp_path / "linkdir").symlink_to(tmp_path / "target", target_is_directory=True)
+    symlink_or_skip(tmp_path / "linkdir", tmp_path / "target", directory=True)
     (tmp_path / "real.txt").write_text("needle\n")
-    (tmp_path / "link.txt").symlink_to(tmp_path / "real.txt")
+    symlink_or_skip(tmp_path / "link.txt", tmp_path / "real.txt")
 
     globbed = await builtin.Glob().run({"pattern": "**/*.txt"})
     assert "target/inner.txt" in globbed.splitlines()
@@ -362,9 +482,9 @@ async def test_an_explicit_symlink_directory_root_is_searched_once(tmp_path, mon
     (target / "hidden.txt").write_text("needle\n")
     (target / ".gitignore").write_text("hidden.txt\n")
     seed(target / "nested", "deep.txt")
-    (target / "nested" / "loop").symlink_to(target, target_is_directory=True)
+    symlink_or_skip(target / "nested" / "loop", target, directory=True)
     (tmp_path / ".gitignore").write_text("*.txt\n")
-    (tmp_path / "linkdir").symlink_to(target, target_is_directory=True)
+    symlink_or_skip(tmp_path / "linkdir", target, directory=True)
 
     out = await builtin.Grep().run({"pattern": "needle", "path": "linkdir"})
     assert out == (

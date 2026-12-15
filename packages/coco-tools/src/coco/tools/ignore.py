@@ -14,7 +14,11 @@ path segments, so the yielded paths come out in the same order as the sorted
 tree, yet only the directories needed to reach the next file are read.  A
 root that is a symlink to a directory is trusted and entered once as the
 search root; directory symlinks below it are never followed, so a cycle
-cannot recurse.  A symlink to a file remains a searchable file.
+cannot recurse.  A symlink to a file remains a searchable file.  On Windows
+the hard-ignored directory names are matched case-insensitively, and a
+directory junction/reparse point (``DirEntry.is_junction()``) is treated like
+a directory symlink: never entered or listed; an explicit root that is a
+junction is still entered once as the root.
 
 A bad line in a ``.gitignore`` is skipped, not fatal: the rest of the file
 still applies.
@@ -51,6 +55,13 @@ HARD_IGNORED_DIRS = frozenset(
 
 _IGNORE_FILE = ".gitignore"
 
+#: Whether Windows filesystem semantics apply: case-insensitive hard ignores
+#: and directory junctions treated as directory links. Kept module-level so
+#: tests can exercise both branches on one platform.
+_WINDOWS = os.name == "nt"
+
+_HARD_IGNORED_DIRS_FOLDED = frozenset(name.casefold() for name in HARD_IGNORED_DIRS)
+
 #: One heap item: the path's segments from the root, whether it is a directory
 #: (1) or a file (0), its path, and the rule stack governing its directory.
 #: Distinct entries never share a segment tuple, so the later fields are never
@@ -85,6 +96,23 @@ def walk_files(root: Path) -> Iterator[Path]:
             yield path
 
 
+def _hard_ignored(name: str) -> bool:
+    """Whether a directory name is hard-ignored; case-insensitive on Windows."""
+    if _WINDOWS:
+        return name.casefold() in _HARD_IGNORED_DIRS_FOLDED
+    return name in HARD_IGNORED_DIRS
+
+
+def _is_junction(entry: object) -> bool:
+    """Whether ``entry`` is a directory junction, when the platform reports it.
+
+    ``os.DirEntry.is_junction`` exists on Python 3.12+; entries without it are
+    never junctions.
+    """
+    is_junction = getattr(entry, "is_junction", None)
+    return bool(is_junction()) if callable(is_junction) else False
+
+
 def _push_children(
     heap: list[_Item],
     directory: Path,
@@ -98,6 +126,10 @@ def _push_children(
                 path = directory / entry.name
                 child_parts = (*parts, entry.name)
                 try:
+                    if _is_junction(entry):
+                        # A junction is a directory link: never entered and
+                        # never listed as a file.
+                        continue
                     if entry.is_symlink():
                         # A symlink to a file is a file; a symlink to a
                         # directory is never entered, and a broken link is
@@ -106,7 +138,7 @@ def _push_children(
                             heapq.heappush(heap, (child_parts, 0, path, rules))
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        if entry.name in HARD_IGNORED_DIRS or _ignored(path, True, rules):
+                        if _hard_ignored(entry.name) or _ignored(path, True, rules):
                             continue
                         heapq.heappush(heap, (child_parts, 1, path, rules))
                         continue

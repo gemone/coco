@@ -18,15 +18,17 @@ diffs, line scanning and ``edit_file`` matching see one shape whatever the
 wire format. ``new_string`` and ``write_file`` content are normalized to LF
 first and converted to the recorded style before encoding; a file with no
 line endings keeps them until inserted text carries a newline, which lands as
-LF. Mixed line endings can be read and searched but are refused before any
-write.
+the platform default (:func:`default_eol`: CRLF on Windows, LF elsewhere).
+Mixed line endings can be read and searched but are refused before any write.
 
 A file keeps its wire format across writes: :meth:`TextFile.encode` returns
 the original BOM followed by the text in the original codec, and refuses
 characters that codec cannot represent instead of converting or replacing
-them. New files are UTF-8 without a BOM and use LF.
+them. New files are UTF-8 without a BOM and use the platform default line
+endings (:func:`default_eol`: CRLF on Windows, LF elsewhere).
 """
 
+import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -47,6 +49,12 @@ EOL_LF: Eol = "lf"
 EOL_CR: Eol = "cr"
 EOL_NONE: Eol = "none"
 EOL_MIXED: Eol = "mixed"
+
+
+def default_eol() -> Eol:
+    """The platform's default line-ending style: CRLF on Windows, LF elsewhere."""
+    return EOL_CRLF if os.linesep == "\r\n" else EOL_LF
+
 
 #: The newline sequence each single style writes.
 _EOL_SEQUENCES: dict[str, str] = {
@@ -184,9 +192,11 @@ class TextFile:
 
     def encode(self, text: str, *, shown: str = "") -> bytes:
         """``text`` in the file's own codec and line-ending style, the original
-        BOM added back once."""
+        BOM added back once. A file with no recorded line ending uses the
+        platform default (:func:`default_eol`) for inserted newlines."""
         self.check_writable(shown=shown)
-        converted = _apply_eol(normalize_lf(text), self.eol)
+        eol = default_eol() if self.eol == EOL_NONE else self.eol
+        converted = _apply_eol(normalize_lf(text), eol)
         try:
             payload = converted.encode(self.codec, errors="strict")
         except UnicodeEncodeError as exc:
@@ -255,11 +265,10 @@ def decode(data: bytes, *, shown: str = "") -> TextFile:
     return _verified(data, text, "utf-8", b"", "UTF-8", where)
 
 
-_NEW_FILE_FORMAT = TextFile(
-    raw=b"", text="", codec="utf-8", bom=b"", encoding="UTF-8", eol=EOL_LF
-)
-
-
 def encode_new(text: str, *, shown: str = "") -> bytes:
-    """Encode a new file's text as UTF-8 with no BOM and LF line endings."""
-    return _NEW_FILE_FORMAT.encode(text, shown=shown)
+    """Encode a new file's text as UTF-8, no BOM, in the platform default line
+    endings (:func:`default_eol`: CRLF on Windows, LF elsewhere)."""
+    new_file = TextFile(
+        raw=b"", text="", codec="utf-8", bom=b"", encoding="UTF-8", eol=default_eol()
+    )
+    return new_file.encode(text, shown=shown)
