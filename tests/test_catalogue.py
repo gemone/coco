@@ -11,6 +11,7 @@ from coco.agent.catalogue import (
     providers,
     resolve,
 )
+from coco.api.provider import FailureMode, FailureTier, ModelSpec
 
 
 def catalogue() -> dict[str, Any]:
@@ -94,6 +95,125 @@ def test_params_and_meta_are_separate_channels():
     assert choice.meta == {"context_window": 128000}
 
 
+def test_model_endpoint_fields_override_the_provider():
+    """A model entry may point at its own endpoint, credential, headers,
+    timeout and extra body; each set key replaces the provider's value."""
+    config = {
+        "provider": {
+            "glm": {
+                "type": "openai",
+                "url": "https://provider.example/v1",
+                "secret": "provider_key",
+                "headers": {"X-Scope": "provider"},
+                "timeout": 30,
+                "extra_body": {"reasoning": {"effort": "low"}},
+                "model": {
+                    "m": {
+                        "id": "wire",
+                        "url": "https://model.example/v1",
+                        "secret": "model_key",
+                        "headers": {"X-Scope": "model"},
+                        "timeout": 5,
+                        "extra_body": {"reasoning": {"effort": "high"}},
+                    }
+                },
+            }
+        }
+    }
+    (choice,) = choices(config)
+    assert choice.spec.url == "https://model.example/v1"
+    assert choice.spec.secret == "model_key"
+    assert choice.spec.headers == {"X-Scope": "model"}
+    assert choice.spec.timeout == 5.0
+    assert choice.spec.extra_body == {"reasoning": {"effort": "high"}}
+
+
+def test_model_endpoint_fields_inherit_the_provider_when_absent():
+    choice, _ = choices(catalogue())
+    assert choice.spec.url == "https://open.bigmodel.cn/api/paas/v4"
+    assert choice.spec.secret == "glm_api_key"
+    assert choice.spec.headers == {"X-Team": "coco"}
+    assert choice.spec.timeout == 30.0
+    assert choice.spec.extra_body == {"reasoning": {"effort": "low"}}
+
+
+def test_failure_tiers_parse_into_the_call_spec():
+    config = {
+        "provider": {
+            "local": {
+                "type": "openai",
+                "model": {
+                    "m": {
+                        "id": "wire",
+                        "failure_tiers": [
+                            {
+                                "mode": "rate_limit",
+                                "after": 2,
+                                "every": 3,
+                                "count": 4,
+                                "status": 429,
+                            },
+                            {"mode": "timeout", "seconds": 1.5},
+                        ],
+                    }
+                },
+            }
+        }
+    }
+    (choice,) = choices(config)
+    assert choice.spec.failure_tiers == (
+        FailureTier(
+            mode=FailureMode.RATE_LIMIT,
+            after=2,
+            every=3,
+            count=4,
+            status=429,
+        ),
+        FailureTier(mode=FailureMode.TIMEOUT, seconds=1.5),
+    )
+
+
+def test_a_model_without_failure_tiers_injects_none():
+    choice, _ = choices(catalogue())
+    assert choice.spec.failure_tiers == ()
+
+
+@pytest.mark.parametrize(
+    "tiers",
+    [
+        {},
+        3,
+        [3],
+        [{"mode": "rate_limit", "unknown": 1}],
+        [{"mode": "not-a-mode"}],
+        [{"mode": "rate_limit", "after": -1}],
+        [{"mode": "rate_limit", "every": 0}],
+        [{"mode": "rate_limit", "count": -1}],
+        [{"mode": "rate_limit", "status": 99}],
+        [{"mode": "rate_limit", "status": 600}],
+        [{"mode": "timeout", "seconds": -1}],
+        [{"mode": "rate_limit", "after": True}],
+        [{"mode": "rate_limit", "count": "2"}],
+        [{"mode": "timeout", "seconds": "1"}],
+    ],
+)
+def test_a_malformed_failure_tier_is_a_catalogue_error(tiers):
+    config = {
+        "provider": {
+            "local": {
+                "type": "openai",
+                "model": {"m": {"id": "wire", "failure_tiers": tiers}},
+            }
+        }
+    }
+    with pytest.raises(CatalogueError):
+        choices(config)
+
+
+def test_a_bare_model_spec_carries_no_failure_tiers():
+    assert ModelSpec(id="wire").failure_tiers == ()
+
+
 def test_meta_is_free_form():
     """Metadata is whatever the configuration says: nested tables and lists
     survive as they are, and a model without metadata carries an empty table."""
@@ -128,7 +248,7 @@ def test_meta_is_free_form():
         {"id": "wire", "params": {}, "seed": 1},
     ],
 )
-def test_only_id_params_and_meta_fit_a_model_entry(entry):
+def test_only_the_declared_keys_fit_a_model_entry(entry):
     """Any other key is a typo -- notably a request parameter written at the
     entry's top level instead of under ``params``."""
     with pytest.raises(CatalogueError) as exc:
@@ -173,6 +293,11 @@ def test_a_malformed_or_unknown_selection_is_a_selection_error(selection):
         {"provider": {"glm": {"type": "openai", "model": {"m": {}}}}},
         {"provider": {"glm": {"type": "openai", "model": {"m": {"params": {}, "meta": {}}}}}},
         {"provider": {"glm": {"type": "openai", "model": {"m/e": {"id": "x"}}}}},
+        {"provider": {"glm": {"type": "openai", "model": {"m": {"id": "x", "url": 3}}}}},
+        {"provider": {"glm": {"type": "openai", "model": {"m": {"id": "x", "secret": 3}}}}},
+        {"provider": {"glm": {"type": "openai", "model": {"m": {"id": "x", "headers": {"X": 3}}}}}},
+        {"provider": {"glm": {"type": "openai", "model": {"m": {"id": "x", "timeout": True}}}}},
+        {"provider": {"glm": {"type": "openai", "model": {"m": {"id": "x", "extra_body": []}}}}},
     ],
 )
 def test_invalid_configuration_is_a_catalogue_error(config):

@@ -56,7 +56,16 @@ from coco.api.models import (
     ToolCall,
 )
 from coco.api.plugin import Plugin, StoreSlot
-from coco.api.provider import Delta, DeltaCoalescer, DeltaKind, DeltaSink, Model, ModelSpec
+from coco.api.provider import (
+    Delta,
+    DeltaCoalescer,
+    DeltaKind,
+    DeltaSink,
+    FailureMode,
+    FailureTier,
+    Model,
+    ModelSpec,
+)
 from coco.api.tools import Tool, ToolPlugin, ToolsSpec
 from coco.api.ui import (
     Panel,
@@ -101,6 +110,8 @@ __all__ = [
     "Event",
     "EventHandler",
     "EventKind",
+    "FailureMode",
+    "FailureTier",
     "FinishSpec",
     "HistorySpec",
     "ImagePart",

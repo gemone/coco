@@ -127,6 +127,35 @@ class DeltaCoalescer:
         self._ctx.emit(Event(kind=event, detail={"text": text}))
 
 
+class FailureMode(StrEnum):
+    """How an injected model failure manifests."""
+
+    RATE_LIMIT = "rate_limit"
+    SERVER_ERROR = "server_error"
+    TIMEOUT = "timeout"
+    EMPTY_REPLY = "empty_reply"
+    TRUNCATED_STREAM = "truncated_stream"
+
+
+class FailureTier(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """One automatic-failure tier a model's calls may inject.
+
+    ``after`` counts completed calls before the tier arms; once armed it
+    fails every ``every``-th call for ``count`` calls (``0`` never disarms).
+    ``mode`` names the failure, ``status`` overrides the HTTP status of the
+    HTTP modes (``0`` keeps the mode's default), and ``seconds`` is the
+    timeout mode's wait. A spec only carries the declaration; the adapter or
+    a wrapper performs the injection.
+    """
+
+    mode: FailureMode
+    after: int = 0
+    every: int = 1
+    count: int = 1
+    status: int = 0
+    seconds: float = 0.0
+
+
 class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """One fully resolved model call.
 
@@ -139,7 +168,8 @@ class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     the ``system_context`` extension point; each adapter maps it to its wire
     slot (Anthropic's top-level ``system``, a leading system message on Chat
     Completions, ``instructions`` on the Responses API). Empty means the
-    request carries none.
+    request carries none. ``failure_tiers`` declares automatic failures for
+    fault injection; an empty tuple injects none.
     """
 
     id: str
@@ -150,6 +180,7 @@ class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     extra_body: dict[str, Any] = {}
     params: dict[str, Any] = {}
     system: str = ""
+    failure_tiers: tuple[FailureTier, ...] = ()
 
 
 class Model(Protocol):
@@ -220,9 +251,7 @@ async def complete_with_policy(
         if on_attempt is not None:
             on_attempt()
         try:
-            return await model.complete(
-                batch, spec=spec, tools=tools, on_delta=on_delta
-            )
+            return await model.complete(batch, spec=spec, tools=tools, on_delta=on_delta)
         except ProviderError as exc:
             if exc.reason != RATE_LIMITED or waits >= retries:
                 raise
