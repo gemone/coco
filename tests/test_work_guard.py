@@ -227,6 +227,15 @@ async def test_a_configured_threshold_replaces_the_default():
     assert result is None
 
 
+@pytest.mark.anyio
+async def test_zero_wall_bounds_disable_the_wall_rules():
+    """``0`` disables a bound: no nudge and no stop however long the turn runs."""
+    section = {"wall_nudge_seconds": 0, "wall_stop_seconds": 0}
+    assert await configured(snapshot(elapsed_seconds=1_000_000.0), **section) is None
+    stalled = snapshot(nudged=True, elapsed_seconds=1_000_000.0, no_progress_streak=1)
+    assert await configured(stalled, **section) is None
+
+
 @pytest.mark.parametrize(
     ("section", "field"),
     [

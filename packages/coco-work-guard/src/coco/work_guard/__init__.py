@@ -155,7 +155,9 @@ class WorkGuard(Plugin):
             return TurnVerdict("nudge", "repeat", _NUDGE_TEXT)
         if self._verify_streak >= self._cfg.verify_nudge:
             return TurnVerdict("nudge", "verify_loop", _VERIFY_NUDGE)
-        if snapshot.elapsed_seconds >= self._cfg.wall_nudge_seconds and (
+        if self._cfg.wall_nudge_seconds > 0 and (
+            snapshot.elapsed_seconds >= self._cfg.wall_nudge_seconds
+        ) and (
             snapshot.background_running == 0
         ):
             return TurnVerdict("nudge", "wall_clock", _NUDGE_TEXT)
@@ -183,7 +185,8 @@ class WorkGuard(Plugin):
         if floor and self._verify_streak >= self._cfg.verify_stop:
             return TurnVerdict("stop", "verify_loop_stop")
         if (
-            snapshot.elapsed_seconds >= self._cfg.wall_stop_seconds
+            self._cfg.wall_stop_seconds > 0
+            and snapshot.elapsed_seconds >= self._cfg.wall_stop_seconds
             and snapshot.no_progress_streak >= 1
         ):
             return TurnVerdict("stop", "wall_clock_stop")
