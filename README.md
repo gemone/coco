@@ -125,6 +125,12 @@ uv run pyright                           # types
 uv run lint-imports                      # layering contracts
 ```
 
+CI runs all four gates (`ruff`, `pyright`, `lint-imports`, `pytest`) on Linux
+and the full suite on macOS and Windows; Windows also runs a `coco doctor`
+smoke under the platform's PowerShell shell. On Windows the shared test fixture
+pins the bash contract through Git Bash (`COCO_SHELL=bash`), while
+PowerShell-specific tests cover that family.
+
 ## Docs
 
 - [docs/architecture.md](docs/architecture.md) — the core and the packages around

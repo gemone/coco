@@ -21,7 +21,7 @@ working tree, so each project has its own):
 | File | Contents |
 | --- | --- |
 | `memory.md` | The compiled memory: `decisions`, `conventions`, `preferences`, `facts`, one bullet per note. Plain markdown; edit it freely. The directory's managed ignore hides untracked entries only; an already tracked `memory.md` stays tracked. |
-| `records.jsonl` | The operator's captured messages, one line each, bounded to the newest `max_records`. Carries a stable id, so a message is never stored twice. Gitignored by the plugin. |
+| `records.jsonl` | The operator's captured messages, one explicit-LF line each, bounded to the newest `max_records`. Carries a stable id, so a message is never stored twice. Gitignored by the plugin. |
 | `state.json` | The summary cursor and the last summary time. Gitignored by the plugin. |
 
 Credentials are redacted from every record and from every model-written note

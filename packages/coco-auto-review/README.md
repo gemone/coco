@@ -57,9 +57,13 @@ implementation of the same hook.
 Before the judge sits a deterministic rule table: three tiers of regex
 rules -- `rules.allow`, `rules.deny`, `rules.need_review` -- plus a shipped
 deny set of the same shape (`default_rules`). Matching is mechanical: the
-`command` text is split on the shell's separators -- `&&`, `||`, `;`, `|`,
-`&` and newlines, quoted spans, comments and stream redirects (`2>&1`)
-blanked first -- and every pattern is searched over each segment. A deny
+`command` text is split on the active shell's separators -- bash's `&&`,
+`||`, `;`, `|`, `&` and newlines, or PowerShell's row where `&` is the call
+operator -- with quoted spans, comments and harmless stream redirects
+(`2>&1`, `$null`/`2>$null`) blanked first, and every pattern is searched
+over each segment. Under PowerShell a pattern matches case-insensitively and
+each segment is also searched in its invoked view -- a leading call or
+dot-source operator and the first token's quotes stripped. A deny
 or need_review rule hits when its pattern matches any one segment, so
 `cd /tmp && git push --force` denies like the bare push and a `cd` prefix
 hides nothing; an allow rule settles the call only when every segment
@@ -135,10 +139,16 @@ without the judge is the operator's decision, never a default.
 `deny` and `need_review` hold regex rules, each entry a bare string
 (`"^uv\\s+run\\s+pytest\\b"`) or a table (`pattern` with an optional
 `reason`). Matching is mechanical -- every pattern is searched over each
-segment of the raw command text, split on `&&`, `||`, `;`, `|`, `&` and
-newlines (a separator inside quotes or a comment is text, not a cut, and a
-stream redirect such as `2>&1` is blanked, so `git push 2>&1 --force` is
-one segment); no shell involvement, and `^` and `$` anchor the segment. A
+segment of the raw command text, split on the active shell's separator row
+(bash's `&&`, `||`, `;`, `|`, `&` and newlines; PowerShell's row, where
+top-level `&` is the call operator, with backtick escapes and doubled quotes
+following PowerShell lexing) -- with a separator inside quotes or a comment
+as text, not a cut, and a stream redirect such as `2>&1` or `2>$null`
+blanked, so `git push 2>&1 --force` is one segment. Under PowerShell a
+pattern matches case-insensitively and each segment is also searched in its
+invoked view -- a leading call or dot-source operator and the first token's
+quotes stripped -- while the raw segment stays searched too; bash matches
+case-sensitively. No shell is involved, and `^` and `$` anchor the segment. A
 deny or need_review rule hits on any one segment; an allow rule settles the
 call only when every segment matches one. The
 tiers read in verdict order: a
