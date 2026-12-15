@@ -1133,7 +1133,8 @@ class ReadFile:
                     "type": "string",
                     "description": (
                         "list the files under path (a directory) matching this "
-                        "glob instead of reading it (at most 200 entries)"
+                        "glob instead of reading it (at most 200 entries; "
+                        "ignored directories and .gitignore rules are honored)"
                     ),
                 },
                 "offset": {
@@ -1220,16 +1221,19 @@ class ReadFile:
 
     @staticmethod
     def _list(root: Path, path: Path, shown: str, pattern: str) -> str:
-        """The files under a directory matching one glob, one per line."""
+        """The files under a directory matching one glob, one per line.
+
+        The shared walk makes a listing see what ``glob`` and ``grep`` see:
+        hard-ignored directories are pruned before they are read, the
+        directory's own ``.gitignore`` and those below it apply, and a
+        directory named as ``path`` is a new search root whose ancestors are
+        never consulted. The cap counts the surviving matches.
+        """
         if not path.is_dir():
             raise ValueError(f"{shown} is not a directory")
-        matches = sorted(p for p in path.glob(pattern) if p.is_file())
-        lines = [_display(p, root) for p in matches[:_GLOBS]]
-        if not lines:
-            return "(no matches)"
-        if len(matches) > _GLOBS:
-            lines.append(f"(stopped at {_GLOBS} entries)")
-        return "\n".join(lines)
+        _check_glob("pattern", pattern)
+        listed, stopped = _scan_glob(path, pattern)
+        return _render_glob(root, listed, stopped)
 
     @staticmethod
     def _search(path: Path, shown: str, pattern: str) -> str:
@@ -2157,6 +2161,58 @@ class Task:
         return f"task {job.id}: stopped (exit {code})"
 
 
+def _check_glob(name: str, pattern: str) -> None:
+    """Reject a glob whose file match can only be empty for the wrong reason.
+
+    An empty, absolute or trailing-slash pattern would otherwise answer
+    ``(no matches)`` and leave the caller guessing whether the tree or the
+    pattern was wrong. A trailing slash selects directories only, and every
+    glob here matches files; ``vendor/**`` is how the files under one are
+    named.
+    """
+    if not pattern:
+        raise ValueError(f"Unacceptable {name}: ''")
+    if PurePosixPath(pattern).is_absolute():
+        raise NotImplementedError("Non-relative patterns are unsupported")
+    if pattern.endswith("/"):
+        raise ValueError(
+            f"Unacceptable {name}: {pattern!r} selects directories only; "
+            f"match the files under one with e.g. 'vendor/**'"
+        )
+
+
+def _scan_glob(root: Path, pattern: str) -> tuple[list[Path], bool]:
+    """The files under ``root`` matching ``pattern``, in walk order, capped.
+
+    The cap counts matches, not entries visited: ignored or non-matching
+    files cannot consume it. ``stopped`` reports that a further match exists,
+    which is what the truncation note means.
+    """
+
+    def matches(path: Path) -> bool:
+        return PurePosixPath(path.relative_to(root).as_posix()).full_match(pattern)
+
+    found: list[Path] = []
+    for path in walk_files(root):
+        if not matches(path):
+            continue
+        if len(found) >= _GLOBS:
+            return found, True
+        found.append(path)
+    return found, False
+
+
+def _render_glob(root: Path, found: list[Path], stopped: bool) -> str:
+    """One matching file per line, shown relative to ``root``, plus the cap
+    note when a further match was left out."""
+    if not found:
+        return "(no matches)"
+    lines = [_display(path, root) for path in found]
+    if stopped:
+        lines.append(f"(stopped at {_GLOBS} entries)")
+    return "\n".join(lines)
+
+
 class Glob:
     """``glob``: matching files, one per line, capped."""
 
@@ -2183,39 +2239,28 @@ class Glob:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
         pattern = arguments["pattern"]
-        if not pattern:
-            raise ValueError("Unacceptable pattern: ''")
-        if PurePosixPath(pattern).is_absolute():
-            raise NotImplementedError("Non-relative patterns are unsupported")
-        if pattern.endswith("/"):
-            # A trailing slash matches directories only, and glob lists files.
-            return "(no matches)"
+        _check_glob("pattern", pattern)
 
-        def scan() -> tuple[list[Path], bool]:
-            # The walk prunes ignored directories before reading them, so a
-            # literal pattern such as ``.venv/**/*.py`` still cannot list one,
-            # and it is lazy: the cap stops it without materializing the tree.
-            def matches(path: Path) -> bool:
-                return PurePosixPath(path.relative_to(root).as_posix()).full_match(pattern)
+        # The walk prunes ignored directories before reading them, so a
+        # literal pattern such as ``.venv/**/*.py`` still cannot list one,
+        # and it is lazy: the cap stops it without materializing the tree.
+        found, stopped = await anyio.to_thread.run_sync(_scan_glob, root, pattern)
+        return _render_glob(root, found, stopped)
 
-            matches_found: list[Path] = []
-            stopped = False
-            for path in walk_files(root):
-                if not matches(path):
-                    continue
-                if len(matches_found) >= _GLOBS:
-                    stopped = True
-                    break
-                matches_found.append(path)
-            return matches_found, stopped
 
-        matches_found, clipped = await anyio.to_thread.run_sync(scan)
-        if not matches_found:
-            return "(no matches)"
-        lines = [_display(p, root) for p in matches_found]
-        if clipped:
-            lines.append(f"(stopped at {_GLOBS} entries)")
-        return "\n".join(lines)
+def _glob_arg(name: str, value: Any) -> str | None:
+    """An optional single glob filter, or ``None`` when it was not given.
+
+    A value of any other type is a clear error: a list of globs or a number
+    would otherwise silently filter nothing. The pattern itself is held to
+    the same rules as ``glob`` and a ``read_file`` listing.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a glob string, not {type(value).__name__}")
+    _check_glob(name, value)
+    return value
 
 
 class Grep:
@@ -2224,6 +2269,8 @@ class Grep:
     A ``path`` that names one file searches that file alone, in the same
     ``path:line: text`` shape: the model that reaches for ``grep`` with a
     file used to get ``(no matches)``, since a file rglobs to nothing.
+    ``include`` and ``exclude`` globs select candidate files by their path
+    relative to the search root, before the file and hit caps count them.
     """
 
     def __init__(self) -> None:
@@ -2233,7 +2280,10 @@ class Grep:
             "recursively, or the one file path names, line by line for a "
             "regular expression, and return the hits as path:line: text, at "
             "most 200 hits over the first 2000 files; files over 1 MB are "
-            "skipped and counted in a trailing note."
+            "skipped and counted in a trailing note. include and exclude "
+            "globs narrow the candidate files by their path relative to the "
+            "search root, before the file and hit caps; with neither, every "
+            "non-ignored file is a candidate."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -2249,6 +2299,24 @@ class Grep:
                         "directory, or the one file to search"
                     ),
                 },
+                "include": {
+                    "type": "string",
+                    "description": (
+                        "search only files whose path relative to the search "
+                        "root matches this glob (e.g. **/*.py); when path names "
+                        "one file, its basename relative to its parent "
+                        "directory is matched (e.g. *.py); before the caps"
+                    ),
+                },
+                "exclude": {
+                    "type": "string",
+                    "description": (
+                        "skip files whose path relative to the search root "
+                        "matches this glob (e.g. vendor/**); when path names "
+                        "one file, its basename relative to its parent "
+                        "directory is matched; applied after include"
+                    ),
+                },
             },
             "required": ["pattern"],
         }
@@ -2258,17 +2326,35 @@ class Grep:
         pattern = re.compile(arguments["pattern"])
         root = Path.cwd()
         base = root / arguments.get("path", ".")
+        include = _glob_arg("include", arguments.get("include"))
+        exclude = _glob_arg("exclude", arguments.get("exclude"))
 
         def candidates() -> Iterator[Path]:
             # An explicitly named file is searched as given: ignore rules
             # exist for tree walks, not for a path the caller chose. A
             # directory is a trusted search root (a symlink to a directory is
             # entered once as that root); the cap counts filtered files.
+            # The ``is_file`` stat runs here, in the worker thread, not on the
+            # event loop. For one file the filter root is its parent, so a
+            # filter names it by basename; for a directory it is the directory.
             if base.is_file():
+                filter_root = base.parent
                 source: Iterable[Path] = (base,)
             else:
+                filter_root = base
                 source = walk_files(base)
-            yield from islice(source, _FILES)
+            if include is None and exclude is None:
+                # Unfiltered: no per-candidate Path is built at all.
+                yield from islice(source, _FILES)
+                return
+
+            def selected(path: Path) -> bool:
+                relative = PurePosixPath(path.relative_to(filter_root).as_posix())
+                if include is not None and not relative.full_match(include):
+                    return False
+                return exclude is None or not relative.full_match(exclude)
+
+            yield from islice((path for path in source if selected(path)), _FILES)
 
         iterator = candidates()
         hits: list[str] = []
