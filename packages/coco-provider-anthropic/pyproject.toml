@@ -7,7 +7,7 @@ name = "coco-provider-anthropic"
 version = "0.1.0"
 description = "Anthropic Messages API as a coco Model provider."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-agent",
     "coco-api",

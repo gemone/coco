@@ -7,7 +7,7 @@ name = "coco-meter"
 version = "0.1.0"
 description = "A Model facade that counts token usage, with a read-only tool reporting the tally."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-api",
 ]

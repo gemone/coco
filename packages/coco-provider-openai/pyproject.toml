@@ -7,7 +7,7 @@ name = "coco-provider-openai"
 version = "0.1.0"
 description = "OpenAI Chat Completions and Responses API as coco Model providers."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-agent",
     "coco-api",

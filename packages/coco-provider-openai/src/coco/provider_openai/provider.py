@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Never
 
 import anyio
-import openai
+lazy import openai
 from coco.api.context import Context
 from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message

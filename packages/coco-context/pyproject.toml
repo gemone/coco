@@ -7,7 +7,7 @@ name = "coco-context"
 version = "0.1.0"
 description = "The coco system-context plugin: a base prompt plus the deployment's extra instructions."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-api",
 ]

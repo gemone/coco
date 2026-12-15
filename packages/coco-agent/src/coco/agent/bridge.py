@@ -12,6 +12,8 @@ either sets an event the waiter is about to await or is already visible when
 the check runs -- a wake can never land between the two.
 """
 
+from __future__ import annotations
+
 import contextlib
 import threading
 from collections import deque
@@ -20,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import anyio
-import trio
+lazy import trio
 
 #: A dead or silent UI resolves an approval this many seconds after the ask.
 ASK_TIMEOUT = 300.0

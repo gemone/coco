@@ -14,8 +14,8 @@ import importlib.metadata
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Never
 
-import anthropic
 import anyio
+lazy import anthropic
 from coco.api.context import Context
 from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message

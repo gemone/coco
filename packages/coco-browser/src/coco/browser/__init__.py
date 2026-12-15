@@ -30,7 +30,7 @@ from typing import Annotated, Any
 
 import anyio
 import msgspec
-from playwright.async_api import (
+lazy from playwright.async_api import (
     Browser as Chromium,
     BrowserContext,
     ConsoleMessage,

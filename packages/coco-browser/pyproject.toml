@@ -8,7 +8,7 @@ name = "coco-browser"
 version = "0.1.0"
 description = "The coco browser plugin: open a page, evaluate expressions, read console errors, and close the browser."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-api",
     "msgspec>=0.22.0",

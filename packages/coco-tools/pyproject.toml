@@ -9,10 +9,11 @@ name = "coco-tools"
 version = "0.1.0"
 description = "The built-in coco coding tools: read, write, edit, run, glob, grep, fetch, search."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-api",
     "anyio>=4.15.1",
+    "pathspec>=0.12",
     "trafilatura>=2.0",
 ]
 

@@ -8,7 +8,7 @@ name = "coco-compaction"
 version = "0.1.0"
 description = "Compaction as the shipped session-context strategy for coco."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-api",
     "anyio>=4.15.1",

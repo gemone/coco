@@ -19,7 +19,7 @@ from coco.agent import tui
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console
 from coco.agent.panels import AgentPanels, ApprovalPanel
-from coco.agent.tui import ChatUI
+from coco.agent.chatui import ChatUI, LineUI
 from coco.api import PanelPlugin, PanelView, ToolView, UiPlugin
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
@@ -352,7 +352,7 @@ async def test_the_sessions_panel_round_trips_through_the_live_server(
         assert await ui.receive() == "/sessions 20261108-150001"
         ui._join()
 
-    line = tui.LineUI()
+    line = LineUI()
     assert line.open_panel("sessions") is False, "the line front has no surface"
 
 

@@ -7,7 +7,7 @@ name = "coco-auto-learning"
 version = "0.1.0"
 description = "The coco auto-learning plugin: captures the operator's turns into a project memory under .agents/coco and registers that memory into the conversation."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "anyio>=4.15.1",
     "coco-api",

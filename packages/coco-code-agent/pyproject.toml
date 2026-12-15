@@ -7,7 +7,7 @@ name = "coco-code-agent"
 version = "0.1.0"
 description = "The coco code agent: a coding system-prompt fragment and the profile that ships it, sessions included."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "coco-agent",
     "coco-api",
