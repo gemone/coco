@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from subprocess import PIPE
 from types import MappingProxyType
 from typing import Annotated, Any
@@ -91,6 +91,10 @@ _DRAIN_GRACE = 0.2
 #: rest fold into a count.
 _DIFF_LINES = 30
 
+
+#: Whether process groups and path separators follow the Windows rules;
+#: patched by tests to exercise the Windows branches on any host.
+_WINDOWS = os.name == "nt"
 
 #: Tools whose result carries a file patch the change note reads.
 _CHANGE_TOOLS = frozenset({"write_file", "edit_file"})
@@ -547,8 +551,21 @@ def _redirects(words: list[str]) -> tuple[list[str], list[str], bool] | None:
 def _exempt(target: str) -> bool:
     """Whether a redirect target serves the machine, not the work
     (``_REDIRECT_EXEMPT``), read with ``..`` folded: ``/tmp/../etc/passwd``
-    is not under ``/tmp``."""
-    return os.path.normpath(target).startswith(_REDIRECT_EXEMPT)
+    is not under ``/tmp``. The platform temp directory is the ``/tmp`` of
+    Windows, and separators are read as ``/`` there so the POSIX prefixes
+    still match."""
+    normalized = os.path.normpath(target).replace("\\", "/")
+    if normalized.startswith(_REDIRECT_EXEMPT):
+        return True
+    # Only an absolute target can name the platform temp directory; a
+    # relative one resolves against the caller's working tree, never it.
+    if not Path(target).is_absolute():
+        return False
+    try:
+        resolved = Path(target).resolve()
+        return resolved.is_relative_to(Path(tempfile.gettempdir()).resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 def _write_denied(target: str) -> CommandVerdict:
@@ -828,10 +845,22 @@ def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
 
 
 def _display(path: Path, root: Path) -> str:
-    """The path as shown to the model: relative under ``root``, else absolute."""
+    """The path as shown to the model: relative under ``root``, else absolute,
+    always with POSIX separators so Windows drives and directories read the
+    same way as the tree's relative paths."""
     if path.is_relative_to(root):
-        return str(path.relative_to(root))
-    return str(path)
+        return path.relative_to(root).as_posix()
+    return path.as_posix()
+
+
+def _input_path(value: str) -> str:
+    """A caller-supplied path with Windows backslashes read as separators."""
+    return value.replace("\\", "/") if _WINDOWS else value
+
+
+def _input_glob(pattern: str) -> str:
+    """A caller-supplied glob with Windows backslashes read as separators."""
+    return pattern.replace("\\", "/") if _WINDOWS else pattern
 
 
 def _lines(text: str) -> int:
@@ -1159,7 +1188,7 @@ class ReadFile:
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
-        shown = str(arguments["path"])
+        shown = _input_path(str(arguments["path"]))
         path = root / shown
         if "glob" in arguments:
             return await anyio.to_thread.run_sync(
@@ -1231,7 +1260,7 @@ class ReadFile:
         """
         if not path.is_dir():
             raise ValueError(f"{shown} is not a directory")
-        _check_glob("pattern", pattern)
+        pattern = _check_glob("pattern", pattern)
         listed, stopped = _scan_glob(path, pattern)
         return _render_glob(root, listed, stopped)
 
@@ -1323,7 +1352,7 @@ class WriteFile:
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
-        path = root / arguments["path"]
+        path = root / _input_path(arguments["path"])
         shown = _display(path, root)
         content = normalize_lf(arguments["content"])
 
@@ -1472,7 +1501,7 @@ class EditFile:
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
-        path = root / arguments["path"]
+        path = root / _input_path(arguments["path"])
         shown = _display(path, root)
         old = normalize_lf(arguments["old_string"])
         new = normalize_lf(arguments["new_string"])
@@ -1540,8 +1569,26 @@ def _forget_group(pgid: int) -> None:
         _live_groups.discard(pgid)
 
 
+def _spawn_kwargs() -> dict[str, Any]:
+    """Spawn options that give the child its own group: POSIX starts a new
+    session (the pid is the group id and ``killpg`` reaches members), Windows
+    uses a new process group (``taskkill /T`` walks the tree)."""
+    if _WINDOWS:
+        return {
+            "creationflags": getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+            )
+        }
+    return {"start_new_session": True}
+
+
 def _group_alive(pgid: int) -> bool:
-    """Whether any member of the process group still runs."""
+    """Whether any member of the process group still runs.
+
+    Windows has no process-group liveness probe through ``killpg``; the
+    Windows branch answers False so callers report no survivors there."""
+    if _WINDOWS:
+        return False
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -1552,7 +1599,10 @@ def _group_alive(pgid: int) -> bool:
 
 
 def _group_members(pgid: int) -> list[int]:
-    """Live pids in the process group, read from ``/proc``."""
+    """Live pids in the process group, read from ``/proc``; Windows answers
+    an empty list (no ``/proc`` and no ``getpgid``)."""
+    if _WINDOWS:
+        return []
     members: list[int] = []
     with contextlib.suppress(OSError):
         for entry in Path("/proc").iterdir():
@@ -1572,7 +1622,8 @@ def _background_note(pgid: int) -> str:
 
     A completed command whose background children still run keeps its group
     registered so ``teardown`` can kill it; a fully finished command is
-    forgotten here.
+    forgotten here. Windows has no group liveness probe, so ``_group_alive``
+    answers False and this never reports survivors there.
     """
     if not _group_alive(pgid):
         _forget_group(pgid)
@@ -1582,10 +1633,30 @@ def _background_note(pgid: int) -> str:
     return f"background: {len(members)} process(es) still running (pids {pids})"
 
 
-def _kill_tree(proc: Any) -> None:
-    """Kill the command's whole process group; the group is its session."""
+def _kill_group(pid: int, proc: Any = None) -> None:
+    """Kill ``pid``'s process tree: POSIX kills the process group; Windows
+    runs ``taskkill /F /T`` and falls back to ``proc.kill()`` when given."""
+    if _WINDOWS:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if proc is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def _kill_tree(proc: Any) -> None:
+    """Kill the command's whole process tree; on POSIX the group is its
+    session, on Windows ``taskkill /T`` walks it and ``proc.kill()`` backs up
+    the leader."""
+    _kill_group(proc.pid, proc)
 
 
 #: How many background jobs the registry holds; one runaway turn must not fill
@@ -1654,9 +1725,9 @@ def _start_job(command: str, cwd: Path) -> _Job:
             proc = subprocess.Popen(
                 invocation(shell_name(), command, shell_executable()),
                 cwd=cwd,
-                start_new_session=True,
                 stdout=log,
                 stderr=subprocess.STDOUT,
+                **_spawn_kwargs(),
             )
         job = _Job(
             id=job_id,
@@ -1757,7 +1828,7 @@ def _work_dir(arguments: Mapping[str, Any]) -> Path:
         return root
     if not isinstance(raw, str):
         raise ValueError("cwd must be a directory path")
-    shown = raw.strip()
+    shown = _input_path(raw.strip())
     try:
         path = Path(shown).expanduser().resolve()
     except RuntimeError as exc:
@@ -1768,7 +1839,8 @@ def _work_dir(arguments: Mapping[str, Any]) -> Path:
     temp = Path(tempfile.gettempdir()).resolve()
     if not (path.is_relative_to(root) or path.is_relative_to(temp)):
         raise ValueError(
-            f"cwd {shown!r} is outside the working tree {root} and the temp directory {temp}"
+            f"cwd {shown!r} is outside the working tree {root.as_posix()} "
+            f"and the temp directory {temp.as_posix()}"
         )
     return path
 
@@ -1959,7 +2031,7 @@ class RunCommand:
         timeout, background = _parse_run_args(arguments)
         if background:
             job = _start_job(arguments["command"], cwd)
-            return f"task {job.id} (pid {job.proc.pid}): running (in {cwd})"
+            return f"task {job.id} (pid {job.proc.pid}): running (in {cwd.as_posix()})"
         notice = ""
         if timeout > self._timeout_cap:
             if timeout >= 1000.0:
@@ -1982,7 +2054,7 @@ class RunCommand:
             stdout=PIPE,
             stderr=PIPE,
             cwd=cwd,
-            start_new_session=True,
+            **_spawn_kwargs(),
         )
         # The pid is the session leader and therefore the process-group id.
         _remember_group(proc.pid)
@@ -2028,7 +2100,7 @@ class RunCommand:
         err_text = bytes(err).decode("utf-8", errors="replace")
         # Where it ran rides the head line: the model can always confirm its
         # location, and a kill that left no exit code still names it.
-        where = f"(in {cwd})"
+        where = f"(in {cwd.as_posix()})"
         sections = []
         if notice:
             sections.append(notice)
@@ -2068,7 +2140,7 @@ class RunCommand:
             if servant is None or (declared and serve.tool == "glob"):
                 return None
             arguments = dict(serve.arguments)
-            path = str(arguments.get("path", ""))
+            path = _input_path(str(arguments.get("path", "")))
             if declared and path and not Path(path).is_absolute():
                 arguments["path"] = str(cwd / path)
             servants.append(servant)
@@ -2076,7 +2148,7 @@ class RunCommand:
         header = f"[served by {', '.join(dict.fromkeys(serve.tool for serve in serves))}"
         if verdict.reason:
             header += f" — {verdict.reason}"
-        header += f"] (in {cwd})"
+        header += f"] (in {cwd.as_posix()})"
         results = [
             await servant.run(arguments) for servant, arguments in zip(servants, calls, strict=True)
         ]
@@ -2145,8 +2217,7 @@ class Task:
             lines = max(1, min(1000, lines))
             return await anyio.to_thread.run_sync(_tail, job, lines)
         # action == "stop"
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(job.proc.pid, signal.SIGKILL)
+        _kill_group(job.proc.pid, job.proc)
         if job.thread is not None:
             await anyio.to_thread.run_sync(job.thread.join, 5.0)
         code = job.proc.poll()
@@ -2161,24 +2232,29 @@ class Task:
         return f"task {job.id}: stopped (exit {code})"
 
 
-def _check_glob(name: str, pattern: str) -> None:
-    """Reject a glob whose file match can only be empty for the wrong reason.
+def _check_glob(name: str, pattern: str) -> str:
+    """Reject a glob whose file match can only be empty for the wrong reason,
+    and return it with Windows backslashes normalized to ``/``.
 
     An empty, absolute or trailing-slash pattern would otherwise answer
     ``(no matches)`` and leave the caller guessing whether the tree or the
-    pattern was wrong. A trailing slash selects directories only, and every
-    glob here matches files; ``vendor/**`` is how the files under one are
-    named.
+    pattern was wrong. On Windows a drive path (``C:\\...``, ``C:/...``) is
+    absolute too. A trailing slash selects directories only, and every glob
+    here matches files; ``vendor/**`` is how the files under one are named.
     """
+    pattern = _input_glob(pattern)
     if not pattern:
         raise ValueError(f"Unacceptable {name}: ''")
-    if PurePosixPath(pattern).is_absolute():
+    if PurePosixPath(pattern).is_absolute() or (
+        _WINDOWS and PureWindowsPath(pattern).is_absolute()
+    ):
         raise NotImplementedError("Non-relative patterns are unsupported")
     if pattern.endswith("/"):
         raise ValueError(
             f"Unacceptable {name}: {pattern!r} selects directories only; "
             f"match the files under one with e.g. 'vendor/**'"
         )
+    return pattern
 
 
 def _scan_glob(root: Path, pattern: str) -> tuple[list[Path], bool]:
@@ -2188,6 +2264,7 @@ def _scan_glob(root: Path, pattern: str) -> tuple[list[Path], bool]:
     files cannot consume it. ``stopped`` reports that a further match exists,
     which is what the truncation note means.
     """
+    pattern = _input_glob(pattern)
 
     def matches(path: Path) -> bool:
         return PurePosixPath(path.relative_to(root).as_posix()).full_match(pattern)
@@ -2238,8 +2315,7 @@ class Glob:
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
-        pattern = arguments["pattern"]
-        _check_glob("pattern", pattern)
+        pattern = _check_glob("pattern", arguments["pattern"])
 
         # The walk prunes ignored directories before reading them, so a
         # literal pattern such as ``.venv/**/*.py`` still cannot list one,
@@ -2259,8 +2335,7 @@ def _glob_arg(name: str, value: Any) -> str | None:
         return None
     if not isinstance(value, str):
         raise ValueError(f"{name} must be a glob string, not {type(value).__name__}")
-    _check_glob(name, value)
-    return value
+    return _check_glob(name, value)
 
 
 class Grep:
@@ -2325,7 +2400,7 @@ class Grep:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         pattern = re.compile(arguments["pattern"])
         root = Path.cwd()
-        base = root / arguments.get("path", ".")
+        base = root / _input_path(arguments.get("path", "."))
         include = _glob_arg("include", arguments.get("include"))
         exclude = _glob_arg("exclude", arguments.get("exclude"))
 
@@ -2590,8 +2665,7 @@ class CodingTools(ToolPlugin):
             groups = list(_live_groups)
             _live_groups.clear()
         for pgid in groups:
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
+            _kill_group(pgid)
         with _jobs_lock:
             jobs = list(_jobs.values())
             _jobs.clear()
@@ -2599,8 +2673,7 @@ class CodingTools(ToolPlugin):
             _JOBS_DIR = None
         for job in jobs:
             if _job_running(job):
-                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(job.proc.pid, signal.SIGKILL)
+                _kill_group(job.proc.pid, job.proc)
         for job in jobs:
             if job.thread is not None:
                 await anyio.to_thread.run_sync(job.thread.join, 5.0)
