@@ -33,7 +33,7 @@ import contextlib
 import hashlib
 import json
 import re
-import shlex
+import stat
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -41,6 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import anyio
 import msgspec
 from coco.agent.capabilities import Loop, Toolset
 from coco.api.commands import CommandsSpec
@@ -972,42 +973,69 @@ def _measured_status(artifact: _Artifact, limit: int | None) -> str:
     return "pass"
 
 
-_RUN_EXIT_LINE = re.compile(r"^exit (-?\d+) \(in .*\)$", re.MULTILINE)
-_RUN_SECTION_LINE = re.compile(r"^(stdout|stderr):$", re.MULTILINE)
-_FIRST_INTEGER = re.compile(r"\d+")
+def _stat_path(path: str) -> tuple[bool | None, int | None]:
+    """Existence and byte size from Python's ``stat``, never a shell.
 
-
-def _parse_wc_size(output: str) -> tuple[bool | None, int | None]:
-    """Parse the shipped ``run_command`` output of ``wc -c`` as (exists, size).
-
-    The real shape is an optional ``exit <n> (in <dir>)`` head followed by
-    ``stdout:`` / ``stderr:`` sections; a bare output is the whole stdout.
-    ``size`` is the first integer in stdout. A non-zero exit means the file
-    is missing; without an exit marker ``exists`` follows whether a size was
-    measured. The head's notice text and stderr never contribute a size.
+    Only a regular file counts as present; a directory or another special
+    path is reported missing, since it cannot be a measured artifact. A
+    missing path is ``(False, None)``. Any other failure -- an unreadable
+    path or one this platform refuses to stat -- leaves both unknown, so the
+    work log never claims a file is missing merely because it could not look.
     """
-    exit_match = _RUN_EXIT_LINE.search(output)
-    if not output.strip():
-        # A command tool that answered with nothing measured nothing; a
-        # missing file is a non-zero exit, not silence.
-        return None, None
-    exit_code = int(exit_match.group(1)) if exit_match is not None else None
-    body = output[exit_match.end() :] if exit_match is not None else output
-    parts = _RUN_SECTION_LINE.split(body)
-    if len(parts) == 1:
-        stdout_text = body
-    else:
-        stdout_text = "".join(
-            parts[index + 1]
-            for index in range(1, len(parts), 2)
-            if parts[index] == "stdout"
-        )
-    size_match = _FIRST_INTEGER.search(stdout_text)
-    size = int(size_match.group(0)) if size_match is not None else None
-    if exit_code is not None and exit_code != 0:
+    try:
+        info = Path(path).stat()
+    except (FileNotFoundError, NotADirectoryError):
         return False, None
-    exists = (exit_code == 0) if exit_code is not None else (size is not None)
-    return exists, size
+    except (OSError, ValueError):
+        return None, None
+    if not stat.S_ISREG(info.st_mode):
+        return False, None
+    return True, info.st_size
+
+
+_CHECK_EXIT_LINE = re.compile(r"^exit (-?\d+)(?: \(in .*\))?$")
+_CHECK_TIMEOUT_CAP_NOTICE = re.compile(r"^\(timeout capped at [^)]*\)$")
+_CHECK_HEADER_END = ("stdout:", "stderr:")
+
+
+def _check_exit(raw: str) -> tuple[int | None, str]:
+    """A command result's header exit code and the output left without it.
+
+    Only the header before the first ``stdout:``/``stderr:`` section is
+    consulted: its first non-empty line may be the ``exit <n>`` line, or a
+    timeout-cap notice followed by that line. An ``exit 0`` printed by the
+    command itself lives in an output section and never sets the status.
+    """
+    lines = raw.splitlines()
+    header_end = len(lines)
+    for index, line in enumerate(lines):
+        if line in _CHECK_HEADER_END:
+            header_end = index
+            break
+    header = [
+        (index, line)
+        for index, line in enumerate(lines[:header_end])
+        if line.strip()
+    ]
+    if not header:
+        return None, raw
+    exit_position: int | None = None
+    match: re.Match[str] | None = None
+    index, line = header[0]
+    match = _CHECK_EXIT_LINE.match(line)
+    if match is not None:
+        exit_position = index
+    elif _CHECK_TIMEOUT_CAP_NOTICE.match(line) and len(header) > 1:
+        index, line = header[1]
+        match = _CHECK_EXIT_LINE.match(line)
+        if match is not None:
+            exit_position = index
+    if match is None or exit_position is None:
+        return None, raw
+    output = "\n".join(
+        lines[:exit_position] + lines[exit_position + 1 :]
+    ).strip()
+    return int(match.group(1)), output
 
 
 def _synthesize_plan_coverage(
@@ -1750,7 +1778,9 @@ class PlanLoop(Plugin):
         try:
             directory.mkdir(parents=True, exist_ok=True)
             path.write_text(
-                f"# plan · {session.id} · {stamp}\n\n{plan}\n", encoding="utf-8"
+                f"# plan · {session.id} · {stamp}\n\n{plan}\n",
+                encoding="utf-8",
+                newline="\n",
             )
         except OSError as exc:
             self._emit("error", {"session": session.id, "text": str(exc)[:300]})
@@ -1905,46 +1935,21 @@ class PlanLoop(Plugin):
         return tuple(found[:8])
 
     async def _measure(
-        self, path: str, reader: Tool | None, command_tool: Tool | None
+        self, path: str, reader: Tool | None
     ) -> tuple[bool | None, int | None, str]:
         """Measure one path: ``(exists, size, head)``; ``None`` when unmeasured.
 
-        Existence and byte size come from the statically allowed ``wc -c``,
-        parsed from the shipped ``run_command`` output; the reader supplies
-        only the content head, because its text may carry a digest line, a
-        clip note or a repeat-read summary. A reader failure is not evidence
-        of a missing file: the command measurement stands. A path no tool can
-        measure is ``exists=None`` -- the work log never claims a file is
-        missing merely because it had no way to look.
+        Existence and byte size come from Python's ``stat`` off the event
+        loop, so measurement needs no shell and works on every platform; the
+        reader supplies only the content head, because its text may carry a
+        digest line, a clip note or a repeat-read summary. A reader failure
+        is not evidence of a missing file: the stat measurement stands. A path
+        ``stat`` cannot decide is ``exists=None`` -- the work log never claims
+        a file is missing merely because it had no way to look.
         """
         chars = self._cfg.review_tool_chars
-        exists: bool | None = None
-        size: int | None = None
+        exists, size = await anyio.to_thread.run_sync(_stat_path, path)
         head = ""
-        command = f"wc -c -- {shlex.quote(path)}"
-        if command_tool is None:
-            if reader is None:
-                return (
-                    None,
-                    None,
-                    "(no read-only file tool or allowed command to inspect it)",
-                )
-        elif self._review_denial(command_tool, {"command": command}) is not None:
-            if reader is None:
-                return (
-                    None,
-                    None,
-                    "(the static rules do not allow reading its size)",
-                )
-        else:
-            try:
-                output = str(await command_tool.run({"command": command})).strip()
-            except Exception as exc:
-                if reader is None:
-                    return None, None, _review_clip(f"(unreadable: {exc})", chars)
-            else:
-                exists, size = _parse_wc_size(output)
-                head = _review_clip(output, chars)
         if reader is not None and exists is not False:
             try:
                 raw = str(await reader.run({"path": path}))
@@ -1964,9 +1969,11 @@ class PlanLoop(Plugin):
     ) -> _Check:
         """Run one plan check through the command tool and capture its exit.
 
-        The raw check is consulted against the loop's static rules before the
-        wrapped command runs; without a command tool or an allow rule the
-        check is ``ran=False`` and ``unknown``, with the reason preserved.
+        The raw check is consulted against the loop's static rules before it
+        runs; without a command tool or an allow rule the check is
+        ``ran=False`` and ``unknown``, with the reason preserved. The command
+        runs verbatim on whichever shell the tool uses, and the exit is read
+        from the tool result's header ``exit <n>`` line.
         """
         if command_tool is None:
             return _Check(
@@ -1990,7 +1997,6 @@ class PlanLoop(Plugin):
                 output_head="(the static rules do not allow the check)",
                 status="unknown",
             )
-        wrapped = f"{command}; printf '\\n__exit__:%s\\n' \"$?\""
         # The command runs outside the loop's tool pipeline, so no
         # ``tool.started`` lands. This event is its audit line and the
         # liveness signal a supervising driver reads while it runs.
@@ -1999,7 +2005,7 @@ class PlanLoop(Plugin):
             {"session": session.id, "id": check_id, "source": source},
         )
         try:
-            raw = str(await command_tool.run({"command": wrapped}))
+            raw = str(await command_tool.run({"command": command}))
         except Exception as exc:
             return _Check(
                 id=check_id,
@@ -2010,28 +2016,25 @@ class PlanLoop(Plugin):
                 output_head=_review_clip(f"(error: {exc})", self._cfg.review_tool_chars),
                 status="unknown",
             )
-        matches = list(re.finditer(r"__exit__:(-?\d+)", raw))
-        if not matches:
+        exit_code, output = _check_exit(raw)
+        if exit_code is not None:
             return _Check(
                 id=check_id,
                 source=source,
                 command=command,
                 ran=True,
-                exit=None,
-                output_head=_review_clip(raw, self._cfg.review_tool_chars),
-                status="unknown",
+                exit=exit_code,
+                output_head=_review_clip(output, self._cfg.review_tool_chars),
+                status="pass" if exit_code == 0 else "fail",
             )
-        match = matches[-1]
-        exit_code = int(match.group(1))
-        output = raw[: match.start()].rstrip()
         return _Check(
             id=check_id,
             source=source,
             command=command,
             ran=True,
-            exit=exit_code,
-            output_head=_review_clip(output, self._cfg.review_tool_chars),
-            status="pass" if exit_code == 0 else "fail",
+            exit=None,
+            output_head=_review_clip(raw, self._cfg.review_tool_chars),
+            status="unknown",
         )
 
     async def _checks(
@@ -2180,7 +2183,7 @@ class PlanLoop(Plugin):
         artifacts: list[_Artifact] = []
         measured: dict[str, _Artifact] = {}
         for path in paths:
-            exists, size, head = await self._measure(path, reader, command_tool)
+            exists, size, head = await self._measure(path, reader)
             artifact = _Artifact(
                 path=path,
                 operation="write" if path in written_set else "plan",
@@ -2228,7 +2231,6 @@ class PlanLoop(Plugin):
                 "the tools)"
             )
         reader = self._reader(tools)
-        command_tool = self._command_tool(tools)
         lines: list[str] = []
         for path in paths:
             if reader is not None:
@@ -2241,17 +2243,14 @@ class PlanLoop(Plugin):
                         f"{len(raw)} chars\n"
                         f"{_review_clip(raw, self._cfg.review_tool_chars)}"
                     )
-            elif command_tool is not None:
-                command = f"wc -c -- {shlex.quote(path)}"
-                if self._review_denial(command_tool, {"command": command}) is None:
-                    try:
-                        detail = str(await command_tool.run({"command": command})).strip()
-                    except Exception as exc:
-                        detail = f"(unreadable: {exc})"
-                else:
-                    detail = "(the static rules do not allow reading its size)"
             else:
-                detail = "(no read-only file tool or allowed command to inspect it)"
+                exists, size = await anyio.to_thread.run_sync(_stat_path, path)
+                if exists is None:
+                    detail = "(unreadable)"
+                elif not exists:
+                    detail = "(missing)"
+                else:
+                    detail = f"{size} bytes" if size is not None else "(exists)"
             lines.append(f"- {path}: {detail}")
         text = "Files the turn wrote (checked now):\n" + "\n".join(lines)
         self._emit(
