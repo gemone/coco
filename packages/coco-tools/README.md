@@ -1,7 +1,8 @@
 # coco-tools
 
-The built-in coco coding tools: seven tools over the working tree --
-`read_file`, `write_file`, `edit_file`, `run_command`, `task`, `glob`, `grep`.
+The built-in coco coding tools: eight tools over the working tree --
+`read_file`, `write_file`, `edit_file`, `run_command`, `task`, `glob`, `grep`,
+`shell_help`.
 The file tools are the way to read and change files; `run_command` runs
 programs and pipelines. Their schemas describe every parameter, because the
 wire schema is the only account of a parameter the model gets.
@@ -22,11 +23,26 @@ a repeat read of an unchanged file answers with a one-line digest instead of
 the text -- the model already has it -- and `force=true` reads the bytes
 again, which is the way back after a compaction dropped them.
 
+`glob` and `grep` share one lazy walk that prunes tool state and generated output before entering it: `.git`, `.hg`, `.svn`, `.venv`, `venv`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.tox`, `.nox`, `dist` and `build` are skipped at any depth, and a `!` rule or a literal pattern such as `.venv/**/*.py` cannot bring them back. Entries sit on a heap ordered by path segments, so files come out in sorted path order while only the directories needed to reach the next file are read; a missing or unreadable directory contributes nothing and the rest of the tree continues. The walk reads only the `.gitignore` files at and below the search root; global gitignore, `.git/info/exclude` and rules in ancestor directories are never read. `pathspec` parses the rules: comments, escapes, anchors, trailing-slash directory rules and `!` negation work as in Git, a deeper file's rule wins over a shallower one, and a malformed line is skipped while the rest of the file still applies. A `grep` `path` that names one file searches that file directly and bypasses ignore rules; a directory path is a fresh trusted search root, inheriting no rule from above while applying its own rules and hard ignores below. A symlink to a directory passed as an explicit `path` is resolved and entered once as that root: its own `.gitignore` applies, paths keep the caller's spelling, and ancestor rules are not read. Directory symlinks below the root are never followed, so cycles cannot recurse; a symlink to a file remains searchable. `read_file` on an explicit path bypasses ignore rules too. Result caps are applied while streaming: `glob` stops at 200 entries without materializing the tree, and `grep` uses `islice` for the first 2000 files after ignore filtering and stops reading once 200 hits are reached; each file scan carries the remaining hit budget and stops at it, checking size before reading. A candidate whose stat/read raises `OSError` (permissions, vanished file, broken link) or whose decode is refused is skipped and counted, and the rest of the files still count; a bad regular expression still fails before the search starts. Output shape and truncation notes are unchanged, and no extra note reports skipped directories.
+
+`read_file`, `write_file`, `edit_file` and `grep` share one strict decoder. A UTF-8, UTF-16 LE or UTF-16 BE BOM selects that codec and stays hidden from the text; without a BOM strict UTF-8 is tried first. Bytes that fail UTF-8 are judged binary when they contain NUL or a high share of non-text control bytes, and otherwise fall back to Latin-1 only when re-encoding reproduces the original bytes exactly and the text carries no binary markers. A binary or undecodable file is refused by `read_file` and `edit_file` with the path and the encoding or binary reason, without replacement characters; `grep` skips it and counts it in the trailing note. Writes encode the complete new text in memory with the file's own codec and prepend its original BOM before any filesystem write begins, so a character the codec cannot represent is refused with the file's bytes untouched and the tool never falls back to UTF-8 or a replacement character. Existing files keep their BOM and permissions and land through an atomic byte write; new files are UTF-8 without a BOM.
+
+The line-end model is recorded per file: CRLF, LF, CR, none (no line ending) or mixed. Every view -- reads, diffs, line scanning, `edit_file` matching -- uses the LF view, so `read_file` never exposes `\r` from line endings and an LF `old_string` matches a CRLF file. `new_string` and `write_file` content are normalized to LF first, then converted to the recorded style before encoding, and the original trailing-newline presence is kept; a single-style file stays single-style across edits, CR-only stays CR, and a file with no line endings uses LF only when inserted text carries a newline. New files are LF. A file with mixed line endings can be read and searched, but `edit_file` and an overwriting `write_file` refuse before writing with the path, the mixed-line-ending reason and the instruction to normalize first, leaving its bytes unchanged. Writes land through a temporary file replaced over the target: the complete content is encoded and written before any replacement, so a failure leaves the old file intact; the target's mode is preserved, the inode changes, hard links are broken, and owner, ACLs and extended attributes are not guaranteed to survive. Work that needs those preserved handles the file outside the tool.
+
+Digests and byte counts come from the raw bytes on disk, BOM included; line counts come from the LF view, and byte counts from the original bytes. UTF-8 without a BOM and with LF line endings keeps the same digest as before; a CRLF file hashes its real bytes with `\r` included, different from the old version's normalized-text digest, and within this version a read, repeat read and write of the same bytes always agree. The repeat-read cache keys on the raw-byte digest, so a byte change that decodes to the same text still forces a fresh read. `BinaryFileError`, `UndecodableError`, `UnencodableError` and `MixedLineEndingError` are `ValueError` subclasses whose messages name the path and the encoding, binary or line-ending reason; an unencodable refusal names the character and the preserved encoding. A stale digest and a decode failure stay distinct errors, and a stale-digest refusal never prints the file's current digest. An `after_write` note that rides along on a failure preserves the original error's concrete type and message, with the original exception as its cause; an error whose type cannot be rebuilt keeps the original object with the note attached.
+
 `write_file` creates a file or overwrites one, and an overwrite needs
 `expected_digest`: the `sha256:…` value on the last line of the latest
 `read_file` of that file. A write composed from a stale read is refused
 with no digest named -- the value can only come from a fresh read; a new
-file, or one that vanished since the read, needs none. `edit_file` replaces
+file, or one that vanished since the read, needs none. Overwriting a
+single-style file converts the submitted content to that file's line-ending
+style; a new file lands as LF. A file with mixed line endings is refused
+before writing, its bytes untouched. Checked content is encoded in full and
+written to a sibling temporary file that is then replaced over the target: the
+target's mode is preserved, the inode changes, hard links are broken, and
+owner, ACLs and extended attributes are not guaranteed; preserve those
+outside the tool when needed. `edit_file` replaces
 one exact occurrence of `old_string` (every occurrence with
 `replace_all=true`, counted in the result). Every write result carries a
 unified diff of what changed (one line of context, capped at 30 lines) and
@@ -74,9 +90,28 @@ command and the directory it will run in; the first verdict wins, so a
 deployment's own policy overrides the built-in rules.
 `intercept_commands: false` in the `tools` config section turns interception
 off. The policy is a bash tokenizer, so on
-another shell it declines everything: the platform's shell is the
-`coco.api.shells` contract's to name (bash, PowerShell on Windows), and the
+another shell it declines everything: the shell is the `coco.api.shells`
+contract's to name -- the platform's default (bash, PowerShell on Windows),
+or `COCO_SHELL` when a session says otherwise (a family name such as
+`zsh`/`pwsh`, or the executable's path, e.g. `/opt/pwsh-bin-7.6/pwsh`). The
 loop's command rules and the reviewer apply whatever the shell says.
+`run_command`'s description reads the same contract: the tool names the
+shell it will start -- the configured path when there is one -- and its
+common commands and documentation lookup follow that shell -- `cat`, `ls`,
+`curl`, `man`/`--help`/`help` and the heredoc/`cd` refusals under bash;
+`Get-Content`, `Get-ChildItem`, `Invoke-WebRequest`, `Set-Content`,
+`Get-Help` and a `Set-Location` note under PowerShell.
+
+`shell_help(command)` looks a command up in the session's shell: the
+machine's own help first -- `help` for a bash builtin, `man` for a program,
+`Get-Help <command> -Full` for a cmdlet -- and the tldr page when the machine
+has none. A PowerShell command's page lives under `windows`, a POSIX one
+under `common` then `linux`, looked up lowercased. The page is fetched
+through `web_fetch`, never by this tool itself. The result leads with its
+source (`[man] ls`, `[help] cd`, `[Get-Help] Get-ChildItem`,
+`[tldr: common/ls.md]`), so the model knows whether it read the machine or
+the community pages. `tools.shell_help_pages` sets the tldr base URL (default
+the tldr-pages repository; empty leaves only the machine's own help).
 
 `run_command` runs a foreground command against a timeout (default 60 s) and
 returns its exit code and output; a timeout kills the command's process group
@@ -157,9 +192,9 @@ A Brave Search API key switches to the reliable backend, found by precedence:
 `web-fetch.brave_key` (the key inline), `web-fetch.brave_secret` (a
 `credentials.yaml` name, written with `coco secret set`, read through
 `ctx.secret`), or the `BRAVE_API_KEY`
-environment variable (a legacy lever); the keyless DuckDuckGo Lite backend is
-best-effort and loses to bot
-challenges, where the error says what to configure.
+environment variable (a legacy lever); the keyless path is best-effort:
+DuckDuckGo Lite first, then Bing's organic results when DuckDuckGo challenges
+the address, and when both refuse the error says what to configure.
 
 ## JavaScript rendering
 

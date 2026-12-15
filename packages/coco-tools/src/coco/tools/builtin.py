@@ -8,6 +8,8 @@ huge-but-valid output instead of refusing it.
 
 import contextlib
 import difflib
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -18,9 +20,10 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from itertools import islice
+from pathlib import Path, PurePosixPath
 from subprocess import PIPE
 from types import MappingProxyType
 from typing import Annotated, Any
@@ -30,11 +33,37 @@ import msgspec
 
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.hooks import CommandSpec, CommandVerdict, WriteSpec, hookimpl
+from coco.api.files import atomic_write_bytes
+from coco.api.hooks import (
+    CommandSpec,
+    CommandVerdict,
+    RoundCall,
+    TurnNotesSpec,
+    WriteSpec,
+    hookimpl,
+)
+from coco.api.models import Session
+from coco.api.provider import ModelSpec
 from coco.api.tools import Tool, ToolPlugin
-from coco.api.shells import Segment, invocation, segments, shell_name, shell_syntax, shell_text
-from coco.api.text import digest
+from coco.api.shells import (
+    Segment,
+    invocation,
+    segments,
+    shell_executable,
+    shell_name,
+    shell_syntax,
+    shell_text,
+)
 from coco.api.ui import UiSpec
+from coco.tools.ignore import walk_files
+from coco.tools.shell_help import ShellHelp
+from coco.tools.textfile import (
+    DecodeError,
+    TextFile,
+    decode,
+    encode_new,
+    normalize_lf,
+)
 from coco.tools.views import ToolViews
 from coco.tools.web import WebFetchTool
 
@@ -63,8 +92,47 @@ _DRAIN_GRACE = 0.2
 _DIFF_LINES = 30
 
 
+#: Tools whose result carries a file patch the change note reads.
+_CHANGE_TOOLS = frozenset({"write_file", "edit_file"})
+
+
+def _changed_file(
+    tool: str, arguments: str, result: str
+) -> tuple[str, str, int, int] | None:
+    """The (path, verb, added, removed) a finished write/edit result carries,
+    or ``None`` for anything else -- an error, a call that does not name a
+    path, or a result with no patch below its head line."""
+    if tool not in _CHANGE_TOOLS or not result:
+        return None
+    if result.startswith(("(error:", "(invalid arguments:", "(unknown tool:", "(denied")):
+        return None
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return None
+    path = parsed.get("path") if isinstance(parsed, dict) else None
+    if not isinstance(path, str) or not path:
+        return None
+    head, _, patch = result.partition("\n")
+    if not patch.strip():
+        if tool == "write_file" and head.startswith("created "):
+            lines = re.search(r"\((\d+) lines,", head)
+            return path, "created", int(lines[1]) if lines is not None else 0, 0
+        return None
+    added = sum(
+        1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
+    )
+    removed = sum(
+        1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---")
+    )
+    verb = "wrote" if tool == "write_file" else "edited"
+    if tool == "write_file" and head.startswith("created "):
+        verb = "created"
+    return path, verb, added, removed
+
+
 class ToolsConfig(Section, frozen=True):
-    """The ``tools`` section: the built-in toolset's two knobs.
+    """The ``tools`` section: the built-in toolset's knobs.
 
     ``timeout_cap`` is the longest foreground run ``run_command`` accepts, in
     seconds (greater than 0; default 180): a call's ``timeout`` is capped at
@@ -75,11 +143,15 @@ class ToolsConfig(Section, frozen=True):
     ``popd``: the directory is ``cwd``'s to declare) is refused with
     the dedicated tool named, chains included, and the first
     ``command_policy`` verdict wins, so a deployment's own policy outranks
-    the built-in one; false turns every policy off.
+    the built-in one; false turns every policy off. ``shell_help_pages`` is
+    the base URL ``shell_help`` fetches tldr pages from (default the
+    tldr-pages repository's raw tree), so a deployment can point at a mirror
+    or a local cache; an empty string leaves only the machine's own help.
     """
 
     timeout_cap: Annotated[float, msgspec.Meta(gt=0)] = _FOREGROUND_CAP
     intercept_commands: bool = True
+    shell_help_pages: str = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages"
 
 
 #: Shell syntax whose effect cannot be read from the words alone: a
@@ -771,20 +843,18 @@ def _lines(text: str) -> int:
     return len(text.splitlines())
 
 
-def _digest(text: str) -> str:
-    """The first 16 hex digits of the text's sha256: what a read names and an
-    overwrite checks. The text is what ``read_text(errors="replace")``
-    decoded; both sides decode alike, so the two digests compare."""
-    return digest(text, length=16)
+def _digest(raw: bytes) -> str:
+    """The first 16 hex digits of the raw bytes' sha256: what a read names and
+    an overwrite checks. Hashing the bytes, not a decoded view, means a change
+    that only moves bytes still invalidates the token."""
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def _digest_line(text: str) -> str:
-    """The footer a full read ends with: the digest, the line count and the
-    byte count of the whole file, as the model's ``expected_digest``."""
-    return (
-        f"(sha256:{_digest(text)}, {_lines(text)} lines, "
-        f"{len(text.encode('utf-8'))} bytes)"
-    )
+def _digest_line(text: str, raw: bytes) -> str:
+    """The footer a full read ends with: the raw bytes' digest, the decoded
+    text's line count and the file's real byte count (BOM included), as the
+    model's ``expected_digest``."""
+    return f"(sha256:{_digest(raw)}, {_lines(text)} lines, {len(raw)} bytes)"
 
 
 def _digest_arg(raw: Any) -> str:
@@ -821,23 +891,31 @@ def _path_lock(path: Path) -> threading.Lock:
         return _path_locks.setdefault(key, threading.Lock())
 
 
-def _require_fresh(text: str, shown: str, raw: Any) -> None:
-    """Refuse to overwrite a file holding ``text`` unless ``raw`` names its
-    current digest.
+def _write_target(path: Path) -> Path:
+    """Where an atomic write lands: a symlink's target, so the link survives
+    and every name for the file sees the one write."""
+    return path.resolve() if path.is_symlink() else path
 
-    A whole-file write composed from a read the model never made, or a stale
-    one, silently reverts what changed since. Neither refusal prints the
-    digest the file actually has: a leaked value could be handed straight
-    back without a read, defeating the guard, so a valid digest can only come
-    from a successful ``read_file``.
+
+def _require_fresh(raw: bytes, shown: str, raw_expected: Any) -> None:
+    """Refuse to overwrite a file holding ``raw`` bytes unless ``raw_expected``
+    names their current digest.
+
+    The check runs on the bytes as they are on disk, before any decode, so a
+    stale token and an undecodable file are distinct failures. A whole-file
+    write composed from a read the model never made, or a stale one, silently
+    reverts what changed since. Neither refusal prints the digest the file
+    actually has: a leaked value could be handed straight back without a read,
+    defeating the guard, so a valid digest can only come from a successful
+    ``read_file``.
     """
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
+    if raw_expected is None or (isinstance(raw_expected, str) and not raw_expected.strip()):
         raise ValueError(
             f"overwriting {shown} needs expected_digest, the sha256:… value on "
             "the last line of your latest read_file of it; read_file it first"
         )
-    expected = _digest_arg(raw)
-    actual = _digest(text)
+    expected = _digest_arg(raw_expected)
+    actual = _digest(raw)
     if actual != expected:
         raise ValueError(
             f"{shown} changed since your read; read_file {shown} again, then "
@@ -890,23 +968,88 @@ def _after_write(
     return [note for note in answers if note is not None]
 
 
-def _write_result(head: str, diff: str, after: str, notes: list[str]) -> str:
+def _write_result(
+    head: str, diff: str, after: str, raw: bytes, notes: list[str]
+) -> str:
     """A write result: the head line, the diff when there is one, the digest
-    footer, then any after_write notes."""
-    return "\n".join([head, *([diff] if diff else []), _digest_line(after), *notes])
+    footer of the landed bytes, then any after_write notes."""
+    return "\n".join([head, *([diff] if diff else []), _digest_line(after, raw), *notes])
+
+
+def _rebuild_error(
+    error: BaseException, joined: str, combined: str
+) -> BaseException | None:
+    """A fresh error of the same concrete type whose message carries ``joined``,
+    or ``None`` when its constructor cannot reproduce it."""
+    if isinstance(error, OSError) and error.errno is not None:
+        strerror = error.strerror or ""
+        augmented = f"{strerror}\n{joined}" if strerror else joined
+        extra: list[object] = []
+        if error.filename is not None or error.filename2 is not None:
+            extra.append(error.filename)
+            if error.filename2 is not None:
+                extra.extend([None, error.filename2])
+        try:
+            candidate = type(error)(error.errno, augmented, *extra)
+        except Exception:
+            return None
+        if (
+            type(candidate) is type(error)
+            and candidate.errno == error.errno
+            and joined in str(candidate)
+        ):
+            return candidate
+        return None
+    try:
+        candidate = type(error)(combined)
+    except Exception:
+        return None
+    if str(candidate) == combined:
+        return candidate
+    return None
 
 
 def _settle(error: BaseException | None, notes: list[str]) -> None:
     """Re-raise a failed write, the after_write notes riding along on its
-    message when any came back; a write that landed passes through."""
+    message when any came back; a write that landed passes through.
+
+    The error keeps its concrete type: a type that can be rebuilt from the
+    note-bearing message is raised fresh with the original as its cause, and
+    one whose constructor cannot reproduce it keeps the original object with
+    the note attached -- never a generic ``ValueError``. An ``OSError`` keeps
+    its errno, and the note lands in the message the model reads.
+    """
     if error is None:
         return
-    if notes:
-        raise ValueError("\n".join([str(error), *notes])) from error
+    if not notes:
+        raise error
+    joined = "\n".join(notes)
+    combined = "\n".join([str(error), joined])
+    rebuilt = _rebuild_error(error, joined, combined)
+    if rebuilt is not None:
+        raise rebuilt from error
+    if hasattr(error, "add_note"):
+        error.add_note(joined)
+    original: tuple[Any, ...] = error.args
+    if not original:
+        error.args = (combined,)
+    else:
+        head = original[0]
+        if isinstance(head, str):
+            error.args = (combined, *original[1:])
+        elif isinstance(error, OSError) and isinstance(head, int):
+            strerror = (
+                original[1]
+                if len(original) > 1 and isinstance(original[1], str)
+                else ""
+            )
+            augmented = f"{strerror}\n{joined}" if strerror else joined
+            error.args = (head, augmented, *original[2:])
     raise error
 
 
-#: What this process last handed back per file: the content digest and size.
+#: What this process last handed back per file: the raw-byte digest, the
+#: decoded line count and the raw byte count.
 #: A repeat read of an unchanged file answers with a one-line digest instead
 #: of the whole text -- the model already has it -- and ``force=true``
 #: restores the full read after a compaction dropped it from context.
@@ -915,15 +1058,17 @@ _reads_lock = threading.Lock()
 _READS_REMEMBERED = 512
 
 
-def _repeat_read(path: Path, text: str) -> str | None:
-    """The digest line for a repeat read of unchanged content, else ``None``.
+def _repeat_read(path: Path, raw: bytes, text: str) -> str | None:
+    """The digest line for a repeat read of unchanged bytes, else ``None``.
 
-    Remembers this read either way: the next identical read short-circuits.
-    The cache is the process's, which is the session's scope in every drive
-    that runs one conversation per process.
+    The cache key is the raw-byte digest, so a change that decodes to the same
+    text (an added BOM, say) still counts as a fresh read. Remembers this read
+    either way: the next identical read short-circuits. The cache is the
+    process's, which is the session's scope in every drive that runs one
+    conversation per process.
     """
-    digest = _digest(text)
-    entry = (digest, len(text.splitlines()), len(text.encode("utf-8")))
+    digest = _digest(raw)
+    entry = (digest, _lines(text), len(raw))
     key = str(path)
     with _reads_lock:
         previous = _last_reads.get(key)
@@ -1029,13 +1174,16 @@ class ReadFile:
                 self._search, path, shown, arguments["pattern"]
             )
 
-        def read() -> str:
-            return path.read_text(encoding="utf-8", errors="replace")
+        def read() -> TextFile:
+            return decode(path.read_bytes(), shown=shown)
 
-        text = await anyio.to_thread.run_sync(read)
+        decoded = await anyio.to_thread.run_sync(read)
+        text = decoded.text
         full = not {"offset", "limit"} & arguments.keys()
         if full and not arguments.get("force"):
-            repeat = await anyio.to_thread.run_sync(_repeat_read, path, text)
+            repeat = await anyio.to_thread.run_sync(
+                _repeat_read, path, decoded.raw, text
+            )
             if repeat is not None:
                 return repeat
         lines = self._slice(text.splitlines(), arguments)
@@ -1052,7 +1200,7 @@ class ReadFile:
         if full:
             # The digest describes the whole file, clipped or not: it is what
             # an overwrite is checked against.
-            out += ("\n" if out else "") + _digest_line(text)
+            out += ("\n" if out else "") + _digest_line(text, decoded.raw)
         return out
 
     @staticmethod
@@ -1090,7 +1238,7 @@ class ReadFile:
             expr = re.compile(pattern)
         except re.error as exc:
             raise ValueError(f"invalid pattern: {exc}") from exc
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = decode(path.read_bytes(), shown=shown).text
         hits = [
             f"{shown}:{no}: {line}"
             for no, line in enumerate(text.splitlines(), 1)
@@ -1173,42 +1321,53 @@ class WriteFile:
         root = Path.cwd()
         path = root / arguments["path"]
         shown = _display(path, root)
-        content = arguments["content"]
+        content = normalize_lf(arguments["content"])
 
-        def write() -> tuple[str | None, list[str]]:
-            """Write the file under its path lock; answer what it held before
-            and the after_write notes."""
+        def write() -> tuple[str | None, bytes, list[str]]:
+            """Write the file under its path lock; answer what it held before,
+            the bytes that landed and the after_write notes."""
             with _path_lock(path):
                 before: str | None = None
                 error: BaseException | None = None
+                landed: bytes | None = None
                 try:
-                    before = (
-                        path.read_text(encoding="utf-8", errors="replace")
-                        if path.exists()
-                        else None
-                    )
-                    if before is not None:
-                        _require_fresh(before, shown, arguments.get("expected_digest"))
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(content, encoding="utf-8")
+                    try:
+                        raw = path.read_bytes()
+                    except FileNotFoundError:
+                        raw = None
+                    if raw is not None:
+                        try:
+                            _require_fresh(raw, shown, arguments.get("expected_digest"))
+                        except ValueError:
+                            # The hook still sees the text when it can, but the
+                            # refusal stands: freshness is checked before decode
+                            # so a stale token and a binary file stay distinct.
+                            with contextlib.suppress(DecodeError):
+                                before = decode(raw, shown=shown).text
+                            raise
+                        decoded = decode(raw, shown=shown)
+                        before = decoded.text
+                        decoded.check_writable(shown=shown)
+                        landed = decoded.encode(content, shown=shown)
+                    else:
+                        landed = encode_new(content, shown=shown)
+                    atomic_write_bytes(_write_target(path), landed)
                 except Exception as exc:
                     error = exc
                 notes = _after_write(
                     self._notify, self, path, before, None if error else content, error
                 )
             _settle(error, notes)
-            return before, notes
+            assert landed is not None
+            return before, landed, notes
 
-        before, notes = await anyio.to_thread.run_sync(write)
+        before, landed, notes = await anyio.to_thread.run_sync(write)
         # One line, sized the way the transcript reads it: created or
-        # overwritten, how many lines, how many bytes.
+        # overwritten, how many lines, how many real bytes.
         action = "overwrote" if before is not None else "created"
-        head = (
-            f"{action} {shown} "
-            f"({_lines(content)} lines, {len(content.encode('utf-8'))} bytes)"
-        )
+        head = f"{action} {shown} ({_lines(content)} lines, {len(landed)} bytes)"
         diff = _unified(before, content, shown) if before is not None else ""
-        return _write_result(head, diff, content, notes)
+        return _write_result(head, diff, content, landed, notes)
 
 
 def _match_lines(text: str, old: str) -> str:
@@ -1311,22 +1470,26 @@ class EditFile:
         root = Path.cwd()
         path = root / arguments["path"]
         shown = _display(path, root)
-        old = arguments["old_string"]
-        new = arguments["new_string"]
+        old = normalize_lf(arguments["old_string"])
+        new = normalize_lf(arguments["new_string"])
         replace_all = arguments.get("replace_all", False)
         if not isinstance(replace_all, bool):
             raise ValueError("replace_all must be a boolean")
 
-        def apply() -> tuple[str, str, int, list[str]]:
-            """Read, check and write under the path lock; answer the text
-            before, the text after, how many occurrences moved and the
-            after_write notes."""
+        def apply() -> tuple[str, str, bytes, int, list[str]]:
+            """Read, check and write under the path lock; answer the decoded
+            text before, the decoded text after, the landed bytes, how many
+            occurrences moved and the after_write notes."""
             with _path_lock(path):
                 before = after = ""
                 count = 0
+                landed: bytes | None = None
                 error: BaseException | None = None
                 try:
-                    before = path.read_text(encoding="utf-8", errors="replace")
+                    raw = path.read_bytes()
+                    decoded = decode(raw, shown=shown)
+                    before = decoded.text
+                    decoded.check_writable(shown=shown)
                     count = before.count(old)
                     if count == 0:
                         raise ValueError(_edit_miss(before, old, path))
@@ -1336,21 +1499,25 @@ class EditFile:
                             f"{_match_lines(before, old)}); edit needs a unique match"
                         )
                     after = before.replace(old, new)
-                    path.write_text(after, encoding="utf-8")
+                    landed = decoded.encode(after, shown=shown)
+                    atomic_write_bytes(_write_target(path), landed)
                 except Exception as exc:
                     error = exc
                 notes = _after_write(
                     self._notify, self, path, before, None if error else after, error
                 )
             _settle(error, notes)
-            return before, after, count, notes
+            assert landed is not None
+            return before, after, landed, count, notes
 
-        before, after, count, notes = await anyio.to_thread.run_sync(apply)
+        before, after, landed, count, notes = await anyio.to_thread.run_sync(apply)
         delta = f"{_lines(old)} -> {_lines(new)} lines"
         head = f"edited {shown} ({delta})"
         if replace_all:
             head = f"edited {shown} ({count} replaced; {delta})"
-        return _write_result(head, _unified(before, after, shown), after, notes)
+        return _write_result(
+            head, _unified(before, after, shown), after, landed, notes
+        )
 
 
 #: Process-group leaders (the session leader pid) whose group may still have
@@ -1481,7 +1648,7 @@ def _start_job(command: str, cwd: Path) -> _Job:
         log_path = _JOBS_DIR / f"{job_id}.log"
         with log_path.open("wb") as log:
             proc = subprocess.Popen(
-                ["bash", "-c", command],
+                invocation(shell_name(), command, shell_executable()),
                 cwd=cwd,
                 start_new_session=True,
                 stdout=log,
@@ -1602,6 +1769,89 @@ def _work_dir(arguments: Mapping[str, Any]) -> Path:
     return path
 
 
+#: What ``run_command``'s description says about one shell family: how the
+#: family is named, the common commands the dedicated tools answer, how a
+#: directory change reads there, and how to look a command up. Keyed by
+#: ``coco.api.shells``'s family names -- the same names the invocation row
+#: carries -- so the prompt names no shell the runner does not start. The rows
+#: differ where the shells do: a bash line reads with ``cat`` and ``ls``, a
+#: PowerShell one with ``Get-Content`` and ``Get-ChildItem``; only bash's
+#: policy intercepts the write and directory spellings it names, so the
+#: PowerShell row speaks of the dedicated tools' ownership instead of a
+#: refusal. The documentation row is how the shell itself answers "what does
+#: this do": ``man``/``--help``/``help`` under bash, ``Get-Help`` (and the
+#: about_ topics) under PowerShell.
+@dataclass(frozen=True)
+class _ShellPrompt:
+    name: str
+    commands: str
+    directory: str
+    docs: str
+
+
+_SHELL_PROMPTS: Mapping[str, _ShellPrompt] = MappingProxyType(
+    {
+        "bash": _ShellPrompt(
+            name="bash",
+            commands=(
+                "cat, head, tail and grep over files are served through "
+                "read_file, ls through glob, a plain curl through web_fetch; "
+                "shell file writes (>, >>, tee, sed -i, open(..., 'w')) and "
+                "heredoc input are refused -- write the content with "
+                "write_file, edit with edit_file, then run the file."
+            ),
+            directory="a cd, pushd or popd segment is refused",
+            docs=(
+                "look a command up with man <command> or <command> --help, "
+                "and a shell builtin with help <builtin>"
+            ),
+        ),
+        "powershell": _ShellPrompt(
+            name="PowerShell",
+            commands=(
+                "Get-Content and Select-String over files go through "
+                "read_file, Get-ChildItem through glob, Invoke-WebRequest "
+                "through web_fetch; a file write (Set-Content, Add-Content, "
+                "Out-File, Tee-Object, >, >>) or a here-string (@'...'@) "
+                "belongs to write_file or edit_file, then the file runs."
+            ),
+            directory="a cd or Set-Location segment is not how a directory is declared",
+            docs=(
+                "look a command up with Get-Help <command> -Full, list a "
+                "cmdlet's parameters with Get-Help <command> -Parameter *, "
+                "and read a topic with Get-Help about_<topic> -- there is no "
+                "man page for a cmdlet"
+            ),
+        ),
+    }
+)
+
+
+def _run_description(prompt: _ShellPrompt, executable: str = "") -> str:
+    """``run_command``'s description for one shell family: the shared
+    timeout, output and ``cwd`` rules around that family's commands.
+
+    ``executable`` is the configured shell path, named when it is not the
+    family's plain name -- a session on ``/opt/pwsh-bin-7.6/pwsh`` should see
+    which binary its lines go to, not just the family's word for it."""
+    head = f"Run one command line with {prompt.name}"
+    if executable and Path(executable).name != prompt.name.lower():
+        head += f" ({executable})"
+    return (
+        f"{head} and return its exit code, "
+        "stdout and stderr; a non-zero exit is data, not a failure. The "
+        "command runs in cwd -- a directory inside the working tree or the "
+        "system temp directory, the working tree when omitted; to run inside "
+        "a subdirectory set cwd to it (cwd=\"src\" runs in <tree>/src): "
+        f"{prompt.directory}, and every result carries (in <path>). "
+        "Foreground runs default to 60 s and cap at 180 s; a timeout kills "
+        "the process group and keeps the partial output -- for longer work "
+        "pass background=true and read the task with the task tool. The "
+        f"dedicated tools answer the rest: {prompt.commands} To {prompt.docs}. "
+        "Each output stream is clipped past 30000 characters."
+    )
+
+
 class RunCommand:
     """``run_command``: one command in the platform's shell; a non-zero exit
     is data, not failure.
@@ -1652,31 +1902,14 @@ class RunCommand:
         self._policy = policy
         self._servants = dict(servants or {})
         self.name = "run_command"
-        self.description = (
-            "Run one command line with the platform's shell (bash; PowerShell "
-            "on Windows) and return its exit code, stdout and stderr; a "
-            "non-zero exit is data, not a failure. The command runs in "
-            "cwd -- a directory inside the working tree or the system "
-            "temp directory, the working tree when omitted; to run inside a "
-            "subdirectory set cwd to it (cwd=\"src\" runs in "
-            "<tree>/src): a cd, pushd or popd segment is refused, and every "
-            "result carries (in <path>). Foreground runs "
-            "default to 60 s and cap at 180 s; a timeout kills the process "
-            "group and keeps the partial output -- for longer work pass "
-            "background=true and read the task with the task tool. The "
-            "dedicated tools answer the rest: cat, head, tail and grep over "
-            "files are served through read_file, ls through glob, a plain "
-            "curl through web_fetch; shell file writes (>, >>, tee, sed -i, "
-            "open(..., 'w')) and heredoc input are refused -- write the "
-            "content with write_file, edit with edit_file, then run the "
-            "file. Each output stream is clipped past 30000 characters."
-        )
+        shell = _SHELL_PROMPTS[shell_name()]
+        self.description = _run_description(shell, shell_executable())
         self.parameters: Mapping[str, Any] = {
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "one command line for the platform shell",
+                    "description": f"one command line for {shell.name}",
                 },
                 "timeout": {
                     "type": "number",
@@ -1736,7 +1969,7 @@ class RunCommand:
                 )
                 timeout = self._timeout_cap
 
-        command = invocation(shell_name(), arguments["command"])
+        command = invocation(shell_name(), arguments["command"], shell_executable())
         # The command runs in its own session so the timeout can kill the
         # whole tree: killing the direct child alone leaves a pipeline's
         # members (``... | grep ...``) orphaned and running.
@@ -1949,17 +2182,37 @@ class Glob:
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         root = Path.cwd()
-
-        def scan() -> list[Path]:
-            return [p for p in sorted(root.glob(arguments["pattern"])) if p.is_file()]
-
-        matches = await anyio.to_thread.run_sync(scan)
-        clipped = len(matches) > _GLOBS
-        if clipped:
-            matches = matches[:_GLOBS]
-        if not matches:
+        pattern = arguments["pattern"]
+        if not pattern:
+            raise ValueError("Unacceptable pattern: ''")
+        if PurePosixPath(pattern).is_absolute():
+            raise NotImplementedError("Non-relative patterns are unsupported")
+        if pattern.endswith("/"):
+            # A trailing slash matches directories only, and glob lists files.
             return "(no matches)"
-        lines = [_display(p, root) for p in matches]
+
+        def scan() -> tuple[list[Path], bool]:
+            # The walk prunes ignored directories before reading them, so a
+            # literal pattern such as ``.venv/**/*.py`` still cannot list one,
+            # and it is lazy: the cap stops it without materializing the tree.
+            def matches(path: Path) -> bool:
+                return PurePosixPath(path.relative_to(root).as_posix()).full_match(pattern)
+
+            matches_found: list[Path] = []
+            stopped = False
+            for path in walk_files(root):
+                if not matches(path):
+                    continue
+                if len(matches_found) >= _GLOBS:
+                    stopped = True
+                    break
+                matches_found.append(path)
+            return matches_found, stopped
+
+        matches_found, clipped = await anyio.to_thread.run_sync(scan)
+        if not matches_found:
+            return "(no matches)"
+        lines = [_display(p, root) for p in matches_found]
         if clipped:
             lines.append(f"(stopped at {_GLOBS} entries)")
         return "\n".join(lines)
@@ -2006,46 +2259,93 @@ class Grep:
         root = Path.cwd()
         base = root / arguments.get("path", ".")
 
-        def files() -> list[Path]:
+        def candidates() -> Iterator[Path]:
+            # An explicitly named file is searched as given: ignore rules
+            # exist for tree walks, not for a path the caller chose. A
+            # directory is a trusted search root (a symlink to a directory is
+            # entered once as that root); the cap counts filtered files.
             if base.is_file():
-                return [base]
-            return [p for p in sorted(base.rglob("*")) if p.is_file()]
+                source: Iterable[Path] = (base,)
+            else:
+                source = walk_files(base)
+            yield from islice(source, _FILES)
 
-        found = await anyio.to_thread.run_sync(files)
-        candidates = found[:_FILES]
+        iterator = candidates()
         hits: list[str] = []
-        skipped = 0
-        for file in candidates:
-            if len(hits) >= _HITS:
-                break
+        oversized = 0
+        undecodable = 0
+        unreadable = 0
+        stopped = False
 
-            def scan(path: Path = file) -> tuple[list[str], bool]:
+        def pull() -> Path | None:
+            return next(iterator, None)
+
+        def scan(path: Path, remaining: int) -> tuple[list[str], str | None, bool]:
+            mark = _display(path, root)
+            try:
                 if path.stat().st_size > _FILE_BYTES:
-                    return [], True
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                mark = _display(path, root)
-                return [
-                    f"{mark}:{no}: {line.strip()}"
-                    for no, line in enumerate(lines, 1)
-                    if pattern.search(line)
-                ], False
+                    return [], "oversized", False
+                raw = path.read_bytes()
+                decoded = decode(raw, shown=mark)
+            except OSError:
+                return [], "unreadable", False
+            except DecodeError:
+                return [], "undecodable", False
+            lines = decoded.text.splitlines()
+            matched: list[str] = []
+            for index, line in enumerate(lines, 1):
+                if pattern.search(line):
+                    matched.append(f"{mark}:{index}: {line.strip()}")
+                    if len(matched) == remaining:
+                        cut = any(pattern.search(later) for later in lines[index:])
+                        return matched, None, cut
+            return matched, None, False
 
-            matched, over = await anyio.to_thread.run_sync(scan)
-            if over:
-                skipped += 1
+        while len(hits) < _HITS:
+            file = await anyio.to_thread.run_sync(pull)
+            if file is None:
+                break
+            matched, status, cut = await anyio.to_thread.run_sync(
+                scan, file, _HITS - len(hits)
+            )
+            if status == "oversized":
+                oversized += 1
+                continue
+            if status == "undecodable":
+                undecodable += 1
+                continue
+            if status == "unreadable":
+                unreadable += 1
                 continue
             hits.extend(matched)
-        stopped = len(hits) > _HITS
-        if stopped:
-            hits = hits[:_HITS]
+            if cut:
+                stopped = True
         lines = hits or ["(no matches)"]
         notes = []
         if stopped:
             notes.append(f"(stopped at {_HITS} hits)")
-        if skipped:
-            notes.append(
-                f"(skipped {skipped} oversized file{'s' if skipped > 1 else ''})"
-            )
+        if oversized or undecodable or unreadable:
+            parts = []
+            if oversized:
+                parts.append(
+                    f"{oversized} oversized file{'s' if oversized > 1 else ''}"
+                )
+            if undecodable:
+                parts.append(
+                    f"{undecodable} binary or undecodable file{'s' if undecodable > 1 else ''}"
+                )
+            if unreadable:
+                parts.append(
+                    f"{unreadable} unreadable file{'s' if unreadable > 1 else ''}"
+                )
+            if len(parts) == 1:
+                notes.append(f"(skipped {parts[0]})")
+            else:
+                total = oversized + undecodable + unreadable
+                notes.append(
+                    f"(skipped {total} file{'s' if total > 1 else ''}: "
+                    f"{', '.join(parts)})"
+                )
         return "\n".join([*lines, *notes])
 
 
@@ -2063,6 +2363,43 @@ class CodingTools(ToolPlugin):
         self._tools: tuple[Tool, ...] | None = None
         self._policy: Callable[[str, Path], CommandVerdict | None] | None = None
         self._after_write: AfterWrite | None = None
+        #: Per session, the changed files already reported to the model:
+        #: path -> (verb, added, removed). ``turn_notes`` speaks only when a
+        #: round's numbers differ from what this map holds.
+        self._reported_changes: dict[str, dict[str, tuple[str, int, int]]] = {}
+
+    @hookimpl
+    def turn_notes(
+        self, session: Session, spec: ModelSpec, calls: Sequence[RoundCall]
+    ) -> str | None:
+        """Tell the model which files the previous round wrote or edited.
+
+        The loop consults ``turn_notes`` before every model call and stages
+        the text on that call only, so the note guides the next step without
+        landing in the ledger. A path is mentioned again only after another
+        write changes its counts; the turn's first call sees no calls and
+        says nothing. The note names facts the model can verify -- the patch
+        itself stays in the tool result the user reviews.
+        """
+        reported = self._reported_changes.setdefault(session.id, {})
+        fresh: list[str] = []
+        for executed in calls:
+            change = _changed_file(executed.call.name, executed.call.arguments, executed.result)
+            if change is None:
+                continue
+            path, verb, added, removed = change
+            signature = (verb, added, removed)
+            if reported.get(path) == signature:
+                continue
+            reported[path] = signature
+            fresh.append(f"- {path} ({verb}, +{added} -{removed})")
+        if not fresh:
+            return None
+        return (
+            "Files changed this turn:\n"
+            + "\n".join(fresh)
+            + "\nReview the result and mention the changed files in your reply."
+        )
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension points, then read the ``tools`` section."""
@@ -2071,6 +2408,9 @@ class CodingTools(ToolPlugin):
         ctx.register_hookspecs(CommandSpec)
         ctx.register_hookspecs(WriteSpec)
         ctx.register_hookspecs(UiSpec)
+        # The changed-file note works in any assembly that has the tools,
+        # not only where the plan plugin already declared the spec.
+        ctx.register_hookspecs(TurnNotesSpec)
         await super().setup(ctx)
         ctx.register_hooks(ToolViews())
         cfg = ctx.config(ToolsConfig)
@@ -2090,6 +2430,7 @@ class CodingTools(ToolPlugin):
         # The write tools' post-write point: absent until a consumer registers
         # an implementation, so the getattr guard is what keeps it optional.
         self._after_write = getattr(ctx.hook, "after_write", None)
+        self._shell_help_pages = ctx.config(ToolsConfig).shell_help_pages
         self._tools = None
 
     @hookimpl
@@ -2119,6 +2460,7 @@ class CodingTools(ToolPlugin):
         if self._tools is None:
             read = ReadFile()
             glob = Glob()
+            fetch = WebFetchTool()
             self._tools = (
                 read,
                 WriteFile(notify=self._after_write),
@@ -2126,11 +2468,20 @@ class CodingTools(ToolPlugin):
                 RunCommand(
                     self._timeout_cap,
                     policy=self._policy,
-                    servants={"read_file": read, "glob": glob, "web_fetch": WebFetchTool()},
+                    servants={"read_file": read, "glob": glob, "web_fetch": fetch},
                 ),
                 Task(),
                 glob,
                 Grep(),
+                # The tldr page fetch is the same ``web_fetch`` the command
+                # policy serves a plain ``curl`` through: one fetch object per
+                # assembly, and the fetching stays that tool's.
+                ShellHelp(
+                    shell_executable(),
+                    shell_name(),
+                    self._shell_help_pages,
+                    fetch=fetch.run,
+                ),
             )
         return self._tools
 

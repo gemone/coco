@@ -8,6 +8,7 @@ import sys
 
 import pytest
 from coco.api.config import AppConfig
+from coco.tools import web as web_module
 from coco.tools.web import WebFetchPlugin, WebFetchTool, WebSearchTool
 
 from conftest import real_ctx, write_credentials
@@ -215,3 +216,55 @@ async def test_the_key_precedence_inline_then_credential_then_env(coco_home, mon
     write_credentials(coco_home, brave="from-credentials")
 
     assert await resolved_key(coco_home, section, monkeypatch, env) == expected
+
+
+async def test_the_fetch_presents_a_browser_reader(monkeypatch):
+    """A reader's UA and language: the tool UA met DuckDuckGo's bot challenge
+    and localized search pages, so the default request must not look like a
+    crawler."""
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self):
+            return b"ok"
+
+    def urlopen(request, timeout):
+        seen["headers"] = request.headers
+        return Response()
+
+    monkeypatch.setattr(web_module.urllib.request, "urlopen", urlopen)
+
+    assert web_module._http_get("https://example.com") == "ok"
+    headers = seen["headers"]
+    assert "Mozilla/5.0" in headers["User-agent"]
+    assert headers["Accept-language"] == "en-US,en;q=0.9"
+
+
+async def test_a_lite_challenge_falls_back_to_bing():
+    """DuckDuckGo challenges datacenter addresses; the keyless path reads
+    Bing's organic results instead of losing search entirely. Titles lose
+    their tags and entities, and repeated addresses collapse."""
+    challenge = "<div class=anomaly-modal>duck</div>"
+    bing = (
+        '<li class="b_algo"><h2><a href="https://a.example/?x=1&amp;y=2">'
+        'Alpha &#183; <b>bold</b></a></h2></li>'
+        '<li class="b_algo"><h2><a href="https://a.example/?x=1&amp;y=2">'
+        'Again</a></h2></li>'
+        '<li class="b_algo"><h2><a href="https://b.example/">Beta</a></h2></li>'
+    )
+
+    def get(url, headers=None):
+        return challenge if "duckduckgo" in url else bing
+
+    out = await WebSearchTool(get=get).run({"query": "x"})
+
+    assert out.splitlines() == [
+        "Alpha · bold — https://a.example/?x=1&y=2",
+        "Beta — https://b.example/",
+    ]

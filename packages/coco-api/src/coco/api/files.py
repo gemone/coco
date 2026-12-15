@@ -1,4 +1,4 @@
-"""One atomic text write and one file digest for the contract's callers.
+"""One atomic write and one file digest for the contract's callers.
 
 A write goes through a sibling temp file and ``os.replace``: a crash mid-write
 leaves the previous file intact, and a reader never sees a truncated one. An
@@ -14,8 +14,8 @@ import tempfile
 from pathlib import Path
 
 
-def atomic_write(path: Path, data: str) -> None:
-    """Write ``data`` to ``path`` as UTF-8 through a sibling temp file.
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` through a sibling temp file.
 
     Parent directories are created. An existing file keeps its mode; a new one
     is 0600. A failure removes the temp file before the exception propagates.
@@ -23,7 +23,7 @@ def atomic_write(path: Path, data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         if path.exists():
             Path(tmp).chmod(stat.S_IMODE(path.stat().st_mode))
@@ -32,6 +32,15 @@ def atomic_write(path: Path, data: str) -> None:
         with contextlib.suppress(OSError):
             Path(tmp).unlink()
         raise
+
+
+def atomic_write(path: Path, data: str) -> None:
+    """Write ``data`` to ``path`` as UTF-8 through a sibling temp file.
+
+    Parent directories are created. An existing file keeps its mode; a new one
+    is 0600. A failure removes the temp file before the exception propagates.
+    """
+    atomic_write_bytes(path, data.encode("utf-8"))
 
 
 def file_digest(path: Path, *, length: int | None = None) -> str:

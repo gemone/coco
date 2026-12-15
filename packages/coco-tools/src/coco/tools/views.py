@@ -163,7 +163,7 @@ def _write_file(
     if (written := _WRITE_RESULT.fullmatch(head)) is not None:
         meta = f"{written[1]} ({written[2]} lines, {written[3]} bytes)"
     body, meta = _fold(rest, meta)
-    return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=body)
+    return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=body, syntax="diff")
 
 
 #: The first line of the results ``write_file`` and ``edit_file`` answer
@@ -216,7 +216,7 @@ def _edit_file(
                 )
             )
         body = body or None
-    return ToolView(headline=clip(path, _HEADLINE_CHARS), meta=meta, body=body)
+    return ToolView(headline=clip(path, _HEADLINE_CHARS), meta=meta, body=body, syntax="diff")
 
 
 def _glob(
@@ -315,6 +315,7 @@ def _run_command(
             meta=f"→ {served[1]}",
             body=_ran_in(where, tail or None),
             duration=duration,
+            syntax="text",
         )
     if first.startswith("task ") and first.endswith(": running"):
         return ToolView(
@@ -322,6 +323,7 @@ def _run_command(
             meta=first,
             body=_ran_in(where, None),
             duration=duration,
+            syntax="text",
         )
     lines = result.splitlines()
     if (timed_out := _TIMED_OUT.search(result)) is not None:
@@ -331,6 +333,7 @@ def _run_command(
             body=_ran_in(where, _command_body(lines)),
             failed=True,
             duration=duration,
+            syntax="text",
         )
     exit_line = next((match for line in lines if (match := _EXIT.match(line))), None)
     if exit_line is not None:
@@ -341,8 +344,11 @@ def _run_command(
             body=_ran_in(where or exit_line[2] or "", _command_body(lines)),
             failed=code != 0,
             duration=duration,
+            syntax="text",
         )
-    return ToolView(headline=clip(headline, _HEADLINE_CHARS), duration=duration)
+    return ToolView(
+        headline=clip(headline, _HEADLINE_CHARS), duration=duration, syntax="text"
+    )
 
 
 #: The result shapes ``run_command`` answers with. A served line names the
@@ -483,6 +489,33 @@ def _web_search(
     )
 
 
+#: The source tag ``shell_help`` leads a result with: ``[man] ls``, ``[help]
+#: cd``, ``[Get-Help] Get-ChildItem``, ``[tldr: common/ls.md]``.
+_HELP_SOURCE = re.compile(r"^\[([^\]]+)\] ?(.*)")
+
+
+def _shell_help(
+    arguments: Mapping[str, Any], result: str | None, duration: float | None
+) -> ToolView:
+    """The rail row for ``shell_help``: the command as headline, the source
+    it was read from as the status, the documentation as the folded body."""
+    headline = str(arguments.get("command", ""))
+    early = _convention(headline, result, duration)
+    if early is not None:
+        return early
+    assert isinstance(result, str)
+    first = result.partition("\n")[0]
+    source = _HELP_SOURCE.fullmatch(first)
+    meta = f"via {source[1]}" if source is not None else ""
+    return ToolView(
+        headline=clip(headline, _HEADLINE_CHARS),
+        meta=meta,
+        body=result,
+        duration=duration,
+        syntax="text",
+    )
+
+
 #: The built-in and web dispatch tables: a name the module knows gets its
 #: view, any other name declines to the generic rail.
 _BUILTIN_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None], ToolView]] = {
@@ -493,6 +526,7 @@ _BUILTIN_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None]
     "task": _task,
     "glob": _glob,
     "grep": _grep,
+    "shell_help": _shell_help,
 }
 
 _WEB_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None], ToolView]] = {

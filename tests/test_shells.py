@@ -15,8 +15,10 @@ from coco.api.shells import (
     SEPARATORS,
     Segment,
     blanked,
+    family,
     invocation,
     segments,
+    shell_executable,
     shell_name,
     shell_syntax,
     shell_text,
@@ -27,10 +29,69 @@ pytestmark = pytest.mark.anyio
 
 def test_the_platform_picks_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
     """``os.name == "nt"`` speaks PowerShell; everything else bash."""
+    monkeypatch.delenv("COCO_SHELL", raising=False)
     monkeypatch.setattr("os.name", "nt")
     assert shell_name() == "powershell"
     monkeypatch.setattr("os.name", "posix")
     assert shell_name() == "bash"
+
+
+def test_the_configured_shell_wins_over_the_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``COCO_SHELL`` is how a session on POSIX says it speaks PowerShell (or
+    zsh): the platform cannot see the terminal it was started from."""
+    monkeypatch.setattr("os.name", "posix")
+    for configured, expected in (
+        ("pwsh", "powershell"),
+        ("powershell", "powershell"),
+        ("/opt/pwsh-bin-7.6/pwsh", "powershell"),
+        ("zsh", "bash"),
+        ("/bin/sh", "bash"),
+    ):
+        monkeypatch.setenv("COCO_SHELL", configured)
+        assert shell_name() == expected, configured
+
+
+def test_a_shell_path_reads_as_its_family() -> None:
+    """A path is matched on its basename, POSIX or Windows spelling, so a
+    configured binary names the family whose row and invocation it gets."""
+    assert family("/opt/pwsh-bin-7.6/pwsh") == "powershell"
+    assert family("C:\\Program Files\\PowerShell\\7\\pwsh.exe") == "powershell"
+    assert family("/bin/zsh") == "bash"
+    assert family("bash") == "bash"
+    assert family("powershell") == "powershell"
+
+
+def test_an_unsupported_shell_is_refused_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shell outside the table is a configuration error naming the
+    supported families -- never a silent bash."""
+    monkeypatch.setenv("COCO_SHELL", "fish")
+    with pytest.raises(ValueError, match=r"unsupported shell 'fish'; supported: bash"):
+        shell_name()
+
+
+def test_the_configured_path_is_the_started_executable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A configured name or path is what the invocation starts, so a box
+    with ``pwsh`` and no ``powershell`` still runs PowerShell."""
+    import shutil
+
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    bash = shutil.which("bash") or "bash"
+    assert shell_executable() == bash
+    assert invocation("bash", "echo hi", shell_executable()) == [bash, "-c", "echo hi"]
+
+    # A path that is not an executable is refused where it is read.
+    monkeypatch.setenv("COCO_SHELL", "/nonexistent/pwsh")
+    with pytest.raises(ValueError, match="no such executable"):
+        shell_executable()
+
+
+def test_the_unconfigured_shell_keeps_its_plain_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing configured: the family's own name, for ``PATH`` to resolve."""
+    monkeypatch.delenv("COCO_SHELL", raising=False)
+    monkeypatch.setattr("os.name", "posix")
+    assert shell_executable() == "bash"
+    monkeypatch.setattr("os.name", "nt")
+    assert shell_executable() == "powershell"
 
 
 def test_the_invocations_carry_no_shell_startup() -> None:
@@ -182,3 +243,77 @@ def test_shell_text_keeps_the_quotes() -> None:
 
 def test_a_segment_defaults_to_unpiped() -> None:
     assert Segment("git push") == Segment("git push", piped=False)
+
+
+def test_the_docs_row_is_the_shell_s_own_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each family's documentation lookup differs: ``man``/``--help``/``help``
+    is POSIX, ``Get-Help`` is PowerShell -- the prompt names only its own."""
+    from coco.tools import builtin
+
+    assert "man <command> or <command> --help" in builtin._SHELL_PROMPTS["bash"].docs
+    assert "help <builtin>" in builtin._SHELL_PROMPTS["bash"].docs
+    assert "Get-Help" not in builtin._SHELL_PROMPTS["bash"].docs
+
+    docs = builtin._SHELL_PROMPTS["powershell"].docs
+    assert "Get-Help <command> -Full" in docs
+    assert "Get-Help <command> -Parameter *" in docs
+    assert "Get-Help about_<topic>" in docs
+    assert "man <command>" not in docs
+    assert "there is no man page for a cmdlet" in docs
+
+    for prompt in builtin._SHELL_PROMPTS.values():
+        assert prompt.docs in builtin._run_description(prompt)
+
+
+async def test_the_run_command_prompt_speaks_the_platform_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The description and the ``command`` parameter name the shell the
+    runner will actually start: bash's common commands on POSIX,
+    PowerShell's cmdlets on Windows, and no shell the platform does not run."""
+    from coco.tools import builtin
+
+    monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "bash")
+    monkeypatch.setattr("coco.tools.builtin.shell_executable", lambda: "bash")
+    bash = builtin.RunCommand()
+    assert "with bash" in bash.description
+    assert "cat, head, tail and grep" in bash.description
+    assert "ls through glob" in bash.description
+    assert "cd, pushd or popd segment is refused" in bash.description
+    assert "man <command>" in bash.description
+    assert "Get-Help" not in bash.description
+    assert "Get-ChildItem" not in bash.description
+    assert bash.parameters["properties"]["command"]["description"] == "one command line for bash"
+
+    monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "powershell")
+    monkeypatch.setattr("coco.tools.builtin.shell_executable", lambda: "pwsh")
+    ps = builtin.RunCommand()
+    assert "with PowerShell" in ps.description
+    assert "Get-Content and Select-String" in ps.description
+    assert "Get-ChildItem through glob" in ps.description
+    assert "Invoke-WebRequest through web_fetch" in ps.description
+    assert "Set-Content" in ps.description
+    assert "Get-Help <command> -Full" in ps.description
+    assert "man page" in ps.description
+    assert "heredoc input are refused" not in ps.description
+    assert "cat, head, tail and grep" not in ps.description
+    assert ps.parameters["properties"]["command"]["description"] == "one command line for PowerShell"
+    # The shared facts stay in both rows.
+    for description in (bash.description, ps.description):
+        assert "180 s" in description
+        assert "background=true" in description
+        assert "30000 characters" in description
+
+
+def test_the_prompt_names_a_configured_shell_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shell configured by path is named in the description -- the session
+    should see which binary its lines go to, not just the family's word."""
+    from coco.tools import builtin
+
+    monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "powershell")
+    monkeypatch.setattr(
+        "coco.tools.builtin.shell_executable", lambda: "/opt/pwsh-bin-7.6/pwsh"
+    )
+    description = builtin.RunCommand().description
+    assert "with PowerShell (/opt/pwsh-bin-7.6/pwsh)" in description
+    # The plain family name is not repeated as a path.
+    monkeypatch.setattr("coco.tools.builtin.shell_executable", lambda: "powershell")
+    assert "with PowerShell and" in builtin.RunCommand().description

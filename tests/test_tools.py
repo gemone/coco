@@ -663,10 +663,10 @@ async def test_grep_skips_oversized_files_and_notes_them(tmp_path, monkeypatch):
     assert out == "small.txt:1: alpha\n(skipped 1 oversized file)"
 
 
-async def test_the_agent_profile_aggregates_the_seven_tools_through_the_hook(coco_home):
-    """Entry point -> hookimpl -> aggregation: the ``tools`` plugin rides the
-    agent profile, its hookimpl registers during setup, and the aggregated
-    hook call yields the wire names."""
+async def test_the_agent_profile_aggregates_its_tools_through_the_hook(coco_home):
+    """Entry point -> hookimpl -> aggregation: the ``tools`` and ``web-fetch``
+    plugins ride the agent profile, their hookimpls register during setup, and
+    the aggregated hook call yields the wire names."""
     plan = plan_for(load(), profile="agent")
 
     async with assembly(plan) as (ctx, asm):
@@ -680,8 +680,11 @@ async def test_the_agent_profile_aggregates_the_seven_tools_through_the_hook(coc
         "grep",
         "read_file",
         "run_command",
+        "shell_help",
         "skill",
         "task",
+        "web_fetch",
+        "web_search",
         "write_file",
     ]
 

@@ -51,6 +51,11 @@ class ToolView:
     #: formats it and appends it to ``meta``.
     duration: float | None = None
 
+    #: The pygments lexer the folded body reads best in -- ``diff`` for a
+    #: write's patch, ``text`` for command output. Empty lets the host infer
+    #: from the tool or the body.
+    syntax: str = ""
+
 
 class UiSpec:
     """Extension point: how one tool call looks on a front's rail.

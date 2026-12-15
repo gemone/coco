@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 import anyio
-import trafilatura
+lazy import trafilatura
 
 from coco.api.config import Section
 from coco.api.context import Context
@@ -36,7 +36,14 @@ from coco.tools.views import WebViews
 #: How much raw HTML the no-content fallback keeps: enough to see the shell's
 #: shape, never enough to bury the model.
 _FALLBACK_CHARS = 2000
-_USER_AGENT = "coco-tools/0.1"
+#: A browser UA and language get the page a reader would see: the tool UA met
+#: DuckDuckGo's bot challenge and localized result pages.
+_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+_ACCEPT = "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8"
+_ACCEPT_LANGUAGE = "en-US,en;q=0.9"
 #: The legacy environment lever for the Brave key, read only when neither
 #: the inline key nor the named credential supplies one.
 _BRAVE_ENV = "BRAVE_API_KEY"
@@ -46,7 +53,15 @@ _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
     """The page body as text; connection and HTTP failures name the URL."""
-    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, **(headers or {})})
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": _ACCEPT,
+            "Accept-Language": _ACCEPT_LANGUAGE,
+            **(headers or {}),
+        },
+    )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.read().decode("utf-8", errors="replace")
@@ -142,8 +157,9 @@ class WebFetchTool:
             "and a 2000-character head of the raw HTML: retry with "
             "render=true when the text only appears after JavaScript runs "
             "(needs the render extra; without it the error names how to "
-            "enable it). An HTTP error names the URL and the status. Fetching "
-            "belongs here, never to curl or wget in run_command."
+            "enable it). An HTTP error names the URL and the status. Use "
+            "web_search to find a URL; this tool reads one you already have, "
+            "and fetching belongs here, never to curl or wget in run_command."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -255,7 +271,8 @@ class WebSearchTool:
             "Search the web and return the top results as 'title — url' "
             "lines -- titles and addresses only, no page text: web_fetch a "
             "result to read it. Without a Brave key configured the keyless "
-            "backend is best-effort, and its error names what to configure."
+            "backend is best-effort: DuckDuckGo Lite, then Bing, and when "
+            "both refuse the error names what to configure."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -274,7 +291,17 @@ class WebSearchTool:
             body = await anyio.to_thread.run_sync(self._brave, query, count)
             return _brave_results(body, count)
         body = await anyio.to_thread.run_sync(self._duckduckgo, query)
-        return _lite_results(body, count)
+        try:
+            return _lite_results(body, count)
+        except ValueError as challenge:
+            # DuckDuckGo challenges datacenter addresses; Bing serves a plain
+            # result page to the same reader, so the keyless path degrades to
+            # it instead of losing search entirely.
+            body = await anyio.to_thread.run_sync(self._bing, query, count)
+            lines = _bing_results(body, count)
+            if lines:
+                return lines
+            raise challenge
 
     def _brave(self, query: str, count: int) -> str:
         url = (
@@ -292,6 +319,13 @@ class WebSearchTool:
 
     def _duckduckgo(self, query: str) -> str:
         url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote_plus(query)
+        return self._get(url, headers={"User-Agent": _USER_AGENT})
+
+    def _bing(self, query: str, count: int) -> str:
+        url = (
+            "https://www.bing.com/search?q="
+            f"{urllib.parse.quote_plus(query)}&count={count}&setlang=en&cc=us"
+        )
         return self._get(url, headers={"User-Agent": _USER_AGENT})
 
 
@@ -329,3 +363,25 @@ def _lite_results(body: str, count: int) -> str:
         if len(lines) >= count:
             break
     return "\n".join(lines) if lines else "(web_search: no results)"
+
+
+def _bing_results(body: str, count: int) -> str:
+    """The Bing result page as 'title — url' lines; empty when the page is a
+    challenge or carries no organic results, so the caller keeps its error."""
+    seen: set[str] = set()
+    lines: list[str] = []
+    for block in re.findall(r'<li class="b_algo".*?</li>', body, re.DOTALL):
+        match = re.search(
+            r'<h2[^>]*><a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL
+        )
+        if match is None:
+            continue
+        url = html.unescape(match[1])
+        title = " ".join(html.unescape(re.sub(r"<[^>]+>", "", match[2])).split())
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        seen.add(url)
+        lines.append(f"{title} — {url}")
+        if len(lines) >= count:
+            break
+    return "\n".join(lines)
