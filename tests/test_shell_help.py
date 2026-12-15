@@ -7,9 +7,19 @@ machine lookup is monkeypatched for the same reason -- a test box may or may
 not have ``man``, and neither answer should change what the tool does.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from coco.tools import shell_help
-from coco.tools.shell_help import ShellHelp, _command_name, _tldr_urls, _trim
+from coco.tools.shell_help import (
+    ShellHelp,
+    _command_name,
+    _is_bash,
+    _local_bash,
+    _local_powershell,
+    _tldr_urls,
+    _trim,
+)
 from coco.tools.views import ToolViews
 
 pytestmark = pytest.mark.anyio
@@ -88,6 +98,7 @@ async def test_a_powershell_answer_is_labelled_get_help(monkeypatch):
 async def test_a_missing_page_falls_through_the_contexts(monkeypatch):
     """``common`` is tried before ``linux``, and the first hit wins; the page
     that answered is the one the result names."""
+    monkeypatch.setattr(shell_help.sys, "platform", "linux")
     monkeypatch.setattr(shell_help, "_local", lambda executable, name, shell: "")
     fetch = Fetch(**{"linux/ripgrep.md": PAGE})
     out = await help_tool(fetch).run({"command": "ripgrep"})
@@ -142,7 +153,8 @@ def test_a_long_page_is_trimmed_at_a_line_boundary():
     assert len(out) <= 400 + 40
 
 
-def test_the_page_urls_follow_the_family_contexts():
+def test_the_page_urls_follow_the_family_contexts(monkeypatch):
+    monkeypatch.setattr(shell_help.sys, "platform", "linux")
     assert _tldr_urls("LS", "bash", PAGES) == [
         f"{PAGES}/common/ls.md",
         f"{PAGES}/linux/ls.md",
@@ -171,3 +183,94 @@ def test_an_error_result_is_a_failed_view():
     )
     assert view is not None
     assert view.failed is True
+
+
+def test_a_bash_executable_is_recognised_by_its_stem(monkeypatch):
+    """``bash.exe`` and a full path to it are bash itself, not only the bare
+    POSIX name."""
+    assert _is_bash("bash")
+    assert _is_bash("/usr/bin/bash")
+    assert _is_bash(r"C:\Program Files\Git\bin\bash.exe")
+    assert _is_bash("BASH.EXE")
+    assert not _is_bash("/bin/sh")
+
+
+def test_local_bash_decodes_as_utf8_and_accepts_bash_exe(monkeypatch):
+    """The local help subprocess decodes as UTF-8 with replacement, so a
+    Windows locale cannot garble output or raise through; ``bash.exe`` reaches
+    the builtin help path."""
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout="cd: cd [-L|[-P")
+
+    monkeypatch.setattr(shell_help.subprocess, "run", fake_run)
+
+    out = _local_bash(r"C:\Program Files\Git\bin\bash.exe", "cd")
+
+    assert out == "cd: cd [-L|[-P"
+    assert calls[0][0][0] == r"C:\Program Files\Git\bin\bash.exe"
+    assert calls[0][1]["encoding"] == "utf-8"
+    assert calls[0][1]["errors"] == "replace"
+
+
+def test_local_lookup_treats_a_decode_failure_as_unavailable(monkeypatch):
+    """A decode error from the local subprocess is reported as no local help,
+    never propagated past the tool."""
+
+    def broken_run(_argv, **_kwargs):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")
+
+    monkeypatch.setattr(shell_help.subprocess, "run", broken_run)
+    monkeypatch.setattr(shell_help.shutil, "which", lambda name: None)
+
+    assert _local_bash("/bin/bash", "cd") == ""
+    assert _local_powershell("pwsh", "Get-Item") == ""
+
+
+def test_local_powershell_sets_utf8_console_encoding_and_decodes_it(monkeypatch):
+    """PowerShell is asked for UTF-8 console output before Get-Help, and the
+    subprocess decodes as UTF-8 with replacement."""
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout="NAME\n    Get-Item")
+
+    monkeypatch.setattr(shell_help.subprocess, "run", fake_run)
+
+    out = _local_powershell("pwsh", "Get-Item")
+
+    assert out == "NAME\n    Get-Item"
+    command = calls[0][0][-1]
+    assert "[Console]::OutputEncoding=[Text.Encoding]::UTF8" in command
+    assert "Get-Help 'Get-Item' -Full" in command
+    assert calls[0][1]["encoding"] == "utf-8"
+    assert calls[0][1]["errors"] == "replace"
+
+
+def test_macos_bash_pages_include_the_osx_context(monkeypatch):
+    """On macOS the bash lookup tries ``osx`` after ``common``; other hosts
+    are unaffected."""
+    monkeypatch.setattr(shell_help.sys, "platform", "darwin")
+    assert _tldr_urls("LS", "bash", PAGES) == [
+        f"{PAGES}/common/ls.md",
+        f"{PAGES}/osx/ls.md",
+        f"{PAGES}/linux/ls.md",
+    ]
+    assert _tldr_urls("Get-Item", "powershell", PAGES) == [
+        f"{PAGES}/windows/get-item.md",
+        f"{PAGES}/common/get-item.md",
+    ]
+
+
+async def test_a_macos_page_is_fetched_from_osx(monkeypatch):
+    monkeypatch.setattr(shell_help.sys, "platform", "darwin")
+    monkeypatch.setattr(shell_help, "_local", lambda executable, name, shell: "")
+    fetch = Fetch(**{"osx/ls.md": PAGE})
+
+    out = await help_tool(fetch).run({"command": "ls"})
+
+    assert out.startswith("[tldr: osx/ls.md]")
+    assert fetch.urls == [f"{PAGES}/common/ls.md", f"{PAGES}/osx/ls.md"]

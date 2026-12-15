@@ -14,8 +14,9 @@ Two sources, in order:
    when it is installed and has the topic.
 2. The tldr pages, fetched as Markdown from the tldr-pages tree, when the
    local lookup has nothing. A PowerShell command lives in ``pages/windows/``;
-   a POSIX one in ``pages/common/`` first, then ``pages/linux/``. File names
-   are looked up lowercased, because the repository lowercases them.
+   a POSIX one in ``pages/common/`` first, then ``pages/osx/`` on macOS, then
+   ``pages/linux/``. File names are looked up lowercased, because the
+   repository lowercases them.
 
 The fetch goes through ``web_fetch`` -- the tool that owns fetching, as
 ``run_command``'s own guidance says -- so a deployment's fetch settings,
@@ -33,8 +34,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Awaitable, Callable, Mapping
-from pathlib import Path
+from pathlib import PureWindowsPath
 from typing import Any
 
 import anyio
@@ -54,11 +56,22 @@ TLDR_PAGES = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages"
 #: The contexts a command's page can live in, per family, in lookup order:
 #: ``common`` holds the cross-platform pages (``cd``, ``grep``, ``tar``),
 #: cmdlets are Windows-only and live in ``windows``, and ``linux`` holds the
-#: pages for a command that exists there alone.
+#: pages for a command that exists there alone. macOS inserts ``osx`` after
+#: ``common`` in ``_tldr_contexts``.
 TLDR_CONTEXTS: Mapping[str, tuple[str, ...]] = {
     "bash": ("common", "linux"),
     "powershell": ("windows", "common"),
 }
+
+
+def _tldr_contexts(shell: str) -> tuple[str, ...]:
+    """The contexts to try for one shell family on this host: a bash lookup
+    on macOS prefers its ``osx`` pages over the Linux ones."""
+    contexts = TLDR_CONTEXTS[shell]
+    if shell == "bash" and sys.platform == "darwin":
+        return (contexts[0], "osx", *contexts[1:])
+    return contexts
+
 
 #: How long one local lookup or one page fetch may take before it is
 #: abandoned: a help query that hangs must not hold the turn.
@@ -130,21 +143,30 @@ def _tldr_urls(name: str, shell: str, base: str) -> list[str]:
     The repository lowercases its file names, so the name is matched that
     way."""
     slug = name.lower()
-    return [f"{base}/{context}/{slug}.md" for context in TLDR_CONTEXTS[shell]]
+    return [f"{base}/{context}/{slug}.md" for context in _tldr_contexts(shell)]
+
+
+def _is_bash(executable: str) -> bool:
+    """Whether the executable is bash itself, under its POSIX name or its
+    Windows ``bash.exe`` -- a full path is accepted either way, with either
+    separator, so a config naming a Windows path is understood on any host."""
+    return PureWindowsPath(executable).stem.casefold() == "bash"
 
 
 def _local_bash(executable: str, name: str) -> str:
     """``help`` for a bash builtin and ``man`` for the rest, as the machine
     has them; empty when neither answers."""
-    if name in _BUILTINS and Path(executable).name == "bash":
+    if name in _BUILTINS and _is_bash(executable):
         try:
             done = subprocess.run(
                 [executable, "-c", f"help {name}"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=_HELP_TIMEOUT,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
             done = None
         if done is not None and done.returncode == 0 and done.stdout.strip():
             return done.stdout.strip()
@@ -154,10 +176,12 @@ def _local_bash(executable: str, name: str) -> str:
                 ["man", "-P", "cat", name],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=_HELP_TIMEOUT,
                 env={**os.environ, "MANPAGER": "cat", "PAGER": "cat"},
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
             done = None
         if done is not None and done.returncode == 0 and done.stdout.strip():
             return done.stdout.strip()
@@ -174,13 +198,15 @@ def _local_powershell(executable: str, name: str) -> str:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                f"Get-Help '{name}' -Full",
+                f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Help '{name}' -Full",
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_HELP_TIMEOUT,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return ""
     if done.returncode != 0:
         return ""
@@ -295,7 +321,7 @@ class ShellHelp:
             return _trim(f"[tldr: {source}]\n{page.strip()}", self._max_chars)
         raise ValueError(
             f"shell_help: no {self._shell} documentation for {name!r} -- neither "
-            f"the machine's help nor the tldr pages ({', '.join(TLDR_CONTEXTS[self._shell])}) "
+            f"the machine's help nor the tldr pages ({', '.join(_tldr_contexts(self._shell))}) "
             "know that command"
         )
 
