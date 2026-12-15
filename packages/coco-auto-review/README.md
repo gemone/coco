@@ -84,6 +84,7 @@ auto-review:
   enabled: true
   instructions: never allow anything under /etc
   cache: true
+  model: ""
   default_rules: true
   rules:
     allow: ["^uv\\s+run\\s+pytest\\b"]          # bare regex, or:
@@ -110,6 +111,11 @@ true. The verdict call itself runs on a
 fraction of the main call's generation budget (256 tokens), because a verdict
 is one word plus a short reason -- the reasoning-heavy default only added
 latency.
+
+`model` picks the wire model id the judge calls; the default is "", the turn's
+own model. The endpoint, credential, headers and request parameters stay the
+turn's resolved provider spec, so another model on the same provider needs no
+second provider configuration.
 
 `default_rules` (default true) ships the destructive-family deny set: one
 flat, shell-agnostic tuple of regexes -- `^git\s+push\b[^|;&]*\s(--force\b|-f\b)`

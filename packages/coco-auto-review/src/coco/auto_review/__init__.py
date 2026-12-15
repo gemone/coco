@@ -246,6 +246,10 @@ class AutoReviewConfig(Section, frozen=True):
     verdict, so the second identical call is answered from the first without
     a second round-trip.
 
+    ``model`` moves the judge to another wire model on the turn's own
+    provider: the endpoint, credential, headers and request parameters stay
+    the provider spec's (default "" -- the turn's model).
+
     ``rules`` is the deterministic rule table consulted before the judge:
     ``allow``, ``deny`` and ``need_review`` hold REGEX rules -- each a bare
     string (``"^uv\\s+run\\s+pytest\\b"``) or a ``pattern``/``reason`` table
@@ -301,6 +305,7 @@ class AutoReviewConfig(Section, frozen=True):
     instructions: str = ""
     enabled: bool = True
     cache: bool = True
+    model: str = ""
     rules: ReviewRules = ReviewRules()
     default_rules: bool = True
 
@@ -472,7 +477,7 @@ class AutoReview(Plugin):
         reply = await complete_with_policy(
             model,
             [Message(role="user", content=prompt, provenance=Provenance.AGENT)],
-            spec=_review_spec(spec),
+            spec=_review_spec(spec, self._cfg),
             retries=_JUDGE_RETRIES,
             base_seconds=_JUDGE_BASE_SECONDS,
         )
@@ -484,18 +489,26 @@ class AutoReview(Plugin):
         return verdict
 
 
-def _review_spec(spec: ModelSpec) -> ModelSpec:
-    """The verdict call's budget: one word plus a short reason needs a frac-
-    tion of the main call's budget, and the reasoning-heavy default only adds
-    latency; the verdict reads the same at temperature zero, so the call pins
-    it. The prompt stays the caller's.
+def _review_spec(spec: ModelSpec, cfg: AutoReviewConfig) -> ModelSpec:
+    """The verdict call's route and budget.
+
+    The judge inherits the turn's model, endpoint, credential and request
+    parameters; ``model`` overrides only the wire model id, so another model
+    on the same provider costs no second provider configuration. One word
+    plus a short reason needs a fraction of the main call's budget, and the
+    reasoning-heavy default only adds latency; the verdict reads the same at
+    temperature zero, so the call pins it. The prompt stays the caller's.
     """
     params = dict(spec.params)
     limit = params.get("max_tokens")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit > _REVIEW_MAX_TOKENS:
         params["max_tokens"] = _REVIEW_MAX_TOKENS
     params["temperature"] = 0
-    return msgspec.structs.replace(spec, params=params)
+    return msgspec.structs.replace(
+        spec,
+        id=cfg.model or spec.id,
+        params=params,
+    )
 
 
 def _parse(reply: str) -> ToolVerdict:

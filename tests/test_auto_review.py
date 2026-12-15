@@ -310,8 +310,14 @@ async def test_the_reviewer_is_enabled_by_default():
         ({"enabled": "no"}, "$.enabled"),
         ({"instructions": 42}, "$.instructions"),
         ({"cache": "maybe"}, "$.cache"),
+        ({"model": 42}, "$.model"),
     ],
-    ids=["enabled-as-word", "instructions-as-number", "cache-as-word"],
+    ids=[
+        "enabled-as-word",
+        "instructions-as-number",
+        "cache-as-word",
+        "model-as-number",
+    ],
 )
 async def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field: str) -> None:
     """The section converts through ``AutoReviewConfig`` at plan time: a
@@ -368,6 +374,47 @@ async def test_the_verdict_call_uses_a_fraction_of_the_generation_budget():
     assert model.specs[0].params["max_tokens"] == 128
 
 
+async def test_the_judge_inherits_the_turn_model_by_default():
+    """With no judge model configured, the verdict call keeps the turn's wire
+    model, endpoint, credential and request parameters."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    await judged({}, model, {"path": "x"})
+
+    spec = model.specs[0]
+    assert (spec.id, spec.url, spec.secret) == ("wire", "", "")
+    assert spec.params["temperature"] == 0
+
+
+async def test_the_judge_can_use_another_model_on_the_turn_provider():
+    """``model`` overrides only the wire model id: the endpoint, credential
+    and request parameters stay the turn provider's, so no second provider
+    configuration is needed."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    await judged(
+        {"model": "judge-wire"},
+        model,
+        {"path": "x"},
+        spec=ModelSpec(
+            id="wire",
+            url="https://provider.example/v1",
+            secret="provider_key",
+            headers={"X-Team": "coco"},
+            params={"max_tokens": 64, "top_p": 0.5},
+        ),
+    )
+
+    spec = model.specs[0]
+    assert spec.id == "judge-wire"
+    assert spec.url == "https://provider.example/v1"
+    assert spec.secret == "provider_key"
+    assert spec.headers == {"X-Team": "coco"}
+    assert spec.params["max_tokens"] == 64
+    assert spec.params["top_p"] == 0.5
+    assert spec.params["temperature"] == 0
+
+
 async def test_disabling_the_cache_reviews_every_call():
     """``cache: false`` takes the verdict cache out: every call is a fresh
     model round-trip."""
@@ -399,7 +446,13 @@ async def test_disabling_the_cache_reviews_every_call():
     assert len(model.calls) == 2
 
 
-async def judged(section: dict, model: RecordingModel, arguments: dict) -> Any:
+async def judged(
+    section: dict,
+    model: RecordingModel,
+    arguments: dict,
+    *,
+    spec: ModelSpec | None = None,
+) -> Any:
     """One ``review_tool`` call through the real pluggy relay with the given
     section configured; the section converts at context construction, so a
     junk table fails there, not in the hook."""
@@ -414,7 +467,7 @@ async def judged(section: dict, model: RecordingModel, arguments: dict) -> Any:
             tool=WriteTool(),
             arguments=arguments,
             model=model,
-            spec=ModelSpec(id="wire"),
+            spec=spec or ModelSpec(id="wire"),
         )
         [verdict] = [await answer for answer in answers]
     return verdict
