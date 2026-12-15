@@ -509,14 +509,40 @@ def test_the_import_key_never_reaches_the_result(coco_home):
 def test_an_absolute_import_is_rejected(coco_home):
     """Entries are relative to the importing file. An absolute one is refused
     in both forms alike -- a plain path would otherwise work where a pattern
-    cannot, and either would escape the layer's directory."""
+    cannot, and either would escape the layer's directory. Windows spellings
+    are refused on every host, since a shared config may be read there."""
     (coco_home / "a.yaml").write_text("core:\n  profile: a\n")
+    entries = (
+        "/etc/coco/*.yaml",
+        str(coco_home / "a.yaml"),
+        r"C:\config\*.yaml",
+        "C:/config/a.yaml",
+        r"\\server\share\a.yaml",
+        r"\root\a.yaml",
+        "C:a.yaml",
+        r"C:\missing\*.yaml",
+    )
 
-    for entry in ("/etc/coco/*.yaml", str(coco_home / "a.yaml")):
-        (coco_home / "config.yaml").write_text(f"import: [{entry}]\n")
+    for entry in entries:
+        (coco_home / "config.yaml").write_text(f"import: ['{entry}']\n")
 
         with pytest.raises(ConfigError, match="import must be relative to the importing file"):
             load()
+
+
+def test_an_unsupported_glob_pattern_is_a_config_error(coco_home, monkeypatch):
+    """A pattern the platform's ``glob`` cannot expand is reported as a config
+    error, not an implementation exception leaking out of the loader."""
+    import pathlib
+
+    def unsupported(self, pattern):
+        raise NotImplementedError("pattern not supported")
+
+    monkeypatch.setattr(pathlib.Path, "glob", unsupported)
+    (coco_home / "config.yaml").write_text("import: ['config.d/*.yaml']\n")
+
+    with pytest.raises(ConfigError, match="unsupported import pattern"):
+        load()
 
 
 def test_an_imported_plugin_section_flows_into_plugin_config(coco_home):

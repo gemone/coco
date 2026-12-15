@@ -8,7 +8,7 @@ both values are mappings, and any other collision takes the later layer's value.
 """
 
 from collections.abc import Mapping
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
 import msgspec
@@ -52,6 +52,15 @@ def plugin_tables(config: AppConfig, carried: Mapping[str, Any], profile: str) -
     return merge_tables(merge_tables(carried, config.plugin_config), config.profiles.get(profile, {}))
 
 
+def _has_anchor(entry: str) -> bool:
+    """Whether an import entry carries an anchor in either platform's spelling:
+    a POSIX root, a Windows drive (``C:\\...`` or drive-relative ``C:foo``), a
+    UNC share, or a leading backslash. ``PureWindowsPath`` reads all of them
+    whatever host this runs on, so a config written on Windows is refused on
+    Linux too."""
+    return bool(PureWindowsPath(entry).anchor) or PurePath(entry).is_absolute()
+
+
 def _imported(path: Path, entries: list[str]) -> list[Path]:
     """The files one ``import:`` list names, each relative to ``path``'s directory.
 
@@ -64,10 +73,14 @@ def _imported(path: Path, entries: list[str]) -> list[Path]:
     """
     found: list[Path] = []
     for entry in entries:
-        if PurePath(entry).is_absolute():
+        if _has_anchor(entry):
             raise ConfigError(f"{path}: import must be relative to the importing file: {entry}")
         if any(mark in entry for mark in _GLOB_MARKS):
-            found.extend(sorted(p for p in path.parent.glob(entry) if p.is_file()))
+            try:
+                matches = path.parent.glob(entry)
+                found.extend(sorted(p for p in matches if p.is_file()))
+            except NotImplementedError as exc:
+                raise ConfigError(f"{path}: unsupported import pattern: {entry}: {exc}") from exc
             continue
         target = path.parent / entry
         if not target.is_file():
