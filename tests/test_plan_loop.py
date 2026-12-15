@@ -875,6 +875,20 @@ async def test_a_fenced_review_report_is_accepted(tmp_path, monkeypatch):
     assert reviews(outcome)[-1]["verdict"] == "pass"
 
 
+async def test_each_review_request_is_traced_before_it_is_made(tmp_path, monkeypatch):
+    """The reviewer's request is non-streaming, so it lands an event first: a
+    supervisor can tell the call is in flight while the answer is pending."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml()
+    async with plan_assembly() as (_ctx, outcome, run):
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    [call] = [detail(e) for e in outcome.events if e.kind == "plan-loop.review_call"]
+    assert call["call"] == 1
+    assert call["calls"] >= 1
+    assert isinstance(call["tools"], int)
+
+
 # -- the work log --------------------------------------------------------------
 
 
@@ -1263,6 +1277,33 @@ async def test_a_pass_report_with_an_oversize_artifact_becomes_gaps(
     assert review["checks_pass"] == 0
     assert review["gaps"] >= 1
     assert "12 bytes, limit 5" in ScriptedModel.messages_seen[-1][-1].text
+
+
+async def test_a_malformed_report_cannot_pass_a_measured_failure(
+    tmp_path, monkeypatch
+):
+    """The measurement is the rejection even when the reviewer's reply does
+    not parse: an oversize artifact is gaps, not fail-open."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(
+        acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5}]
+    )
+    try:
+        async with plan_assembly(plan_config={"review_rounds": 1}) as (
+            _ctx,
+            outcome,
+            run,
+        ):
+            ThingTool.result = "way too long"
+            await run(text(plan), text("done"), text("not a report"))
+    finally:
+        ThingTool.result = "the content"
+
+    review = reviews(outcome)[-1]
+    assert review["verdict"] == "gaps"
+    assert review["unparsed"] is True
+    assert review["artifacts_pass"] == 0
+    assert review["gaps"] >= 1
 
 
 async def test_a_failed_deliverable_forces_its_step_to_missing(

@@ -1255,8 +1255,47 @@ def _cross_check(
     return gaps
 
 
-def _final_verdict(
-    verdict: str,
+def _measured_report(plan: _Plan | None, worklog: _WorkLog) -> _Report | None:
+    """The harness's own report when the reviewer's reply does not parse.
+
+    Only measurements can force a rejection here: every plan requirement and
+    step starts satisfied, then ``_cross_check`` overlays the measured
+    artifacts and checks. ``None`` means the measurements raised no gap, so
+    the unparsable reply keeps its fail-open path.
+    """
+    gaps: list[_Gap] = []
+    artifacts: list[_ArtifactReport] = []
+    checks: list[_CheckReport] = []
+    requirements = [
+        _RequirementReport(
+            id=requirement.id,
+            status="met",
+            evidence="(not reviewed: the report did not parse)",
+        )
+        for requirement in (plan.requirements if plan is not None else ())
+    ]
+    steps = [
+        _StepReport(
+            id=step.id,
+            status="done",
+            evidence="(not reviewed: the report did not parse)",
+        )
+        for step in (plan.steps if plan is not None else ())
+    ]
+    _cross_check(artifacts, checks, steps, gaps, plan, worklog)
+    if _final_verdict("pass", artifacts, checks, steps, gaps, worklog) == "pass":
+        return None
+    return _Report(
+        verdict="gaps",
+        requirements=tuple(requirements),
+        steps=tuple(steps),
+        artifacts=tuple(artifacts),
+        checks=tuple(checks),
+        gaps=tuple(gaps),
+    )
+
+
+def _final_verdict(    verdict: str,
     artifacts: Sequence[_ArtifactReport],
     checks: Sequence[_CheckReport],
     steps: Sequence[_StepReport],
@@ -1916,7 +1955,12 @@ class PlanLoop(Plugin):
         return exists, size, head
 
     async def _run_check(
-        self, check_id: str, source: str, command: str, command_tool: Tool | None
+        self,
+        session: Session,
+        check_id: str,
+        source: str,
+        command: str,
+        command_tool: Tool | None,
     ) -> _Check:
         """Run one plan check through the command tool and capture its exit.
 
@@ -1947,6 +1991,13 @@ class PlanLoop(Plugin):
                 status="unknown",
             )
         wrapped = f"{command}; printf '\\n__exit__:%s\\n' \"$?\""
+        # The command runs outside the loop's tool pipeline, so no
+        # ``tool.started`` lands. This event is its audit line and the
+        # liveness signal a supervising driver reads while it runs.
+        self._emit(
+            "check_call",
+            {"session": session.id, "id": check_id, "source": source},
+        )
         try:
             raw = str(await command_tool.run({"command": wrapped}))
         except Exception as exc:
@@ -1985,6 +2036,7 @@ class PlanLoop(Plugin):
 
     async def _checks(
         self,
+        session: Session,
         plan: _Plan | None,
         measured: Mapping[str, _Artifact],
         command_tool: Tool | None,
@@ -1994,7 +2046,7 @@ class PlanLoop(Plugin):
             return []
         limits = _acceptance_limits(plan)
         checks: list[_Check] = [
-            await self._run_check(step.id, "step", step.check, command_tool)
+            await self._run_check(session, step.id, "step", step.check, command_tool)
             for step in plan.steps
             if step.check is not None
         ]
@@ -2002,7 +2054,11 @@ class PlanLoop(Plugin):
             if acceptance.check is not None:
                 checks.append(
                     await self._run_check(
-                        acceptance.id, "acceptance", acceptance.check, command_tool
+                        session,
+                        acceptance.id,
+                        "acceptance",
+                        acceptance.check,
+                        command_tool,
                     )
                 )
             elif acceptance.artifact is not None:
@@ -2136,7 +2192,7 @@ class PlanLoop(Plugin):
             artifacts.append(artifact)
             if exists is not None:
                 measured[path] = artifact
-        checks = await self._checks(plan, measured, command_tool)
+        checks = await self._checks(session, plan, measured, command_tool)
         turn_commands = self._turn_commands(session)
         self._emit(
             "worklog",
@@ -2368,10 +2424,24 @@ class PlanLoop(Plugin):
                 spec, system=_REVIEW_SYSTEM if tools else _REVIEW_SYSTEM_TEXT_ONLY
             )
             limit = self._cfg.review_tool_rounds if tools else 1
+            unparsed = False
             for index in range(limit):
                 last = index + 1 == limit
                 if last and tools:
                     messages.append(Message.context(_REVIEW_LAST))
+                # Plugin-owned calls stream no deltas, so the trace would show
+                # nothing between this event and the answer. The event is the
+                # call's audit line and the liveness signal a supervising
+                # driver reads while the request is in flight.
+                self._emit(
+                    "review_call",
+                    {
+                        "session": session.id,
+                        "call": index + 1,
+                        "calls": limit,
+                        "tools": 0 if last else len(tools),
+                    },
+                )
                 answer = await complete_with_policy(
                     model,
                     messages,
@@ -2381,7 +2451,17 @@ class PlanLoop(Plugin):
                     base_seconds=self._cfg.review_base_seconds,
                 )
                 if not answer.tool_calls:
-                    report = _parse_report(answer.text, state.plan, worklog)
+                    try:
+                        report = _parse_report(answer.text, state.plan, worklog)
+                    except ValueError:
+                        # A bad report cannot talk past a measurement: when
+                        # the harness itself measured a failing point, that
+                        # is the rejection. With clean measurements the
+                        # unparsable reply keeps the fail-open path.
+                        report = _measured_report(state.plan, worklog)
+                        if report is None:
+                            raise
+                        unparsed = True
                     break
                 if last:
                     raise ValueError("review kept calling tools after its budget")
@@ -2419,6 +2499,8 @@ class PlanLoop(Plugin):
             "checks_total": len(report.checks),
             "gaps": len(report.gaps),
         }
+        if unparsed:
+            detail["unparsed"] = True
         if closing:
             detail["closing"] = True
         else:
