@@ -35,6 +35,7 @@ htmlcov/
 .DS_Store
 
 # Session artifacts and tool caches
+.agents/
 .playwright-mcp/
 .omc/
 .claude/
