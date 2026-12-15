@@ -28,15 +28,15 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 def state_home(tmp_path, monkeypatch):
     """A relocated state home, so the plugin's store never reaches a real one."""
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    return tmp_path / "state" / "coco"
+    monkeypatch.setenv("COCO_STATE_HOME", str(tmp_path / "state"))
+    return tmp_path / "state"
 
 
 @pytest.fixture
 def data_home(tmp_path, monkeypatch):
     """A relocated data home; the sessions store's grant under it, keyed as
     ``plan_of`` keys the plugin."""
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path / "data" / "coco"))
     return tmp_path / "data" / "coco" / "SessionStore" / "sessions"
 
 
@@ -243,6 +243,7 @@ async def test_the_relocation_levers_move_the_file(state_home, tmp_path, monkeyp
     """COCO_STATE_HOME relocates the grant; an explicit COCO_CONFIG_HOME
     keeps the state home beside the configuration -- the same levers the
     core names, resolved through the grant rather than by the plugin."""
+    monkeypatch.delenv("COCO_STATE_HOME", raising=False)
     config_home = tmp_path / "config"
     monkeypatch.setenv("COCO_CONFIG_HOME", str(config_home))
 

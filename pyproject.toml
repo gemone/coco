@@ -51,6 +51,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "posix_only: test requires POSIX filesystem or process semantics (auto-skipped on Windows)",
+]
 filterwarnings = [
     "ignore:SOCKS support in urllib3",
 ]

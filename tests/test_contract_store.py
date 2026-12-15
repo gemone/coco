@@ -151,6 +151,7 @@ def test_a_tilde_in_a_configured_home_expands(tmp_path, monkeypatch):
     for var in LEVERS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     ctx = real_ctx(Storing, config=AppConfig(core=CoreConfig(paths=PathsConfig(state="~/state"))))
     with ctx.installing("Storing"):

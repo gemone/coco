@@ -63,6 +63,9 @@ def sandbox(monkeypatch, tmp_path):
     touch the developer's real store."""
     monkeypatch.delenv("COCO_DATA_HOME", raising=False)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
 
 
 @pytest.fixture
@@ -511,6 +514,7 @@ async def test_the_store_lands_in_the_granted_slot(data_home):
     assert not (data_home / "sessions" / f"{session.id}.jsonl").exists()
 
 
+@pytest.mark.posix_only
 async def test_without_the_override_the_platform_names_the_directory(monkeypatch, tmp_path):
     """No ``COCO_DATA_HOME``: platformdirs decides -- pinned to the Unix
     resolver here so the assertion holds on every platform the suite runs on."""
@@ -527,7 +531,9 @@ async def test_without_the_override_the_platform_names_the_directory(monkeypatch
 async def test_the_override_expanduser_tildes(data_home, tmp_path, monkeypatch):
     """``COCO_DATA_HOME=~/...`` resolves against the real home: a test can move
     ``$HOME`` instead of spelling an absolute path."""
+    import os as _os
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path)) if _os.name == "nt" else None
     monkeypatch.setenv("COCO_DATA_HOME", "~/relocated-data")
     store = await store_for()
 

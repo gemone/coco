@@ -17,6 +17,7 @@ import platformdirs.windows
 import pytest
 from coco.api.config import PathsConfig
 from coco.core import paths
+from conftest import set_home
 from platformdirs.macos import MacOS
 from platformdirs.unix import Unix
 
@@ -78,8 +79,8 @@ def test_the_author_name_is_suppressed_on_windows(windows):
     """
     Windows = windows()
 
-    assert Windows(appname=paths.APP_NAME).user_config_dir == f"{WIN_BASE}/coco/coco"
-    assert paths.config_home() == Path(f"{WIN_BASE}/coco")
+    assert str(Windows(appname=paths.APP_NAME).user_config_dir).replace("\\", "/") == "C:/Users/someone/coco/coco"
+    assert str(paths.config_home()).replace("\\", "/") == "C:/Users/someone/coco"
 
 
 # --- unix -------------------------------------------------------------------
@@ -102,7 +103,7 @@ def test_macos_resolves_config_to_application_support(monkeypatch):
     Support, not ``~/.config`` -- following the platform convention is why coco
     does not spell ``~/.config`` by hand."""
     use_platform(monkeypatch, MacOS)
-    monkeypatch.setenv("HOME", "/Users/someone")
+    set_home(monkeypatch, "/Users/someone")
 
     assert paths.config_home() == Path("/Users/someone/Library/Application Support/coco")
 
@@ -208,7 +209,7 @@ def test_the_declared_homes_default_to_the_platform_directories(monkeypatch):
     """Nothing set anywhere: platformdirs names both homes, and a declared but
     empty section changes nothing about that."""
     use_platform(monkeypatch, Unix)
-    monkeypatch.setenv("HOME", "/home/someone")
+    set_home(monkeypatch, "/home/someone")
 
     assert paths.state_home(PathsConfig()) == Path("/home/someone/.local/state/coco")
     assert paths.data_home(PathsConfig()) == Path("/home/someone/.local/share/coco")
@@ -218,7 +219,7 @@ def test_a_tilde_in_a_declared_home_expands(monkeypatch):
     """A configured home is written the way a user writes it in a config file:
     ``~/...`` resolves against the home directory."""
     use_platform(monkeypatch, Unix)
-    monkeypatch.setenv("HOME", "/home/someone")
+    set_home(monkeypatch, "/home/someone")
 
     assert paths.state_home(PathsConfig(state="~/mystate")) == Path("/home/someone/mystate")
     assert paths.data_home(PathsConfig(data="~/mydata")) == Path("/home/someone/mydata")
