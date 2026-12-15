@@ -27,13 +27,20 @@ from coco.agent.commands import BuiltinCommands
 from coco.agent.loop import AgentLoop, _approval_preview
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
-from coco.agent.tui import ChatApp, LineUI
+from coco.agent.chatui import LineUI
+from coco.agent.tui import ChatApp
 from coco.api import ReviewGuard, Sessions
 from coco.auto_review import AutoReview
 from coco.api.commands import CommandPlugin
 from coco.api.context import Context
 from coco.api.config import AppConfig
-from coco.api.errors import BusOverflow, ConfigError, DiscoveryError, ProviderError
+from coco.api.errors import (
+    RATE_LIMITED,
+    BusOverflow,
+    ConfigError,
+    DiscoveryError,
+    ProviderError,
+)
 from coco.api.hooks import (
     PLUGGY_PROJECT,
     CommandRuleSpec,
@@ -87,6 +94,7 @@ def test_the_agent_profile_comes_from_the_entry_point_package(coco_home):
     assert "agent" in files
     assert registry.plugin_names("agent") == [
         "tools",
+        "web-fetch",
         "agent-loop",
         "sessions",
         "compaction",
@@ -184,6 +192,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
 
     assert [e.key for e in plan.order] == [
         "tools",
+        "web-fetch",
         "agent-loop",
         "sessions",
         "compaction",
@@ -220,6 +229,7 @@ def test_a_driver_plugin_joins_the_plan_after_the_profiles_own_names(coco_home):
 
     assert [e.key for e in plan.order] == [
         "tools",
+        "web-fetch",
         "agent-loop",
         "sessions",
         "compaction",
@@ -1178,6 +1188,67 @@ async def run_drive(
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
         await agent_cli._drive(ctx, new=new, resume=resume, resume_latest=resume_latest)
+
+
+class TerminalConsole(RecordingConsole):
+    """A front shaped like ``coco agent``: it has a terminal surface."""
+
+    provides = ((Console, "terminal"),)
+    front = "tui"
+
+    async def setup(self, ctx):
+        ctx.provide(Console, "terminal", self)
+
+
+class LineConsole(RecordingConsole):
+    """A front shaped like ``coco chat``: no terminal surface."""
+
+    provides = ((Console, "line"),)
+    front = "line"
+
+    async def setup(self, ctx):
+        ctx.provide(Console, "line", self)
+
+
+class QuotaLoop(RecordingLoop):
+    """A loop whose one model call hits an exhausted quota."""
+
+    provides = ((Loop, "quota"),)
+
+    async def setup(self, ctx):
+        ctx.provide(Loop, "quota", self)
+
+    async def run_turn(self, ctx, session, *, model, spec):
+        raise ProviderError("openai: 429 quota", status=429, reason=RATE_LIMITED)
+
+
+async def test_a_quota_failure_keeps_the_terminal_front_open(coco_home, monkeypatch):
+    """The 429 is reported as a notice; drive and TUI stay alive so the user
+    can top the quota up and retry without losing the session."""
+    remember(coco_home, "local/fast")
+    await run_drive(
+        ["hi"],
+        config=model_config(("local", "fast", "echo", "wire-fast")),
+        monkeypatch=monkeypatch,
+        loop_plugin=QuotaLoop,
+        console=TerminalConsole,
+    )
+
+    assert RecordingConsole.reports == ["(openai: 429 quota)"]
+
+
+async def test_a_quota_failure_still_exits_line_mode(coco_home, monkeypatch):
+    """Line mode keeps its script-facing contract: a quota failure reaches the
+    process exit instead of driving the next line."""
+    remember(coco_home, "local/fast")
+    with pytest.raises(BaseExceptionGroup):
+        await run_drive(
+            ["hi"],
+            config=model_config(("local", "fast", "echo", "wire-fast")),
+            monkeypatch=monkeypatch,
+            loop_plugin=QuotaLoop,
+            console=LineConsole,
+        )
 
 
 async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(coco_home, monkeypatch):

@@ -7,6 +7,8 @@ the app from starting. Only actions are overridable -- each maps to one key or
 a list of keys, replacing the default chords for that action.
 """
 
+from __future__ import annotations
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Any
 from coco.api.errors import CocoError
 from coco.core.paths import keymap_file
 from coco.core.yaml import read_yaml
-from textual.binding import Binding, BindingType
+lazy from textual.binding import Binding, BindingType
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ DEFAULTS: tuple[Action, ...] = (
     Action("toggle_detail", ("ctrl+t",), "expand", priority=True, show=True),
     Action("open_detail", ("ctrl+o",), "view", priority=True, show=True),
     Action("open_usage", ("ctrl+u",), "usage", priority=True, show=True),
+    Action("open_changes", ("ctrl+g",), "changes", priority=True, show=True),
     Action("paste_image", ("alt+v",), "image", priority=True, show=True),
 )
 

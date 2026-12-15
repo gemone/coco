@@ -27,15 +27,17 @@ from msgspec.structs import replace
 from coco.agent import attachments, panels, statusbar
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.catalogue import choices
-from coco.agent.panels import ADD, ADD_MODEL, MODEL, ModelPanel, SessionsPanel, _parse_params
+from coco.agent.panels import ADD, ADD_MODEL, MODEL, PROFILE, ModelPanel, SessionsPanel, _parse_params
+from coco.agent.chatui import ChatUI, LineUI, _labels, session_list
 from coco.agent.tui import (
     AgentBlock,
     BarSurface,
     ChatApp,
-    ChatUI,
+    ChangeCard,
+    ChangeNotice,
+    ChangeRail,
     CommandPanel,
     InfoPanel,
-    LineUI,
     NoticeBlock,
     OptionsPanel,
     PanelFormScreen,
@@ -48,9 +50,8 @@ from coco.agent.tui import (
     _args_summary,
     _char_count,
     _duration,
-    _labels,
+    _file_change,
     _meta_text,
-    session_list,
 )
 from coco.api import (
     PanelAction,
@@ -356,13 +357,18 @@ async def test_the_layout_is_the_conversation_a_framed_editor_and_a_status_bar()
         await pilot.pause()
         children = list(app.screen.children)
         assert [child.id for child in children] == [
-            "log",
+            "body",
             "attachment-hint",
             "approval-bar",
             "prompt-row",
             "status",
         ]
-        assert isinstance(children[0], VerticalScroll)
+        body = children[0]
+        assert isinstance(body, Horizontal)
+        assert [child.id for child in body.children] == ["log", "changes-rail"]
+        assert isinstance(body.children[0], VerticalScroll)
+        assert isinstance(body.children[1], ChangeRail)
+        assert not body.children[1].display, "the change rail waits for a change"
         assert isinstance(children[1], Static)
         assert isinstance(children[2], Vertical)
         assert not children[1].display, "the hint row stays hidden until an image is attached"
@@ -1093,6 +1099,36 @@ async def test_streamed_output_does_not_pull_a_scrolled_up_reader():
         assert log.is_vertical_scroll_end, "a sent prompt returns to the tail"
 
 
+async def test_a_streaming_reply_follows_its_growth_at_the_tail():
+    """A live block growing between paints keeps the tail in view. The reader
+    who scrolls up is left alone, and scrolling back to the bottom re-engages
+    the follow for the rest of the stream."""
+    app = chat()
+    async with app.run_test(size=(80, 24)) as pilot:
+        for index in range(40):
+            app.show_delta(f"paragraph {index}\n\n")
+            app._paint_live()
+            await pilot.pause()
+        log = app._transcript()
+        assert log.is_vertical_scroll_end, "streaming must not fall behind its growth"
+
+        log.scroll_home(animate=False)
+        await pilot.pause()
+        for index in range(40, 60):
+            app.show_delta(f"paragraph {index}\n\n")
+            app._paint_live()
+            await pilot.pause()
+        assert not log.is_vertical_scroll_end, "a scrollback must stay where it was"
+
+        log.scroll_end(animate=False)
+        await pilot.pause()
+        for index in range(60, 80):
+            app.show_delta(f"paragraph {index}\n\n")
+            app._paint_live()
+            await pilot.pause()
+        assert log.is_vertical_scroll_end, "returning to the tail resumes the follow"
+
+
 async def test_the_ribbon_tracks_the_turn_state():
     """Turn events walk the right side: thinking leaves it empty (the
     transcript row owns that state), the running tool names itself, thinking
@@ -1346,8 +1382,9 @@ async def test_a_view_shapes_the_rail_line_and_the_fold():
         assert style_of(block, "exit 0 · 4.2s") == app._token("text-muted", "dim")
 
         block.toggle()
-        assert "  │ stdout:" in block_text(block)
-        assert "  │ a" in block_text(block)
+        folded = block_text(block)
+        assert "  │ 3 lines" in folded, "the summary line stays above the code"
+        assert "stdout:" in folded and "a" in folded, "the body unfolds as code"
 
 
 async def test_a_settled_rail_keeps_its_running_headline():
@@ -1699,6 +1736,8 @@ async def test_a_long_thinking_block_paints_its_tail_until_the_fold():
         app._tick()
         block = blocks(app)[0]
         assert isinstance(block, ReasoningBlock)
+        assert not block.expanded
+        block.toggle()
         content = block.content
         assert isinstance(content, Group)
         live_text = content.renderables[1]
@@ -1715,7 +1754,7 @@ async def test_a_long_thinking_block_paints_its_tail_until_the_fold():
         assert whole.plain == "r" * (_LIVE_PAINT_LIMIT + 2_000)
 
 
-
+async def test_the_reply_replaces_the_streamed_draft():
     """The streamed draft gives way to the authoritative reply; a reply that
     adds formatting renders as Markdown in the same block."""
     app = ChatApp(Bridge())
@@ -1792,10 +1831,11 @@ async def test_a_cancelled_turns_live_block_is_finalized_by_the_next_turn():
         assert len(blocks(app)) == 1, "no live block: a late finish adds nothing"
 
 
-async def test_streamed_reasoning_shows_dim_and_plain_before_the_body():
-    """Reasoning streams into its own block, expanded: a muted thinking header
-    over literal dim text -- backticks stay text, never Markdown. Fragments
-    only accumulate; the spinner tick repaints."""
+async def test_streamed_reasoning_stays_folded_until_opened():
+    """Reasoning streams into its own block folded: only the summary line
+    shows until a click or ctrl+t opens it. Opened, it is a muted thinking
+    header over literal dim text -- backticks stay text, never Markdown.
+    Fragments only accumulate; the spinner tick repaints."""
     app = ChatApp(Bridge())
     async with app.run_test():
         app.turn_started()
@@ -1803,9 +1843,14 @@ async def test_streamed_reasoning_shows_dim_and_plain_before_the_body():
         app.show_reasoning("`x`")
         block = blocks(app)[-1]
         assert isinstance(block, ReasoningBlock)
-        assert block.expanded
+        assert not block.expanded
         assert "let me check" not in block_text(block), "a fragment waits for the tick"
         app._tick()
+        rendered = block_text(block)
+        assert "thinking · " in rendered
+        assert "let me check `x`" not in rendered, "folded reasoning stays hidden"
+
+        block.toggle()
         rendered = block_text(block)
         assert "thinking" in rendered
         assert "let me check `x`" in rendered
@@ -1820,10 +1865,30 @@ async def test_reasoning_text_renders_dim():
         app.show_reasoning("let me check")
         app._tick()
         block = blocks(app)[-1]
+        assert isinstance(block, ReasoningBlock)
+        assert not block.expanded
+        block.toggle()
         console = Console(force_terminal=True, color_system="truecolor", width=80)
         with console.capture() as capture:
             console.print(block.content)
         assert "\x1b[2m" in capture.get(), "reasoning text is not dim"
+
+
+async def test_ctrl_t_opens_the_live_thinking_block():
+    """ctrl+t targets the thinking block from its first fragment, so the
+    operator can read it while the call is still streaming."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.turn_started()
+        app.show_reasoning("a live thought")
+        block = blocks(app)[-1]
+        assert isinstance(block, ReasoningBlock)
+        assert app._detail_target is block
+        assert not block.expanded
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert block.expanded
+        assert "a live thought" in block_text(block)
 
 
 async def test_the_first_body_fragment_folds_the_reasoning_block():
@@ -2020,7 +2085,9 @@ async def test_the_block_grammar_and_the_in_place_tool_lifecycle():
         assert block_text(tool).startswith("● run_command  pytest -q")
         assert "  │ 2 lines" in block_text(tool), "no view: the exit line folds with the output"
         tool.toggle()
-        assert "  │ exit 1" in block_text(tool)
+        unfolded = block_text(tool)
+        assert "$ pytest -q" in unfolded, "the code block names the command"
+        assert "exit 1" in unfolded
         assert block_text(blocks(app)[3]) == "⚠ notice"
 
 
@@ -2160,6 +2227,7 @@ async def test_args_summary_takes_the_first_value_and_clips():
     assert _args_summary('{"long": "' + "a" * 30 + '"}') == "a" * 30, "a path or command fits whole"
     assert _args_summary('{"long": "' + "a" * 70 + '"}') == "a" * 59 + "…"
     assert _args_summary("not json") == "not json"
+    assert _args_summary('{"command": "printf \'a\\nb\'"}') == "printf 'a b'"
     assert _args_summary("x" * 70) == "x" * 59 + "…"
     assert _args_summary("{}") == ""
     assert _args_summary("") == ""
@@ -2187,6 +2255,18 @@ def test_the_params_parser_rejects_malformed_entries(text):
 
 
 # --- the model menu and the add-model form ------------------------------------
+
+
+async def test_typing_profile_opens_the_profile_picker():
+    """The bare ``/profile`` line asks the panel server for the profile
+    picker; the panel itself owns the list and the switch line."""
+    bridge = Bridge()
+    app = chat(bridge)
+    async with app.run_test() as pilot:
+        await pilot.press(*"/profile")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert queued(bridge) == [("intent", Intent("open", PROFILE, None))]
 
 
 async def test_tab_opens_the_menu_and_escape_closes_it(coco_home):
@@ -3079,6 +3159,8 @@ def test_the_completion_catalogue_keeps_builtins_ahead_of_plugin_commands():
     ctx = cast(Any, SimpleNamespace(hook=_PluginHook()))
     assert ChatUI._commands(ctx) == [
         ("model", "switch the model, or pick one"),
+        ("profile", "switch the active profile (restarts the session)"),
+        ("changes", "review the files changed this turn"),
         ("reload", "reload config and credentials"),
         ("new", "start a fresh session"),
         ("sessions", "list, switch or start saved sessions"),
@@ -4010,3 +4092,161 @@ async def test_the_tok_segment_and_thinking_row_read_the_session_total():
         app.turn_started()
         await pilot.pause()
         assert "47.4k tok" in block_text(app.query_one(".thinking-row", Static))
+
+
+async def test_a_write_notifies_and_keeps_the_change_history_for_the_turn():
+    """A finished write raises one notice and joins the turn's change history;
+    the same path written twice leaves two entries, in time order."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.show_tool(
+            {
+                "call": "t1",
+                "tool": "write_file",
+                "args": '{"path": "a.py"}',
+                "result": "created a.py (2 lines, 10 bytes)\n+one\n+two",
+            }
+        )
+        app.show_tool(
+            {
+                "call": "t2",
+                "tool": "edit_file",
+                "args": '{"path": "a.py"}',
+                "result": "edited a.py (1 replaced; 2 -> 3 lines)\n--- a/a.py\n+++ b/a.py\n-one\n+three",
+            }
+        )
+        assert [(change.path, change.verb, change.added, change.removed) for change in app._changes] == [
+            ("a.py", "created", 2, 0),
+            ("a.py", "edited", 1, 1),
+        ], "the rail is a history: a second edit is a second entry"
+        notices = [block_text(block) for block in blocks(app) if isinstance(block, NoticeBlock)]
+        assert any("✎ created a.py (+2 -0)" in notice for notice in notices)
+        assert any("✎ edited a.py (+1 -1)" in notice for notice in notices)
+
+        app.turn_started()
+        assert app._changes == [], "a new turn starts with no changes"
+
+
+async def test_ctrl_g_toggles_the_right_hand_change_rail():
+    """The rail appears beside the transcript when a file changes, shows the
+    patch unfolded and highlighted, and ctrl+g hides and restores it."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(140, 30)) as pilot:
+        app.show_tool(
+            {
+                "call": "t1",
+                "tool": "write_file",
+                "args": '{"path": "a.py"}',
+                "result": "created a.py (2 lines, 10 bytes)\n+one\n+two",
+            }
+        )
+        await pilot.pause()
+        rail = app.query_one(ChangeRail)
+        assert rail.display, "a change opens the rail"
+        card = rail.query_one(ChangeCard)
+        assert "a.py" in block_text(card) and "+one" in block_text(card)
+
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert not rail.display
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert rail.display
+
+
+async def test_a_changes_open_with_no_changes_is_a_notice():
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)):
+        app.action_open_changes()
+        assert not app.query_one(ChangeRail).display
+        assert "no files changed this turn" in block_text(blocks(app)[-1])
+
+
+def test_a_file_change_parses_the_patch_counts():
+    change = _file_change(
+        {
+            "tool": "edit_file",
+            "args": '{"path": "b.py"}',
+            "result": "edited b.py (1 -> 2 lines)\n--- a/b.py\n+++ b/b.py\n-old\n+new\n+extra",
+        }
+    )
+    assert change is not None
+    assert (change.path, change.verb, change.added, change.removed) == ("b.py", "edited", 2, 1)
+    assert _file_change({"tool": "write_file", "args": "{}", "result": "created x (1 lines)"}) is None
+    created = _file_change(
+        {"tool": "write_file", "args": '{"path": "x.py"}', "result": "created x.py (3 lines, 20 bytes)"}
+    )
+    assert created is not None
+    assert (created.verb, created.diff, created.added, created.removed) == ("created", "", 3, 0)
+
+
+async def test_clicking_a_thinking_row_opens_it():
+    """The mouse twin of ctrl+t: thinking lands folded and a click opens the
+    reasoning text, a second click folds it again."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_reasoning("a private thought")
+        app._tick()
+        (block,) = blocks(app)
+        assert isinstance(block, ReasoningBlock)
+        assert not block.expanded
+        assert "a private thought" not in block_text(block)
+        await pilot.pause()
+        await pilot.click(ReasoningBlock)
+        await pilot.pause()
+        assert block.expanded
+        assert "a private thought" in block_text(block)
+        await pilot.click(ReasoningBlock)
+        await pilot.pause()
+        assert not block.expanded
+        assert "a private thought" not in block_text(block)
+
+
+async def test_clicking_a_tool_rail_unfolds_and_folds_it():
+    """The mouse twin of ctrl+t: a click on a multi-line result unfolds the
+    body as code, a second click folds it; a one-line rail stays put."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.show_tool(
+            {"call": "t1", "tool": "run_command", "args": '{"command": "ls"}', "result": "exit 0\na\nb"}
+        )
+        (block,) = tool_blocks(app)
+        assert not block.expanded
+        await pilot.pause()
+        await pilot.click(ToolBlock)
+        await pilot.pause()
+        assert block.expanded
+        await pilot.click(ToolBlock)
+        await pilot.pause()
+        assert not block.expanded
+
+        app.show_tool(
+            {"call": "t2", "tool": "read_file", "args": '{"path": "x"}', "result": "one line"}
+        )
+        single = tool_blocks(app)[1]
+        await pilot.pause()
+        await pilot.click(offset=(single.region.x + 2, single.region.y))
+        await pilot.pause()
+        assert not single.expanded
+
+
+async def test_clicking_a_change_notice_reveals_the_rail():
+    """The notice is the shortcut: clicking it shows the rail (even after it
+    was hidden), with the patch already unfolded."""
+    app = ChatApp(Bridge())
+    async with app.run_test(size=(140, 30)) as pilot:
+        app.show_tool(
+            {
+                "call": "t1",
+                "tool": "edit_file",
+                "args": '{"path": "a.py"}',
+                "result": "edited a.py (1 -> 2 lines)\n--- a/a.py\n+++ b/a.py\n-old\n+new",
+            }
+        )
+        await pilot.pause()
+        rail = app.query_one(ChangeRail)
+        rail.display = False
+        await pilot.click(ChangeNotice)
+        await pilot.pause()
+        assert rail.display
+        assert "+new" in block_text(rail.query_one(ChangeCard))

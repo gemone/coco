@@ -1,10 +1,9 @@
-"""The UI plugin: a textual chat front on a tty, line mode everywhere else.
+"""The textual host: ``ChatApp``, its widgets and the tool rail.
 
-``Gate`` and ``Console`` are the whole front contract (``coco.agent.capabilities``
-documents both), so the drive never learns which frontend it got. On a tty the
-front is a textual app on its own thread; a ``Bridge`` carries lines, cancels
-and approvals across the thread boundary. Off a tty this file is the line-mode
-implementation: stdin lines, typer.echo rendering, no prompts.
+The plugin that fills the ``Gate``/``Console`` contract lives in
+:mod:`coco.agent.chatui`; this module is the textual application it starts on
+a tty. Importing this module pulls in textual, so ``chatui`` reaches it
+through a PEP 810 lazy import -- line mode and ``--help`` never pay for it.
 """
 
 import asyncio
@@ -12,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -29,7 +29,7 @@ from coco.agent import attachments, keymap, state, statusbar
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, choices
-from coco.agent.panels import APPROVAL, MODEL, _turn_count
+from coco.agent.panels import APPROVAL, MODEL, PROFILE, _turn_count
 from coco.api import (
     Panel,
     PanelField,
@@ -52,6 +52,7 @@ from rich.console import Group
 from rich.errors import StyleSyntaxError
 from rich.markdown import Markdown
 from rich.style import Style
+from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -108,6 +109,10 @@ class ViewerScreen(ModalScreen[None]):
 #: summary when no view does.
 _HEADLINE = 60
 
+#: Tools whose folded body is a patch: highlighted as a diff even when the
+#: view does not name a lexer (an older contributor, a hand-built view).
+_DIFF_TOOLS = frozenset({"write_file", "edit_file"})
+
 #: The ribbon's spinner frames, one per 0.12s tick while a turn runs.
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -143,15 +148,6 @@ _EXIT_WINDOW = 2.0
 #: screen shows, which only the front holds.
 _FRONT_COMMANDS = (("export", "write the transcript to a Markdown file"),)
 
-#: The front contract: the automatic tty probe, the TUI-only entry, and the
-#: print entry.
-FrontMode = Literal["auto", "tui", "line"]
-
-#: The refusal ``coco agent`` prints without a terminal. The CLI's pre-check
-#: and the plugin's tty gate share it so both paths say the same thing.
-NEEDS_TERMINAL = "coco agent needs a terminal; use `coco chat` for line mode"
-
-
 def _paint_due(last: float, size: int, now: float) -> bool:
     """Whether a live block of ``size`` characters may repaint now.
 
@@ -179,48 +175,44 @@ def _char_count(count: int) -> str:
     return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
 
 
-def _labels() -> dict[str, str]:
-    """The catalogue's ribbon labels by selection id, read from configuration
-    now: the panel reads the catalogue itself, so the front only keeps what
-    the ribbon names."""
-    config = load()
-    return {choice.selection: choice.label for choice in choices(config.plugin_config)}
-
-
-def session_list(infos: Sequence[SessionInfo]) -> str:
-    """The line-mode session list: one numbered row per saved session, with
-    the ids the ``/sessions <id>`` switch needs to name."""
-    if not infos:
-        return "no saved sessions"
-    return "\n".join(
-        f"{n}. {info.id}  {info.title} ({_turn_count(info.turns)})" for n, info in enumerate(infos, 1)
-    )
-
 
 def _args_summary(arguments: str) -> str:
     """The rail's argument summary: the first value of the first key, clipped;
-    the raw arguments when they do not parse; empty when there are none."""
+    the raw arguments when they do not parse; empty when there are none. A
+    value's line breaks collapse to spaces -- the rail is one line, and a
+    command quoted across lines must not break it."""
     if not arguments:
         return ""
+    text = " ".join(arguments.split())
     try:
         parsed = json.loads(arguments)
     except ValueError:
-        return clip(arguments, _HEADLINE)
+        return clip(text, _HEADLINE)
     if not isinstance(parsed, dict):
-        return clip(arguments, _HEADLINE)
+        return clip(text, _HEADLINE)
     if not parsed:
         return ""
-    return clip(str(next(iter(parsed.values()))), _HEADLINE)
+    return clip(" ".join(str(next(iter(parsed.values()))).split()), _HEADLINE)
 
 
-def _view_arguments(args: str) -> dict[str, Any]:
-    """The call's arguments as the view hook receives them: the parsed
-    mapping, empty when the clipped JSON does not parse or is not an object."""
+    return (
+        "failed"
+        if result.startswith(("(error:", "(unknown tool:", "(invalid arguments:", "(denied"))
+        else "done"
+    )
+
+
+def _command_text(arguments: str) -> str:
+    """The ``run_command`` call's command line, or "" when the arguments do
+    not parse or carry none: the code block names what produced the output."""
     try:
-        parsed = json.loads(args)
+        parsed = json.loads(arguments)
     except ValueError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    command = parsed.get("command")
+    return command if isinstance(command, str) else ""
 
 
 def _tool_state(result: str) -> str:
@@ -416,24 +408,24 @@ class AgentBlock(Static):
 class ReasoningBlock(Static):
     """Streamed model reasoning: dim plain text, never Markdown.
 
-    While the call streams the block shows expanded -- a muted ``thinking``
-    header over the text. :meth:`collapse` folds it to one summary line,
-    ``thinking · {count} chars``; ``result``, ``expanded`` and :meth:`toggle` are the
-    same ctrl+t surface a completed tool block offers.
+    The block starts folded and stays folded until opened: a click or ctrl+t
+    flips :attr:`expanded`, showing a muted ``thinking`` header over the dim
+    text; the summary line reads ``thinking · {count} chars``. ``result`` and
+    :meth:`toggle` are the same surface a completed tool block offers.
     """
 
     def __init__(self, *, accent: str = "cyan", muted: str = "dim") -> None:
         self.result = ""
-        #: Whether the reasoning text is shown; folded once the body starts.
-        self.expanded = True
+        #: Whether the reasoning text is shown; folded until opened.
+        self.expanded = False
         #: Always foldable: even empty, the header and its char count are two
         #: states, so the fold hint keeps pointing at a block that has one.
         self.has_detail = True
         #: Whether alt+up/alt+down currently points here; the fold line
         #: carries the accent while it does.
         self.selected = False
-        #: While the call streams, paints are bounded to the tail; folding ends
-        #: the stream, so a later expand renders the whole text once.
+        #: While the call streams, an open block paints only the tail window;
+        #: folding ends the stream, so opening it again renders the whole text.
         self._streaming = True
         #: When the thinking phase opened (first fragment) and how long it
         #: ran; the fold line stamps the duration once the block folds.
@@ -448,18 +440,23 @@ class ReasoningBlock(Static):
         self.result += chunk
 
     def collapse(self) -> None:
-        """Fold to the one-line summary; an already folded block stays folded."""
+        """Fold to the one-line summary and stamp its duration; an already
+        folded block repaints so the stamp lands."""
         self._streaming = False
         if self._seconds is None:
             self._seconds = time.monotonic() - self._started
-        if self.expanded:
-            self.expanded = False
-            self.repaint()
+        self.expanded = False
+        self.repaint()
 
     def toggle(self) -> None:
         """Expand or fold the reasoning text."""
         self.expanded = not self.expanded
         self.repaint()
+
+    def on_click(self, event: Any) -> None:
+        """A click on the thinking row is the mouse twin of ctrl+t."""
+        event.stop()
+        self.toggle()
 
     @property
     def label(self) -> str:
@@ -495,10 +492,146 @@ class ReasoningBlock(Static):
 
 
 class NoticeBlock(Static):
-    """One notice line: the warning glyph and the plain text, never markup."""
+    """One notice line: a glyph and the plain text, never markup."""
 
-    def __init__(self, text: str, *, warn: str) -> None:
-        super().__init__(Text(f"⚠ {text}", style=warn))
+    def __init__(self, text: str, *, warn: str, glyph: str = "⚠") -> None:
+        super().__init__(Text(f"{glyph} {text}", style=warn))
+
+
+@dataclass(frozen=True, slots=True)
+class FileChange:
+    """One file a turn's tool wrote or edited, for the notification and the
+    stackable review window: the path, the verb, the patch, and the +/- counts
+    read off the patch."""
+
+    path: str
+    verb: str
+    diff: str
+    added: int
+    removed: int
+
+
+#: The tools whose finished result is a file change.
+_CHANGE_TOOLS = frozenset({"write_file", "edit_file"})
+
+
+def _file_change(detail: Mapping[str, str]) -> FileChange | None:
+    """The change a finished ``write_file``/``edit_file`` result carries, or
+    None: an error, a one-line result without a patch, or arguments that do
+    not name a path are not changes to review."""
+    tool = detail.get("tool", "")
+    result = detail.get("result")
+    if tool not in _CHANGE_TOOLS or not result:
+        return None
+    if result.startswith(("(error:", "(invalid arguments:", "(unknown tool:", "(denied")):
+        return None
+    try:
+        arguments = json.loads(detail.get("args", ""))
+    except ValueError:
+        return None
+    path = arguments.get("path") if isinstance(arguments, dict) else None
+    if not isinstance(path, str) or not path:
+        return None
+    head, _, patch = result.partition("\n")
+    patch = patch.strip("\n")
+    if not patch:
+        # A created file carries no patch in its result, only the head with
+        # its size; it is still a change worth a notification and a row.
+        if tool == "write_file" and head.startswith("created "):
+            lines = re.search(r"\((\d+) lines,", head)
+            return FileChange(
+                path=path,
+                verb="created",
+                diff="",
+                added=int(lines[1]) if lines is not None else 0,
+                removed=0,
+            )
+        return None
+    added = sum(
+        1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
+    )
+    removed = sum(
+        1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---")
+    )
+    verb = "wrote" if tool == "write_file" else "edited"
+    if tool == "write_file" and head.startswith("created "):
+        verb = "created"
+    return FileChange(path=path, verb=verb, diff=patch, added=added, removed=removed)
+
+
+class ChangeNotice(NoticeBlock):
+    """A file-change notice: clicking it reveals the change rail beside the
+    transcript, where the patch is already highlighted."""
+
+    def __init__(self, change: FileChange, *, accent: str) -> None:
+        super().__init__(
+            f"{change.verb} {change.path} (+{change.added} -{change.removed}) — /changes",
+            warn=accent,
+            glyph="✎",
+        )
+        self.change = change
+
+    def on_click(self, event: Any) -> None:
+        event.stop()
+        reveal = getattr(self.app, "reveal_changes", None)
+        if reveal is not None:
+            reveal()
+
+
+class ChangeCard(Static):
+    """One change in the right rail: the path, verb and +/- counts, then the
+    patch as a highlighted diff. Unfolded when it lands; a click folds it."""
+
+    def __init__(self, change: FileChange, *, accent: str, added: str, removed: str) -> None:
+        self.change = change
+        self.expanded = True
+        self._accent = accent
+        self._added = added
+        self._removed = removed
+        super().__init__(self._content())
+
+    def _content(self) -> Group:
+        head = Text()
+        head.append(self.change.path, style="bold")
+        head.append(f"  {self.change.verb} ", style=self._accent)
+        head.append(f"+{self.change.added}", style=self._added)
+        head.append(" ")
+        head.append(f"-{self.change.removed}", style=self._removed)
+        if not self.expanded:
+            return Group(head, Text("  click to unfold", style="dim"))
+        body = self.change.diff or "(new file: the tool result carries no patch)"
+        return Group(
+            head,
+            Syntax(body, "diff", theme="ansi_dark", word_wrap=True, padding=(0, 0, 0, 1)),
+        )
+
+    def on_click(self, event: Any) -> None:
+        event.stop()
+        self.expanded = not self.expanded
+        self.update(self._content())
+
+
+class ChangeRail(VerticalScroll):
+    """The right-hand change history for the current turn.
+
+    One card per path, in first-touch order with each path's latest patch,
+    stacked and scrollable. It is a column beside the transcript rather than
+    a modal screen: the conversation stays readable while the actual diffs
+    are reviewed, and a new change keeps the newest card in view.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(id="changes-rail")
+
+    def show(self, changes: Sequence[FileChange], *, accent: str, added: str, removed: str) -> None:
+        for child in list(self.children):
+            child.remove()
+        count = len(changes)
+        title = "change this turn" if count == 1 else "changes this turn"
+        self.mount(Static(Text(title, style="bold")))
+        for change in changes:
+            self.mount(ChangeCard(change, accent=accent, added=added, removed=removed))
+        self.call_after_refresh(self.scroll_end, animate=False)
 
 
 class ToolBlock(Static):
@@ -600,6 +733,13 @@ class ToolBlock(Static):
         self.expanded = not self.expanded
         self._paint()
 
+    def on_click(self, event: Any) -> None:
+        """A click on the rail is the mouse twin of ctrl+t: unfold the body,
+        click again to fold it. A one-line call has nothing to unfold."""
+        if self.has_detail:
+            event.stop()
+            self.toggle()
+
     def repaint(self) -> None:
         """Re-render the block; the selection marker rides the same paint."""
         self._paint()
@@ -641,6 +781,36 @@ class ToolBlock(Static):
         the one reading of them the fold hint depends on."""
         return self.state != "running" and len(self.fold_text.splitlines()) > 1
 
+    @property
+    def syntax(self) -> str:
+        """The lexer the unfolded body reads best in: the view's, a patch's
+        diff, command output's text; empty keeps the plain dim fold."""
+        if self.view is not None and self.view.syntax:
+            return self.view.syntax
+        if self.tool in _DIFF_TOOLS:
+            return "diff"
+        if self.tool == "run_command":
+            return "text"
+        return ""
+
+    def _code(self, lexer: str) -> Syntax:
+        """The unfolded body as a code block: a command's own line first, so
+        the output reads as its result, then the body highlighted and wrapped
+        rather than prefixed line by line."""
+        text = self.fold_text
+        if self.tool == "run_command":
+            command = _command_text(self.arguments)
+            if command:
+                text = f"$ {command}\n{text}"
+        return Syntax(
+            text,
+            lexer,
+            theme="ansi_dark",
+            word_wrap=True,
+            line_numbers=False,
+            padding=(0, 0, 0, 4),
+        )
+
     def _content(self) -> Text | Table | Group:
         """The rail line, plus the fold summary and the folded text when
         unfolded."""
@@ -665,9 +835,13 @@ class ToolBlock(Static):
         #: The block's own CSS indent is two columns; two more spaces put the
         #: detail rail at the design's four-column indent. Dim: a count is not
         #: a state, and colour stays with status.
-        details = [Text(f"  │ {summary or count}", style=self._muted)]
+        details: list[Any] = [Text(f"  │ {summary or count}", style=self._muted)]
         if self.expanded:
-            details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
+            lexer = self.syntax
+            if lexer:
+                details.append(self._code(lexer))
+            else:
+                details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
         return Group(main, *details)
 
     def _paint(self) -> None:
@@ -1099,7 +1273,10 @@ class ChatApp(App[None]):
     CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
     CommandPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
     #prompt-row:focus-within { border: round $primary; }
-    #log { height: 1fr; padding: 0 2; }
+    #body { height: 1fr; width: 1fr; }
+    #log { height: 1fr; width: 1fr; padding: 0 2; }
+    ChangeRail { width: 46; height: 1fr; border-left: solid $panel; padding: 0 1; display: none; }
+    ChangeRail ChangeCard { height: auto; margin-bottom: 1; }
     #log Static { width: 1fr; }
     UserBlock { margin-top: 1; }
     AgentBlock { margin-top: 1; padding-left: 2; }
@@ -1207,6 +1384,11 @@ class ChatApp(App[None]):
         #: by the window expiring, or by a submit.
         self._exit_armed: float | None = None
         self._frame = 0
+        #: Whether the transcript is pinned to its tail. Textual's anchor keeps
+        #: new content in view until the reader scrolls up, then re-engages on
+        #: returning to the bottom; it is set once the first block exists, so
+        #: the empty transcript never scrolls to a negative offset.
+        self._tail_anchored = False
         #: ctrl+t's target: the last completed tool result or folded thinking.
         #: Every foldable in mount order, oldest first, and the one
         #: alt+up/alt+down points at. ``ctrl+t`` toggles the selected one.
@@ -1237,6 +1419,9 @@ class ChatApp(App[None]):
         #: One (input, output) token pair per committed call, oldest first; the
         #: bar's ``ctx`` segment reads the newest and ctrl+u lists them all.
         self._usage_log: list[tuple[int, int]] = []
+        #: Every write/edit this turn, in time order: the change rail is a
+        #: history, so a second edit to the same path is a second entry.
+        self._changes: list[FileChange] = []
         #: The in-place thinking row while the turn sits in its thinking state;
         #: None otherwise. Re-mounted at the tail whenever a block appends.
         self._thinking: Static | None = None
@@ -1246,7 +1431,9 @@ class ChatApp(App[None]):
         self._status_right = tuple(status[1]) if status else statusbar.DEFAULTS[1]
 
     def compose(self) -> ComposeResult:
-        yield VerticalScroll(id="log")
+        with Horizontal(id="body"):
+            yield VerticalScroll(id="log")
+            yield ChangeRail()
         # The row is hidden until the line names a parseable image.
         yield Static("", id="attachment-hint")
         # Hidden until a panel asks; the bar sits above the prompt row, and a
@@ -1261,6 +1448,7 @@ class ChatApp(App[None]):
     def on_mount(self) -> None:
         self.set_interval(0.12, self._tick)
         self.query_one("#attachment-hint", Static).display = False
+        self.query_one(ChangeRail).display = False
         self._paint_ribbon()
         if self._notice:
             self.show_notice(self._notice)
@@ -1438,6 +1626,20 @@ class ChatApp(App[None]):
             self.close_commands()
             self._clear_attachment_hint()
             self.toggle_menu()
+            return
+        if text.strip() == "/changes":
+            editor.clear()
+            self._remember(text)
+            self.close_commands()
+            self._clear_attachment_hint()
+            self.action_open_changes()
+            return
+        if text.strip() == "/profile":
+            editor.clear()
+            self._remember(text)
+            self.close_commands()
+            self._clear_attachment_hint()
+            self.open_panel(PROFILE)
             return
         command = text.strip()
         if command == "/export" or command.startswith("/export "):
@@ -1798,7 +2000,9 @@ class ChatApp(App[None]):
         )
         # A message the operator just sent is the one thing that always returns
         # the view to the tail, even from a scrollback they were reading.
-        self._transcript().scroll_end(animate=False)
+        log = self._transcript()
+        if log.max_scroll_y > 0:
+            log.scroll_end(animate=False)
 
     def show_assistant(self, text: str) -> None:
         self._append(AgentBlock(text))
@@ -1806,9 +2010,10 @@ class ChatApp(App[None]):
     def show_reasoning(self, text: str) -> None:
         """Append one reasoning fragment to the live thinking block.
 
-        The first fragment mounts the block. Fragments only accumulate -- the
-        spinner tick repaints, so the event path never re-renders -- and the
-        block folds itself once the body starts or the call finishes.
+        The first fragment mounts the block folded. Fragments only accumulate
+        -- the spinner tick repaints the summary line, so the event path never
+        re-renders -- and the block folds itself once the body starts or the
+        call finishes. A click or ctrl+t opens it.
         Reasoning is rendered where it arrives: every shipped adapter streams
         it before the body, so the first body fragment folds this block; a
         provider sending it after body text would have the block appear after
@@ -1820,6 +2025,9 @@ class ChatApp(App[None]):
             block = ReasoningBlock(accent=self._token("accent", "cyan"), muted=self._token("text-muted", "dim"))
             self._reasoning = block
             self._append(block)
+            # The live block is ctrl+t's newest target from its first fragment:
+            # folded by default, it opens on the key as well as on a click.
+            self._remember_detail(block)
 
     def _collapse_reasoning(self) -> None:
         """Fold the live thinking block and hand it to ctrl+t; the fold line's
@@ -1861,13 +2069,14 @@ class ChatApp(App[None]):
         no live block -- the call never streamed -- a non-empty reply lands as
         a finished block, and an empty one adds nothing.
         """
+        at_tail = self._transcript().is_vertical_scroll_end
         self._collapse_reasoning()
         block, self._live = self._live, None
         accumulated = (block.text if block is not None else "") + self._pending
         self._pending = ""
         if block is not None:
             block.finalize(reply or accumulated)
-            self._follow()
+            self._follow(at_tail=at_tail)
         elif reply:
             self.show_assistant(reply)
 
@@ -1897,11 +2106,12 @@ class ChatApp(App[None]):
         now = time.monotonic()
         if not _paint_due(self._last_live_paint, len(block.text) + len(self._pending), now):
             return
+        at_tail = self._transcript().is_vertical_scroll_end
         block.extend(self._pending)
         block.repaint()
         self._pending = ""
         self._last_live_paint = now
-        self._follow()
+        self._follow(at_tail=at_tail)
 
     def _paint_reasoning(self) -> None:
         """Flush the unpainted reasoning into the block, repaint it, follow it.
@@ -1918,11 +2128,12 @@ class ChatApp(App[None]):
         now = time.monotonic()
         if not _paint_due(self._last_reasoning_paint, len(block.result) + len(self._reasoning_pending), now):
             return
+        at_tail = self._transcript().is_vertical_scroll_end
         block.extend(self._reasoning_pending)
         self._reasoning_pending = ""
         block.repaint()
         self._last_reasoning_paint = now
-        self._follow()
+        self._follow(at_tail=at_tail)
 
     def show_tool(self, detail: Mapping[str, str], view: ToolView | None = None) -> None:
         """One tool event: a start mounts a running block; a result updates the
@@ -1945,17 +2156,56 @@ class ChatApp(App[None]):
             block = self._tool_block(tool, detail.get("args", ""), call, detail["result"], view=view)
             self._append(block)
             self._remember_detail(block)
+            self._record_change(detail)
             return
+        at_tail = self._transcript().is_vertical_scroll_end
         block.update_finished(detail["result"], view)
         self._remember_detail(block)
-        self._follow()
+        self._record_change(detail)
+        self._follow(at_tail=at_tail)
+
+    def _record_change(self, detail: Mapping[str, str]) -> None:
+        """A write/edit result joins the turn's change history and raises the
+        notification. Every event is kept in time order -- a second edit to
+        the same path is another row, which is what "history" means -- and
+        the rail follows the newest card."""
+        change = _file_change(detail)
+        if change is None:
+            return
+        self._changes.append(change)
+        self.show_change(change)
+        self._refresh_changes()
+
+    def _refresh_changes(self) -> None:
+        """Repaint the right-hand rail from the turn's change list; an empty
+        list hides the rail instead of showing an empty column."""
+        rail = self.query_one(ChangeRail)
+        rail.display = bool(self._changes)
+        if not self._changes:
+            return
+        rail.show(
+            self._changes,
+            accent=self._token("accent", "cyan"),
+            added=self._token("success", "green"),
+            removed=self._token("error", "red"),
+        )
+
+    def reveal_changes(self) -> None:
+        """Show the change rail and bring it to its newest card; called by a
+        notice's click, which is the shortcut to the patch it announced."""
+        if not self._changes:
+            return
+        rail = self.query_one(ChangeRail)
+        rail.display = True
+        self._refresh_changes()
 
     def _remember_detail(self, block: _Foldable) -> None:
-        """A completed call that can be unfolded -- or the thinking block just
-        folded -- joins the navigable foldables, oldest first, and becomes the
-        selection; the ribbon hint follows it. A result already on the rail in
-        full is skipped: its fold would show nothing new, and pointing at it
-        would promise text that is already there."""
+        """A foldable call or the thinking block -- live from its first
+        fragment, re-selected when it folds -- joins the navigable foldables,
+        oldest first, and becomes the selection; the ribbon hint follows it. A
+        result already on the rail in full is skipped: its fold would show
+        nothing new, and pointing at it would promise text that is already
+        there."""
         if not (block.expanded or block.has_detail):
             return
         if block not in self._details:
@@ -1992,6 +2242,12 @@ class ChatApp(App[None]):
 
     def show_notice(self, text: str) -> None:
         self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
+
+    def show_change(self, change: FileChange) -> None:
+        """A file-change notice: the pencil glyph in the accent colour, never
+        a warning -- changing a file is the turn working -- and a click on it
+        stacks the patch."""
+        self._append(ChangeNotice(change, accent=self._token("accent", "cyan")))
 
     def show_review(self, text: str) -> None:
         """One review report: a dim plain line, never markup."""
@@ -2054,8 +2310,11 @@ class ChatApp(App[None]):
         self._details = []
         self._select_detail(-1)
         # The crossing state belongs to the session it came from: the token
-        # ledger and the thinking row do not survive a switch either.
+        # ledger, the turn's changed files and the thinking row do not survive
+        # a switch either.
         self._usage_log = []
+        self._changes.clear()
+        self.query_one(ChangeRail).display = False
         self._thinking_hide()
         self._ring()
         for message in messages:
@@ -2081,7 +2340,8 @@ class ChatApp(App[None]):
                 if message.tool_call_id is not None:
                     detail["call"] = message.tool_call_id
                 self.show_tool(detail)
-        log.scroll_end(animate=False)
+        if log.max_scroll_y > 0:
+            log.scroll_end(animate=False)
 
     def show_model(self, selection: str | None) -> None:
         """The drive's active ``provider/model`` selection; None clears it.
@@ -2111,6 +2371,8 @@ class ChatApp(App[None]):
         came, so they are finalized from what they streamed first.
         """
         self.finish_assistant("")
+        self._changes.clear()
+        self.query_one(ChangeRail).display = False
         self._turn_started = time.monotonic()
         self._frame = 0
         self._state = "thinking"
@@ -2177,6 +2439,18 @@ class ChatApp(App[None]):
             text = live.text + self._pending
             title = f"reply · {_char_count(len(text))} chars"
         self.push_screen(ViewerScreen(title, text))
+
+    def action_open_changes(self) -> None:
+        """ctrl+g: show or hide the right-hand change rail, the turn's files
+        with their patches already unfolded. With no change recorded the key
+        says so instead of opening an empty column."""
+        if not self._changes:
+            self.show_notice("(no files changed this turn)")
+            return
+        rail = self.query_one(ChangeRail)
+        rail.display = not rail.display
+        if rail.display:
+            self._refresh_changes()
 
     def action_open_usage(self) -> None:
         """ctrl+u: the token ledger in the viewer -- every committed call's
@@ -2313,8 +2587,9 @@ class ChatApp(App[None]):
             return
         left = Text(f"{_SPINNER[self._frame]} thinking", style=self._token("text-muted", "dim"))
         right = Text("" if _is_narrow(self.size.width) else self._clock_and_tokens())
+        at_tail = self._transcript().is_vertical_scroll_end
         self._thinking.update(_two_column(left, right))
-        self._follow()
+        self._follow(at_tail=at_tail)
 
     def _clock_and_tokens(self) -> str:
         """The thinking row's right side: the elapsed clock and, once the
@@ -2413,680 +2688,46 @@ class ChatApp(App[None]):
         belongs to an empty session, so the first block retires it. The
         thinking row always stays the transcript's last child."""
         log = self._transcript()
+        at_tail = log.is_vertical_scroll_end
         log.mount(block)
         if self._thinking is not None:
             log.move_child(self._thinking, after=block)
-        self._follow()
+        self._follow(at_tail=at_tail)
         self.query_one("#prompt-editor", TextArea).placeholder = ""
 
-    def _follow(self) -> None:
-        """Follow the tail only when the reader is already there.
+    def _follow(self, *, at_tail: bool | None = None) -> None:
+        """Follow the tail only when the reader was already there.
 
         Streaming output, tool results and notices must not pull the view away
         from someone reading earlier blocks: the transcript scrolls to the end
         only when it was at the end before the change. Sending a prompt is the
         one action that goes to the tail regardless.
+
+        ``at_tail`` is the reader's position captured *before* the change.
+        Callers that grow or mount content must pass it: after the change the
+        transcript is no longer at its end merely because new rows arrived, so
+        testing it here would read the growth as "the reader scrolled up" and
+        stop following a streaming reply.
         """
         log = self._transcript()
-        if log.is_vertical_scroll_end:
-            log.scroll_end(animate=False)
+        if at_tail is None:
+            at_tail = log.is_vertical_scroll_end
+        if at_tail:
+            self.call_after_refresh(self._ensure_tail_anchor)
+
+    def _ensure_tail_anchor(self) -> None:
+        """Pin the transcript to its tail once it is actually scrollable.
+
+        Textual keeps an anchored scroll view at its tail while content grows
+        and releases it when the reader scrolls up. Anchoring an empty (or
+        shorter-than-viewport) transcript makes Textual scroll to a negative
+        offset, so the anchor waits for the first real overflow.
+        """
+        log = self._transcript()
+        if self._tail_anchored or log.max_scroll_y <= 0:
+            return
+        self._tail_anchored = True
+        log.anchor()
 
     def _transcript(self) -> VerticalScroll:
         return self.query_one("#log", VerticalScroll)
-
-
-@dataclass(frozen=True, slots=True)
-class Front:
-    """What the front knows before the app starts: every selectable model's
-    ribbon label by selection id, the remembered selection, and the panel
-    that takes the first surface when nothing is selected.
-
-    ``error`` carries a catalogue that failed to parse: the front still starts
-    -- with no labels -- and reports why instead of dying at setup. ``notice``
-    carries a remembered selection that no longer resolves, so it is shown at
-    mount instead of racing the app loop.
-    """
-
-    labels: Mapping[str, str]
-    selection: str | None
-    open_panel: str | None
-    error: str | None = None
-    notice: str | None = None
-
-
-class ChatUI(Plugin, Gate, Console):
-    """The UI plugin: a textual chat front on a tty, line mode everywhere else.
-
-    ``Gate`` and ``Console`` are implemented against whichever front won at
-    setup. On a tty that front is a ``ChatApp`` on a daemon thread, joined at
-    shutdown; the ``Bridge`` is the only object either side shares. Off a tty,
-    ``Gate`` refuses everything -- line mode has no prompt surface, and the
-    loop turns a refusal into the call's result text -- while ``Console``
-    reads stdin lines in a worker thread (a blocking read must not park the
-    loop), reports through ``typer.echo``, and owns the cancel wake the
-    drive's watcher awaits.
-
-    ``front`` names the entry's contract: ``"tui"`` requires a terminal and
-    refuses to start without one, ``"line"`` never starts the TUI, and
-    ``"auto"`` keeps the tty probe. The ``coco agent`` and ``coco chat``
-    commands inject the two fixed-front subclasses; ``ChatUI`` itself stays
-    automatic for direct use and tests.
-    """
-
-    provides = ((Gate, "ui"), (Console, "ui"))
-
-    #: ``"auto"``, ``"tui"`` or ``"line"``; see the class docstring.
-    front: ClassVar[FrontMode] = "auto"
-
-    #: Whether stdout carries only each turn's authoritative reply (the print
-    #: front's ``--final-only``); :class:`LineUI`'s constructor sets it, every
-    #: other front keeps it off.
-    final_only: bool = False
-
-    def __init__(self) -> None:
-        self._wake = anyio.Event()
-        self._bridge: Bridge | None = None
-        self._app: ChatApp | None = None
-        self._thread: threading.Thread | None = None
-        #: Set on the app thread once mounted; front calls that arrive while
-        #: the app is still starting (a resumed session's replay) queue here
-        #: and flush on mount instead of being dropped by a suppressed
-        #: ``call_from_thread``.
-        self._ready = threading.Event()
-        self._pending: list[tuple[Callable[..., None], tuple[object, ...]]] = []
-        #: Whether the current model call has streamed in line mode.
-        self._streamed = False
-        #: The TUI's binding list; ``setup`` replaces it with ``keymap.yaml``'s
-        #: overrides. Line mode never uses it.
-        self._bindings: list[BindingType] = keymap.default_bindings()
-        #: Tools the operator allowed for the rest of the run ("always"), so
-        #: the gate stops asking about them.
-        self._always: set[str] = set()
-        #: The bar's segment layout; ``setup`` replaces it with ``status.yaml``'s
-        #: sides. Line mode never uses it.
-        self._status: tuple[tuple[str, ...], tuple[str, ...]] = statusbar.DEFAULTS
-        #: The ``tool_view`` relay, captured at setup once the spec is declared;
-        #: None when the front never got a context that carries hooks.
-        self._tool_view: Callable[..., Sequence[ToolView | None]] | None = None
-        #: The setup context the panel server and the gate's ask read the
-        #: panel registry through; loop-bound, touched on the trio thread only.
-        self._ctx: Context | None = None
-        #: The panel names a clash was already reported under.
-        self._clashes: set[str] = set()
-        #: The failure signatures already reported for the view relay, so a
-        #: broken contributor reports once -- not once per tool event.
-        self._view_failures: set[str] = set()
-
-    async def setup(self, ctx: Context) -> None:
-        # The specs come first, so the extension points exist before any event
-        # flows -- with or without a contributor -- and the relay captured
-        # here already sees every implementation registered later. The panel
-        # registry is read per request instead, never captured.
-        ctx.register_hookspecs(UiSpec)
-        ctx.register_hookspecs(PanelSpec)
-        self._ctx = ctx
-        self._tool_view = getattr(ctx.hook, "tool_view", None)
-        self._bindings, problems = keymap.read()
-        for problem in problems:
-            typer.echo(f"coco: {problem}", err=True)
-        left, right, problems = statusbar.read()
-        for problem in problems:
-            typer.echo(f"coco: {problem}", err=True)
-        self._status = (left, right)
-        ctx.provide(Gate, "ui", self)
-        ctx.provide(Console, "ui", self)
-        front = self._front()
-        if self._use_tui():
-            await self._start_tui(ctx, front)
-        else:
-            self._line_notice(front)
-        ctx.subscribe(
-            self._render,
-            kinds=(
-                EventKind.TURN_STARTED,
-                EventKind.ASSISTANT_REASONING,
-                EventKind.ASSISTANT_DELTA,
-                EventKind.ASSISTANT_FINISHED,
-                EventKind.TOOL_STARTED,
-                EventKind.TOOL_FINISHED,
-                EventKind.REVIEW,
-                EventKind.TURN_FINISHED,
-            ),
-            # Streaming multiplies the per-turn event count; the mailbox bound
-            # leaves room for a burst without ever filling.
-            capacity=1024,
-            name="render",
-        )
-
-    def _use_tui(self) -> bool:
-        """Whether this plugin starts the TUI.
-
-        ``coco agent`` declares ``front = "tui"``: without a terminal it fails
-        loud, pointing at the print entry, instead of silently degrading into
-        a mode the user did not ask for. ``coco chat`` declares ``"line"`` and
-        never probes the terminal. The automatic default keeps the historical
-        behavior for direct use.
-        """
-        if self.front == "line":
-            return False
-        tty = sys.stdin.isatty() and sys.stdout.isatty()
-        if self.front == "tui" and not tty:
-            raise CocoError(NEEDS_TERMINAL)
-        return tty
-
-    @staticmethod
-    def _line_notice(front: Front) -> None:
-        """Line mode has no menu: name the selection command, or why the
-        catalogue could not be read. The menu itself stays terminal-only."""
-        if front.notice is not None:
-            typer.echo(f"coco: {front.notice}", err=True)
-        elif front.error is not None:
-            typer.echo(f"coco: {front.error}", err=True)
-        elif front.selection is None:
-            typer.echo(
-                "coco: no model selected; use `/model <provider>/<model>` (the menu needs a terminal)",
-                err=True,
-            )
-
-    async def _start_tui(self, ctx: Context, front: Front) -> None:
-        """The tty branch: build the bridge, start the app on its own thread
-        and the panel server on the loop's."""
-        bridge = Bridge()
-        await bridge.start()
-        plugin = ctx.try_select(PromptHistory)
-        app = ChatApp.configured(self._bindings)(
-            bridge,
-            labels=front.labels,
-            selection=front.selection,
-            open_panel=front.open_panel,
-            commands=self._commands(ctx),
-            notice=front.notice or front.error,
-            history_of=plugin.current if plugin is not None else None,
-            on_history=plugin.append if plugin is not None else None,
-            status=self._status,
-            on_ready=self._on_app_ready,
-        )
-        bridge.ask_ui = self._ask_ui
-        self._bridge = bridge
-        self._app = app
-        ctx.task(self._serve(ctx, bridge, app))
-        self._thread = threading.Thread(
-            target=self._run_app, args=(app, bridge), daemon=True, name="coco-tui"
-        )
-        self._thread.start()
-        ctx.on_shutdown(self._join)
-
-    def _ask_ui(self, question: str) -> None:
-        """The gate's question, posted from the loop's thread: the approval
-        panel's view for it, shown on the app thread.
-
-        With no view -- the profile contributes no approval panel, or its
-        ``open`` failed, which is reported -- the ask resolves as refused
-        here and now. A missing panel must not park the gate on a bar that
-        never came: the call is denied, the turn goes on, and the notice
-        says why.
-        """
-        view = self._open_panel(APPROVAL, question)
-        app = self._app
-        if view is None:
-            self.report(f"(no {APPROVAL!r} panel in this profile: refusing)")
-            if self._bridge is not None:
-                self._bridge.answer(False)
-            return
-        if app is not None:
-            self._to_app(app.show_panel, APPROVAL, view)
-
-    def _panel(self, name: str) -> Panel | None:
-        """The panel a contributor addressed ``name``, or None.
-
-        The registry is read fresh on every call -- the hook answers with
-        what is registered now, so setup order is nobody's problem -- and the
-        first panel under the name wins; a second is a clash, reported once
-        per name. A contributor whose ``panels`` raises is reported and goes
-        without: a broken plugin never costs the front its other panels.
-        """
-        ctx = self._ctx
-        if ctx is None:
-            return None
-        caller = getattr(ctx.hook, "panels", None)
-        if caller is None:
-            return None
-        try:
-            found = [panel for batch in caller() or () for panel in batch]
-            matching = [panel for panel in found if panel.name == name]
-        except Exception as exc:  # panels are display only; they fail open
-            self.report(f"(panels failed: {exc})")
-            return None
-        if not matching:
-            return None
-        if len(matching) > 1 and name not in self._clashes:
-            self._clashes.add(name)
-            self.report(f"(two panels named {name!r}: the first delivered wins)")
-        return matching[0]
-
-    def _open_panel(self, name: str, payload: str | None = None) -> PanelView | None:
-        """A panel's first view, or None when the front goes without one: no
-        plugin contributes a panel under the name, or the panel's ``open``
-        raised -- reported, as a broken view is, so a broken panel never
-        stops the front."""
-        panel = self._panel(name)
-        ctx = self._ctx
-        if panel is None or ctx is None:
-            return None
-        try:
-            return panel.open(ctx, payload)
-        except Exception as exc:
-            self.report(f"(panel {name!r} failed to open: {exc})")
-            return None
-
-    async def _serve(self, ctx: Context, bridge: Bridge, app: ChatApp) -> None:
-        """The panel server, on the loop's thread: every intent the front
-        queued -- an open, a submission -- is answered here, where the
-        context is live and a panel's ``submit`` may await, and the outcome
-        crosses back to the app as a view, a close or a notice. ``None`` from
-        the bridge ends the loop: the front closed. A failure inside one
-        intent closes the panel, is reported, and the server goes on -- an
-        unhandled one would reach the driver's task group, so nothing here
-        may raise."""
-        while True:
-            intent = await bridge.next_intent()
-            if intent is None:
-                return
-            try:
-                await self._handle(intent, ctx, bridge, app)
-            except Exception as exc:  # a panel is display only; it must not stop the front
-                self._to_app(app.close_panel)
-                self.report(f"(panel {intent.name!r} failed: {exc})")
-
-    async def _handle(self, intent: Intent, ctx: Context, bridge: Bridge, app: ChatApp) -> None:
-        """One intent. An open shows the panel's first view -- with the
-        opener's payload, a string when it carried one -- or says the profile
-        has none. A submission hands the value to the panel with the bridge as
-        its host, and the panel's answer decides what follows: a string
-        closes the panel and reports, a view re-renders the panel in place,
-        ``None`` closes it silently."""
-        name = intent.name
-        if intent.action == "open":
-            payload = intent.value if isinstance(intent.value, str) else None
-            view = self._open_panel(name, payload)
-            if view is None:
-                self.report(f"(no panel {name!r} in this profile)")
-            else:
-                self._to_app(app.show_panel, name, view)
-            return
-        panel = self._panel(name)
-        value = intent.value
-        if panel is None:
-            self._to_app(app.close_panel)
-            self.report(f"(no panel {name!r} in this profile)")
-        elif not isinstance(value, (str, Mapping)):
-            self._to_app(app.close_panel)
-            self.report(f"(panel {name!r}: a submission is a string or a form, not {type(value).__name__})")
-        elif isinstance(result := await panel.submit(ctx, value, bridge), str):
-            self._to_app(app.close_panel)
-            self.report(result)
-        elif isinstance(result, PanelView):
-            self._to_app(app.show_panel, name, result)
-        else:
-            self._to_app(app.close_panel)
-
-    @staticmethod
-    def _commands(ctx: Context) -> list[tuple[str, str]]:
-        """The completion catalogue: the front's bare ``/model`` entry, the
-        drive's built-ins, then every plugin command whose name they do not
-        already own -- built-ins win, so a plugin can never shadow them."""
-        commands = [
-            ("model", "switch the model, or pick one"),
-            ("reload", "reload config and credentials"),
-            ("new", "start a fresh session"),
-            ("sessions", "list, switch or start saved sessions"),
-            ("compact", "fold old turns into a summary"),
-            ("quit", "leave the session"),
-        ]
-        caller = getattr(ctx.hook, "commands", None)
-        if caller is not None:
-            seen = {name for name, _ in commands}
-            for batch in caller() or ():
-                for command in batch:
-                    if command.name not in seen:
-                        seen.add(command.name)
-                        commands.append((command.name, command.summary))
-        return commands
-
-    @staticmethod
-    def _front() -> Front:
-        """What the front needs before the app starts: the catalogue's labels
-        read from configuration, and the remembered selection when the
-        catalogue still resolves it.
-
-        A catalogue that does not parse leaves the labels empty and carries
-        its error instead of killing setup. A stale remembered selection is
-        dropped and carried as a notice; a missing or malformed state file is
-        simply no selection. No selection opens the model panel as the
-        session's first surface -- its add form is the way out of an empty or
-        a broken configuration.
-        """
-        error = None
-        try:
-            labels = _labels()
-        except CatalogueError as exc:
-            error = f"cannot read the model catalogue: {exc}"
-            labels = {}
-        selection = state.read_selection()
-        notice = None
-        if error is not None:
-            # The catalogue is unreadable: show the error and the add path,
-            # and leave the remembered selection for the drive to keep.
-            selection = None
-        elif selection is not None and selection not in labels:
-            notice = f"last model {selection!r} is not configured; run /model <provider>/<model>"
-            selection = None
-        return Front(
-            labels=labels,
-            selection=selection,
-            open_panel=None if selection is not None else MODEL,
-            error=error,
-            notice=notice,
-        )
-
-    def _on_app_ready(self) -> None:
-        """The app thread's mount hook: open the gate and flush what queued
-        while the loop was starting. Runs on the TUI thread."""
-        self._ready.set()
-        pending, self._pending = self._pending, []
-        for method, args in pending:
-            method(*args)
-
-    @staticmethod
-    def _run_app(app: ChatApp, bridge: Bridge) -> None:
-        """The TUI thread body: textual's own event loop, nothing of ours.
-
-        The Linux driver installs its signal handlers (resize, suspend) from
-        wherever ``run`` executes, but ``signal.signal`` only works on the
-        main thread -- and the trio session owns it. The shim forwards those
-        installs onto the trio loop, so the unmodified driver keeps full
-        resize and ctrl+z behaviour; every other caller of ``signal.signal``
-        is unaffected (a main-thread call passes straight through).
-        """
-        real = signal.signal
-
-        def threaded(sig: signal.Signals, handler: Any) -> Any:
-            if threading.current_thread() is threading.main_thread():
-                return real(sig, handler)
-            bridge.run_on_loop(partial(real, sig, handler))
-            return None
-
-        signal.signal = threaded
-        try:
-            app.run()
-        finally:
-            signal.signal = real
-
-    def _join(self) -> None:
-        """End the front: close the bridge, ask the app to leave, wait briefly.
-
-        The quit action already closed the bridge and left; this is the path
-        for every other way the session can end.
-        """
-        if self._bridge is not None:
-            self._bridge.close()
-        if self._app is not None:
-            with contextlib.suppress(RuntimeError):  # already running down, or gone
-                self._app.call_from_thread(self._app.exit)
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(2.0)
-            if thread.is_alive():
-                print("coco: the TUI thread did not stop within 2s")
-
-    def _to_app(self, method: Callable[..., None], *args: object) -> None:
-        """Run one app method on the TUI thread.
-
-        Calls that arrive before the app mounts (a resumed session's replay,
-        a startup notice) queue and flush on mount; calls that arrive after
-        the app is leaving are dropped.
-        """
-        app, bridge = self._app, self._bridge
-        if app is None or (bridge is not None and bridge.closed()):
-            return
-        if not self._ready.is_set():
-            self._pending.append((method, args))
-            return
-        with contextlib.suppress(RuntimeError):  # the app is leaving; drop it
-            app.call_from_thread(method, *args)
-
-    async def _render(self, event: Event) -> None:
-        """Deliver the turn's flow to whichever front is attached: streamed
-        reasoning and body fragments, each model call's finish and its token
-        accounting, tool starts and results, and the turn boundaries. The reply arrives as deltas and
-        is pinned by ``ASSISTANT_FINISHED``; ``TURN_FINISHED`` only stops the
-        ribbon. The TUI takes the ribbon's state per event (thinking, running,
-        ready) and shows reasoning as a dim thinking block; line mode streams
-        only the body deltas to stdout and closes the line once per call.
-        With ``final_only`` line mode holds stdout to one block per turn --
-        exactly ``TURN_FINISHED``'s reply -- and reasoning, deltas and the
-        per-call finish are suppressed; diagnostics keep to stderr."""
-        detail = event.detail or {}
-        tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
-        if self._app is not None:
-            if event.kind is EventKind.TURN_STARTED:
-                self._to_app(self._app.turn_started)
-            elif event.kind is EventKind.ASSISTANT_REASONING:
-                self._to_app(self._app.show_reasoning, detail["text"])
-            elif event.kind is EventKind.ASSISTANT_DELTA:
-                self._to_app(self._app.show_delta, detail["text"])
-            elif event.kind is EventKind.ASSISTANT_FINISHED:
-                self._to_app(self._app.finish_assistant, detail["reply"])
-                self._to_app(self._app.show_usage, detail)
-            elif event.kind is EventKind.REVIEW:
-                self._to_app(self._app.show_review, detail["text"])
-            elif tool_line:
-                self._to_app(self._app.show_tool, detail, self._tool_view_of(detail))
-                if event.kind is EventKind.TOOL_STARTED:
-                    self._to_app(self._app.tool_started, detail["tool"])
-                else:
-                    self._to_app(self._app.tool_finished)
-            else:
-                self._to_app(self._app.turn_finished)
-            return
-        if event.kind is EventKind.TURN_STARTED:
-            self._streamed = False
-        elif event.kind is EventKind.ASSISTANT_DELTA:
-            if not self.final_only:
-                typer.echo(detail["text"], nl=False)
-                self._streamed = True
-        elif event.kind is EventKind.ASSISTANT_FINISHED:
-            if not self.final_only:
-                if self._streamed:
-                    typer.echo()
-                elif detail["reply"]:
-                    typer.echo(detail["reply"])
-                self._streamed = False
-        elif tool_line:
-            if event.kind is EventKind.TOOL_STARTED:
-                typer.echo(f"● {detail['tool']} {detail['args']}", err=True)
-            else:
-                typer.echo(f"  └ {detail['result']}", err=True)
-        elif event.kind is EventKind.REVIEW:
-            typer.echo(detail["text"], err=True)
-        elif event.kind is EventKind.TURN_FINISHED and self.final_only and detail.get("reply"):
-            # ``--final-only``: stdout carries exactly this -- the turn's
-            # authoritative reply -- and nothing streamed before it; an empty
-            # reply (a failed or cancelled turn) prints nothing.
-            typer.echo(detail["reply"])
-        # The default keeps ``TURN_FINISHED`` silent -- the reply already
-        # streamed or landed -- and reasoning has no line-mode branch:
-        # thinking stays off stdout in either mode.
-
-    def _tool_view_of(self, detail: Mapping[str, str]) -> ToolView | None:
-        """The view the contributors give this tool event, or None for the
-        generic rail.
-
-        The relay is first non-``None`` wins over what pluggy delivers. It
-        runs here, on the loop's thread, and the frozen view crosses to the
-        app thread beside the event. A contributor that raises is reported
-        once per failure signature -- ``tool: message`` -- and thereafter the
-        call renders generic silently: the display layer fails open, so a
-        broken view never costs the rail its line. A duration that does not
-        parse is simply absent.
-        """
-        caller = self._tool_view
-        if caller is None:
-            return None
-        tool = detail.get("tool", "")
-        try:
-            duration = float(detail["duration"])
-        except (KeyError, ValueError):
-            duration = None
-        try:
-            relay = caller(
-                tool=tool,
-                arguments=_view_arguments(detail.get("args", "")),
-                result=detail.get("result"),
-                duration=duration,
-            )
-        except Exception as exc:  # a view is display only; it must not stop the front
-            signature = f"{tool}: {exc}"
-            if signature not in self._view_failures:
-                self._view_failures.add(signature)
-                self.report(f"(tool view for {tool} failed: {exc})")
-            return None
-        for view in relay:
-            if view is not None:
-                return view
-        return None
-
-    async def receive(self) -> str | None:
-        """The next line, or ``None`` at EOF / a closed front.
-
-        Line mode's read blocks, so it runs in a worker thread: the loop stays
-        free for the bus dispatcher and the turn while the user thinks.
-        """
-        if self._bridge is not None:
-            return await self._bridge.receive()
-        line = await anyio.to_thread.run_sync(sys.stdin.readline)
-        return line or None
-
-    def request_cancel(self) -> None:
-        """Flag the cancel and wake the watcher; harmless when no turn runs."""
-        if self._bridge is not None:
-            self._bridge.cancel()
-        else:
-            self._wake.set()
-
-    async def wait_cancel(self) -> None:
-        """Block until :meth:`request_cancel` fires, then re-arm so the next
-        turn gets a fresh wake. In line mode Ctrl-C never travels this channel:
-        it arrives as the process's SIGINT inside the nursery, and the cli
-        unwraps it there.
-        """
-        if self._bridge is not None:
-            await self._bridge.wait_cancel()
-            return
-        await self._wake.wait()
-        self._wake = anyio.Event()
-
-    def report(self, text: str) -> None:
-        """One out-of-band line; rendering is the frontend's, not the drive's."""
-        if self._app is not None:
-            self._to_app(self._app.show_notice, text)
-        else:
-            # Line mode keeps stdout for the reply: out-of-band reports ride
-            # stderr so `coco chat > out` stays pipe-clean.
-            typer.echo(text, err=True)
-
-    def set_model(self, selection: str | None) -> None:
-        """The drive's active ``provider/model`` selection; None clears it."""
-        if self._app is not None:
-            self._to_app(self._app.show_model, selection)
-        elif selection is None:
-            typer.echo("(no model selected)", err=True)
-        else:
-            typer.echo(f"model -> {selection}", err=True)
-
-    def set_review(self, enabled: bool) -> None:
-        """The drive's review guard state: the tty front badges it in the
-        status row. Line mode has no status row and does nothing."""
-        if self._app is not None:
-            self._to_app(self._app.set_review, enabled)
-
-    def refresh_models(self) -> None:
-        """The drive's configuration changed: re-read the catalogue's labels
-        here and hand them to the app, which repaints the ribbon; the menu
-        reads the catalogue itself when it next opens. A catalogue that no
-        longer parses is reported and the old labels stay. Line mode has no
-        ribbon and does nothing."""
-        if self._app is None:
-            return
-        try:
-            labels = _labels()
-        except (CatalogueError, CocoError) as exc:
-            self.report(f"cannot reload models: {exc}")
-            return
-        self._to_app(self._app.set_model_labels, labels)
-
-    def load_history(self, messages: Sequence[Message]) -> None:
-        """Replay a loaded session onto the front; line mode has no transcript
-        to clear, so it does nothing there."""
-        if self._app is not None:
-            self._to_app(self._app.load_history, list(messages))
-
-    def open_panel(self, name: str) -> bool:
-        """Open a contributed panel by name -- the drive's entry, called on
-        the loop's thread: a bare ``/sessions`` asks for the sessions panel.
-
-        The panel's first view resolves here, where the context is live and
-        the store the panel lists is touched on its own thread, and crosses
-        straight to the app: no bridge hop, the hop the app's own requests
-        take through the panel server. No panel under the name is a notice
-        and nothing mounted. The answer is whether this front has a panel
-        surface at all: line mode has none, and the drive falls back to its
-        numbered list.
-        """
-        app = self._app
-        if app is None:
-            return False
-        view = self._open_panel(name)
-        if view is None:
-            self.report(f"(no panel {name!r} in this profile)")
-        else:
-            self._to_app(app.show_panel, name, view)
-        return True
-
-    async def ask(self, tool: str, preview: str) -> bool:
-        """One approval. The tty front asks its approval panel; line mode has
-        no prompt surface, so nothing can be approved interactively -- the
-        loop turns the refusal into the call's result text. An ``always``
-        answer remembers the tool and approves it silently for the rest of the
-        run."""
-        if tool in self._always:
-            return True
-        if self._bridge is not None:
-            if not await self._bridge.ask(preview):
-                return False
-            if self._bridge.take_always():
-                self._always.add(tool)
-            return True
-        return False
-
-
-class AgentUI(ChatUI):
-    """The ``coco agent`` front: the TUI, and only the TUI."""
-
-    front: ClassVar[FrontMode] = "tui"
-
-
-class LineUI(ChatUI):
-    """The ``coco chat`` front: stdin lines and plain output, never the TUI.
-
-    With ``final_only`` stdout carries only the authoritative per-turn reply,
-    written exactly once at each ``TURN_FINISHED``; reasoning and deltas are
-    suppressed and status, tool and review lines keep to stderr -- the mode a
-    machine driver reads.
-    """
-
-    front: ClassVar[FrontMode] = "line"
-
-    def __init__(self, *, final_only: bool = False) -> None:
-        super().__init__()
-        self.final_only = final_only

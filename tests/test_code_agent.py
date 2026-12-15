@@ -41,6 +41,7 @@ def test_the_code_profile_lists_the_standard_set_plus_the_fragment(coco_home):
     is what makes a code conversation persist."""
     assert registry.plugin_names("code") == [
         "tools",
+        "web-fetch",
         "agent-loop",
         "sessions",
         "history",

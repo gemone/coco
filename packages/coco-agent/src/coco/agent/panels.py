@@ -34,6 +34,7 @@ from coco.api.context import Context
 from coco.api.errors import CocoError, DiscoveryError
 from coco.api.hooks import hookimpl
 from coco.api.provider import Model
+from coco.core import registry
 from coco.core.config import load
 from coco.core.discovery import plugins
 from coco.core.paths import config_file, project_config_file
@@ -55,6 +56,11 @@ NEW = "new"
 
 #: The model panel's address: the name a bare ``/model`` opens.
 MODEL = "model"
+
+#: The profile panel's address: the name a bare ``/profile`` opens. Choosing a
+#: row restarts the session under that profile -- an assembly is solved once,
+#: so switching profiles is a restart, not a reload.
+PROFILE = "profile"
 
 #: The model menu's last row: the form that adds a whole new provider.
 ADD = "add"
@@ -467,15 +473,53 @@ class ModelPanel:
         return f"selected {selection}"
 
 
+class ProfilePanel:
+    """The installed profiles as a picker, chosen through a restart.
+
+    ``open`` lists every visible profile -- the user's, ``core.profile_paths``'
+    and the bundled ones -- and marks the active one. ``submit`` sends
+    ``/profile <name>``, the same line a typed switch takes; the drive
+    persists it and restarts the process, because an assembly is solved once
+    and re-solving it is a restart, not a reload.
+    """
+
+    name = PROFILE
+
+    def open(self, ctx: Context, payload: str | None = None) -> PanelView:
+        try:
+            config = load()
+        except CocoError:
+            config = None
+        active = config.core.profile if config is not None else None
+        try:
+            found = registry.profile_files(config)
+        except CocoError as exc:
+            return PanelView(kind="info", title=PROFILE, body=f"cannot list profiles: {exc}")
+        rows = tuple(
+            PanelOption(name, name, current=name == active) for name in sorted(found)
+        )
+        if not rows:
+            return PanelView(kind="info", title=PROFILE, body="no profiles are installed")
+        return PanelView(kind="options", title=PROFILE, options=rows)
+
+    async def submit(
+        self, ctx: Context, value: str | Mapping[str, str], host: PanelHost
+    ) -> str | PanelView | None:
+        if isinstance(value, str):
+            host.send(f"/profile {value}")
+        return None
+
+
 class AgentPanels(PanelPlugin):
-    """The ``agent-panels`` plugin: the approval panel, the sessions picker
-    and the model menu."""
+    """The ``agent-panels`` plugin: the approval panel, the sessions picker,
+    the model menu and the profile picker."""
 
     def __init__(self) -> None:
         self._approval = ApprovalPanel()
         self._sessions = SessionsPanel()
         self._model = ModelPanel()
+        self._profile = ProfilePanel()
 
     @hookimpl
-    def panels(self) -> tuple[ApprovalPanel | SessionsPanel | ModelPanel, ...]:
-        return (self._approval, self._sessions, self._model)
+    def panels(self) -> tuple[ApprovalPanel | SessionsPanel | ModelPanel | ProfilePanel, ...]:
+        return (self._approval, self._sessions, self._model, self._profile)

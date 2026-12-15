@@ -9,7 +9,7 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 import os
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import Protocol, runtime_checkable
 
@@ -19,8 +19,9 @@ import typer
 from coco.agent import attachments, catalogue, state
 from coco.agent.capabilities import Console, Loop
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
+from coco.agent.panels import PROFILE as PROFILE_PANEL
 from coco.agent.panels import AgentPanels
-from coco.agent.tui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
+from coco.agent.chatui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
 from coco.api import ReviewGuard, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import (
@@ -38,6 +39,8 @@ from coco.core import discovery, registry
 from coco.core.config import load
 from coco.core.context import RealContext
 from coco.core.discovery import Discovered
+from coco.core.paths import config_file
+from coco.core.yaml import read_yaml, write_yaml
 from coco.runtime.app import run_session
 
 PROFILE = typer.Option("agent", "--profile", "-p", help="Profile name; overrides config.")
@@ -132,6 +135,68 @@ def chat(
     )
 
 
+class _ProfileRestart(CocoError):
+    """The drive asking for a restart under another profile.
+
+    A profile is an assembly: switching it re-solves the plugin graph, which
+    the runtime does only at startup. The drive persists the choice and raises
+    this through teardown; the launcher re-execs the same command line with
+    the new profile, resuming the session it was in.
+    """
+
+    def __init__(self, profile: str, session: str | None) -> None:
+        super().__init__(f"restarting with profile {profile!r}")
+        self.profile = profile
+        self.session = session
+
+
+def _remember_profile(name: str) -> None:
+    """Persist the profile in ``core.profile``, preserving the rest of the
+    file: the configuration is re-read whole and re-written whole."""
+    path = config_file()
+    table = read_yaml(path) if path.exists() else {}
+    core = table.get("core")
+    core = dict(core) if isinstance(core, Mapping) else {}
+    core["profile"] = name
+    table["core"] = core
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_yaml(path, table)
+
+
+def _restart_argv(profile: str, session: str | None) -> list[str]:
+    """The same command line with the profile override replaced.
+
+    An explicit ``--profile``/``-p`` (and the old ``--resume``) is dropped:
+    the new profile is the one just chosen, and the current session is the one
+    to resume. ``--new`` goes too -- resuming names the session instead.
+    """
+    argv = [sys.argv[0]]
+    arguments = sys.argv[1:]
+    ephemeral = False
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument in ("-p", "--profile", "--resume"):
+            index += 2
+            continue
+        if argument.startswith(("--profile=", "-p=", "--resume=")):
+            index += 1
+            continue
+        if argument == "--new":
+            index += 1
+            continue
+        if argument == "--ephemeral":
+            # An ephemeral run has nothing on disk to resume; --ephemeral and
+            # --resume are mutually exclusive.
+            ephemeral = True
+        argv.append(argument)
+        index += 1
+    argv.extend(("-p", profile))
+    if session is not None and not ephemeral:
+        argv.extend(("--resume", session))
+    return argv
+
+
 def _launch(
     profile: str | None,
     *,
@@ -164,6 +229,8 @@ def _launch(
             ),
             backend="trio",
         )
+    except _ProfileRestart as switch:
+        os.execvp(sys.argv[0], _restart_argv(switch.profile, switch.session))
     except CocoError as exc:
         _fail(exc)
     except BaseExceptionGroup as group:
@@ -186,7 +253,10 @@ async def _run(
 ) -> None:
     """Run one session against ``profile`` with the injected ``ui`` front.
 
-    Config is loaded once and the session never restarts. Every installed
+    Config is loaded once and the assembly is solved once; the session never
+    restarts on a model switch. A profile switch is the exception that proves
+    it: it re-solves the plugin graph, so the drive persists the choice and
+    the launcher re-execs the process with that profile. Every installed
     ``Model`` adapter the profile does not already list joins the assembly as
     a driver-injected extra, so ``/model`` can reach any of them in place.
     The agent's panels are injected the same way -- before the front, whose
@@ -425,6 +495,9 @@ async def _drive(
         # the CLI flag the last step.
         console.final_only = True
     front = console if store is not None and isinstance(console, PanelFront) else None
+    # The profile picker needs a panel surface but no session store: switching
+    # profiles restarts the run, it does not touch the conversation.
+    panel_front = console if isinstance(console, PanelFront) else None
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
 
@@ -496,6 +569,30 @@ async def _drive(
                 overridden = False
                 console.refresh_models()
                 console.set_model(args)
+                continue
+            if name == "profile":
+                if not args:
+                    if panel_front is not None and panel_front.open_panel(PROFILE_PANEL):
+                        continue
+                    found = ", ".join(sorted(registry.profile_files())) or "(none)"
+                    console.report(f"profiles: {found}")
+                    continue
+                try:
+                    registry.profile(args)
+                except CocoError as exc:
+                    console.report(f"({exc})")
+                    continue
+                try:
+                    _remember_profile(args)
+                except (CocoError, OSError) as exc:
+                    console.report(f"(cannot save profile: {exc})")
+                    continue
+                # The assembly is solved once; a profile switch is a restart.
+                raise _ProfileRestart(args, session.id)
+            if name == "changes":
+                # The TUI intercepts ``/changes`` itself; line mode has no
+                # window to stack diffs in.
+                console.report("(the change window needs the TUI: use `coco agent`)")
                 continue
             if name == "sessions":
                 if store is None:
@@ -695,11 +792,15 @@ async def _drive(
                 await loop.run_turn(ctx, session, model=adapter, spec=choice.spec)
             except ProviderError as exc:
                 console.report(f"({exc})")
-                if exc.reason in (RATE_LIMITED, BILLING, AUTH):
-                    # The quota/billing/auth contract says the session cannot
-                    # continue this run -- an invalid key heals by nothing the
-                    # drive can do -- so surface it to the process exit
-                    # instead of reporting and driving the next line.
+                # Line mode surfaces quota, billing and auth failures to the
+                # process exit: a script reads the failure there, and an
+                # invalid key heals by nothing the drive can do. A terminal
+                # front outlives the failed turn -- the conversation, the
+                # transcript and the session stay open, so a topped-up quota
+                # or a fixed key can retry without losing the run.
+                if exc.reason in (RATE_LIMITED, BILLING, AUTH) and getattr(
+                    console, "front", ""
+                ) != "tui":
                     raise
             finally:
                 tg.cancel_scope.cancel()

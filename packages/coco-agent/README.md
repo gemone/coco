@@ -40,8 +40,10 @@ the core never imports.
   `tool_guidance: false` when the contributed guidance would still name a
   tool the model can no longer call.
 
-  The shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows)
-  and the compound command splits quote-aware on its separator row; `python -m
+  The shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows),
+  or `COCO_SHELL`'s when a session says otherwise -- a family name such as
+  `zsh`/`pwsh` or the executable's path -- and the compound command splits
+  quote-aware on its separator row; `python -m
   x` and `uv run python -m x` match the rules by their tool form -- the rules
   see `x` and `uv run x`, deny and allow alike see the raw and the module
   form, and the command that runs and the rule hooks keep what the model
@@ -101,7 +103,10 @@ the core never imports.
   call closes with one `ASSISTANT_FINISHED` carrying the authoritative reply --
   empty on failure or cancel -- while `TURN_FINISHED` keeps the turn's `reply`
   (plus an `error` category when a provider error aborted the turn, which also
-  emits an `ERROR` event with the full message).
+  emits an `ERROR` event with the full message). A quota, billing or auth
+  failure closes the turn, not a terminal front: `coco agent` reports it as a
+  notice and keeps the prompt and session open, so a topped-up quota or a fixed
+  key can retry; line mode still exits with the failure for scripts.
   The loop always passes `on_delta`, so a third-party `Model` implementation's
   `complete` must accept the keyword.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
@@ -116,8 +121,16 @@ the core never imports.
   the host renders the contributed views. Each tool call is one rail line
   that settles in place, drawn from a `ToolView` contributed through the
   tool-view extension point; `coco-tools` ships a view for every built-in
-  and web tool, and a call no view claims keeps the generic rail. `ctrl+t`
-  folds the latest result or thinking block, and approvals appear as a bar
+  and web tool, and a call no view claims keeps the generic rail. An unfolded
+  body renders as a code block: `run_command` names its `$ command` above the
+  output, and `write_file`/`edit_file` patches highlight as diffs. Each
+  finished write/edit raises a `✎ created|edited path (+a -r)` notice and opens
+  a right-hand change rail: the turn's patches stack there as cards with
+  highlighted diffs, `ctrl+g` or `/changes` toggles the rail, and a click on a
+  card folds or unfolds its patch (a click on the notice reveals the rail). The tools
+  plugin also reports the round's changed files back to the model through
+  `turn_notes`, as a call-time note that never reaches the ledger. thinking blocks land folded (`thinking · N chars`), opened by click or
+  `ctrl+t`; `ctrl+t` also folds the latest tool result, and approvals appear as a bar
   above the prompt with clickable allow/deny buttons (the `y`/`n` keys
   answer them too). ctrl+c cancels the
   in-flight turn and arms the exit -- a second press within two seconds quits.
@@ -174,12 +187,17 @@ the core never imports.
   `selected provider/model`; a rejected form comes back with the reason.
   Values go to `credentials.yaml` through `coco secret set <name>`; the form
   records only the name.
-- A model entry in `config.yaml` carries exactly `id`, `params` and `meta`.
-  `params` is the only request-parameter table: adapters forward it under the
-  wire names and reject the keys they build themselves (`model`, `messages`,
-  `input`, `tools`, `timeout`, `extra_body`, `stream`). `meta` is free-form
-  metadata, never sent to an adapter; `ModelChoice.meta` carries it. An unknown
-  entry key is a `CatalogueError`, as is a missing `id`.
+- A model entry in `config.yaml` carries `id`, the optional endpoint overrides
+  `url`, `secret`, `headers`, `timeout` and `extra_body`, the request table
+  `params`, free-form `meta`, and optional `failure_tiers`. A set override
+  replaces the provider-level value; an absent one inherits it. `params` is the
+  only request-parameter table: adapters forward it under the wire names and
+  reject the keys they build themselves (`model`, `messages`, `input`, `tools`,
+  `timeout`, `extra_body`, `stream`). `meta` is free-form metadata, never sent
+  to an adapter; `ModelChoice.meta` carries it. `failure_tiers` declares
+  automatic faults (`mode`, `after`, `every`, `count`, `status`, `seconds`) for
+  fault injection; an empty or absent list injects none. An unknown entry key
+  is a `CatalogueError`, as is a missing `id`.
 - `state.yaml`, in the state home (`~/.local/state/coco/` on Unix;
   `COCO_STATE_HOME` overrides it, and an explicit `COCO_CONFIG_HOME` keeps it
   beside the configuration), remembers the last `provider/model` in
@@ -304,7 +322,9 @@ the core never imports.
   gaps verdict spends one `review_rounds` iteration and returns to planning
   while the budget remains, so the next call writes a revised plan covering the
   gaps; once the budget is spent the reply commits with the gaps recorded. A
-  broken, unparsable or over-budget review is fail-open; the tool-call budget
+  failed or over-budget review is fail-open; an unparsable report is too,
+  unless the harness measured a failing point -- that measurement alone
+  forces gaps and marks the event `unparsed: true`. The tool-call budget
   feeds a refusal back to the reviewer and continues; the model-call budget's
   last call is tool-less and must answer. The review's model calls and token
   usage stay outside the turn snapshot. The reviewer never prompts a human --
@@ -326,8 +346,15 @@ the core never imports.
   transition; `plan-loop.worklog {session, artifacts, checks, failed}`;
   `plan-loop.review` with `verdict` (`pass|gaps|error|skipped`) plus
   `steps_done/total`, `artifacts_pass/total`, `checks_pass/total` and `gaps`
-  on success, `tool_calls`, a non-closing `round`, and `closing: true` on a
-  close; `plan-loop.review_tool` records each attempt; `plan-loop.error`
+  on success, `tool_calls`, a non-closing `round`, `closing: true` on a
+  close, and `unparsed: true` when measurements forced the verdict despite a
+  report that did not parse; `plan-loop.review_call {session, call, calls,
+  tools}` lands before
+  each reviewer model request, so a supervisor sees the call in flight while
+  the non-streaming reply is pending; `plan-loop.check_call {session, id,
+  source}` lands before each plan check command, which runs outside the
+  loop's tool pipeline; `plan-loop.review_tool` records each
+  attempt; `plan-loop.error`
   records a rejected plan (a rejected report records `plan-loop.review` with
   `verdict: error`). Setup refuses an assembly whose selected
   loop cannot fund the phases (`finish_retries` of `2 + 2*review_rounds` with

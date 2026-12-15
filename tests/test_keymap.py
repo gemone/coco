@@ -27,6 +27,7 @@ def test_the_defaults_cover_the_fronts_chords():
         ("ctrl+c", "cancel_turn"),
         ("alt+v", "paste_image"),
         ("ctrl+t", "toggle_detail"),
+        ("ctrl+g", "open_changes"),
     } <= defaults
 
 

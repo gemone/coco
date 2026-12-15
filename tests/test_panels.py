@@ -27,13 +27,16 @@ from coco.agent.panels import (
     DENY,
     MODEL,
     NEW,
+    PROFILE,
     SESSIONS,
     AgentPanels,
     ApprovalPanel,
     ModelPanel,
+    ProfilePanel,
     SessionsPanel,
 )
-from coco.agent.tui import ChatApp, ChatUI
+from coco.agent.chatui import ChatUI
+from coco.agent.tui import ChatApp
 from coco.api import PanelAction, PanelField, PanelOption, PanelPlugin, PanelSpec, PanelView, SessionInfo, Sessions
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
@@ -194,12 +197,13 @@ async def test_the_sessions_panel_sends_the_chosen_row_through_the_host():
 
 def test_the_plugin_offers_every_panel():
     """``AgentPanels.panels`` delivers the approval panel, the sessions
-    panel and the model panel, in that order."""
-    first, second, third = AgentPanels().panels()
+    panel, the model panel and the profile picker, in that order."""
+    first, second, third, fourth = AgentPanels().panels()
     assert isinstance(first, ApprovalPanel)
     assert isinstance(second, SessionsPanel)
     assert isinstance(third, ModelPanel)
-    assert (first.name, second.name, third.name) == (APPROVAL, SESSIONS, MODEL)
+    assert isinstance(fourth, ProfilePanel)
+    assert (first.name, second.name, third.name, fourth.name) == (APPROVAL, SESSIONS, MODEL, PROFILE)
 
 
 async def test_the_panels_plugin_declares_the_spec_and_itself(coco_home):
@@ -218,7 +222,7 @@ async def test_the_panels_plugin_declares_the_spec_and_itself(coco_home):
         async with assembly(plan_of(*order)) as (ctx, asm):
             await asm.setup_all()
             found = [panel for batch in ctx.hook.panels() for panel in batch]
-            assert [type(panel) for panel in found] == [ApprovalPanel, SessionsPanel, ModelPanel]
+            assert [type(panel) for panel in found] == [ApprovalPanel, SessionsPanel, ModelPanel, ProfilePanel]
 
 
 def test_the_panels_plugin_is_discovered_under_its_own_key():
