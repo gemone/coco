@@ -9,8 +9,8 @@
 ; coco-clock, coco-trace, coco-work-guard, coco-code-agent, coco-auto-review,
 ; coco-auto-learning, coco-meter and coco-monitor depend on coco-api alone and on no other
 ; plugin,
-; coco-agent on the
-; application surface it drives, and none of them is reachable from below.
+; coco-agent on the application surface it drives, and none of them is reachable from below.
+; coco.flet depends only on coco-api and coco-agent; coco.agent never imports it.
 
 [importlinter]
 root_package = coco
@@ -72,6 +72,7 @@ forbidden_modules =
     coco.runtime
     coco.cli
     coco.agent
+    coco.flet
 
 [importlinter:contract:plugins-are-independent]
 name = no plugin imports another plugin
@@ -97,6 +98,7 @@ source_modules =
     coco.work_guard
 forbidden_modules =
     coco.auto_review
+    coco.flet
     coco.auto_learning
     coco.browser
     coco.clock
@@ -114,3 +116,41 @@ forbidden_modules =
     coco.tools
     coco.trace
     coco.work_guard
+
+
+[importlinter:contract:flet-depends-on-contract-and-agent]
+name = the Flet front depends only on coco-api and the agent application surface
+type = forbidden
+allow_indirect_imports = true
+source_modules =
+    coco.flet
+forbidden_modules =
+    coco.core
+    coco.runtime
+    coco.cli
+    coco.auto_review
+    coco.auto_learning
+    coco.browser
+    coco.clock
+    coco.code_agent
+    coco.compaction
+    coco.context
+    coco.history
+    coco.instruction
+    coco.meter
+    coco.monitor
+    coco.provider_openai
+    coco.provider_anthropic
+    coco.sessions
+    coco.skill
+    coco.tools
+    coco.trace
+    coco.work_guard
+
+[importlinter:contract:agent-does-not-reach-flet]
+name = coco.agent never imports the Flet front
+type = forbidden
+source_modules =
+    coco.agent
+forbidden_modules =
+    coco.flet
