@@ -101,7 +101,7 @@ packages/
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
       history.py            # PromptHistory 协议（输入环契约：current / append）
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin；ToolsSpec.tools(session, spec) 贡献本回合工具，background_jobs 报告仍在运行的后台任务数；ToolGuidanceSpec.tool_guidance(session, spec) 向系统提示词贡献工具使用说明）
-      ui.py                 # ToolView / PanelView 显示契约（UiSpec.tool_view / PanelSpec.panels 两个扩展点；仅显示层，宿主渲染）
+      ui.py                 # UI 元数据与显示契约（UiRole/UiTone/UiNode/UiCapabilities、ToolView/PanelView、UiSpec/PanelSpec、Gate/Console/PanelFront）
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
@@ -136,17 +136,26 @@ packages/
       capabilities.py       # Loop / Toolset / Gate / Console——应用自己的能力
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
       plan.py               # plan-loop：结构化 YAML 计划、工作日志与 JSON 复核报告、固定 PLAN→EXECUTE→REVIEW 状态机（不实现 Loop）
-      bridge.py             # trio 宿主与 TUI 线程的交接（行、取消、审批答复、面板 intent、关闭）
+      bridge.py             # trio 宿主与 TUI/GUI 线程的交接（行、取消、审批答复、面板 intent、关闭）
+      front.py              # 共享前端内核：启动快照、命令目录、工具视图、面板服务、审批、事件分发、Console/Gate
+      present.py            # 共享纯函数：字符数/耗时格式化、文件改动解析、动作标签与快捷键提示
+      tui_render.py         # TUI 的 UI 元数据适配层（UiNode/UiTone → Rich/Textual）
+      uiconfig.py           # 共享 UI 配置：status.yaml、keymap.yaml 根级与 fronts 覆盖、gui.yaml 读取
+      runtime/              # 本地/进程运行时宿主、RuntimeFrontHost、daemon 与 stdio wire 协议
+      front.py              # 共享前端内核：启动快照、命令目录、工具视图、面板服务、审批、事件分发、Console/Gate
       panels.py             # agent-panels：审批面板、会话面板与模型菜单（ApprovalPanel / SessionsPanel / ModelPanel，PanelSpec.panels 贡献者；cli 注入，前端按名现查）
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
       chatui.py             # ChatUI / AgentUI / LineUI：Gate/Console 插件与行模式；tui.py 以 PEP 810 lazy import 延迟到首个 TUI 会话
       tui.py                # 纯宿主 TUI（ChatApp + 通用面板面 + Rail 布局，面板语义在贡献者；见 docs/tui-design.md）；工具展开为代码块（run_command 带 $ 命令行，write/edit 以 diff 着色）
-      cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/compact、审查徽标、超限提醒
+      cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/sessions、/compact、审查徽标、超限提醒；按会话记录与恢复模型选择
       commands.py           # agent-commands：内置命令插件（/tools、/config）
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, web-fetch, agent-loop, sessions, compaction, instruction, skill, browser, auto-learning, clock, context, auto-review, agent-commands, trace, work-guard, plan-loop]
       profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent 与 code profile 里（测试与开发）
+  coco-flet/                # 发行版：Flet 桌面 GUI 前端（插件 flet-ui、命令 coco gui）
+    src/coco/flet/          # cli / front / app / theme / shell / workspace / editor / code_editor / lsp / workbench / inbox / palette / view / controller / projects / keys / config / session / render / blocks / panels / composer / inspector / status / icons / components / dialogs / widgets
+  coco-flet-editor/         # Flutter 扩展 coco_editor（自研代码编辑器控件，随 flet build 编译进客户端）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
     # 两者只依赖 coco-api：实现 coco.api.provider.Model，自带各自 profile。
@@ -253,7 +262,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 | 全局 | `<config>/config.yaml` |
 | 项目 | `.coco/config.yaml`（相对工作树，随仓库走） |
 
-`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`keymap.yaml` 与 `profiles/*.yaml`，随 `COCO_CONFIG_HOME` 搬迁；`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖，`COCO_CONFIG_HOME` 显式设置时与之同目录）。
+`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`keymap.yaml`、`status.yaml`、`gui.yaml` 与 `profiles/*.yaml`，随 `COCO_CONFIG_HOME` 搬迁；`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖，`COCO_CONFIG_HOME` 显式设置时与之同目录）。`keymap.yaml`、`status.yaml` 与 `gui.yaml` 是前端共享 UI 配置（经 `coco.agent.uiconfig` 读取，不属于插件配置节），其中 `gui.yaml` 仅由 Flet 桌面前端解释；其余 `config.yaml` 及插件节遵守下方声明式配置规则。
 
 核心的节各自对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完；声明过的插件节在求解末步过各自的声明，见「声明式配置」。结构一律 `frozen=True`，配置因此天然是只读快照。
 
@@ -298,6 +307,8 @@ Profile 文件用 `plugins` 键列出插件名，其余每个顶层键都是一�
 插件可以显式声明 `exclusive_profiles`（类属性，与 `provides` 同列）把自己绑到指定的 profile 名单：名单外的 profile 装配它，规划期即失败，点名插件与两个 profile——`plugin 'x' is exclusive to profile 'code'; profile 'agent' cannot install it`（名单有多个名字时用复数）。声明非元组是 `ContractViolation`。`registry.profile(name)` 读整份文件（`ProfileDefinition(plugins, carried)`），`plugin_names` 保持只取清单的旧路径。
 
 目录来源，用户优先：`<config>/profiles/`，然后 `core.profile_paths` 显式引入的额外目录（相对 config home 或绝对、`~` 展开，按声明序），然后随包分发的 `coco.profiles` 数据包（可为空——纯核心构建可以一个 Profile 都不带），最后 `coco.profile_packages` 入口点。同名时高处覆盖低处。
+
+**动态切换。** 宿主运行时支持在不重启进程的前提下切换 profile：`run_session` 为 `RealContext` 绑定切换回调，驱动在插件 setup 之外调用 `await ctx.switch_profile(name)`；回调按原 `AssemblyRequest` 的项目、sources、profile_files 与 runtime_id 重新加载配置并求解新 `Plan`（配置或规划错误在触碰任何 live 插件前抛出，旧装配保持原样），再交给 `Assembler.switch_plan(plan, config)` 应用。`Assembler.switch_plan` 保持同一 `RealContext`、事件总线与任务组：同 key、同插件类且该插件有效配置节不变（按 `plan.plugin_config` 比较）的插件保留运行中的实例、注册、订阅、任务与内存状态；被移除或类/配置改变的插件按旧顺序逆序 teardown 并 dispose；新增插件按新求解顺序 setup；随后按新 profile 顺序重挂 hook 对象（pluggy 后注册先调用），并替换 Context 的 plan/config 快照（`ctx.profile` 返回新名字，之后的 `reload()` 按新 profile 读携带节）。新增插件 setup 失败时，已 setup 的新插件回滚，旧 plan/config 快照恢复，被移除的旧插件按旧顺序重建并重新 setup，然后抛出 `PluginSetupError`；清理与恢复中的问题并入错误消息。GUI 与现有 CLI `/profile` 路径尚未改走此接口，仍保持各自原有行为。
 
 ## 求解
 
@@ -452,4 +463,12 @@ TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧�
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-instruction`、`coco-skill`、`coco-browser`、`coco-auto-learning`、`coco-trace`、`coco-code-agent`、`coco-auto-review`、`coco-meter` 与 `coco-work-guard` 只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证） |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-instruction`、`coco-skill`、`coco-browser`、`coco-auto-learning`、`coco-trace`、`coco-code-agent`、`coco-auto-review`、`coco-meter` 与 `coco-work-guard` 只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证）；`coco.flet` 只依赖 `coco-api` 与 `coco-agent`，且 `coco.agent` 不 import `coco.flet` |
+
+## 装配、运行时与前端端口
+
+`coco.api.assembly` 把装配请求从进程全局拆出来：`ProjectRef` 标明项目工作目录，`PluginSource` 描述插件类与可选工厂，`AssemblyRequest` 携带 profile、项目、显式配置、外部插件来源、额外插件、外部 profile 文件和运行 id。`coco.core.plan.plan(request)` 是新的规划入口，`plan_for` 保留为兼容包装；`PluginSource.build()` 在 setup 阶段构造实例，`Assembler` 仍统一负责所有权、回滚与关闭。`coco.core.config.load(root)` 与 `project_config_file(root)` 支持显式项目根；`Context` 暴露 `root` 与 `project`，工具和上下文钩子据此工作。
+
+`coco.api.front` 描述前端与运行时的公共边界：`RuntimeRef`、`FrontEvent`、`ApprovalRequest`、`PanelRequest`、`FrontSnapshot`、`RuntimePort` 与 `RuntimeHost`。`Console`、`Gate`、`PanelFront` 仍是每运行时一个的运行时侧适配协议；`coco.agent.runtime.LocalRuntimeHost` 在同一进程按装配创建运行时，`ProcessRuntimeHost` 通过 `python -m coco.agent.runtime.daemon` 的换行分隔 JSON stdio 帧连接进程外运行时，两者向 `RuntimeFrontHost` 提供同一组 `RuntimeView` 语义调用。项目列表归前端所有，Flet 前端的 `coco.flet.projects.ProjectRegistry` 将其持久化在 `state.yaml`。
+
+`coco.api.tasks` 定义 `TaskInfo`、`BackgroundTasks` 与任务事件约定；`coco-tools` 按装配提供任务服务并在后台任务启动、状态变化和退出时发出事件、提供停止能力。`coco-sessions` 在会话记录中保存可选的 `project`/`cwd`，旧记录保持缺省空值，由前端归入未归类。

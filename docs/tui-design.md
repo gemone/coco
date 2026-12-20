@@ -195,6 +195,12 @@ paste_image: alt+v
 - 会话记录改用块级控件列表（可滚动容器 + 每块一个可原地更新的静态控件），逐块更新替代整段追加；`ctrl+t` 依赖块自身保存完整结果文本。
 - 状态更新走既有 Console 通道：回合状态由事件驱动，`/model` 切换结果由驱动侧经 `Console.set_model` 上报后刷新状态带；`/reload` 的结果以一行通知呈现。
 
+## 元数据适配与共享内核
+
+工具行与面板由前端无关的 UI 元数据驱动：`coco.api.ui` 定义 `UiRole`、`UiTone`、内容节点 `UiNode`（`UiText` / `UiCode` / `UiDiff` / `UiImage`）与 `UiCapabilities`；`ToolView.content` 承载富内容，缺省时由 `body` / `syntax` 合成节点。TUI 的 `coco.agent.tui_render` 把节点、色调与身份映射为 Rich / Textual 呈现：代码与 diff 使用 `Syntax`，图片退化为 `alt` 文本，未知节点按回退文本显示。
+
+共享前端内核 `coco.agent.front.FrontHost` 承载启动快照、命令目录、工具视图转发、面板注册与服务循环、审批挂起与 `always` 记忆、事件分发、`Bridge` 接线与 `Console` / `Gate` 实现；TUI、行模式与 Flet GUI 共用这些行为。`keymap.yaml` 支持根级共享映射与 `fronts.tui` 覆盖，`status.yaml` 由前端共用加载。面板动作标签改为语义标签，快捷键提示由宿主按 `PanelAction.key` 与键位表生成。
+
 ## 明确不做
 
 鼠标交互；右侧常驻面板；主题自定义入口。

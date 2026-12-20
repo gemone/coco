@@ -24,11 +24,10 @@ selected:
   (none)
 ```
 
-The tree also carries seven plugin distributions — an agent application, a
-toolset, two model providers, the instruction plugin, the skill plugin, and the
-browser plugin — but they are plugins like any third-party one: each registers
-in `coco.plugins`, and the core never imports them. `coco doctor` therefore
-sweeps both shapes at once:
+The tree also carries plugin distributions — an agent application, a toolset,
+model providers, workflow plugins, and the Flet desktop front — but they are
+plugins like any third-party one: each registers in `coco.plugins`, and the
+core never imports them. `coco doctor` therefore sweeps both shapes at once:
 
 ```
 $ coco doctor
@@ -51,7 +50,7 @@ down whatever the plugins registered.
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
 | plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning`, `coco-meter` |
-| cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
+| cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`, `coco gui`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
 plugin's `setup`. Discovery does import plugin modules to read their
@@ -64,7 +63,8 @@ packages/
   coco-api/     the contract surface; its own distribution, and the only coco
                 module a plugin may import
   coco/         core, runtime, the CLI, the bundled default profile
-  coco-agent/   plugin: agent loop, chat front (TUI / line mode), chat command
+  coco-agent/   plugin: agent loop, shared front kernel, chat front (TUI / line mode), chat command
+  coco-flet/    plugin: Flet desktop GUI front (`coco gui`) over the shared UI metadata
   coco-tools/   plugin: read_file / write_file / edit_file / run_command /
                 task / glob / grep, plus the web tools (web_fetch / web_search)
   coco-provider-openai/     plugin: Chat Completions + Responses adapters
@@ -100,11 +100,12 @@ uv run coco run -p default              # assemble, host the bus, shut down
 uv run coco explain -p echo             # the tool loop, wired to the offline echo model
 uv run coco explain work-guard          # a plugin's configuration: fields, defaults, constraints, your values
 uv run coco chat -p echo                # print mode: one turn per stdin line, reply on stdout
+uv run coco gui -p echo                 # Flet desktop GUI (needs the desktop extra)
 ```
 
 The bundled `default` profile lists no plugins. That is the point: it is how the
 claim "the core holds no business capability of its own" stays checkable, even
-with the seven plugin distributions installed beside it.
+with the plugin distributions installed beside it.
 
 Configure a real provider by writing `provider:` sections into `config.yaml`,
 store keys with `coco secret set <name>`, then `coco agent` picks the model with
@@ -135,11 +136,14 @@ PowerShell-specific tests cover that family.
 
 - [docs/architecture.md](docs/architecture.md) — the core and the packages around
   it, with a flow diagram
-- [docs/tui-design.md](docs/tui-design.md) — the chat front's layout
+- [docs/tui-design.md](docs/tui-design.md) — the terminal chat front's layout
+- [docs/gui-design.md](docs/gui-design.md) — the Flet desktop front and shared UI metadata
 - [packages/coco-api/README.md](packages/coco-api/README.md) — what a plugin may
   import
 - [packages/coco-agent/README.md](packages/coco-agent/README.md) — the agent
   application, its loop, and its chat surface
+- [packages/coco-flet/README.md](packages/coco-flet/README.md) — the Flet
+  desktop front
 
 ## The one interesting decision
 
