@@ -121,6 +121,7 @@ the core never imports.
   key can retry; line mode still exits with the failure for scripts.
   The loop always passes `on_delta`, so a third-party `Model` implementation's
   `complete` must accept the keyword.
+- `FrontHost` (`coco.agent.front`) is the shared front kernel: startup snapshot, command catalogue, tool-view relay, panel registry/server, approval seat and `always` memory, event-to-view dispatch and `Bridge` handoff. It provides `Gate`, `Console` and `PanelFront` on behalf of whichever front is attached; `coco.agent.uiconfig` loads the shared `status.yaml` and `keymap.yaml` root/`fronts.<id>` overrides.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
   on its own thread, laid out as the Rail design in `docs/tui-design.md`:
   gutter-aligned blocks, the framed editor, and a two-line status block under
@@ -296,7 +297,11 @@ the core never imports.
   `/model` with no argument prints the usage line. `/reload` re-reads
   configuration and the
   credential cache without re-solving the assembly; a selection that still
-  resolves survives, one that does not is cleared with a report.
+  resolves survives, one that does not is cleared with a report. Model
+  selection is per conversation: a session stores its own `provider/model`,
+  switching sessions restores that conversation's selection, and a new
+  conversation inherits the current one. The remembered selection in
+  `state.yaml` is the default for conversations that do not carry a model.
 - `plan-loop` provides no capability: it is a turn scenario over the loop's
   own valves. With `[plan-loop] enabled: true` every human turn starts in
   planning (or in execution when `plan: false`) and one turn runs a fixed
@@ -450,3 +455,16 @@ session file, and cannot be combined with `--resume`. `--model
 remembered selection alone. With `--final-only` stdout carries only the
 authoritative per-turn reply, for machine consumption; stderr keeps status,
 reasoning and tools.
+
+## Runtime hosts and workspace
+
+`coco.agent.runtime` exposes the agent application's runtimes over the
+shared `coco.api.front` ports. `LocalRuntimeHost` runs one assembly per
+in-process runtime thread; `ProcessRuntimeHost` starts
+`python -m coco.agent.runtime.daemon` and multiplexes runtimes over
+newline-delimited JSON stdio frames. Both attach a `RuntimeFrontHost` to the
+drive and forward the same semantic `RuntimeView` calls. Project lists are
+front-owned: the Flet front persists its `ProjectRegistry` in `state.yaml`.
+Session records carry optional `project`, `cwd` and
+`model` metadata so a project-scoped front can group conversations without
+guessing and each conversation keeps its selected model across switches.

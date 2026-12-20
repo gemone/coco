@@ -112,17 +112,20 @@ def _document(path: Path, stack: tuple[Path, ...]) -> dict[str, Any]:
     return merge_tables(merged, document)
 
 
-def load() -> AppConfig:
+def load(root: Path | None = None) -> AppConfig:
     """Stack the layers, then validate once so every error surfaces together.
 
-    Unknown top-level sections are collected into ``plugin_config`` rather than
-    rejected: the core has no business knowing a plugin's fields. Unknown keys
-    *inside* a known section are still rejected, which is where typos show up.
+    ``root`` selects the project layer's working tree; ``None`` keeps the
+    process cwd for every existing caller.  Unknown top-level sections are
+    collected into ``plugin_config`` rather than rejected: the core has no
+    business knowing a plugin's fields.  Unknown keys *inside* a known section
+    are still rejected, which is where typos show up.
     """
     merged: dict[str, Any] = {}
+    project = paths.project_config_file(root)
     # Low to high: the user's config, then the project's. Resolved per call, not
     # at import, so a test or container can still set COCO_CONFIG_HOME.
-    for layer in (paths.config_file(), paths.project_config_file()):
+    for layer in (paths.config_file(), project):
         merged = merge_tables(merged, _document(layer, ()))
 
     known = {k: v for k, v in merged.items() if k in CORE_SECTIONS}
@@ -133,5 +136,5 @@ def load() -> AppConfig:
     except msgspec.ValidationError as exc:
         raise ConfigError(
             f"configuration failed validation ({paths.config_file()}, "
-            f"{paths.project_config_file()}): {exc}"
+            f"{project}): {exc}"
         ) from exc

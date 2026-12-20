@@ -1770,7 +1770,8 @@ class PlanLoop(Plugin):
 
     def _write_plan(self, session: Session, plan: str) -> Path | None:
         """Write the plan file, or report and continue when the disk refuses."""
-        directory = Path.cwd() / self._cfg.plan_dir
+        base = Path(session.cwd) if session.cwd else Path.cwd()
+        directory = base / self._cfg.plan_dir
         digest = hashlib.sha256(session.id.encode("utf-8")).hexdigest()[:8]
         safe = (re.sub(r"[^A-Za-z0-9_.-]", "_", session.id) or "session")[:60]
         path = directory / f"{safe}-{digest}.md"

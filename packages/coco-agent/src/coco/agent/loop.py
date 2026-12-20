@@ -2063,8 +2063,11 @@ class AgentLoop(Plugin, Loop):
         directory the driver was launched from.
         """
         caller = getattr(ctx.hook, "system_context", None)
+        root = getattr(ctx, "root", None)
+        if root is None:
+            root = Path(session.cwd) if session.cwd else Path.cwd()
         fragments = (
-            [fragment for fragment in caller(root=Path.cwd(), session=session, spec=spec) if fragment]
+            [fragment for fragment in caller(root=root, session=session, spec=spec) if fragment]
             if caller is not None
             else []
         )

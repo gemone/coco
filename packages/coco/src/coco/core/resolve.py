@@ -7,9 +7,11 @@ without running anything.
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from coco.api.assembly import ProjectRef
 from coco.api.config import AppConfig
 from coco.api.errors import (
     CapabilityNotFound,
@@ -36,6 +38,9 @@ class Plan:
     selected: Mapping[type, str]  # capability -> chosen impl
     profile: str
     plugin_config: dict[str, Any]
+    root: Path = field(default_factory=Path.cwd)
+    project: ProjectRef | None = None
+    runtime_id: str | None = None
 
 
 def names(values: Mapping[str, object] | Iterable[str]) -> str:

@@ -28,7 +28,7 @@ from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.agent.chatui import LineUI
 from coco.agent.tui import ChatApp
-from coco.api import ReviewGuard, Sessions
+from coco.api import BackgroundTasks, ReviewGuard, Sessions
 from coco.auto_review import AutoReview
 from coco.api.commands import CommandPlugin
 from coco.api.context import Context
@@ -212,6 +212,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         Toolset: "simple",
         Sessions: "sessions",
         ReviewGuard: "auto-review",
+        BackgroundTasks: "builtin",
     }
 
 
@@ -1193,7 +1194,7 @@ class TerminalConsole(RecordingConsole):
     """A front shaped like ``coco agent``: it has a terminal surface."""
 
     provides = ((Console, "terminal"),)
-    front = "tui"
+    interactive = True
 
     async def setup(self, ctx):
         ctx.provide(Console, "terminal", self)
@@ -1203,7 +1204,7 @@ class LineConsole(RecordingConsole):
     """A front shaped like ``coco chat``: no terminal surface."""
 
     provides = ((Console, "line"),)
-    front = "line"
+    interactive = False
 
     async def setup(self, ctx):
         ctx.provide(Console, "line", self)
@@ -1633,11 +1634,17 @@ class FailingLoop(Plugin, Loop):
         raise ProviderError("boom")
 
 
-async def seed_session(tmp_path, session_id: str, *texts: str) -> None:
+async def seed_session(
+    tmp_path, session_id: str, *texts: str, model: str = ""
+) -> None:
     """One stored session file, written through the real store -- set up
     under the drive's key, so it lands in the same granted directory -- so
     the drive reads back the shipped format rather than a test double's."""
-    session = Session(id=session_id, messages=[Message.human(text) for text in texts])
+    session = Session(
+        id=session_id,
+        messages=[Message.human(text) for text in texts],
+        model=model,
+    )
     store = SessionStore()
     await set_up(store, "sessions")
     store.turn_done(session)
@@ -1827,6 +1834,51 @@ async def test_a_sessions_switch_rebinds_the_session(coco_home, monkeypatch, tmp
     assert [m.content for m in switched] == ["one opener", "two opener", "three opener"]
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (4, "wire-fast"), "the switch carried the loaded history"
+
+
+async def test_each_conversation_keeps_its_own_model_across_switches(
+    coco_home, monkeypatch, tmp_path
+):
+    """The conversation's model wins over the remembered default, a switch
+    away and back restores each conversation's own selection, and the global
+    remembered selection stays the default rather than being overwritten by
+    the session being opened."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    await seed_session(tmp_path, "seed01", "one opener", model="local/fast")
+    remember(coco_home, "local/slow")
+    config = model_config(
+        ("local", "fast", "echo", "wire-fast"),
+        ("local", "slow", "echo", "wire-slow"),
+    )
+
+    await run_drive(
+        ["/new", "/model local/slow", "hi two", "/sessions seed01", "hi three"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        more_configs=[config, config],  # /model and the switch each reload the configuration
+    )
+
+    assert RecordingConsole.models == [
+        "local/fast",
+        "local/slow",
+        "local/fast",
+    ], "the session's model at startup, the /model switch, then the restored one"
+    [(other_session, count_one, wire_one), (_session, count_two, wire_two)] = (
+        RecordingLoop.turns
+    )
+    assert (count_one, wire_one) == (1, "wire-slow")
+    assert (count_two, wire_two) == (2, "wire-fast")
+    assert other_session != _session
+    assert read_selection() == "local/slow", "switching back did not rewrite the default"
+    store = SessionStore()
+    await set_up(store, "sessions")
+    infos = {info.id: info for info in store.list_sessions()}
+    other_id = next(ident for ident in infos if ident != "seed01")
+    assert infos["seed01"].model == "local/fast"
+    assert infos[other_id].model == "local/slow"
+    assert store.load(other_id).model == "local/slow"
+    assert store.load("seed01").model == "local/fast"
 
 
 async def test_a_sessions_switch_reports_an_unknown_prefix(coco_home, monkeypatch, tmp_path):

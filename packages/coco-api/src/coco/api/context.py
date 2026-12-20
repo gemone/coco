@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar, overload
 
 import pluggy
+from coco.api.assembly import ProjectRef
 from coco.api.config import Section
 from coco.api.models import Event
 
@@ -47,6 +48,18 @@ class Context(Protocol):
     Synchronous methods touch registries only. Work that must wait goes through
     ``task()`` or finishes inside the plugin's own ``setup``.
     """
+
+    @property
+    def root(self) -> Path:
+        """The assembly's working directory (project root, or process cwd for
+        a legacy single-project run).  Tools and hooks read this instead of
+        ``Path.cwd()`` so several runtimes in one process stay isolated."""
+        ...
+
+    @property
+    def project(self) -> ProjectRef | None:
+        """The project this assembly belongs to, when the host names one."""
+        ...
 
     @property
     def plugin(self) -> str:

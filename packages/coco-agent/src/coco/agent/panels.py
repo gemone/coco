@@ -103,9 +103,9 @@ class ApprovalPanel:
             title=APPROVAL,
             question=str(payload or ""),
             actions=(
-                PanelAction(ALLOW, "allow (y)", "approve", tone="success"),
-                PanelAction(DENY, "deny (n)", "refuse", tone="error"),
-                PanelAction(ALWAYS, "always (a)", "always"),
+                PanelAction(ALLOW, "allow", "approve", tone="success"),
+                PanelAction(DENY, "deny", "refuse", tone="error"),
+                PanelAction(ALWAYS, "always", "always"),
             ),
         )
 
@@ -213,7 +213,16 @@ def _adapter_types() -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-def _catalogue() -> tuple[tuple[ModelChoice, ...], tuple[ProviderInfo, ...]]:
+def _context_root(ctx: Context | None) -> Any:
+    """The assembly's project root when it names one, else the process cwd."""
+    if ctx is not None and getattr(ctx, "project", None) is not None:
+        return getattr(ctx, "root", None)
+    return None
+
+
+def _catalogue(
+    ctx: Context | None = None,
+) -> tuple[tuple[ModelChoice, ...], tuple[ProviderInfo, ...]]:
     """The configured models and providers, read from configuration now.
 
     A catalogue that does not parse reads as empty: the menu still opens --
@@ -221,7 +230,8 @@ def _catalogue() -> tuple[tuple[ModelChoice, ...], tuple[ProviderInfo, ...]]:
     reports the catalogue's own error at setup.
     """
     try:
-        config = load().plugin_config
+        root = _context_root(ctx)
+        config = (load() if root is None else load(root)).plugin_config
         return choices(config), providers(config)
     except (CatalogueError, CocoError):
         return (), ()
@@ -275,6 +285,7 @@ def _persist(
     url: str,
     secret: str,
     params: dict[str, Any],
+    ctx: Context | None = None,
 ) -> str:
     """One merged rewrite of the configuration layer that owns the provider.
 
@@ -286,7 +297,8 @@ def _persist(
     the value goes into ``credentials.yaml`` through ``coco secret set``.
     ``under`` is None for a new provider, whose table is written whole.
     """
-    project_path = project_config_file()
+    root = _context_root(ctx)
+    project_path = project_config_file() if root is None else project_config_file(root)
     project_raw = read_yaml(project_path, what="project configuration")
     user_path = config_file()
     user_raw = read_yaml(user_path, what="configuration")
@@ -356,7 +368,7 @@ class ModelPanel:
         self._under: str | None = None
 
     def open(self, ctx: Context, payload: str | None = None) -> PanelView:
-        found_choices, found_providers = _catalogue()
+        found_choices, found_providers = _catalogue(ctx)
         rows = [
             PanelOption(choice.label, choice.selection, current=choice.selection == payload)
             for choice in found_choices
@@ -374,7 +386,7 @@ class ModelPanel:
         self, ctx: Context, value: str | Mapping[str, str], host: PanelHost
     ) -> str | PanelView | None:
         if isinstance(value, Mapping):
-            return self._save(value, host)
+            return self._save(value, host, ctx)
         if value == ADD:
             self._under = None
         elif value.startswith(ADD_MODEL):
@@ -416,7 +428,12 @@ class ModelPanel:
         title = "add provider" if self._under is None else f"add model · {self._under}"
         return PanelView(kind="form", title=title, fields=tuple(fields), error=error)
 
-    def _save(self, form: Mapping[str, str], host: PanelHost) -> str | PanelView:
+    def _save(
+        self,
+        form: Mapping[str, str],
+        host: PanelHost,
+        ctx: Context | None = None,
+    ) -> str | PanelView:
         """Validate the form, write the configuration, then select the new
         model; the form stays up over any problem.
 
@@ -437,7 +454,7 @@ class ModelPanel:
         name = form.get("name", "").strip()
         model_id = form.get("model", "").strip()
         raw_params = form.get("params", "").strip()
-        found_choices, found_providers = _catalogue()
+        found_choices, found_providers = _catalogue(ctx)
         error = _reject(
             under,
             provider,
@@ -466,6 +483,7 @@ class ModelPanel:
                 url=url,
                 secret=secret,
                 params=params,
+                ctx=ctx,
             )
         except Exception as exc:  # a broken or unwritable file must not kill the front
             return self._form(form, f"cannot save: {exc}")
@@ -487,7 +505,8 @@ class ProfilePanel:
 
     def open(self, ctx: Context, payload: str | None = None) -> PanelView:
         try:
-            config = load()
+            root = _context_root(ctx)
+            config = load() if root is None else load(root)
         except CocoError:
             config = None
         active = config.core.profile if config is not None else None

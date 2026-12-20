@@ -5,10 +5,13 @@ happens when one of them fails partway. Core has no opinion about any of that.
 The plugins here are invented by the tests; the tree ships none.
 """
 
+from typing import Any
+
 import anyio
 import pytest
+from coco.api.assembly import AssemblyRequest
 from coco.api.config import AppConfig
-from coco.api.errors import ContractViolation, PluginSetupError
+from coco.api.errors import ContractViolation, DiscoveryError, PluginSetupError
 from coco.api.hooks import hookimpl, hookspec
 from coco.api.models import Event, EventKind
 from coco.api.plugin import Plugin
@@ -21,7 +24,9 @@ from conftest import (
     Loop,
     NeedsTransport,
     assembly,
+    discovered,
     entry,
+    plan_from,
     plan_of,
 )
 from conftest import (
@@ -360,6 +365,240 @@ async def test_empty_profile_still_assembles():
         await asm.setup_all()
 
         assert await asm.rollback() == []
+
+
+# --- dynamic profile switching ----------------------------------------------
+
+
+async def test_switching_plan_keeps_shared_plugins_and_swaps_the_rest():
+    log: list[str] = []
+    seen: list[tuple[str, str]] = []
+
+    class Shared(Plugin):
+        provides = ((ChatTransport, "shared"),)
+
+        async def setup(self, ctx):
+            log.append("setup:shared")
+
+            async def handler(event: Event) -> None:
+                seen.append(("shared", str(event.kind)))
+
+            ctx.subscribe(handler, name="audit")
+            ctx.provide(ChatTransport, "shared", object())
+
+        async def teardown(self):
+            log.append("teardown:shared")
+
+    class Old(Plugin):
+        provides = ((ChatTransport, "old"),)
+
+        async def setup(self, ctx):
+            log.append("setup:old")
+            ctx.provide(ChatTransport, "old", object())
+
+        async def teardown(self):
+            log.append("teardown:old")
+
+    class New(Plugin):
+        provides = ((ChatTransport, "new"),)
+
+        async def setup(self, ctx):
+            log.append("setup:new")
+            ctx.provide(ChatTransport, "new", object())
+
+        async def teardown(self):
+            log.append("teardown:new")
+
+    first = plan_of(Shared, Old)
+    second = plan_of(Shared, New)
+    bus = EventBus()
+    async with assembly(first, bus=bus) as (ctx, asm):
+        await asm.setup_all()
+        shared = ctx.select(ChatTransport, "shared")
+        assert ctx.select(ChatTransport, "old") is not None
+        ctx.emit(Event(kind=EventKind.TURN_STARTED))
+        await bus.drain()
+        assert seen == [("shared", str(EventKind.TURN_STARTED))]
+
+        problems = await asm.switch_plan(second, AppConfig())
+
+        assert problems == []
+        assert ctx.select(ChatTransport, "shared") is shared
+        assert ctx.try_select(ChatTransport, "old") is None
+        assert ctx.try_select(ChatTransport, "new") is not None
+        assert log == ["setup:shared", "setup:old", "teardown:old", "setup:new"]
+        seen.clear()
+        ctx.emit(Event(kind=EventKind.TURN_FINISHED))
+        await bus.drain()
+        assert seen == [("shared", str(EventKind.TURN_FINISHED))], "kept subscriptions stay live"
+        assert await asm.rollback() == []
+        assert log == [
+            "setup:shared",
+            "setup:old",
+            "teardown:old",
+            "setup:new",
+            "teardown:new",
+            "teardown:shared",
+        ]
+
+
+async def test_switching_plan_replaces_a_shared_plugin_when_its_config_changes():
+    instances: list[Any] = []
+    teardowns: list[Any] = []
+
+    class Configured(Plugin):
+        label: object = None
+
+        async def setup(self, ctx):
+            self.label = ctx.config().get("label")
+            instances.append(self)
+
+        async def teardown(self):
+            teardowns.append(self)
+
+    old_config = AppConfig(plugin_config={"Configured": {"label": "first"}})
+    new_config = AppConfig(plugin_config={"Configured": {"label": "second"}})
+    first = plan_from(discovered(Configured=Configured), config=old_config)
+    second = plan_from(discovered(Configured=Configured), config=new_config)
+    async with assembly(first, config=old_config) as (_, asm):
+        await asm.setup_all()
+        first_instance = instances[0]
+        assert first_instance.label == "first"
+
+        assert await asm.switch_plan(second, new_config) == []
+
+        assert teardowns == [first_instance]
+        assert len(instances) == 2
+        assert instances[1] is not first_instance
+        assert instances[1].label == "second"
+
+
+async def test_switching_plan_reorders_kept_hook_contributors():
+    class GreetingSpec:
+        @hookspec
+        def greeting(self) -> str: ...
+
+    def contributor(label: str) -> type[Plugin]:
+        class P(Plugin):
+            async def setup(self, ctx):
+                ctx.register_hookspecs(GreetingSpec)
+
+                class Greeter:
+                    @hookimpl
+                    def greeting(self) -> str:
+                        return label
+
+                ctx.register_hooks(Greeter())
+
+        P.__name__ = label
+        return P
+
+    a = contributor("A")
+    b = contributor("B")
+    first = plan_from({"A": entry("A", a), "B": entry("B", b)})
+    second = plan_from({"B": entry("B", b), "A": entry("A", a)})
+    async with assembly(first) as (ctx, asm):
+        await asm.setup_all()
+        assert ctx.hook.greeting() == ["B", "A"]
+
+        assert await asm.switch_plan(second, AppConfig()) == []
+
+        assert ctx.hook.greeting() == ["A", "B"]
+
+
+async def test_ctx_switch_profile_replans_and_restores_on_setup_failure(tmp_path):
+    log: list[str] = []
+    shared_instances: list[Any] = []
+
+    class Shared(Plugin):
+        async def setup(self, ctx):
+            log.append("setup:shared")
+            shared_instances.append(self)
+
+        async def teardown(self):
+            log.append("teardown:shared")
+
+    class Old(Plugin):
+        provides = ((ChatTransport, "old"),)
+
+        async def setup(self, ctx):
+            log.append("setup:old")
+            ctx.provide(ChatTransport, "old", object())
+
+        async def teardown(self):
+            log.append("teardown:old")
+
+    class New(Plugin):
+        provides = ((ChatTransport, "new"),)
+
+        async def setup(self, ctx):
+            log.append("setup:new")
+            ctx.provide(ChatTransport, "new", object())
+
+        async def teardown(self):
+            log.append("teardown:new")
+
+    class Boom(Plugin):
+        async def setup(self, ctx):
+            log.append("setup:boom")
+            raise RuntimeError("boom")
+
+    profiles = {}
+    for name, plugins in {
+        "one": ["Shared", "Old"],
+        "two": ["Shared", "New"],
+        "bad": ["Shared", "Missing"],
+        "boom": ["Shared", "Boom"],
+    }.items():
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(f"plugins: [{', '.join(plugins)}]\n", encoding="utf-8")
+        profiles[name] = path
+    sources = {
+        "Shared": entry("Shared", Shared),
+        "Old": entry("Old", Old),
+        "New": entry("New", New),
+        "Boom": entry("Boom", Boom),
+    }
+    request = AssemblyRequest(
+        profile="one",
+        config=AppConfig(),
+        sources=sources,
+        profile_files=profiles,
+    )
+
+    async def drive(ctx):
+        shared = shared_instances[0]
+        with pytest.raises(DiscoveryError):
+            await ctx.switch_profile("bad")
+        assert ctx.profile == "one"
+        assert shared_instances == [shared]
+        assert ctx.try_select(ChatTransport, "old") is not None
+
+        with pytest.raises(PluginSetupError, match="Boom"):
+            await ctx.switch_profile("boom")
+        assert ctx.profile == "one"
+        assert shared_instances == [shared]
+        assert ctx.try_select(ChatTransport, "old") is not None
+        assert ctx.try_select(ChatTransport, "new") is None
+
+        plan = await ctx.switch_profile("two")
+        assert plan.profile == "two" and ctx.profile == "two"
+        assert shared_instances == [shared]
+        assert ctx.try_select(ChatTransport, "old") is None
+        assert ctx.try_select(ChatTransport, "new") is not None
+
+    await run_session(request=request, drive=drive)
+    assert log == [
+        "setup:shared",
+        "setup:old",
+        "teardown:old",
+        "setup:boom",
+        "setup:old",
+        "teardown:old",
+        "setup:new",
+        "teardown:new",
+        "teardown:shared",
+    ]
 
 
 # --- bounds that must not be defeatable --------------------------------------

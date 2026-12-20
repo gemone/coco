@@ -405,6 +405,43 @@ async def test_always_approves_the_tool_silently_for_the_run():
     assert stub.questions == 2
 
 
+async def test_always_is_scoped_to_the_session_and_tool():
+    class Stub:
+        def __init__(self) -> None:
+            self.questions = 0
+            self.always = True
+
+        async def ask(self, question: str) -> bool:
+            self.questions += 1
+            return True
+
+        def take_always(self) -> bool:
+            value, self.always = self.always, False
+            return value
+
+    class SessionUI(ChatUI):
+        def __init__(self) -> None:
+            super().__init__()
+            self.session_marker = "s1"
+
+        def _always_session(self) -> str:
+            return self.session_marker
+
+    ui = SessionUI()
+    stub = Stub()
+    ui._bridge = cast(Bridge, stub)
+
+    assert await ui.ask("write_file", "approve?") is True
+    assert await ui.ask("write_file", "approve?") is True
+    assert stub.questions == 1
+    ui.session_marker = "s2"
+    assert await ui.ask("write_file", "approve?") is True
+    assert stub.questions == 2
+    ui.session_marker = "s1"
+    assert await ui.ask("write_file", "approve?") is True
+    assert stub.questions == 2
+
+
 async def test_a_broken_approval_panel_is_reported_and_refuses(coco_home, monkeypatch):
     """A panel whose ``open`` raises is reported by name and the ask resolves
     as refused: a broken panel never parks the gate, and the front goes on."""

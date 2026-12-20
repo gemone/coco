@@ -11,14 +11,12 @@ import contextlib
 import io
 import json
 import os
-import re
 import signal
 import sys
 import threading
 import time
 import types
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
@@ -26,6 +24,14 @@ from typing import Any, ClassVar, Literal, Protocol
 import anyio
 import typer
 from coco.agent import attachments, keymap, state, statusbar
+from coco.agent.present import (
+    FileChange,
+    action_label,
+    char_count as _char_count,
+    duration_text as _duration,
+    file_change as _file_change,
+)
+from coco.agent.tui_render import render_tool_body
 from coco.agent.bridge import Bridge, Intent
 from coco.agent.capabilities import Console, Gate
 from coco.agent.catalogue import CatalogueError, choices
@@ -170,11 +176,6 @@ def _live_tail(text: str) -> str:
     return _LIVE_TAIL_MARK + text[-_LIVE_PAINT_LIMIT:]
 
 
-def _char_count(count: int) -> str:
-    """A compact character count: plain below 1000, one decimal above."""
-    return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
-
-
 
 def _args_summary(arguments: str) -> str:
     """The rail's argument summary: the first value of the first key, clipped;
@@ -222,17 +223,6 @@ def _tool_state(result: str) -> str:
         if result.startswith(("(error:", "(unknown tool:", "(invalid arguments:", "(denied"))
         else "done"
     )
-
-
-def _duration(seconds: float | None) -> str:
-    """A call's wall time for the rail: nothing while it runs or under 0.05s,
-    ``4.2s`` under a minute, ``m:ss`` beyond."""
-    if seconds is None or seconds < 0.05:
-        return ""
-    if seconds < 60:
-        return f"{seconds:.1f}s"
-    minutes, rest = divmod(int(seconds), 60)
-    return f"{minutes}:{rest:02d}"
 
 
 def _meta_text(view: ToolView | None, state: str, result: str, error: str) -> Text | None:
@@ -498,67 +488,6 @@ class NoticeBlock(Static):
         super().__init__(Text(f"{glyph} {text}", style=warn))
 
 
-@dataclass(frozen=True, slots=True)
-class FileChange:
-    """One file a turn's tool wrote or edited, for the notification and the
-    stackable review window: the path, the verb, the patch, and the +/- counts
-    read off the patch."""
-
-    path: str
-    verb: str
-    diff: str
-    added: int
-    removed: int
-
-
-#: The tools whose finished result is a file change.
-_CHANGE_TOOLS = frozenset({"write_file", "edit_file"})
-
-
-def _file_change(detail: Mapping[str, str]) -> FileChange | None:
-    """The change a finished ``write_file``/``edit_file`` result carries, or
-    None: an error, a one-line result without a patch, or arguments that do
-    not name a path are not changes to review."""
-    tool = detail.get("tool", "")
-    result = detail.get("result")
-    if tool not in _CHANGE_TOOLS or not result:
-        return None
-    if result.startswith(("(error:", "(invalid arguments:", "(unknown tool:", "(denied")):
-        return None
-    try:
-        arguments = json.loads(detail.get("args", ""))
-    except ValueError:
-        return None
-    path = arguments.get("path") if isinstance(arguments, dict) else None
-    if not isinstance(path, str) or not path:
-        return None
-    head, _, patch = result.partition("\n")
-    patch = patch.strip("\n")
-    if not patch:
-        # A created file carries no patch in its result, only the head with
-        # its size; it is still a change worth a notification and a row.
-        if tool == "write_file" and head.startswith("created "):
-            lines = re.search(r"\((\d+) lines,", head)
-            return FileChange(
-                path=path,
-                verb="created",
-                diff="",
-                added=int(lines[1]) if lines is not None else 0,
-                removed=0,
-            )
-        return None
-    added = sum(
-        1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
-    )
-    removed = sum(
-        1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---")
-    )
-    verb = "wrote" if tool == "write_file" else "edited"
-    if tool == "write_file" and head.startswith("created "):
-        verb = "created"
-    return FileChange(path=path, verb=verb, diff=patch, added=added, removed=removed)
-
-
 class ChangeNotice(NoticeBlock):
     """A file-change notice: clicking it reveals the change rail beside the
     transcript, where the patch is already highlighted."""
@@ -766,8 +695,13 @@ class ToolBlock(Static):
 
     @property
     def fold_text(self) -> str:
-        """The text the fold holds: the view's body, or the raw result when
-        the view leaves the body to the host."""
+        """The text the fold holds: the view's body, its content nodes'
+        fallbacks, or the raw result when the view leaves the body to the
+        host."""
+        if self.view is not None and self.view.content:
+            from coco.api.ui import node_fallback
+
+            return "\n".join(node_fallback(node) for node in self.view.content)
         if self.view is not None and self.view.body is not None:
             return self.view.body
         return self.result
@@ -837,11 +771,15 @@ class ToolBlock(Static):
         #: a state, and colour stays with status.
         details: list[Any] = [Text(f"  │ {summary or count}", style=self._muted)]
         if self.expanded:
-            lexer = self.syntax
-            if lexer:
-                details.append(self._code(lexer))
+            nodes = render_tool_body(self.view, muted=self._muted) if self.view is not None else None
+            if nodes is not None:
+                details.extend(nodes)
             else:
-                details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
+                lexer = self.syntax
+                if lexer:
+                    details.append(self._code(lexer))
+                else:
+                    details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
         return Group(main, *details)
 
     def _paint(self) -> None:
@@ -1196,7 +1134,9 @@ class BarSurface(Vertical):
         with Horizontal(id="approval-actions"):
             pass
 
-    def show(self, name: str, view: PanelView) -> None:
+    def show(
+        self, name: str, view: PanelView, action_keys: Mapping[str, str] | None = None
+    ) -> None:
         """Fill the question, point the buttons at the view's actions and
         take the floor: the first button takes the focus, so the keys have a
         place to land and a stray y never reaches the draft."""
@@ -1210,7 +1150,7 @@ class BarSurface(Vertical):
             pool.mount(button)
         for index, (button, _) in enumerate(self._actions):
             if index < len(actions):
-                button.label = actions[index].label
+                button.label = action_label(actions[index], action_keys or {})
                 tone = actions[index].tone
                 button.variant = "success" if tone == "success" else "error" if tone == "error" else "default"
                 button.display = True
@@ -1342,10 +1282,17 @@ class ChatApp(App[None]):
         history_of: Callable[[], Sequence[str]] | None = None,
         on_history: Callable[[str], None] | None = None,
         status: Sequence[Sequence[str]] = (),
+        action_keys: Mapping[str, str] | None = None,
         on_ready: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
+        #: The first configured chord per action, for bar-button hints.
+        if action_keys is None:
+            action_keys = {
+                entry.action: entry.keys[0] for entry in keymap.DEFAULTS if entry.keys
+            }
+        self._action_keys: dict[str, str] = dict(action_keys)
         #: Every selectable model's ribbon label by selection id; the
         #: catalogue is the panel's to read, the ribbon only names the
         #: selection.
@@ -1840,7 +1787,7 @@ class ChatApp(App[None]):
         self._close_form()
         self.close_commands()
         self._bar = (name, view)
-        self.query_one("#approval-bar", BarSurface).show(name, view)
+        self.query_one("#approval-bar", BarSurface).show(name, view, self._action_keys)
         self._floor(False)
         if name == APPROVAL:
             self.approval_waiting()

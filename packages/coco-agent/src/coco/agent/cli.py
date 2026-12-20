@@ -12,7 +12,7 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol
 
 import anyio
 import msgspec
@@ -23,7 +23,8 @@ from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
 from coco.agent.panels import PROFILE as PROFILE_PANEL
 from coco.agent.panels import AgentPanels
 from coco.agent.chatui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
-from coco.api import ReviewGuard, Sessions
+from coco.agent.front import FrontHost
+from coco.api import PanelFront, ReviewGuard, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import (
     AUTH,
@@ -223,7 +224,7 @@ def _launch(
     *,
     new: bool,
     resume: str | None,
-    ui: type[ChatUI],
+    ui: type[FrontHost],
     model: str | None = None,
     ephemeral: bool = False,
     final_only: bool = False,
@@ -266,7 +267,7 @@ async def _run(
     *,
     new: bool = False,
     resume: str | None = None,
-    ui: type[ChatUI] = ChatUI,
+    ui: type[FrontHost] = ChatUI,
     model: str | None = None,
     ephemeral: bool = False,
     final_only: bool = False,
@@ -303,7 +304,7 @@ async def _run(
         except (SelectionError, CatalogueError) as exc:
             raise CocoError(str(exc)) from exc
     plugins = _provider_plugins(config, profile)
-    if ui.front != "line":
+    if getattr(ui, "interactive", True):
         panels = _panels_plugin(config, profile)
         if panels is not None:
             plugins[panels.key] = panels
@@ -325,46 +326,81 @@ async def _run(
     )
 
 
-def _provider_plugins(config: AppConfig, profile: str | None) -> dict[str, Discovered]:
+#: Public seams for another front distribution (the Flet GUI): it runs the
+#: same drive on its own thread, catches the profile restart and re-execs the
+#: same command line.
+ProfileRestart = _ProfileRestart
+run_front = _run
+restart = _restart
+restart_argv = _restart_argv
+
+
+def _provider_plugins(
+    config: AppConfig,
+    profile: str | None,
+    *,
+    profile_files: Mapping[str, Any] | None = None,
+    sources: Mapping[str, Discovered] | None = None,
+) -> dict[str, Discovered]:
     """The installed model adapters ``profile`` does not already list.
 
     A provider is a wire interface selected per turn, so every installed
     adapter must be assembled before any is chosen. A provider the profile
     lists is skipped: joining the same key twice fails the plan's
-    duplicate-name check.
+    duplicate-name check. ``profile_files`` and ``sources`` come from an
+    external host's ``AssemblyRequest``; without them the default profile map
+    and entry-point discovery apply.
     """
-    listed = set(registry.plugin_names(profile or config.core.profile))
+    profile_name = profile or config.core.profile
+    listed = set(
+        registry.plugin_names(profile_name)
+        if profile_files is None
+        else registry.plugin_names(profile_name, profile_files)
+    )
+    found = discovery.plugins() if sources is None else sources
     return {
-        key: found
-        for key, found in discovery.plugins().items()
-        if key not in listed and any(cap is Model for cap, _ in found.cls.provides)
+        key: source
+        for key, source in found.items()
+        if key not in listed and any(cap is Model for cap, _ in source.cls.provides)
     }
 
 
-def _panels_plugin(config: AppConfig, profile: str | None) -> Discovered | None:
+def _panels_plugin(
+    config: AppConfig,
+    profile: str | None,
+    *,
+    profile_files: Mapping[str, Any] | None = None,
+) -> Discovered | None:
     """The ``agent-panels`` plugin, unless ``profile`` already lists it:
     joining the same key twice fails the plan's duplicate-name check."""
-    if "agent-panels" in registry.plugin_names(profile or config.core.profile):
+    profile_name = profile or config.core.profile
+    listed = (
+        registry.plugin_names(profile_name)
+        if profile_files is None
+        else registry.plugin_names(profile_name, profile_files)
+    )
+    if "agent-panels" in listed:
         return None
     return Discovered(key="agent-panels", cls=AgentPanels, dist="coco-agent")
 
 
-@runtime_checkable
-class PanelFront(Protocol):
-    """The front extension the sessions drive uses, when the front has it.
+def _bind_session_scope(session: Session, ctx: RealContext) -> None:
+    """Attach the assembly's root/project to a session that has no scope yet."""
+    if not session.cwd:
+        session.cwd = str(ctx.root)
+    if not session.project:
+        project = getattr(ctx, "project", None)
+        if project is not None:
+            session.project = project.key
 
-    A tty front replays a loaded session into the transcript and opens the
-    sessions panel by name -- the panel reads the store itself, on the
-    front's thread; a front without these methods keeps the drive's
-    numbered-list fallback. Probed structurally, so the drive never learns
-    which frontend it got -- it only asks whether this one can render a
-    panel. ``open_panel`` answers whether it did have a surface to open one
-    on: line mode has none, and the drive lists the sessions itself.
-    """
 
-    def load_history(self, messages: Sequence[Message]) -> None: ...
-
-    def open_panel(self, name: str) -> bool: ...
+def _context_config(ctx: RealContext) -> AppConfig:
+    """The configuration for this assembly's project root, not the process cwd."""
+    project = getattr(ctx, "project", None)
+    if project is None:
+        return load()
+    root = getattr(ctx, "root", None)
+    return load() if root is None else load(root)
 
 
 def _open_session(
@@ -417,7 +453,13 @@ def _open_session(
     return session
 
 
-def _fresh_session(store: Sessions | None, console: Console, front: PanelFront | None) -> Session:
+def _fresh_session(
+    store: Sessions | None,
+    console: Console,
+    front: PanelFront | None,
+    *,
+    model: str = "",
+) -> Session:
     """A new conversation, mid-drive: a fresh session, a fresh id from the
     store when one is attached, and a cleared transcript.
 
@@ -425,7 +467,7 @@ def _fresh_session(store: Sessions | None, console: Console, front: PanelFront |
     A store assigns the id through ``begin``, so the new conversation is
     reserved on disk at once, like the launch path's ``--new``.
     """
-    session = Session(id="cli")
+    session = Session(id="cli", model=model)
     if store is not None:
         store.begin(session)
     if front is not None:
@@ -522,6 +564,10 @@ async def _drive(
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
 
+    session = _open_session(
+        store, console, front, new=new, resume=resume, resume_latest=resume_latest
+    )
+    _bind_session_scope(session, ctx)
     selection: str | None = None
     choice: ModelChoice | None = None
     #: Whether the run's selection came from ``--model``. That flag never owns
@@ -531,25 +577,36 @@ async def _drive(
         # ``--model``: this run's selection, never written to the state file.
         selection = choice_override.selection
         choice = choice_override
-        console.set_model(selection)
-    else:
-        selection = state.read_selection()
-        if selection is not None:
+    elif session.model:
+        # A conversation's own model wins over the global remembered default.
+        try:
+            choice = catalogue.resolve(_context_config(ctx).plugin_config, session.model)
+        except SelectionError:
+            console.report(
+                f"session model {session.model!r} cannot be resolved; run /model <provider>/<model>"
+            )
+            session.model = ""
+        except CatalogueError:
+            # The front reports the unreadable catalogue at setup; keep the
+            # session's selection so /reload can pick it up after a fix.
+            pass
+        else:
+            selection = session.model
+    if selection is None and not overridden:
+        remembered = state.read_selection()
+        if remembered is not None:
             try:
-                choice = catalogue.resolve(load().plugin_config, selection)
+                choice = catalogue.resolve(_context_config(ctx).plugin_config, remembered)
             except SelectionError:
-                selection = None
-                _remember(console, None)
+                if not session.model:
+                    _remember(console, None)
             except CatalogueError:
-                # The front reports the unreadable catalogue at setup. Keep the
-                # remembered selection so /reload can pick it up after a fix.
                 pass
             else:
-                console.set_model(selection)
-
-    session = _open_session(
-        store, console, front, new=new, resume=resume, resume_latest=resume_latest
-    )
+                selection = remembered
+    if selection is not None:
+        session.model = selection
+        console.set_model(selection)
     reminded = _context_reminder(console, choice, session, False)
     while True:
         line = await console.receive()
@@ -569,7 +626,8 @@ async def _drive(
                 # The store reserved the old conversation and every turn
                 # landed as it finished; swapping the session is the whole
                 # switch. The reminder state restarts with the transcript.
-                session = _fresh_session(store, console, front)
+                session = _fresh_session(store, console, front, model=selection or "")
+                _bind_session_scope(session, ctx)
                 reminded = False
                 continue
             if name == "model":
@@ -578,7 +636,7 @@ async def _drive(
                     continue
                 try:
                     ctx.reload()
-                    chosen = catalogue.resolve(load().plugin_config, args)
+                    chosen = catalogue.resolve(_context_config(ctx).plugin_config, args)
                 except SelectionError as exc:
                     console.report(f"({exc})")
                     continue
@@ -588,6 +646,12 @@ async def _drive(
                 selection, choice = args, chosen
                 _remember(console, args)
                 overridden = False
+                session.model = args
+                if store is not None:
+                    try:
+                        store.turn_done(session)
+                    except (CocoError, OSError) as exc:
+                        console.report(f"cannot save the session: {exc}")
                 console.refresh_models()
                 console.set_model(args)
                 continue
@@ -629,7 +693,8 @@ async def _drive(
                     continue
                 if args == "new":
                     # The picker's first row; same fresh conversation as /new.
-                    session = _fresh_session(store, console, front)
+                    session = _fresh_session(store, console, front, model=selection or "")
+                    _bind_session_scope(session, ctx)
                     reminded = False
                     continue
                 try:
@@ -637,6 +702,29 @@ async def _drive(
                 except ValueError as exc:
                     console.report(str(exc))
                     continue
+                _bind_session_scope(session, ctx)
+                if session.model:
+                    try:
+                        switched = catalogue.resolve(
+                            _context_config(ctx).plugin_config, session.model
+                        )
+                    except SelectionError:
+                        console.report(
+                            f"session model {session.model!r} cannot be resolved; run /model <provider>/<model>"
+                        )
+                        session.model = ""
+                    except CatalogueError:
+                        # The model may be fine once the catalogue parses again:
+                        # keep it selected for /reload, but never run the next
+                        # turn on the previous conversation's choice.
+                        switched = None
+                        selection, choice = session.model, None
+                        console.set_model(selection)
+                    else:
+                        selection, choice = session.model, switched
+                        console.set_model(selection)
+                if not session.model:
+                    session.model = selection or ""
                 if front is not None:
                     front.load_history(session.messages)
                 # A different conversation has a different size: the crossing
@@ -732,7 +820,7 @@ async def _drive(
                 try:
                     ctx.reload()
                     refreshed = (
-                        None if selection is None else catalogue.resolve(load().plugin_config, selection)
+                        None if selection is None else catalogue.resolve(_context_config(ctx).plugin_config, selection)
                     )
                 except SelectionError:
                     console.report(
@@ -740,6 +828,13 @@ async def _drive(
                         "run /model <provider>/<model>"
                     )
                     selection, choice = None, None
+                    if session.model:
+                        session.model = ""
+                        if store is not None:
+                            try:
+                                store.turn_done(session)
+                            except (CocoError, OSError) as exc:
+                                console.report(f"cannot save the session: {exc}")
                     if not overridden:
                         # Only a selection the run owns is cleared from state;
                         # ``--model`` never wrote one.
@@ -819,9 +914,9 @@ async def _drive(
                 # front outlives the failed turn -- the conversation, the
                 # transcript and the session stay open, so a topped-up quota
                 # or a fixed key can retry without losing the run.
-                if exc.reason in (RATE_LIMITED, BILLING, AUTH) and getattr(
-                    console, "front", ""
-                ) != "tui":
+                if exc.reason in (RATE_LIMITED, BILLING, AUTH) and not getattr(
+                    console, "interactive", False
+                ):
                     raise
             finally:
                 tg.cancel_scope.cancel()
