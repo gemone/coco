@@ -765,14 +765,12 @@ class WorkbenchView:
         text = self.editor.value or ""
         if text.lstrip().startswith("/"):
             return []
-        try:
-            tokens = shlex.split(text)
-        except ValueError:
-            tokens = text.split()
+        tokens = attachments.split_tokens(text)
         paths: list[str] = []
         for token in tokens:
+            token = attachments.unquote(token)
             explicit = token.startswith("@")
-            candidate = token[1:] if explicit else token
+            candidate = attachments.unquote(token[1:] if explicit else token)
             if not candidate:
                 continue
             if not explicit and not ("/" in candidate or "\\" in candidate):

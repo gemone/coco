@@ -2429,7 +2429,7 @@ class ChatApp(App[None]):
         """Advance the spinner, repainting a dirty live reply or thinking
         block first; a running turn's tick also repaints the ribbon (the
         elapsed clock moves) and the thinking row (the frame advances)."""
-        if not self.is_running or not self.is_mounted:
+        if not self.is_running:
             return
         self._paint_live()
         self._paint_reasoning()

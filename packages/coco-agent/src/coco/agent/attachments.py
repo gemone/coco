@@ -113,12 +113,16 @@ def load_image(path: Path) -> ImagePart:
     return _part(path, data, media_type)
 
 
-def _unquote(token: str) -> str:
+def unquote(token: str) -> str:
     """A token with one matching pair of surrounding single or double quotes
     removed; anything else is returned unchanged."""
     if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
         return token[1:-1]
     return token
+
+
+def _unquote(token: str) -> str:
+    return unquote(token)
 
 
 def _windows_tokens(text: str) -> list[str]:
@@ -157,7 +161,7 @@ def _windows_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _tokens(text: str) -> list[str]:
+def split_tokens(text: str) -> list[str]:
     """Whitespace-separated tokens, honouring quotes around a path.
 
     On POSIX ``shlex`` splits ``look @"/a b/shot.png"`` into one path token;
@@ -172,6 +176,10 @@ def _tokens(text: str) -> list[str]:
         return shlex.split(text)
     except ValueError:
         return text.split()
+
+
+def _tokens(text: str) -> list[str]:
+    return split_tokens(text)
 
 
 def _looks_like_path(token: str) -> bool:
