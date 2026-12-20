@@ -3125,7 +3125,7 @@ async def test_composer_at_mention_completes_project_files(tmp_path):
     assert wb.editor.value.startswith("@")
     assert wb.editor.value.endswith("shot.png ")
     assert str(root) in wb.editor.value
-    assert any(path.endswith("shot.png") for path in wb._attachment_paths())
+    assert any(Path(path).name == "shot.png" for path in wb._attachment_paths())
 
     wb.editor.value = "look at @no"
     wb._editor_changed()

@@ -100,7 +100,7 @@ def _ensure_session_bus() -> bool:
     bus = _session_bus_socket()
     if bus is None:
         return False
-    os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus.as_posix()}"
     return True
 
 
