@@ -164,11 +164,17 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
 
     ``id`` is opaque to the core: whoever creates the session chooses it.
     Messages are in conversation order; the session is not synchronized, so one
-    driver owns it at a time.
+    driver owns it at a time.  ``project`` and ``cwd`` are optional host
+    metadata: empty means the assembly did not attribute them.  ``model`` is
+    the conversation's selected ``provider/model``; empty means the session
+    has no selection of its own and falls back to the run's default.
     """
 
     id: NonEmptyStr
     messages: list[Message] = []
+    project: str = ""
+    cwd: str = ""
+    model: str = ""
 
     def append(self, message: Message) -> None:
         """Append. Returns nothing: every call site already holds the message."""
@@ -185,7 +191,13 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
         *on disk*, with a fresh id and its own transcript, use the store's
         ``fork``, where the id machinery lives.
         """
-        return Session(id=self.id, messages=list(self.messages))
+        return Session(
+            id=self.id,
+            messages=list(self.messages),
+            project=self.project,
+            cwd=self.cwd,
+            model=self.model,
+        )
 
 
 class EventKind(StrEnum):

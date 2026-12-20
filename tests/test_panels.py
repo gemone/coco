@@ -113,9 +113,9 @@ def test_the_approval_panel_opens_the_question_as_a_bar():
         title="approval",
         question="run pytest -q?",
         actions=(
-            PanelAction("allow", "allow (y)", "approve", tone="success"),
-            PanelAction("deny", "deny (n)", "refuse", tone="error"),
-            PanelAction("always", "always (a)", "always"),
+            PanelAction("allow", "allow", "approve", tone="success"),
+            PanelAction("deny", "deny", "refuse", tone="error"),
+            PanelAction("always", "always", "always"),
         ),
     )
     assert panel.open(CTX).question == ""

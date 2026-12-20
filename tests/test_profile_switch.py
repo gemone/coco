@@ -131,3 +131,58 @@ def test_the_restart_does_not_resume_an_ephemeral_run(monkeypatch):
         "-p",
         "code",
     ]
+
+
+def test_a_failed_exec_falls_back_to_running_the_restart_command(monkeypatch):
+    """A Windows shim can make ``execvp`` raise ``OSError``; the restart then
+    runs the same command line as a child and exits with its status."""
+    monkeypatch.setattr(sys, "argv", ["/usr/bin/coco", "chat"])
+
+    def failed_exec(_file: str, _args: list[str]) -> None:
+        raise OSError(2, "not executable")
+
+    monkeypatch.setattr(cli.os, "execvp", failed_exec)
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str]) -> SimpleNamespace:
+        calls.append(argv)
+        return SimpleNamespace(returncode=7)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    with pytest.raises(SystemExit) as exc:
+        cli._restart("code", "s-42")
+
+    assert exc.value.code == 7
+    assert calls == [["/usr/bin/coco", "chat", "-p", "code", "--resume", "s-42"]]
+
+
+def test_a_failed_restart_fallback_is_reported(monkeypatch):
+    """When neither ``execvp`` nor the child launch works, the failure is a
+    reported CocoError, not a bare traceback."""
+    monkeypatch.setattr(sys, "argv", ["/usr/bin/coco", "chat"])
+
+    def failed_exec(_file: str, _args: list[str]) -> None:
+        raise OSError(2, "not executable")
+
+    monkeypatch.setattr(cli.os, "execvp", failed_exec)
+
+    def broken_run(_argv: list[str]) -> SimpleNamespace:
+        raise OSError(2, "child launch failed")
+
+    monkeypatch.setattr(cli.subprocess, "run", broken_run)
+    reported: list[Any] = []
+
+    def fake_fail(exc):
+        reported.append(exc)
+        raise SystemExit(2)
+
+    monkeypatch.setattr(cli, "_fail", fake_fail)
+
+    with pytest.raises(SystemExit) as exc:
+        cli._restart("code", None)
+
+    assert exc.value.code == 2
+    assert len(reported) == 1
+    assert "cannot restart with profile 'code'" in str(reported[0])
+    assert "child launch failed" in str(reported[0])

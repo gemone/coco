@@ -11,14 +11,55 @@ setting plugins up is execution and belongs to a driver.
 """
 
 from collections.abc import Mapping
+from dataclasses import replace
 from importlib.resources.abc import Traversable
 from pathlib import Path
+from typing import cast
 
+from coco.api.assembly import AssemblyRequest
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
 from coco.core import discovery, registry, resolve
-from coco.core.config import plugin_tables
+from coco.core.config import load, plugin_tables
 from coco.core.resolve import Plan, names
+
+
+def plan(request: AssemblyRequest) -> Plan:
+    """Resolve an assembly request into a plan without instantiating anything.
+
+    ``request.sources`` replaces entry-point discovery when the host supplies
+    it; ``request.extra`` merges on top with the historical override/append
+    semantics.  A pre-merged ``request.config`` skips config loading, while a
+    project root still selects the project config layer.
+    """
+    project = request.project
+    root = project.root if project is not None else Path.cwd()
+    config = request.config
+    if config is None:
+        config = load(project.root if project is not None else None)
+    found = dict(
+        request.sources if request.sources is not None else discovery.plugins()
+    )
+    files = (
+        registry.profile_files(config)
+        if request.profile_files is None
+        else request.profile_files
+    )
+    name = request.profile or config.core.profile
+    definition = registry.profile(name, files)
+    _check_profile_names(config, files)
+    listing = list(definition.plugins)
+    if request.extra:
+        found.update(request.extra)
+        listing.extend(request.extra)
+    tables = plugin_tables(config, definition.carried, name)
+    solved = resolve.solve(listing, found, config, name, plugin_config=tables)
+    return replace(
+        solved,
+        root=root,
+        project=project,
+        runtime_id=request.runtime_id,
+    )
 
 
 def plan_for(
@@ -29,36 +70,20 @@ def plan_for(
     profiles: Mapping[str, Path | Traversable] | None = None,
     extra: Mapping[str, discovery.Discovered] | None = None,
 ) -> Plan:
-    """Resolve a profile into a plan without instantiating anything.
+    """Backward-compatible profile planning wrapper.
 
-    The default lives on ``CoreConfig.profile``, in one place: a second fallback
-    here would be unreachable and would quietly disagree with the first.
-
-    ``extra`` is the driver's injection seam: driver-contributed plugins join
-    the plan without touching profile files or entry points. The entries merge
-    into the discovered map -- a colliding key replaces the discovered one --
-    and their keys are appended to the profile's own names, so ordering and
-    validation are identical to a discovered plugin; a name the profile also
-    lists fails exactly the way listing it twice in the profile would.
-
-    The plugin tables the plan is validated against merge here, low to high:
-    what the profile file carries, the global sections, the
-    ``profiles.<name>`` overrides (``coco.core.config.plugin_tables``), and
-    the plan carries the result. Every name under ``profiles:`` must be a
-    registered profile, whatever profile is being planned -- the section is
-    global, so one typo would otherwise fail nothing and apply never.
+    New callers should build an :class:`AssemblyRequest` and call :func:`plan`;
+    this preserves the old keyword surface for the CLI, tests, and existing
+    hosts.
     """
-    name = profile or config.core.profile
-    found = dict(discovered if discovered is not None else discovery.plugins())
-    files = registry.profile_files(config) if profiles is None else profiles
-    definition = registry.profile(name, files)
-    _check_profile_names(config, files)
-    listing = list(definition.plugins)
-    if extra:
-        found.update(extra)
-        listing.extend(extra)
-    tables = plugin_tables(config, definition.carried, name)
-    return resolve.solve(listing, found, config, name, plugin_config=tables)
+    request = AssemblyRequest(
+        profile=profile,
+        config=config,
+        sources=cast(Mapping[str, discovery.Discovered] | None, discovered),
+        extra=cast(Mapping[str, discovery.Discovered], extra or {}),
+        profile_files=cast(Mapping[str, Path] | None, profiles),
+    )
+    return plan(request)
 
 
 def _check_profile_names(config: AppConfig, files: Mapping[str, Path | Traversable]) -> None:

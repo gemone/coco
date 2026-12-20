@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from subprocess import PIPE
 from types import MappingProxyType
 from typing import Annotated, Any
@@ -42,8 +42,15 @@ from coco.api.hooks import (
     WriteSpec,
     hookimpl,
 )
-from coco.api.models import Session
+from coco.api.models import Event, Session
 from coco.api.provider import ModelSpec
+from coco.api.tasks import (
+    TASK_FINISHED,
+    TASK_STARTED,
+    TASK_UPDATED,
+    BackgroundTasks,
+    TaskInfo,
+)
 from coco.api.tools import Tool, ToolPlugin
 from coco.api.shells import (
     Segment,
@@ -91,6 +98,10 @@ _DRAIN_GRACE = 0.2
 #: rest fold into a count.
 _DIFF_LINES = 30
 
+
+#: Whether process groups and path separators follow the Windows rules;
+#: patched by tests to exercise the Windows branches on any host.
+_WINDOWS = os.name == "nt"
 
 #: Tools whose result carries a file patch the change note reads.
 _CHANGE_TOOLS = frozenset({"write_file", "edit_file"})
@@ -547,8 +558,21 @@ def _redirects(words: list[str]) -> tuple[list[str], list[str], bool] | None:
 def _exempt(target: str) -> bool:
     """Whether a redirect target serves the machine, not the work
     (``_REDIRECT_EXEMPT``), read with ``..`` folded: ``/tmp/../etc/passwd``
-    is not under ``/tmp``."""
-    return os.path.normpath(target).startswith(_REDIRECT_EXEMPT)
+    is not under ``/tmp``. The platform temp directory is the ``/tmp`` of
+    Windows, and separators are read as ``/`` there so the POSIX prefixes
+    still match."""
+    normalized = os.path.normpath(target).replace("\\", "/")
+    if normalized.startswith(_REDIRECT_EXEMPT):
+        return True
+    # Only an absolute target can name the platform temp directory; a
+    # relative one resolves against the caller's working tree, never it.
+    if not Path(target).is_absolute():
+        return False
+    try:
+        resolved = Path(target).resolve()
+        return resolved.is_relative_to(Path(tempfile.gettempdir()).resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 def _write_denied(target: str) -> CommandVerdict:
@@ -828,10 +852,22 @@ def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
 
 
 def _display(path: Path, root: Path) -> str:
-    """The path as shown to the model: relative under ``root``, else absolute."""
+    """The path as shown to the model: relative under ``root``, else absolute,
+    always with POSIX separators so Windows drives and directories read the
+    same way as the tree's relative paths."""
     if path.is_relative_to(root):
-        return str(path.relative_to(root))
-    return str(path)
+        return path.relative_to(root).as_posix()
+    return path.as_posix()
+
+
+def _input_path(value: str) -> str:
+    """A caller-supplied path with Windows backslashes read as separators."""
+    return value.replace("\\", "/") if _WINDOWS else value
+
+
+def _input_glob(pattern: str) -> str:
+    """A caller-supplied glob with Windows backslashes read as separators."""
+    return pattern.replace("\\", "/") if _WINDOWS else pattern
 
 
 def _lines(text: str) -> int:
@@ -1095,8 +1131,9 @@ class ReadFile:
     shape ``tail -n`` is served as.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, root: Path | None = None) -> None:
         self.name = "read_file"
+        self._root = root
         self.description = (
             "Read one text file under the working tree, or use the same call "
             "to search it for a regular expression (pattern), list a directory "
@@ -1133,7 +1170,8 @@ class ReadFile:
                     "type": "string",
                     "description": (
                         "list the files under path (a directory) matching this "
-                        "glob instead of reading it (at most 200 entries)"
+                        "glob instead of reading it (at most 200 entries; "
+                        "ignored directories and .gitignore rules are honored)"
                     ),
                 },
                 "offset": {
@@ -1157,8 +1195,8 @@ class ReadFile:
         self.read_only = True
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        root = Path.cwd()
-        shown = str(arguments["path"])
+        root = self._root if self._root is not None else Path.cwd()
+        shown = _input_path(str(arguments["path"]))
         path = root / shown
         if "glob" in arguments:
             return await anyio.to_thread.run_sync(
@@ -1220,16 +1258,19 @@ class ReadFile:
 
     @staticmethod
     def _list(root: Path, path: Path, shown: str, pattern: str) -> str:
-        """The files under a directory matching one glob, one per line."""
+        """The files under a directory matching one glob, one per line.
+
+        The shared walk makes a listing see what ``glob`` and ``grep`` see:
+        hard-ignored directories are pruned before they are read, the
+        directory's own ``.gitignore`` and those below it apply, and a
+        directory named as ``path`` is a new search root whose ancestors are
+        never consulted. The cap counts the surviving matches.
+        """
         if not path.is_dir():
             raise ValueError(f"{shown} is not a directory")
-        matches = sorted(p for p in path.glob(pattern) if p.is_file())
-        lines = [_display(p, root) for p in matches[:_GLOBS]]
-        if not lines:
-            return "(no matches)"
-        if len(matches) > _GLOBS:
-            lines.append(f"(stopped at {_GLOBS} entries)")
-        return "\n".join(lines)
+        pattern = _check_glob("pattern", pattern)
+        listed, stopped = _scan_glob(path, pattern)
+        return _render_glob(root, listed, stopped)
 
     @staticmethod
     def _search(path: Path, shown: str, pattern: str) -> str:
@@ -1271,7 +1312,7 @@ class WriteFile:
     joins the result.
     """
 
-    def __init__(self, notify: AfterWrite | None = None) -> None:
+    def __init__(self, notify: AfterWrite | None = None, *, root: Path | None = None) -> None:
         self.name = "write_file"
         self.description = (
             "Create or overwrite one text file, creating parent directories. "
@@ -1316,10 +1357,11 @@ class WriteFile:
         }
         self.read_only = False
         self._notify = notify
+        self._root = root
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        root = Path.cwd()
-        path = root / arguments["path"]
+        root = self._root if self._root is not None else Path.cwd()
+        path = root / _input_path(arguments["path"])
         shown = _display(path, root)
         content = normalize_lf(arguments["content"])
 
@@ -1425,7 +1467,7 @@ class EditFile:
     note it returns joins the result.
     """
 
-    def __init__(self, notify: AfterWrite | None = None) -> None:
+    def __init__(self, notify: AfterWrite | None = None, *, root: Path | None = None) -> None:
         self.name = "edit_file"
         self.description = (
             "Replace an exact occurrence of old_string in a file with "
@@ -1465,10 +1507,11 @@ class EditFile:
         }
         self.read_only = False
         self._notify = notify
+        self._root = root
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        root = Path.cwd()
-        path = root / arguments["path"]
+        root = self._root if self._root is not None else Path.cwd()
+        path = root / _input_path(arguments["path"])
         shown = _display(path, root)
         old = normalize_lf(arguments["old_string"])
         new = normalize_lf(arguments["new_string"])
@@ -1536,8 +1579,26 @@ def _forget_group(pgid: int) -> None:
         _live_groups.discard(pgid)
 
 
+def _spawn_kwargs() -> dict[str, Any]:
+    """Spawn options that give the child its own group: POSIX starts a new
+    session (the pid is the group id and ``killpg`` reaches members), Windows
+    uses a new process group (``taskkill /T`` walks the tree)."""
+    if _WINDOWS:
+        return {
+            "creationflags": getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+            )
+        }
+    return {"start_new_session": True}
+
+
 def _group_alive(pgid: int) -> bool:
-    """Whether any member of the process group still runs."""
+    """Whether any member of the process group still runs.
+
+    Windows has no process-group liveness probe through ``killpg``; the
+    Windows branch answers False so callers report no survivors there."""
+    if _WINDOWS:
+        return False
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -1548,7 +1609,10 @@ def _group_alive(pgid: int) -> bool:
 
 
 def _group_members(pgid: int) -> list[int]:
-    """Live pids in the process group, read from ``/proc``."""
+    """Live pids in the process group, read from ``/proc``; Windows answers
+    an empty list (no ``/proc`` and no ``getpgid``)."""
+    if _WINDOWS:
+        return []
     members: list[int] = []
     with contextlib.suppress(OSError):
         for entry in Path("/proc").iterdir():
@@ -1568,7 +1632,8 @@ def _background_note(pgid: int) -> str:
 
     A completed command whose background children still run keeps its group
     registered so ``teardown`` can kill it; a fully finished command is
-    forgotten here.
+    forgotten here. Windows has no group liveness probe, so ``_group_alive``
+    answers False and this never reports survivors there.
     """
     if not _group_alive(pgid):
         _forget_group(pgid)
@@ -1578,10 +1643,30 @@ def _background_note(pgid: int) -> str:
     return f"background: {len(members)} process(es) still running (pids {pids})"
 
 
-def _kill_tree(proc: Any) -> None:
-    """Kill the command's whole process group; the group is its session."""
+def _kill_group(pid: int, proc: Any = None) -> None:
+    """Kill ``pid``'s process tree: POSIX kills the process group; Windows
+    runs ``taskkill /F /T`` and falls back to ``proc.kill()`` when given."""
+    if _WINDOWS:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if proc is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def _kill_tree(proc: Any) -> None:
+    """Kill the command's whole process tree; on POSIX the group is its
+    session, on Windows ``taskkill /T`` walks it and ``proc.kill()`` backs up
+    the leader."""
+    _kill_group(proc.pid, proc)
 
 
 #: How many background jobs the registry holds; one runaway turn must not fill
@@ -1604,6 +1689,11 @@ class _Job:
     started: float
     finished: float | None = None
     thread: threading.Thread | None = None
+    cwd: str = ""
+    session: str = ""
+    started_wall: float = 0.0
+    finished_wall: float | None = None
+    stopped: bool = False
 
 
 _jobs: dict[str, _Job] = {}
@@ -1650,9 +1740,9 @@ def _start_job(command: str, cwd: Path) -> _Job:
             proc = subprocess.Popen(
                 invocation(shell_name(), command, shell_executable()),
                 cwd=cwd,
-                start_new_session=True,
                 stdout=log,
                 stderr=subprocess.STDOUT,
+                **_spawn_kwargs(),
             )
         job = _Job(
             id=job_id,
@@ -1722,6 +1812,175 @@ def _tail(job: _Job, lines: int) -> str:
     return _head("\n".join(text.splitlines()[-lines:]))
 
 
+class _TaskService:
+    """One assembly's background-task registry and structured event source.
+
+    The module-level helpers below remain the default for direct tool use and
+    tests; a ``CodingTools`` instance created by a runtime owns a service and
+    provides it as the ``BackgroundTasks`` capability.
+    """
+
+    def __init__(self, emit: Callable[[str, TaskInfo], None] | None = None) -> None:
+        self._jobs: dict[str, _Job] = {}
+        self._lock = threading.Lock()
+        self._dir: Path | None = None
+        self._emit = emit
+
+    def _info(self, job: _Job) -> TaskInfo:
+        code = job.proc.poll()
+        if code is None:
+            state = "running"
+        elif job.stopped:
+            state = "stopped"
+        elif code != 0:
+            state = "failed"
+        else:
+            state = "exited"
+        return TaskInfo(
+            id=job.id,
+            command=job.command,
+            cwd=job.cwd,
+            state=state,
+            exit_code=code,
+            started_at=job.started_wall or time.time(),
+            finished_at=job.finished_wall,
+            session=job.session,
+        )
+
+    def _emit_job(self, kind: str, job: _Job) -> None:
+        if self._emit is None:
+            return
+        # Task events are display-only; a broken subscriber never kills the
+        # command or its waiter.
+        with contextlib.suppress(Exception):
+            self._emit(kind, self._info(job))
+
+    def _wait(self, job: _Job) -> None:
+        job.proc.wait()
+        job.finished = time.monotonic()
+        job.finished_wall = time.time()
+        self._emit_job(TASK_FINISHED, job)
+
+    def start_job(self, command: str, cwd: Path, session: str = "") -> _Job:
+        with self._lock:
+            finished = [jid for jid, job in self._jobs.items() if not _job_running(job)]
+            for jid in finished:
+                self._jobs.pop(jid, None)
+            if len(self._jobs) >= _JOBS_LIMIT:
+                raise ValueError(
+                    f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
+                )
+            if self._dir is None:
+                self._dir = Path(tempfile.mkdtemp(prefix="coco-jobs-"))
+            job_id = uuid.uuid4().hex[:12]
+            log_path = self._dir / f"{job_id}.log"
+            with log_path.open("wb") as log:
+                proc = subprocess.Popen(
+                    invocation(shell_name(), command, shell_executable()),
+                    cwd=cwd,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    **_spawn_kwargs(),
+                )
+            job = _Job(
+                id=job_id,
+                proc=proc,
+                log=log_path,
+                command=command,
+                started=time.monotonic(),
+                cwd=str(cwd),
+                session=session,
+                started_wall=time.time(),
+            )
+            self._jobs[job_id] = job
+            thread = threading.Thread(target=self._wait, args=(job,), daemon=True)
+            job.thread = thread
+        self._emit_job(TASK_STARTED, job)
+        thread.start()
+        return job
+
+    def job(self, task_id: str) -> _Job | None:
+        with self._lock:
+            return self._jobs.get(task_id)
+
+    def live(self) -> list[_Job]:
+        with self._lock:
+            jobs = list(self._jobs.values())
+        return [job for job in jobs if _job_running(job)]
+
+    def list(self) -> tuple[TaskInfo, ...]:
+        with self._lock:
+            jobs = list(self._jobs.values())
+        return tuple(self._info(job) for job in jobs)
+
+    def get(self, task_id: str) -> TaskInfo | None:
+        job = self.job(task_id)
+        return None if job is None else self._info(job)
+
+    def logs(self, task_id: str, tail: int | None = None) -> str:
+        job = self.job(task_id)
+        if job is None:
+            return ""
+        try:
+            with job.log.open("rb") as log:
+                if tail is None:
+                    text = log.read().decode("utf-8", errors="replace")
+                else:
+                    log.seek(0, 2)
+                    size = log.tell()
+                    log.seek(max(0, size - _TAIL_BYTES))
+                    text = log.read().decode("utf-8", errors="replace")
+                    text = "\n".join(text.splitlines()[-tail:])
+        except OSError:
+            return ""
+        return text
+
+    def stop(self, task_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(task_id)
+        if job is None:
+            return False
+        if not _job_running(job):
+            return False
+        job.stopped = True
+        _kill_group(job.proc.pid, job.proc)
+        self._emit_job(TASK_UPDATED, job)
+        return True
+
+    def status_text(self, job: _Job) -> str:
+        return _task_status(job)
+
+    def list_text(self) -> str:
+        with self._lock:
+            jobs = list(self._jobs.values())
+        if not jobs:
+            return "(no tasks)"
+        lines = []
+        for job in jobs:
+            state = _job_state(job)
+            head = " ".join(job.command.split())[:80]
+            lines.append(f"task {job.id}: {state} ({_elapsed(job):.0f}s) {head}")
+        return "\n".join(lines)
+
+    def tail_text(self, job: _Job, lines: int) -> str:
+        return _tail(job, lines)
+
+    async def teardown(self) -> None:
+        with self._lock:
+            jobs = list(self._jobs.values())
+            self._jobs.clear()
+            jobs_dir = self._dir
+            self._dir = None
+        for job in jobs:
+            if _job_running(job):
+                _kill_group(job.proc.pid, job.proc)
+        for job in jobs:
+            if job.thread is not None:
+                await anyio.to_thread.run_sync(job.thread.join, 5.0)
+        if jobs_dir is not None:
+            shutil.rmtree(jobs_dir, ignore_errors=True)
+
+
 def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
     """``run_command``'s validated timeout and background flag."""
     raw_timeout = arguments.get("timeout")
@@ -1737,7 +1996,7 @@ def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
     return float(raw_timeout), background
 
 
-def _work_dir(arguments: Mapping[str, Any]) -> Path:
+def _work_dir(arguments: Mapping[str, Any], root: Path | None = None) -> Path:
     """``run_command``'s resolved working directory: ``cwd`` stripped,
     with ``~`` expanded and symlinks resolved -- the working tree itself when
     empty or blank. The path has to be an existing directory inside the
@@ -1747,13 +2006,13 @@ def _work_dir(arguments: Mapping[str, Any]) -> Path:
     outside both, is refused; a ``cwd`` of another type is refused
     too.
     """
-    root = Path.cwd().resolve()
+    root = (root if root is not None else Path.cwd()).resolve()
     raw = arguments.get("cwd", "")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return root
     if not isinstance(raw, str):
         raise ValueError("cwd must be a directory path")
-    shown = raw.strip()
+    shown = _input_path(raw.strip())
     try:
         path = Path(shown).expanduser().resolve()
     except RuntimeError as exc:
@@ -1764,7 +2023,8 @@ def _work_dir(arguments: Mapping[str, Any]) -> Path:
     temp = Path(tempfile.gettempdir()).resolve()
     if not (path.is_relative_to(root) or path.is_relative_to(temp)):
         raise ValueError(
-            f"cwd {shown!r} is outside the working tree {root} and the temp directory {temp}"
+            f"cwd {shown!r} is outside the working tree {root.as_posix()} "
+            f"and the temp directory {temp.as_posix()}"
         )
     return path
 
@@ -1893,7 +2153,13 @@ class RunCommand:
         *,
         policy: Callable[[str, Path], CommandVerdict | None] | None = None,
         servants: Mapping[str, Tool] | None = None,
+        root: Path | None = None,
+        tasks: _TaskService | None = None,
+        session: str = "",
     ) -> None:
+        self._root = root
+        self._tasks = tasks
+        self._session = session
         self._timeout_cap = timeout_cap
         #: The command policy consults before a shell ever starts, with the
         #: command and the directory it would run in: ``serve`` replies with
@@ -1944,7 +2210,7 @@ class RunCommand:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        cwd = _work_dir(arguments)
+        cwd = _work_dir(arguments, self._root)
         verdict = self._policy(arguments["command"], cwd) if self._policy is not None else None
         if verdict is not None and verdict.action == "deny":
             raise ValueError(verdict.reason)
@@ -1954,8 +2220,12 @@ class RunCommand:
                 return served
         timeout, background = _parse_run_args(arguments)
         if background:
-            job = _start_job(arguments["command"], cwd)
-            return f"task {job.id} (pid {job.proc.pid}): running (in {cwd})"
+            job = (
+                self._tasks.start_job(arguments["command"], cwd, self._session)
+                if self._tasks is not None
+                else _start_job(arguments["command"], cwd)
+            )
+            return f"task {job.id} (pid {job.proc.pid}): running (in {cwd.as_posix()})"
         notice = ""
         if timeout > self._timeout_cap:
             if timeout >= 1000.0:
@@ -1978,7 +2248,7 @@ class RunCommand:
             stdout=PIPE,
             stderr=PIPE,
             cwd=cwd,
-            start_new_session=True,
+            **_spawn_kwargs(),
         )
         # The pid is the session leader and therefore the process-group id.
         _remember_group(proc.pid)
@@ -2024,7 +2294,7 @@ class RunCommand:
         err_text = bytes(err).decode("utf-8", errors="replace")
         # Where it ran rides the head line: the model can always confirm its
         # location, and a kill that left no exit code still names it.
-        where = f"(in {cwd})"
+        where = f"(in {cwd.as_posix()})"
         sections = []
         if notice:
             sections.append(notice)
@@ -2056,7 +2326,8 @@ class RunCommand:
         that directory; a listing's glob is rooted at the tree and cannot be
         moved, so a listing is left to the shell, which runs it in ``cwd``."""
         serves = (verdict, *verdict.also)
-        declared = cwd != Path.cwd().resolve()
+        base_root = (self._root if self._root is not None else Path.cwd()).resolve()
+        declared = cwd != base_root
         servants: list[Tool] = []
         calls: list[dict[str, Any]] = []
         for serve in serves:
@@ -2064,7 +2335,7 @@ class RunCommand:
             if servant is None or (declared and serve.tool == "glob"):
                 return None
             arguments = dict(serve.arguments)
-            path = str(arguments.get("path", ""))
+            path = _input_path(str(arguments.get("path", "")))
             if declared and path and not Path(path).is_absolute():
                 arguments["path"] = str(cwd / path)
             servants.append(servant)
@@ -2072,7 +2343,7 @@ class RunCommand:
         header = f"[served by {', '.join(dict.fromkeys(serve.tool for serve in serves))}"
         if verdict.reason:
             header += f" — {verdict.reason}"
-        header += f"] (in {cwd})"
+        header += f"] (in {cwd.as_posix()})"
         results = [
             await servant.run(arguments) for servant, arguments in zip(servants, calls, strict=True)
         ]
@@ -2082,7 +2353,8 @@ class RunCommand:
 class Task:
     """``task``: inspect, read or stop a background command started above."""
 
-    def __init__(self) -> None:
+    def __init__(self, tasks: _TaskService | None = None) -> None:
+        self._tasks = tasks
         self.name = "task"
         self.description = (
             "Inspect, read or stop a background task started by run_command "
@@ -2123,26 +2395,37 @@ class Task:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         action = arguments["action"]
         if action == "list":
-            return _task_list()
+            return self._tasks.list_text() if self._tasks is not None else _task_list()
         if action not in {"status", "logs", "stop"}:
             raise ValueError(f"task: unknown action {action!r}")
         task_id = arguments.get("id")
         if not task_id:
             raise ValueError(f"task: id is required for {action}")
-        with _jobs_lock:
-            job = _jobs.get(task_id)
+        if self._tasks is not None:
+            job = self._tasks.job(task_id)
+        else:
+            with _jobs_lock:
+                job = _jobs.get(task_id)
         if job is None:
             return f"(unknown task: {task_id})"
         if action == "status":
-            return _task_status(job)
+            return (
+                self._tasks.status_text(job)
+                if self._tasks is not None
+                else _task_status(job)
+            )
         if action == "logs":
             raw = arguments.get("lines", 200)
             lines = raw if isinstance(raw, int) and not isinstance(raw, bool) else 200
             lines = max(1, min(1000, lines))
+            if self._tasks is not None:
+                return await anyio.to_thread.run_sync(self._tasks.tail_text, job, lines)
             return await anyio.to_thread.run_sync(_tail, job, lines)
         # action == "stop"
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(job.proc.pid, signal.SIGKILL)
+        if self._tasks is not None:
+            self._tasks.stop(task_id)
+        else:
+            _kill_group(job.proc.pid, job.proc)
         if job.thread is not None:
             await anyio.to_thread.run_sync(job.thread.join, 5.0)
         code = job.proc.poll()
@@ -2157,11 +2440,70 @@ class Task:
         return f"task {job.id}: stopped (exit {code})"
 
 
+def _check_glob(name: str, pattern: str) -> str:
+    """Reject a glob whose file match can only be empty for the wrong reason,
+    and return it with Windows backslashes normalized to ``/``.
+
+    An empty, absolute or trailing-slash pattern would otherwise answer
+    ``(no matches)`` and leave the caller guessing whether the tree or the
+    pattern was wrong. On Windows a drive path (``C:\\...``, ``C:/...``) is
+    absolute too. A trailing slash selects directories only, and every glob
+    here matches files; ``vendor/**`` is how the files under one are named.
+    """
+    pattern = _input_glob(pattern)
+    if not pattern:
+        raise ValueError(f"Unacceptable {name}: ''")
+    if PurePosixPath(pattern).is_absolute() or (
+        _WINDOWS and PureWindowsPath(pattern).is_absolute()
+    ):
+        raise NotImplementedError("Non-relative patterns are unsupported")
+    if pattern.endswith("/"):
+        raise ValueError(
+            f"Unacceptable {name}: {pattern!r} selects directories only; "
+            f"match the files under one with e.g. 'vendor/**'"
+        )
+    return pattern
+
+
+def _scan_glob(root: Path, pattern: str) -> tuple[list[Path], bool]:
+    """The files under ``root`` matching ``pattern``, in walk order, capped.
+
+    The cap counts matches, not entries visited: ignored or non-matching
+    files cannot consume it. ``stopped`` reports that a further match exists,
+    which is what the truncation note means.
+    """
+    pattern = _input_glob(pattern)
+
+    def matches(path: Path) -> bool:
+        return PurePosixPath(path.relative_to(root).as_posix()).full_match(pattern)
+
+    found: list[Path] = []
+    for path in walk_files(root):
+        if not matches(path):
+            continue
+        if len(found) >= _GLOBS:
+            return found, True
+        found.append(path)
+    return found, False
+
+
+def _render_glob(root: Path, found: list[Path], stopped: bool) -> str:
+    """One matching file per line, shown relative to ``root``, plus the cap
+    note when a further match was left out."""
+    if not found:
+        return "(no matches)"
+    lines = [_display(path, root) for path in found]
+    if stopped:
+        lines.append(f"(stopped at {_GLOBS} entries)")
+    return "\n".join(lines)
+
+
 class Glob:
     """``glob``: matching files, one per line, capped."""
 
-    def __init__(self) -> None:
+    def __init__(self, root: Path | None = None) -> None:
         self.name = "glob"
+        self._root = root
         self.description = (
             "List the files (never directories) under the working tree that "
             "match a glob pattern, sorted, one per line, at most 200 entries; "
@@ -2181,41 +2523,28 @@ class Glob:
         self.read_only = True
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        root = Path.cwd()
-        pattern = arguments["pattern"]
-        if not pattern:
-            raise ValueError("Unacceptable pattern: ''")
-        if PurePosixPath(pattern).is_absolute():
-            raise NotImplementedError("Non-relative patterns are unsupported")
-        if pattern.endswith("/"):
-            # A trailing slash matches directories only, and glob lists files.
-            return "(no matches)"
+        root = self._root if self._root is not None else Path.cwd()
+        pattern = _check_glob("pattern", arguments["pattern"])
 
-        def scan() -> tuple[list[Path], bool]:
-            # The walk prunes ignored directories before reading them, so a
-            # literal pattern such as ``.venv/**/*.py`` still cannot list one,
-            # and it is lazy: the cap stops it without materializing the tree.
-            def matches(path: Path) -> bool:
-                return PurePosixPath(path.relative_to(root).as_posix()).full_match(pattern)
+        # The walk prunes ignored directories before reading them, so a
+        # literal pattern such as ``.venv/**/*.py`` still cannot list one,
+        # and it is lazy: the cap stops it without materializing the tree.
+        found, stopped = await anyio.to_thread.run_sync(_scan_glob, root, pattern)
+        return _render_glob(root, found, stopped)
 
-            matches_found: list[Path] = []
-            stopped = False
-            for path in walk_files(root):
-                if not matches(path):
-                    continue
-                if len(matches_found) >= _GLOBS:
-                    stopped = True
-                    break
-                matches_found.append(path)
-            return matches_found, stopped
 
-        matches_found, clipped = await anyio.to_thread.run_sync(scan)
-        if not matches_found:
-            return "(no matches)"
-        lines = [_display(p, root) for p in matches_found]
-        if clipped:
-            lines.append(f"(stopped at {_GLOBS} entries)")
-        return "\n".join(lines)
+def _glob_arg(name: str, value: Any) -> str | None:
+    """An optional single glob filter, or ``None`` when it was not given.
+
+    A value of any other type is a clear error: a list of globs or a number
+    would otherwise silently filter nothing. The pattern itself is held to
+    the same rules as ``glob`` and a ``read_file`` listing.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a glob string, not {type(value).__name__}")
+    return _check_glob(name, value)
 
 
 class Grep:
@@ -2224,16 +2553,22 @@ class Grep:
     A ``path`` that names one file searches that file alone, in the same
     ``path:line: text`` shape: the model that reaches for ``grep`` with a
     file used to get ``(no matches)``, since a file rglobs to nothing.
+    ``include`` and ``exclude`` globs select candidate files by their path
+    relative to the search root, before the file and hit caps count them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, root: Path | None = None) -> None:
         self.name = "grep"
+        self._root = root
         self.description = (
             "Search every file under a directory (default the working tree), "
             "recursively, or the one file path names, line by line for a "
             "regular expression, and return the hits as path:line: text, at "
             "most 200 hits over the first 2000 files; files over 1 MB are "
-            "skipped and counted in a trailing note."
+            "skipped and counted in a trailing note. include and exclude "
+            "globs narrow the candidate files by their path relative to the "
+            "search root, before the file and hit caps; with neither, every "
+            "non-ignored file is a candidate."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -2249,6 +2584,24 @@ class Grep:
                         "directory, or the one file to search"
                     ),
                 },
+                "include": {
+                    "type": "string",
+                    "description": (
+                        "search only files whose path relative to the search "
+                        "root matches this glob (e.g. **/*.py); when path names "
+                        "one file, its basename relative to its parent "
+                        "directory is matched (e.g. *.py); before the caps"
+                    ),
+                },
+                "exclude": {
+                    "type": "string",
+                    "description": (
+                        "skip files whose path relative to the search root "
+                        "matches this glob (e.g. vendor/**); when path names "
+                        "one file, its basename relative to its parent "
+                        "directory is matched; applied after include"
+                    ),
+                },
             },
             "required": ["pattern"],
         }
@@ -2256,19 +2609,37 @@ class Grep:
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         pattern = re.compile(arguments["pattern"])
-        root = Path.cwd()
-        base = root / arguments.get("path", ".")
+        root = self._root if self._root is not None else Path.cwd()
+        base = root / _input_path(arguments.get("path", "."))
+        include = _glob_arg("include", arguments.get("include"))
+        exclude = _glob_arg("exclude", arguments.get("exclude"))
 
         def candidates() -> Iterator[Path]:
             # An explicitly named file is searched as given: ignore rules
             # exist for tree walks, not for a path the caller chose. A
             # directory is a trusted search root (a symlink to a directory is
             # entered once as that root); the cap counts filtered files.
+            # The ``is_file`` stat runs here, in the worker thread, not on the
+            # event loop. For one file the filter root is its parent, so a
+            # filter names it by basename; for a directory it is the directory.
             if base.is_file():
+                filter_root = base.parent
                 source: Iterable[Path] = (base,)
             else:
+                filter_root = base
                 source = walk_files(base)
-            yield from islice(source, _FILES)
+            if include is None and exclude is None:
+                # Unfiltered: no per-candidate Path is built at all.
+                yield from islice(source, _FILES)
+                return
+
+            def selected(path: Path) -> bool:
+                relative = PurePosixPath(path.relative_to(filter_root).as_posix())
+                if include is not None and not relative.full_match(include):
+                    return False
+                return exclude is None or not relative.full_match(exclude)
+
+            yield from islice((path for path in source if selected(path)), _FILES)
 
         iterator = candidates()
         hits: list[str] = []
@@ -2357,10 +2728,12 @@ class CodingTools(ToolPlugin):
     """
 
     config_spec = ToolsConfig
+    provides = ((BackgroundTasks, "builtin"),)
 
     def __init__(self) -> None:
         self._timeout_cap = _FOREGROUND_CAP
-        self._tools: tuple[Tool, ...] | None = None
+        self._tools_by_session: dict[tuple[str, str], tuple[Tool, ...]] = {}
+        self._tasks: _TaskService | None = None
         self._policy: Callable[[str, Path], CommandVerdict | None] | None = None
         self._after_write: AfterWrite | None = None
         #: Per session, the changed files already reported to the model:
@@ -2413,6 +2786,12 @@ class CodingTools(ToolPlugin):
         ctx.register_hookspecs(TurnNotesSpec)
         await super().setup(ctx)
         ctx.register_hooks(ToolViews())
+        self._tasks = _TaskService(
+            emit=lambda kind, info: ctx.emit(
+                Event(kind=kind, detail={"task": msgspec.to_builtins(info)})
+            )
+        )
+        ctx.provide(BackgroundTasks, "builtin", self._tasks)
         cfg = ctx.config(ToolsConfig)
         self._timeout_cap = cfg.timeout_cap
         caller = getattr(ctx.hook, "command_policy", None) if cfg.intercept_commands else None
@@ -2431,7 +2810,7 @@ class CodingTools(ToolPlugin):
         # an implementation, so the getattr guard is what keeps it optional.
         self._after_write = getattr(ctx.hook, "after_write", None)
         self._shell_help_pages = ctx.config(ToolsConfig).shell_help_pages
-        self._tools = None
+        self._tools_by_session = {}
 
     @hookimpl
     def command_policy(self, command: str, cwd: Path) -> CommandVerdict | None:
@@ -2456,39 +2835,50 @@ class CodingTools(ToolPlugin):
         )
 
     @hookimpl
-    def tools(self) -> Iterable[Tool]:
-        if self._tools is None:
-            read = ReadFile()
-            glob = Glob()
-            fetch = WebFetchTool()
-            self._tools = (
-                read,
-                WriteFile(notify=self._after_write),
-                EditFile(notify=self._after_write),
-                RunCommand(
-                    self._timeout_cap,
-                    policy=self._policy,
-                    servants={"read_file": read, "glob": glob, "web_fetch": fetch},
-                ),
-                Task(),
-                glob,
-                Grep(),
-                # The tldr page fetch is the same ``web_fetch`` the command
-                # policy serves a plain ``curl`` through: one fetch object per
-                # assembly, and the fetching stays that tool's.
-                ShellHelp(
-                    shell_executable(),
-                    shell_name(),
-                    self._shell_help_pages,
-                    fetch=fetch.run,
-                ),
-            )
-        return self._tools
+    def tools(self, session: Session) -> Iterable[Tool]:
+        raw_root = session.cwd or None
+        key = (raw_root or "", session.id)
+        cached = self._tools_by_session.get(key)
+        if cached is not None:
+            return cached
+        root = Path(raw_root) if raw_root else None
+        read = ReadFile(root=root)
+        glob = Glob(root=root)
+        fetch = WebFetchTool()
+        built: tuple[Tool, ...] = (
+            read,
+            WriteFile(notify=self._after_write, root=root),
+            EditFile(notify=self._after_write, root=root),
+            RunCommand(
+                self._timeout_cap,
+                policy=self._policy,
+                servants={"read_file": read, "glob": glob, "web_fetch": fetch},
+                root=root,
+                tasks=self._tasks,
+                session=session.id,
+            ),
+            Task(tasks=self._tasks),
+            glob,
+            Grep(root=root),
+            # The tldr page fetch is the same ``web_fetch`` the command
+            # policy serves a plain ``curl`` through: one fetch object per
+            # assembly, and the fetching stays that tool's.
+            ShellHelp(
+                shell_executable(),
+                shell_name(),
+                self._shell_help_pages,
+                fetch=fetch.run,
+            ),
+        )
+        self._tools_by_session[key] = built
+        return built
 
     @hookimpl
     def background_jobs(self) -> int:
         """How many background commands still run; the loop reads this to tell
         a turn waiting on a job from a turn making no progress."""
+        if self._tasks is not None:
+            return len(self._tasks.live())
         return len(_live_jobs())
 
     async def teardown(self) -> None:
@@ -2504,8 +2894,9 @@ class CodingTools(ToolPlugin):
             groups = list(_live_groups)
             _live_groups.clear()
         for pgid in groups:
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
+            _kill_group(pgid)
+        if self._tasks is not None:
+            await self._tasks.teardown()
         with _jobs_lock:
             jobs = list(_jobs.values())
             _jobs.clear()
@@ -2513,8 +2904,7 @@ class CodingTools(ToolPlugin):
             _JOBS_DIR = None
         for job in jobs:
             if _job_running(job):
-                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(job.proc.pid, signal.SIGKILL)
+                _kill_group(job.proc.pid, job.proc)
         for job in jobs:
             if job.thread is not None:
                 await anyio.to_thread.run_sync(job.thread.join, 5.0)

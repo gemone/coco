@@ -50,9 +50,11 @@ def write_yaml(path: Path, table: Mapping[str, Any]) -> None:
     sit in ``table`` -- callers read, merge, then hand over the whole file
     content. Insertion order is kept, so a rewrite does not reshuffle the file.
 
-    The write goes through a sibling temp file and ``os.replace``: a crash
-    mid-write leaves the previous file intact, and a reader never sees a
-    truncated one. An existing file keeps its mode; a new one is 0600.
+    The write follows :func:`coco.api.files.atomic_write`: a single-linked file
+    is replaced through a sibling temp file, so a crash mid-write leaves the
+    previous file intact and a reader never sees a truncated one; a file with
+    more than one hard link is rewritten in place so every link sees the new
+    bytes. An existing file keeps its mode; a new one is 0600.
     """
     atomic_write(path, dumps(dict(table)))
 

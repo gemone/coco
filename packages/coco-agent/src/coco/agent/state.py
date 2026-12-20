@@ -86,3 +86,22 @@ def write_selection(selection: str | None) -> None:
         else:
             section[_KEY] = selection
         write_yaml(state_file(), raw)
+
+
+def read_gui() -> dict[str, Any]:
+    """The ``gui`` preference section (theme, window geometry), or an empty
+    mapping when absent or malformed. Interface state lives beside the chat
+    selection without overwriting it."""
+    section = _read().get("gui")
+    return dict(section) if isinstance(section, dict) else {}
+
+
+def write_gui(values: dict[str, Any]) -> None:
+    """Persist the ``gui`` preference section, preserving the chat section."""
+    with _lock:
+        raw = _read()
+        if values:
+            raw["gui"] = dict(values)
+        else:
+            raw.pop("gui", None)
+        write_yaml(state_file(), raw)

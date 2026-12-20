@@ -12,6 +12,7 @@ checked against what was asked for. No model, no loop.
 """
 
 import hashlib
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -36,10 +37,28 @@ SESSION = Session(id="session")
 SPEC = ModelSpec(id="scripted")
 
 
+def symlink_or_skip(link: Path, target: Path, *, directory: bool = False) -> None:
+    """Create a symlink, or skip when the platform cannot."""
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks are unusable here: {exc}")
+
+
 def footer(text: str) -> str:
     """The digest footer a full read of ``text`` ends with."""
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]
     return f"(sha256:{digest}, {len(text.splitlines())} lines, {len(text.encode())} bytes)"
+
+
+def native(text: str) -> str:
+    """Text as a newly created file lands here: platform line endings."""
+    return text.replace("\n", os.linesep)
+
+
+def flat(text: str) -> str:
+    """Command output with platform line endings folded for comparison."""
+    return text.replace("\r\n", "\n")
 
 
 def digest_of(result: str) -> str:
@@ -114,7 +133,8 @@ async def test_write_file_creates_parents_and_reports_lines_and_bytes(tmp_path, 
     content is the call's own argument, so there is no diff to show."""
     monkeypatch.chdir(tmp_path)
     out = await builtin.WriteFile().run({"path": "deep/dir/file.txt", "content": "héllo\nworld\n"})
-    assert out == f"created deep/dir/file.txt (2 lines, 13 bytes)\n{footer('héllo\nworld\n')}"
+    landed = native("héllo\nworld\n")
+    assert out == f"created deep/dir/file.txt (2 lines, {len(landed.encode())} bytes)\n{footer(landed)}"
     assert (tmp_path / "deep" / "dir" / "file.txt").read_text() == "héllo\nworld\n"
 
 
@@ -201,7 +221,8 @@ async def test_a_vanished_target_is_created_without_a_digest(tmp_path, monkeypat
 
     out = await builtin.WriteFile().run({"path": "f.txt", "content": "new\n"})
 
-    assert out == f"created f.txt (1 lines, 4 bytes)\n{footer('new\n')}"
+    landed = native("new\n")
+    assert out == f"created f.txt (1 lines, {len(landed.encode())} bytes)\n{footer(landed)}"
     assert (tmp_path / "f.txt").read_text() == "new\n"
 
 
@@ -374,12 +395,12 @@ async def test_edit_file_with_ambiguous_matches_raises_naming_the_count(tmp_path
 async def test_run_command_reports_the_exit_and_stdout(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "echo coco-tools"})
-    assert out == f"exit 0 (in {tmp_path.resolve()})\nstdout:\ncoco-tools\n"
+    assert flat(out) == f"exit 0 (in {tmp_path.resolve().as_posix()})\nstdout:\ncoco-tools\n"
 
 
 async def test_run_command_reports_a_nonzero_exit_as_data(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert await builtin.RunCommand().run({"command": "false"}) == f"exit 1 (in {tmp_path.resolve()})"
+    assert await builtin.RunCommand().run({"command": "false"}) == f"exit 1 (in {tmp_path.resolve().as_posix()})"
 
 
 async def test_run_command_times_out_and_returns_the_note(tmp_path, monkeypatch):
@@ -424,13 +445,14 @@ async def test_run_command_honours_a_configured_timeout_cap(tmp_path, monkeypatc
     assert "exit 0" in out
 
 
+@pytest.mark.posix_only
 async def test_a_background_command_ignores_the_foreground_cap(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run(
         {"command": "sleep 30", "timeout": 300, "background": True}
     )
     assert out.startswith("task ")
-    assert out.endswith(f": running (in {tmp_path.resolve()})")
+    assert out.endswith(f": running (in {tmp_path.resolve().as_posix()})")
     task_id = out.split()[1]
 
     stopped = await builtin.Task().run({"action": "stop", "id": task_id})
@@ -454,7 +476,7 @@ async def test_coding_tools_reads_the_timeout_cap_from_its_config_section():
 async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "echo err 1>&2; false"})
-    assert out == f"exit 1 (in {tmp_path.resolve()})\nstderr:\nerr\n"
+    assert flat(out) == f"exit 1 (in {tmp_path.resolve().as_posix()})\nstderr:\nerr\n"
 
 
 async def test_run_command_refuses_a_cwd_that_is_no_directory(tmp_path, monkeypatch):
@@ -482,14 +504,15 @@ async def test_run_command_refuses_a_cwd_outside_the_tree_and_the_temp_dir(
     with pytest.raises(ValueError) as raised:
         await builtin.RunCommand().run({"command": "pwd", "cwd": "/"})
     assert str(raised.value) == (
-        f"cwd '/' is outside the working tree {tmp_path.resolve()} "
-        f"and the temp directory {temp}"
+        f"cwd '/' is outside the working tree {tmp_path.resolve().as_posix()} "
+        f"and the temp directory {temp.as_posix()}"
     )
-    (tmp_path / "escape").symlink_to("/", target_is_directory=True)
+    symlink_or_skip(tmp_path / "escape", Path("/"), directory=True)
     with pytest.raises(ValueError, match="outside the working tree"):
         await builtin.RunCommand().run({"command": "pwd", "cwd": "escape"})
 
 
+@pytest.mark.posix_only
 async def test_run_command_accepts_a_nested_directory_and_the_temp_dir(tmp_path, monkeypatch):
     """A directory nested in the working tree and the temp directory itself
     are both in scope: the command runs there and the result says so."""
@@ -498,7 +521,7 @@ async def test_run_command_accepts_a_nested_directory_and_the_temp_dir(tmp_path,
     nested.mkdir(parents=True)
 
     out = await builtin.RunCommand().run({"command": "pwd", "cwd": "nested/deeper"})
-    assert out == f"exit 0 (in {nested.resolve()})\nstdout:\n{nested.resolve()}\n"
+    assert out == f"exit 0 (in {nested.resolve().as_posix()})\nstdout:\n{nested.resolve().as_posix()}\n"
 
     elsewhere = Path(tempfile.mkdtemp(prefix="coco-work-path-")).resolve()
     try:
@@ -508,6 +531,7 @@ async def test_run_command_accepts_a_nested_directory_and_the_temp_dir(tmp_path,
     assert out == f"exit 0 (in {elsewhere})\nstdout:\n{elsewhere}\n"
 
 
+@pytest.mark.posix_only
 async def test_run_command_runs_in_the_declared_cwd(tmp_path, monkeypatch):
     """The subprocess's cwd is the resolved ``cwd``: a relative write
     lands there -- not in the working tree -- and the result names the
@@ -517,7 +541,7 @@ async def test_run_command_runs_in_the_declared_cwd(tmp_path, monkeypatch):
     work.mkdir()
 
     out = await builtin.RunCommand().run({"command": "touch marker.txt", "cwd": "docs"})
-    assert out == f"exit 0 (in {work.resolve()})"
+    assert out == f"exit 0 (in {work.resolve().as_posix()})"
     assert (work / "marker.txt").exists()
     assert not (tmp_path / "marker.txt").exists()
 
@@ -525,7 +549,7 @@ async def test_run_command_runs_in_the_declared_cwd(tmp_path, monkeypatch):
         {"command": "pwd > where.txt", "cwd": "docs", "background": True}
     )
     task_id = out.split()[1]
-    assert out.endswith(f": running (in {work.resolve()})")
+    assert out.endswith(f": running (in {work.resolve().as_posix()})")
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and not (work / "where.txt").exists():
         await anyio.sleep(0.02)
@@ -548,6 +572,7 @@ def test_run_command_declares_the_prior_names_as_aliases_outside_the_schema():
     )
 
 
+@pytest.mark.posix_only
 async def test_run_path_expands_the_home_tilde(tmp_path, monkeypatch):
     """``~`` expands: with ``HOME`` inside the tree, ``cwd="~"`` runs
     in it; with ``HOME`` outside both scopes it is refused like any other
@@ -558,7 +583,7 @@ async def test_run_path_expands_the_home_tilde(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
 
     out = await builtin.RunCommand().run({"command": "pwd", "cwd": "~"})
-    assert out == f"exit 0 (in {home.resolve()})\nstdout:\n{home.resolve()}\n"
+    assert out == f"exit 0 (in {home.resolve().as_posix()})\nstdout:\n{home.resolve().as_posix()}\n"
 
     monkeypatch.setenv("HOME", "/")
     with pytest.raises(ValueError, match="outside the working tree"):
@@ -581,12 +606,13 @@ async def test_a_served_read_runs_in_the_declared_cwd(tmp_path, monkeypatch):
     )
 
     out = await tool.run({"command": "cat notes.txt", "cwd": "docs"})
-    assert out == f"[served by read_file] (in {docs})\nunder docs\n{footer('under docs\n')}"
+    assert out == f"[served by read_file] (in {docs.as_posix()})\nunder docs\n{footer('under docs\n')}"
 
     out = await tool.run({"command": "ls", "cwd": "docs"})
-    assert out == f"exit 0 (in {docs})\nstdout:\nnotes.txt\n"
+    assert flat(out) == f"exit 0 (in {docs.as_posix()})\nstdout:\nnotes.txt\n"
 
 
+@pytest.mark.posix_only
 async def test_run_command_refuses_a_cd_segment_and_runs_a_bare_pwd(tmp_path, monkeypatch):
     """A ``cd`` inside the command is refused with ``cwd`` named -- the
     directory is declared, never moved inside the line -- while a bare
@@ -597,7 +623,7 @@ async def test_run_command_refuses_a_cd_segment_and_runs_a_bare_pwd(tmp_path, mo
     with pytest.raises(ValueError, match="run_command runs in cwd — set it instead of cd"):
         await tool.run({"command": "cd /tmp && ls"})
     out = await tool.run({"command": "pwd"})
-    assert out == f"exit 0 (in {tmp_path.resolve()})\nstdout:\n{tmp_path.resolve()}\n"
+    assert out == f"exit 0 (in {tmp_path.resolve().as_posix()})\nstdout:\n{tmp_path.resolve().as_posix()}\n"
 
 
 async def test_glob_lists_files_relative_to_the_working_tree(tmp_path, monkeypatch):
@@ -689,6 +715,7 @@ async def test_the_agent_profile_aggregates_its_tools_through_the_hook(coco_home
     ]
 
 
+@pytest.mark.posix_only
 async def test_a_timed_out_command_takes_its_children_with_it(tmp_path, monkeypatch):
     """The timeout kills the command's process group, not just the shell:
     a pipeline's members must not survive as orphans."""
@@ -712,6 +739,7 @@ async def test_a_timed_out_command_takes_its_children_with_it(tmp_path, monkeypa
         os.kill(pid, 0)
 
 
+@pytest.mark.posix_only
 async def test_run_command_names_background_survivors_and_teardown_kills_them(
     tmp_path, monkeypatch
 ):
@@ -748,6 +776,7 @@ async def test_run_command_reports_no_background_line_when_a_group_finishes(
     assert "background:" not in out
 
 
+@pytest.mark.posix_only
 async def test_a_background_command_reports_running_and_stops(tmp_path, monkeypatch):
     """``background=true`` hands the command to a task: status names it,
     logs carry its output, and stop kills its whole group."""
@@ -758,7 +787,7 @@ async def test_a_background_command_reports_running_and_stops(tmp_path, monkeypa
         {"command": "echo bg-up; sleep 30", "background": True}
     )
     assert out.startswith("task ")
-    assert out.endswith(f": running (in {tmp_path.resolve()})")
+    assert out.endswith(f": running (in {tmp_path.resolve().as_posix()})")
     task_id = out.split()[1]
     task = builtin.Task()
 
@@ -822,6 +851,7 @@ async def test_task_list_without_jobs_says_so():
     assert await builtin.Task().run({"action": "list"}) == "(no tasks)"
 
 
+@pytest.mark.posix_only
 async def test_teardown_kills_a_running_job_and_clears_the_registry(
     tmp_path, monkeypatch
 ):
@@ -1461,6 +1491,7 @@ def test_the_command_policy_refuses_a_write_without_a_writer_word(command):
     assert builtin._command_policy("dd --help") is None
 
 
+@pytest.mark.posix_only
 async def test_run_command_strips_a_padded_cwd_and_refuses_an_unknown_home(
     tmp_path, monkeypatch
 ):
@@ -1470,7 +1501,7 @@ async def test_run_command_strips_a_padded_cwd_and_refuses_an_unknown_home(
     (tmp_path / "docs").mkdir()
 
     out = await builtin.RunCommand().run({"command": "pwd", "cwd": "  docs \t"})
-    assert out == f"exit 0 (in {(tmp_path / 'docs').resolve()})\nstdout:\n{(tmp_path / 'docs').resolve()}\n"
+    assert out == f"exit 0 (in {(tmp_path / 'docs').resolve().as_posix()})\nstdout:\n{(tmp_path / 'docs').resolve().as_posix()}\n"
 
     with pytest.raises(ValueError, match="cwd '~nosuchuser' does not exist or is not a directory"):
         await builtin.RunCommand().run({"command": "pwd", "cwd": "~nosuchuser"})
@@ -1552,7 +1583,7 @@ async def test_run_command_serves_through_the_named_tool(tmp_path, monkeypatch):
     out = await tool.run({"command": "cat notes.txt"})
 
     assert out == (
-        f"[served by read_file] (in {tmp_path.resolve()})\nalpha\nbeta\n{footer('alpha\nbeta\n')}"
+        f"[served by read_file] (in {tmp_path.resolve().as_posix()})\nalpha\nbeta\n{footer('alpha\nbeta\n')}"
     ), "the shell never ran"
 
 
@@ -1571,7 +1602,7 @@ async def test_run_command_serves_a_chain_through_the_named_tools(tmp_path, monk
 
     assert out == (
         "[served by read_file, glob — segments: cat notes.txt → read_file; ls → glob] "
-        f"(in {tmp_path.resolve()})\n"
+        f"(in {tmp_path.resolve().as_posix()})\n"
         f"alpha\n{footer('alpha\n')}\n\n"
         "notes.txt\nother.txt"
     )
@@ -1590,7 +1621,7 @@ async def test_run_command_serves_a_pipe_as_a_slice(tmp_path, monkeypatch):
 
     assert out == (
         "[served by read_file — segments: cat notes.txt → read_file; grep beta applied] "
-        f"(in {tmp_path.resolve()})\n"
+        f"(in {tmp_path.resolve().as_posix()})\n"
         "notes.txt:2: beta"
     )
 
@@ -1608,7 +1639,7 @@ async def test_run_command_serves_a_curl_through_web_fetch(tmp_path, monkeypatch
 
     assert out == (
         "[served by web_fetch — segments: curl -s https://example.com/ → web_fetch; "
-        f"head -50 not applied] (in {tmp_path.resolve()})\n"
+        f"head -50 not applied] (in {tmp_path.resolve().as_posix()})\n"
         "page of https://example.com/"
     )
 
@@ -1655,7 +1686,7 @@ async def test_the_assembled_run_command_serves_a_simple_read(tmp_path, monkeypa
         command = next(tool for tool in tools if tool.name == "run_command")
         out = await command.run({"command": "cat notes.txt"})
 
-    assert out == f"[served by read_file] (in {tmp_path.resolve()})\nalpha\n{footer('alpha\n')}"
+    assert out == f"[served by read_file] (in {tmp_path.resolve().as_posix()})\nalpha\n{footer('alpha\n')}"
 
 
 async def test_intercept_commands_false_turns_the_policy_off(tmp_path, monkeypatch):
@@ -1949,8 +1980,9 @@ async def test_a_round_of_writes_to_two_files_does_not_wait_on_each_other(tmp_pa
         (builtin.WriteFile(), {"path": "c.txt", "content": "C\n"}),
     )
 
+    landed_c = native("C\n")
     assert sorted(result.split("\n", 1)[0] for result in results) == [
-        "created c.txt (1 lines, 2 bytes)",
+        f"created c.txt (1 lines, {len(landed_c.encode())} bytes)",
         "overwrote a.txt (1 lines, 2 bytes)",
         "overwrote b.txt (1 lines, 2 bytes)",
     ]
@@ -1964,8 +1996,8 @@ async def test_a_symlink_shares_its_targets_lock(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "real.txt").write_text("a\nb\nc\n")
     (tmp_path / "sub").mkdir()
-    (tmp_path / "link.txt").symlink_to(tmp_path / "real.txt")
-    (tmp_path / "sub" / "again.txt").symlink_to(tmp_path / "real.txt")
+    symlink_or_skip(tmp_path / "link.txt", tmp_path / "real.txt")
+    symlink_or_skip(tmp_path / "sub" / "again.txt", tmp_path / "real.txt")
     edits = [
         (builtin.EditFile(), {"path": name, "old_string": old, "new_string": new})
         for name, old, new in (
@@ -1988,8 +2020,9 @@ async def test_the_digest_footer_is_deterministic_and_content_addressed(tmp_path
     first = await builtin.WriteFile().run({"path": "a.txt", "content": "same\n"})
     second = await builtin.WriteFile().run({"path": "b.txt", "content": "same\n"})
     other = await builtin.WriteFile().run({"path": "c.txt", "content": "other\n"})
-    assert first.split("\n")[-1] == second.split("\n")[-1] == footer("same\n")
-    assert other.split("\n")[-1] == footer("other\n") != footer("same\n")
+    same, different = native("same\n"), native("other\n")
+    assert first.split("\n")[-1] == second.split("\n")[-1] == footer(same)
+    assert other.split("\n")[-1] == footer(different) != footer(same)
 
 
 # --- replace_all ---------------------------------------------------------------
@@ -2069,11 +2102,12 @@ async def test_an_after_write_note_joins_the_result_after_the_digest(tmp_path, m
     out = await builtin.WriteFile(notify=relay([], ["ruff: clean"])).run(
         {"path": "f.txt", "content": "x\n"}
     )
-    assert out == f"created f.txt (1 lines, 2 bytes)\n{footer('x\n')}\nruff: clean"
+    x = native("x\n")
+    assert out == f"created f.txt (1 lines, {len(x.encode())} bytes)\n{footer(x)}\nruff: clean"
     every = await builtin.WriteFile(notify=relay([], ["one", None, "two"])).run(
         {"path": "g.txt", "content": "x\n"}
     )
-    assert every.endswith(f"{footer('x\n')}\none\ntwo"), "every note lands, None adds nothing"
+    assert every.endswith(f"{footer(x)}\none\ntwo"), "every note lands, None adds nothing"
 
 
 async def test_a_raising_after_write_is_reported_and_the_write_stands(tmp_path, monkeypatch):
@@ -2102,10 +2136,11 @@ async def test_without_an_implementation_nothing_changes(tmp_path, monkeypatch):
         out = await builtin.EditFile(notify=notify).run(
             {"path": "f.txt", "old_string": "a", "new_string": "b"}
         )
-        assert written == f"created f.txt (1 lines, 2 bytes)\n{footer('a\n')}"
+        a, b = native("a\n"), native("b\n")
+        assert written == f"created f.txt (1 lines, {len(a.encode())} bytes)\n{footer(a)}"
         assert out == (
             "edited f.txt (1 -> 1 lines)\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n"
-            f"{footer('b\n')}"
+            f"{footer(b)}"
         )
 
 
@@ -2173,8 +2208,11 @@ async def test_the_assembly_hands_the_write_tools_the_after_write_relay(tmp_path
             {"path": "f.txt", "old_string": "b", "new_string": "c"}
         )
 
-    assert out == f"created f.txt (2 lines, 4 bytes)\n{footer('a\nb\n')}\njournal: f.txt now 2 lines"
-    assert edit.endswith(f"{footer('a\nc\n')}\njournal: f.txt now 2 lines")
+    created, edited = native("a\nb\n"), native("a\nc\n")
+    assert out == (
+        f"created f.txt (2 lines, {len(created.encode())} bytes)\n{footer(created)}\njournal: f.txt now 2 lines"
+    )
+    assert edit.endswith(f"{footer(edited)}\njournal: f.txt now 2 lines")
 
 
 # --- scripted scenarios: a code file and a document ----------------------------
@@ -2382,3 +2420,14 @@ async def test_the_assembly_serves_tool_views():
 
     assert view.failed is True
     assert view.meta == "exit 1"
+
+
+def test_a_relative_redirect_is_never_exempt_because_cwd_is_temp(tmp_path, monkeypatch):
+    """The platform temp exemption applies to absolute targets only: a
+    project placed under the temp directory still has its relative writes
+    intercepted with ``write_file`` named."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin.tempfile, "gettempdir", lambda: str(tmp_path))
+    verdict = builtin._command_policy("echo hi > out.txt")
+    assert verdict is not None and verdict.action == "deny"
+    assert "write_file" in verdict.reason

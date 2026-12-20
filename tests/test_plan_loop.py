@@ -23,7 +23,7 @@ from coco.agent.plan import (
     _REVIEW_SYSTEM,
     PlanLoop,
     _parse_plan,
-    _parse_wc_size,
+    _stat_path,
 )
 from coco.api.config import AppConfig
 from coco.api.context import Context
@@ -109,8 +109,8 @@ async def plan_assembly(
     enabled unless the caller says otherwise, so a test that wants the inert
     plugin passes ``{"enabled": False}``. The loop's ``finish_retries``
     defaults to the minimum the auto plan flow needs (``2 + 2*review_rounds``).
-    ``reader=False`` omits the path-reading stub to exercise the ``wc -c``
-    fallback.
+    ``reader=False`` omits the path-reading stub to exercise measurement
+    without a content head.
     """
     ScriptedModel.script = []
     ScriptedModel.specs_seen = []
@@ -123,9 +123,7 @@ async def plan_assembly(
     CommandTool.ran_with = []
     CommandTool.result = "ran"
     CommandTool.exits = {}
-    CommandTool.sizes = {}
-    CommandTool.missing = set()
-    CommandTool.default_size = None
+    CommandTool.raises = None
     ThingTool.raises = None
     ThingTool.result = "the content"
 
@@ -499,23 +497,25 @@ def test_the_parser_refuses_an_oversized_reply() -> None:
         _parse_plan(reply, 50)
 
 
-@pytest.mark.parametrize(
-    ("output", "expected"),
-    [
-        ("exit 0 (in /work)\nstdout:\n10842", (True, 10842)),
-        ("exit 1 (in /work)\nstderr:\nwc: x: No such file", (False, None)),
-        ("10842", (True, 10842)),
-        ("exit 0 (in /work)", (True, None)),
-        ("", (None, None)),
-        ("exit 0 (in /work)\nstdout:\n5000\nstderr:\nignored", (True, 5000)),
-    ],
-)
-def test_the_wc_output_parser_reads_the_shipped_shape(
-    output: str, expected: tuple[bool | None, int | None]
+def test_stat_path_distinguishes_missing_from_unreadable(
+    tmp_path, monkeypatch
 ) -> None:
-    """The parser handles the real ``run_command`` output: an exit head, then
-    stdout/stderr sections; a bare number is the whole stdout."""
-    assert _parse_wc_size(output) == expected
+    """A missing path is known absent; an unreadable path stays unknown."""
+    assert _stat_path(str(tmp_path / "gone.bin")) == (False, None)
+    directory = tmp_path / "adir"
+    directory.mkdir()
+    assert _stat_path(str(directory)) == (False, None)
+    present = tmp_path / "present.bin"
+    present.write_bytes(b"ok")
+    real_stat = Path.stat
+
+    def deny(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == present:
+            raise PermissionError("denied")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny)
+    assert _stat_path(str(present)) == (None, None)
 
 
 # -- capture and the basics ----------------------------------------------------
@@ -573,6 +573,19 @@ async def test_auto_approval_captures_the_plan_and_executes_it(tmp_path, monkeyp
     execute_call = ScriptedModel.messages_seen[1]
     assert "EXECUTION PHASE" in execute_call[-1].text
     assert "goal: ship it" in execute_call[-1].text
+
+
+async def test_the_plan_file_is_written_with_lf_endings(tmp_path, monkeypatch):
+    """The plan file is UTF-8 with LF line endings on every platform."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(goal="ship it")
+    async with plan_assembly() as (_ctx, _outcome, run):
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    data = plan_file(tmp_path).read_bytes()
+    assert data.startswith(b"# plan")
+    assert b"\n" in data
+    assert b"\r" not in data
 
 
 async def test_an_invalid_plan_gets_one_format_correction(tmp_path, monkeypatch):
@@ -901,6 +914,7 @@ async def test_the_work_log_measures_the_plan_deliverable_without_a_write_call(
     plan = plan_yaml(
         steps=[{"id": "S1", "action": "write it", "deliverable": "art.txt"}]
     )
+    (tmp_path / "art.txt").write_bytes(b"artifact body")
     try:
         async with plan_assembly() as (_ctx, outcome, run):
             ThingTool.result = "artifact body"
@@ -927,6 +941,7 @@ async def test_the_work_log_measures_a_written_path(tmp_path, monkeypatch):
     """A path named by a write call is measured too, not merely listed."""
     monkeypatch.chdir(tmp_path)
     plan = plan_yaml()
+    (tmp_path / "out.txt").write_bytes(b"the artifact")
     write = tool_call("t1", "write_thing", '{"path": "out.txt"}')
     try:
         async with plan_assembly(
@@ -979,7 +994,9 @@ async def test_the_work_log_runs_step_and_acceptance_checks_with_exits(
 
     assert outcome.session.messages[-1].text == "done"
     assert len(CommandTool.ran_with) == 2, "both checks ran"
-    assert all("__exit__" in command["command"] for command in CommandTool.ran_with)
+    assert CommandTool.ran_with == [{"command": "ls"}, {"command": "ls"}], (
+        "each check runs verbatim, with no shell wrapper"
+    )
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
     assert worklog["checks"] == 2
     assert worklog["failed"] == 0
@@ -989,6 +1006,113 @@ async def test_the_work_log_runs_step_and_acceptance_checks_with_exits(
     assert "exit 0" in review_prompt
     assert reviews(outcome)[-1]["verdict"] == "pass"
     assert reviews(outcome)[-1]["checks_total"] == 2
+
+
+async def test_a_check_without_an_exit_line_is_unknown(tmp_path, monkeypatch):
+    """A command tool answer carrying no exit line leaves the check unknown,
+    after running the original command with no shell wrapper."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(steps=[{"id": "S1", "action": "do it", "check": "ls"}])
+    async with plan_assembly(plan_config={"review_rounds": 1}) as (_ctx, outcome, run):
+        CommandTool.result = "plain output"
+        CommandTool.exits = {}
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    assert CommandTool.ran_with == [{"command": "ls"}]
+    calls = [detail(e) for e in outcome.events if e.kind == "plan-loop.check_call"]
+    assert calls == [{"session": "t", "id": "S1", "source": "step"}]
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    assert worklog["failed"] == 1
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "S1 (step) ls: ran=True, exit unknown, unknown" in prompt
+    assert "plain output" in prompt
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "stdout:\nexit 0",
+        "command output\nexit 0",
+    ],
+)
+async def test_a_check_cannot_take_an_exit_line_from_stdout(
+    tmp_path, monkeypatch, result
+):
+    """An ``exit 0`` in command output cannot set the check's exit."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(steps=[{"id": "S1", "action": "do it", "check": "ls"}])
+    async with plan_assembly(plan_config={"review_rounds": 1}) as (_ctx, outcome, run):
+        CommandTool.result = result
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    assert worklog["failed"] == 1
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "S1 (step) ls: ran=True, exit unknown, unknown" in prompt
+
+
+async def test_a_check_reads_the_header_exit_and_ignores_stdout_exit(
+    tmp_path, monkeypatch
+):
+    """The header exit is authoritative even when stdout prints another one."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(steps=[{"id": "S1", "action": "do it", "check": "ls"}])
+    async with plan_assembly(plan_config={"review_rounds": 1}) as (_ctx, outcome, run):
+        CommandTool.result = "exit 0 (in /work)\nstdout:\nexit 1"
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    assert worklog["failed"] == 0
+    review = reviews(outcome)[-1]
+    assert review["verdict"] == "pass"
+    assert review["checks_pass"] == 1
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "S1 (step) ls: ran=True, exit 0, pass" in prompt
+
+
+async def test_a_check_reads_the_header_exit_after_a_timeout_cap_notice(
+    tmp_path, monkeypatch
+):
+    """The shipped timeout-cap notice may precede the header exit line."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(steps=[{"id": "S1", "action": "do it", "check": "ls"}])
+    async with plan_assembly(plan_config={"review_rounds": 1}) as (_ctx, outcome, run):
+        CommandTool.result = (
+            "(timeout capped at 180s of the requested 300s; "
+            "use background=true for longer runs)\n"
+            "exit 0 (in /work)\nstdout:\nexit 1"
+        )
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    assert worklog["failed"] == 0
+    review = reviews(outcome)[-1]
+    assert review["verdict"] == "pass"
+    assert review["checks_pass"] == 1
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "S1 (step) ls: ran=True, exit 0, pass" in prompt
+
+
+async def test_a_check_tool_error_is_unknown(tmp_path, monkeypatch):
+    """A command tool exception records an unknown check and keeps the
+    check_call audit event; the original command is the one attempted."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(steps=[{"id": "S1", "action": "do it", "check": "ls"}])
+    async with plan_assembly(plan_config={"review_rounds": 1}) as (_ctx, outcome, run):
+        CommandTool.raises = RuntimeError
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    assert CommandTool.ran_with == [{"command": "ls"}]
+    calls = [detail(e) for e in outcome.events if e.kind == "plan-loop.check_call"]
+    assert calls == [{"session": "t", "id": "S1", "source": "step"}]
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    assert worklog["failed"] == 1
+    review = reviews(outcome)[-1]
+    assert review["verdict"] == "gaps"
+    assert review["checks_pass"] == 0
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "S1 (step) ls: ran=False, exit unknown, unknown" in prompt
+    assert "error: boom" in prompt
 
 
 async def test_a_check_the_static_rules_do_not_allow_is_unknown(tmp_path, monkeypatch):
@@ -1036,15 +1160,17 @@ async def test_the_work_log_records_the_models_own_commands(tmp_path, monkeypatc
 # -- the review report ---------------------------------------------------------
 
 
-async def test_the_work_log_measures_size_from_wc_not_the_reader(
+async def test_the_work_log_measures_size_from_stat_not_the_reader(
     tmp_path, monkeypatch
 ):
-    """The measured size is the file's byte count from ``wc -c``; a reader
-    that returns a repeat-read summary or a digest does not change it."""
+    """The measured size is the file's byte count from Python's ``stat``; a
+    reader that returns a repeat-read summary or a digest does not change it,
+    and no shell command is spawned to measure."""
     monkeypatch.chdir(tmp_path)
     plan = plan_yaml(
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5000}]
     )
+    (tmp_path / "gpt2.c").write_bytes(b"x" * 10842)
     async with plan_assembly(plan_config={"review_rounds": 1}) as (
         _ctx,
         outcome,
@@ -1054,9 +1180,9 @@ async def test_the_work_log_measures_size_from_wc_not_the_reader(
             "(unchanged since your earlier read of gpt2.c: 1 lines, "
             "126 bytes, sha256:abc)"
         )
-        CommandTool.sizes = {"gpt2.c": 10842}
         await run(text(plan), text("done"), text(report_json(plan)))
 
+    assert CommandTool.ran_with == [], "measurement never calls the command tool"
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
     assert worklog["failed"] == 2, "the artifact and its synthesized check"
     review = reviews(outcome)[-1]
@@ -1074,13 +1200,13 @@ async def test_an_artifact_at_its_limit_passes(tmp_path, monkeypatch):
     plan = plan_yaml(
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5000}]
     )
+    (tmp_path / "gpt2.c").write_bytes(b"x" * 5000)
     async with plan_assembly(plan_config={"review_rounds": 1}) as (
         _ctx,
         outcome,
         run,
     ):
         ThingTool.result = "x" * 6000  # a reader length that is not the size
-        CommandTool.sizes = {"gpt2.c": 5000}
         await run(text(plan), text("done"), text(report_json(plan)))
 
     assert outcome.session.messages[-1].text == "done"
@@ -1093,8 +1219,8 @@ async def test_an_artifact_at_its_limit_passes(tmp_path, monkeypatch):
 
 
 async def test_a_missing_artifact_is_a_measured_gap(tmp_path, monkeypatch):
-    """A ``wc -c`` exit 1 means the file is missing: the artifact fails and
-    the report's pass is forced to gaps."""
+    """``stat`` reporting the path missing makes the artifact fail and forces
+    the report's pass to gaps; no shell command is spawned to discover it."""
     monkeypatch.chdir(tmp_path)
     plan = plan_yaml(
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5000}]
@@ -1104,30 +1230,56 @@ async def test_a_missing_artifact_is_a_measured_gap(tmp_path, monkeypatch):
         outcome,
         run,
     ):
-        CommandTool.missing = {"gpt2.c"}
         await run(text(plan), text("done"), text(report_json(plan)))
 
+    assert CommandTool.ran_with == [], "missing-file measurement never calls a shell"
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
     assert worklog["failed"] >= 1
     review = reviews(outcome)[-1]
     assert review["verdict"] == "gaps"
     assert review["artifacts_pass"] == 0
-    assert "gpt2.c (plan): missing" in ScriptedModel.messages_seen[-1][-1].text
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "gpt2.c (plan): missing" in prompt
 
 
-async def test_the_size_falls_back_to_wc_without_a_reader(tmp_path, monkeypatch):
-    """With no path-reading tool at all, ``wc -c`` still measures the
-    artifact."""
+async def test_a_directory_artifact_is_measured_missing(tmp_path, monkeypatch):
+    """A directory is not a regular file: it fails like a missing artifact."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(
+        acceptance=[{"id": "A1", "artifact": "outdir", "max_bytes": 5000}]
+    )
+    (tmp_path / "outdir").mkdir()
+    async with plan_assembly(plan_config={"review_rounds": 1}) as (
+        _ctx,
+        outcome,
+        run,
+    ):
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    assert CommandTool.ran_with == [], "directory measurement never calls a shell"
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    assert worklog["failed"] >= 1
+    review = reviews(outcome)[-1]
+    assert review["verdict"] == "gaps"
+    assert review["artifacts_pass"] == 0
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "outdir (plan): missing" in prompt
+
+
+async def test_python_stat_measures_without_a_reader(tmp_path, monkeypatch):
+    """With no path-reading tool at all, Python's ``stat`` still measures the
+    artifact and no command tool is called."""
     monkeypatch.chdir(tmp_path)
     plan = plan_yaml(
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5000}]
     )
+    (tmp_path / "gpt2.c").write_bytes(b"x" * 5000)
     async with plan_assembly(
         plan_config={"review_rounds": 1}, reader=False
     ) as (_ctx, outcome, run):
-        CommandTool.sizes = {"gpt2.c": 5000}
         await run(text(plan), text("done"), text(report_json(plan)))
 
+    assert CommandTool.ran_with == []
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
     assert worklog["failed"] == 0
     review = reviews(outcome)[-1]
@@ -1139,18 +1291,18 @@ async def test_an_unreadable_reader_does_not_make_a_present_file_missing(
     tmp_path, monkeypatch
 ):
     """A reader exception is not evidence that the file is missing; the
-    ``wc -c`` measurement stands."""
+    ``stat`` measurement stands."""
     monkeypatch.chdir(tmp_path)
     plan = plan_yaml(
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5000}]
     )
+    (tmp_path / "gpt2.c").write_bytes(b"x" * 5000)
     async with plan_assembly(plan_config={"review_rounds": 1}) as (
         _ctx,
         outcome,
         run,
     ):
         ThingTool.missing = {"gpt2.c"}
-        CommandTool.sizes = {"gpt2.c": 5000}
         await run(text(plan), text("done"), text(report_json(plan)))
 
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
@@ -1167,6 +1319,7 @@ async def test_a_missing_artifact_entry_is_synthesized_and_becomes_gaps(
     plan = plan_yaml(
         steps=[{"id": "S1", "action": "write it", "deliverable": "art.txt"}]
     )
+    (tmp_path / "art.txt").write_bytes(b"body")
     try:
         ThingTool.result = "body"
         async with plan_assembly(plan_config={"review_rounds": 1}) as (
@@ -1259,6 +1412,7 @@ async def test_a_pass_report_with_an_oversize_artifact_becomes_gaps(
     plan = plan_yaml(
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5}]
     )
+    (tmp_path / "gpt2.c").write_bytes(b"way too long")
     try:
         async with plan_assembly(plan_config={"review_rounds": 1}) as (
             _ctx,
@@ -1288,6 +1442,7 @@ async def test_a_malformed_report_cannot_pass_a_measured_failure(
     plan = plan_yaml(
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5}]
     )
+    (tmp_path / "gpt2.c").write_bytes(b"way too long")
     try:
         async with plan_assembly(plan_config={"review_rounds": 1}) as (
             _ctx,
@@ -1316,6 +1471,7 @@ async def test_a_failed_deliverable_forces_its_step_to_missing(
         steps=[{"id": "S1", "action": "write it", "deliverable": "art.txt"}],
         acceptance=[{"id": "A1", "artifact": "art.txt", "max_bytes": 5}],
     )
+    (tmp_path / "art.txt").write_bytes(b"far too long")
     try:
         async with plan_assembly(plan_config={"review_rounds": 1}) as (
             _ctx,
@@ -1354,11 +1510,14 @@ async def test_a_pass_report_with_a_failing_check_becomes_gaps(
         await run(text(plan), text("done"), text(report_json(plan)))
 
     assert outcome.session.messages[-1].text == "done"
+    assert CommandTool.ran_with == [{"command": "ls"}], "original check command"
     review = reviews(outcome)[-1]
     assert review["verdict"] == "gaps"
     assert review["checks_pass"] == 0
     assert review["gaps"] >= 1
-    assert "exit 1" in ScriptedModel.messages_seen[-1][-1].text
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "S1 (step) ls: ran=True, exit 1, fail" in prompt
+    assert "exit 1" in prompt
 
 
 async def test_a_combined_acceptance_checks_the_command_and_the_artifact(
@@ -1372,13 +1531,13 @@ async def test_a_combined_acceptance_checks_the_command_and_the_artifact(
             {"id": "A1", "check": "ls", "artifact": "gpt2.c", "max_bytes": 5}
         ]
     )
+    (tmp_path / "gpt2.c").write_bytes(b"0123456789")
     async with plan_assembly(plan_config={"review_rounds": 1}) as (
         _ctx,
         outcome,
         run,
     ):
         CommandTool.exits = {"ls": 0}
-        CommandTool.sizes = {"gpt2.c": 10}
         await run(text(plan), text("done"), text(report_json(plan)))
 
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
@@ -1746,11 +1905,11 @@ async def test_review_tools_false_still_measures_and_runs_checks(
         steps=[{"id": "S1", "action": "do it", "check": "ls"}],
         acceptance=[{"id": "A1", "artifact": "gpt2.c", "max_bytes": 5000}],
     )
+    (tmp_path / "gpt2.c").write_bytes(b"x" * 5000)
     async with plan_assembly(
         plan_config={"review_tools": False, "review_rounds": 1}
     ) as (_ctx, outcome, run):
         CommandTool.exits = {"ls": 0}
-        CommandTool.sizes = {"gpt2.c": 5000}
         await run(text(plan), text("done"), text(report_json(plan)))
 
     assert outcome.session.messages[-1].text == "done"
@@ -1990,6 +2149,7 @@ async def test_the_reviewer_sees_the_files_the_turn_wrote(tmp_path, monkeypatch)
     that calls no tools still sees the actual artifact."""
     monkeypatch.chdir(tmp_path)
     plan = plan_yaml()
+    (tmp_path / "out.txt").write_bytes(b"the artifact")
     try:
         async with plan_assembly(
             loop_config={"permissions": {"write_thing": "allow"}}

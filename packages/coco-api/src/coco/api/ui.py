@@ -9,13 +9,142 @@ the display is never authoritative: the result text -- not the view -- is
 what the model reads, what the ledger keeps and what an export carries.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from coco.api.context import Context
 from coco.api.hooks import hookspec
+from coco.api.models import Message
 from coco.api.plugin import Plugin
+
+#: The semantic identity of a UI element. Fronts map a role to their own
+#: glyph, icon, placement and surface; plugins never choose a glyph or widget.
+UiRole = Literal[
+    "prompt",
+    "agent",
+    "thinking",
+    "tool",
+    "notice",
+    "error",
+    "change",
+    "review",
+    "status",
+    "approval",
+]
+
+#: The semantic tone of a UI element. Fronts map a tone to color and weight;
+#: without color the glyph and text still carry the meaning.
+UiTone = Literal["neutral", "accent", "success", "warning", "error", "muted"]
+
+NodeFormat = Literal["plain", "markdown"]
+
+
+@dataclass(frozen=True, slots=True)
+class UiText:
+    """A run of prose: plain or Markdown, with a semantic tone."""
+
+    text: str
+    format: NodeFormat = "plain"
+    tone: UiTone = "neutral"
+
+    def fallback(self) -> str:
+        return self.text
+
+
+@dataclass(frozen=True, slots=True)
+class UiCode:
+    """A code or output block; ``language`` is a syntax-highlighting hint."""
+
+    text: str
+    language: str = ""
+
+    def fallback(self) -> str:
+        return self.text
+
+
+@dataclass(frozen=True, slots=True)
+class UiDiff:
+    """A unified diff; fronts color its lines and offer the patch to copy."""
+
+    patch: str
+    path: str = ""
+
+    def fallback(self) -> str:
+        return self.patch or self.path
+
+
+@dataclass(frozen=True, slots=True)
+class UiImage:
+    """A local image; ``alt`` is the required plain-text fallback."""
+
+    path: str
+    alt: str
+    mime: str = ""
+
+    def fallback(self) -> str:
+        return self.alt or f"[image: {self.path}]"
+
+
+#: A structured content unit. Each node carries a plain-text fallback; a front
+#: renders the nodes its capabilities support and degrades the rest.
+UiNode = UiText | UiCode | UiDiff | UiImage
+
+
+def node_kind(node: object) -> str:
+    """The capability name a node needs: text / markdown / code / diff / image."""
+    if isinstance(node, UiText):
+        return "markdown" if node.format == "markdown" else "text"
+    if isinstance(node, UiCode):
+        return "code"
+    if isinstance(node, UiDiff):
+        return "diff"
+    if isinstance(node, UiImage):
+        return "image"
+    return "unknown"
+
+
+def node_fallback(node: object) -> str:
+    """The plain-text fallback of a node; unknown values render as their repr."""
+    if isinstance(node, (UiText, UiCode, UiDiff, UiImage)):
+        return node.fallback()
+    fallback = getattr(node, "fallback", None)
+    if callable(fallback):
+        try:
+            return str(fallback())
+        except Exception:  # a broken custom node still needs a safe fallback
+            pass
+    return str(node)
+
+
+@dataclass(frozen=True, slots=True)
+class UiCapabilities:
+    """What a front can render. The shared host negotiates nodes against it."""
+
+    #: The front's identifier: ``tui``, ``gui``, or a third-party front's name.
+    front: str
+
+    #: The node kinds the adapter supports: text, markdown, code, diff, image.
+    nodes: frozenset[str] = frozenset({"text"})
+
+    #: Whether the front accepts pointer interaction and modal surfaces.
+    mouse: bool = False
+    modal: bool = False
+
+    def supports(self, node: object) -> bool:
+        return node_kind(node) in self.nodes
+
+
+def adapt_nodes(nodes: Iterable[object], capabilities: UiCapabilities) -> tuple[UiNode, ...]:
+    """Keep nodes the front supports; degrade every other node to its fallback."""
+    adapted: list[UiNode] = []
+    for node in nodes:
+        if capabilities.supports(node) and isinstance(node, (UiText, UiCode, UiDiff, UiImage)):
+            adapted.append(node)
+            continue
+        tone: UiTone = node.tone if isinstance(node, UiText) else "neutral"
+        adapted.append(UiText(node_fallback(node), tone=tone))
+    return tuple(adapted)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +184,26 @@ class ToolView:
     #: write's patch, ``text`` for command output. Empty lets the host infer
     #: from the tool or the body.
     syntax: str = ""
+
+    #: Structured body nodes. Empty means the host derives a node from
+    #: ``body`` and ``syntax``; non-empty lets a contributor mix text, code,
+    #: diff and image content, each over a plain-text fallback.
+    content: tuple[UiNode, ...] = ()
+
+
+def tool_view_nodes(view: ToolView, capabilities: UiCapabilities) -> tuple[UiNode, ...]:
+    """The body nodes a front renders for a tool view, negotiated by capability."""
+    if view.content:
+        return adapt_nodes(view.content, capabilities)
+    if view.body is None:
+        return ()
+    if view.syntax == "diff":
+        node: UiNode = UiDiff(view.body)
+    elif view.syntax:
+        node = UiCode(view.body, view.syntax)
+    else:
+        node = UiText(view.body)
+    return adapt_nodes((node,), capabilities)
 
 
 class UiSpec:
@@ -136,15 +285,17 @@ class PanelAction:
     #: What ``submit`` receives when the button is pressed.
     value: str
 
-    #: The button's text.
+    #: The button's semantic label -- ``allow``, ``deny``, ``always``. The
+    #: host derives any shortcut hint from ``key`` and its own keymap.
     label: str
 
-    #: The key that presses it -- ``y`` for approve, ``n`` for refuse.
+    #: The action name that presses it -- ``approve`` for allow, ``refuse``
+    #: for deny. Empty when the action has no keyboard binding.
     key: str = ""
 
-    #: How the host tints the button -- ``"success"`` or ``"error"``; empty
-    #: renders the default.
-    tone: str = ""
+    #: How the host tints the button: a semantic tone. Fronts map it to color
+    #: and weight; ``neutral`` renders the default.
+    tone: UiTone = "neutral"
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +384,81 @@ class PanelHost(Protocol):
     def answer(self, ok: bool) -> None: ...
 
     def always(self) -> None: ...
+
+
+class Gate(Protocol):
+    """One approval: may the agent run this tool?
+
+    The application's approval seam: the loop consults it when the permission
+    policy says ``ask``. Implementations come from a UI plugin, injected by
+    the driver, so a headless assembly with none attached denies rather than
+    prompts.
+    """
+
+    async def ask(self, tool: str, preview: str) -> bool: ...
+
+
+class Console(Protocol):
+    """The driver's front door: one line in, cancellation, out-of-band reports.
+
+    Provided by the UI plugin; the drive loop is mode-agnostic against this
+    interface. ``interactive`` distinguishes a front that keeps a live
+    session open (TUI, GUI) from line mode: only line mode raises quota,
+    billing and auth failures to the process exit, and only an interactive
+    front receives the injected agent panels.
+    """
+
+    interactive: bool
+
+    async def receive(self) -> str | None:
+        """The next line, or None when the frontend is done (EOF / window closed)."""
+        ...
+
+    def request_cancel(self) -> None:
+        """Cancel the in-flight turn if one is running; harmless when idle."""
+        ...
+
+    async def wait_cancel(self) -> None:
+        """Block until request_cancel fires. (Drives the per-turn watcher.)"""
+        ...
+
+    def report(self, text: str) -> None:
+        """Out-of-band line (errors, notices) -- rendering is the frontend's."""
+        ...
+
+    def set_model(self, selection: str | None) -> None:
+        """The driver reports the active ``provider/model`` selection (None =
+        no selection) so the front can show it; rendering is the frontend's
+        business."""
+        ...
+
+    def set_review(self, enabled: bool) -> None:
+        """The driver reports whether tool-call review is in effect, so a front
+        with a status row can show it; rendering is the frontend's business."""
+        ...
+
+    def refresh_models(self) -> None:
+        """The provider configuration changed: re-read the catalogue for the
+        menu and repaint. Line mode has no panel and does nothing."""
+        ...
+
+
+@runtime_checkable
+class PanelFront(Protocol):
+    """The front extension the sessions drive uses, when the front has it.
+
+    An interactive front replays a loaded session into the transcript and
+    opens the sessions panel by name -- the panel reads the store itself, on
+    the front's thread; a front without these methods keeps the drive's
+    numbered-list fallback. Probed structurally, so the drive never learns
+    which frontend it got -- it only asks whether this one can render a
+    panel. ``open_panel`` answers whether it did have a surface to open one
+    on: line mode has none, and the drive lists the sessions itself.
+    """
+
+    def load_history(self, messages: Sequence[Message]) -> None: ...
+
+    def open_panel(self, name: str) -> bool: ...
 
 
 class PanelSpec:

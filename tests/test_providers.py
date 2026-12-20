@@ -15,7 +15,7 @@ import anthropic
 import openai
 import pytest
 from coco.agent.capabilities import Loop, Toolset
-from coco.api import ReviewGuard, Sessions
+from coco.api import BackgroundTasks, ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
 from coco.api.errors import RATE_LIMITED, ProviderError
@@ -1375,6 +1375,7 @@ def test_the_echo_profile_still_selects_the_echo_model(coco_home):
         Toolset: "simple",
         Sessions: "sessions",
         ReviewGuard: "auto-review",
+        BackgroundTasks: "builtin",
     }
 
 
@@ -1393,4 +1394,9 @@ def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
             key,
             "agent-commands",
         ]
-        assert plan.selected == {Model: key, Loop: "simple", Toolset: "simple"}
+        assert plan.selected == {
+            Model: key,
+            Loop: "simple",
+            Toolset: "simple",
+            BackgroundTasks: "builtin",
+        }

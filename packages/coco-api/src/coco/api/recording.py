@@ -60,7 +60,7 @@ class EventRecorder:
         if self._out is not None:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._out = self._path.open("a", encoding="utf-8")
+        self._out = self._path.open("a", encoding="utf-8", newline="\n")
 
     def write(self, event: Event) -> None:
         """Append one event as one JSON line and flush it.

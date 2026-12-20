@@ -48,6 +48,20 @@ def test_a_lazy_recorder_opens_on_the_first_write(tmp_path):
     recorder.close()
 
 
+def test_recorded_lines_are_lf_bytes_on_every_platform(tmp_path):
+    """The recorder writes explicit LF, never the platform's CRLF translation."""
+    path = tmp_path / "events.jsonl"
+    recorder = EventRecorder(path, lazy=True)
+    recorder.write(Event(kind=EventKind.TURN_STARTED, seq=1))
+    recorder.write(Event(kind=EventKind.TURN_FINISHED, seq=2))
+    recorder.close()
+
+    data = path.read_bytes()
+    assert b"\r" not in data
+    assert data.endswith(b"\n")
+    assert data.count(b"\n") == 2
+
+
 def test_an_owned_recorder_is_opened_by_its_owner(tmp_path):
     """The trace's contract: setup opens the file before any event arrives,
     and opening again while it is open neither truncates nor raises."""

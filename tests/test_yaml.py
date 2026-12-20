@@ -1,5 +1,6 @@
 """The YAML IO boundary: parsing, scalar rules and atomic writes."""
 
+import os
 import stat
 
 import pytest
@@ -122,10 +123,13 @@ def test_write_round_trips_and_preserves_modes(tmp_path):
     }
     write_yaml(path, table)
     assert read_yaml(path) == table
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    path.chmod(0o640)
-    write_yaml(path, {"provider": {}})
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        path.chmod(0o640)
+        write_yaml(path, {"provider": {}})
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    else:
+        write_yaml(path, {"provider": {}})
     assert not list(tmp_path.glob(".*.tmp"))
 
 

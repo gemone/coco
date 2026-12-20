@@ -1,0 +1,39 @@
+# The Flet desktop front: a coco UI plugin parallel to the terminal front.
+# It consumes coco-api's UI metadata and the agent application's front kernel;
+# the core never imports it.
+
+[project]
+name = "coco-flet"
+version = "0.1.0"
+description = "The Flet desktop front for the coco agent."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "coco-api",
+    "coco-agent",
+    "flet>=1.1.4,<2",
+    "pygments>=2.17,<3",
+    "coco-flet-editor",
+]
+
+[project.optional-dependencies]
+desktop = ["flet-desktop>=1.1.4,<2"]
+
+[project.entry-points."coco.plugins"]
+flet-ui = "coco.flet.front:FletUI"
+
+[project.entry-points."coco.commands"]
+gui = "coco.flet.cli:register"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+coco-agent = { workspace = true }
+coco-flet-editor = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

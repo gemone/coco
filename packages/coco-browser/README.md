@@ -7,11 +7,15 @@ no project files touched -- the page is where you prove the work.
 Playwright drives Chromium over the DevTools Protocol. A system Chrome is
 used when one is found; an installed Playwright browser is the fallback.
 
+The browser binary resolves in order: `browser.executable`, then the
+`COCO_BROWSER` environment variable, then the platform candidates, then
+Playwright's bundled Chromium.
+
 ## Configuration
 
 ```yaml
 browser:
-  executable: ""          # e.g. /usr/bin/google-chrome-stable; empty searches PATH
+  executable: ""          # e.g. /usr/bin/google-chrome-stable; empty checks COCO_BROWSER then platform candidates
   headless: true
   port: 0                 # 0 launches; a positive port attaches to localhost CDP
   timeout_seconds: 30.0   # per action
@@ -19,9 +23,19 @@ browser:
   user_data_dir: ""       # empty uses Playwright's temporary profile
 ```
 
-`executable` empty means `google-chrome-stable`, `google-chrome`, `chromium`
-and `chromium-browser` are searched on `PATH`, in that order. A configured path
-is used as written; one that is not executable is a tool error naming it.
+`executable` empty checks `COCO_BROWSER` first, then the platform candidates:
+
+- Linux: `google-chrome-stable`, `google-chrome`, `chromium` and
+  `chromium-browser` on `PATH`, in that order.
+- macOS: `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` and
+  `/Applications/Chromium.app/Contents/MacOS/Chromium`.
+- Windows: `chrome.exe` and `msedge.exe` on `PATH`, then Chrome and Edge under
+  `Program Files`, `Program Files (x86)` and `LocalAppData`.
+
+A configured path or environment value is used as written; a bare name is
+resolved on `PATH`. One that is not an executable file is a tool error naming
+it. On Windows an existing file counts as executable; elsewhere the execute bit
+is required.
 
 `user_data_dir` empty uses Playwright's temporary profile, removed at teardown;
 a set path is opened as a persistent profile and is never deleted.

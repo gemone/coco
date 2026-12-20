@@ -1,0 +1,12 @@
+[project]
+name = "coco-flet-client"
+version = "0.1.0"
+description = "Build host for the custom coco Flet desktop client."
+requires-python = ">=3.15"
+dependencies = [
+    "flet==1.1.4",
+    "coco-flet-editor",
+]
+
+[tool.flet]
+dev_packages = { coco-flet-editor = "../../packages/coco-flet-editor" }

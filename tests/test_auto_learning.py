@@ -125,6 +125,21 @@ def test_the_record_cap_keeps_the_newest(tmp_path):
     store.append([_record("a"), _record("b"), _record("c")])
 
     assert [line["text"] for line in store._lines()] == ["b", "c"]
+    data = store.records_path.read_bytes()
+    assert b"\r" not in data, "records.jsonl stays LF-only on every platform"
+    assert data.count(b"\n") == 2
+
+
+def test_appended_record_bytes_are_lf_only(tmp_path):
+    """Appends write explicit LF, never the platform's CRLF translation."""
+    store = Store(tmp_path)
+    store.load()
+    store.append([_record("a"), _record("b")])
+
+    data = store.records_path.read_bytes()
+    assert b"\r" not in data
+    assert data.endswith(b"\n")
+    assert data.count(b"\n") == 2
 
 
 # --- memory ---------------------------------------------------------------------

@@ -323,9 +323,11 @@ class Store:
             self._seq += 1
         if self.max_records and self._count + len(new) > self.max_records:
             lines = (self._lines() + new)[-self.max_records :]
-            atomic_write(
+            atomic_write_bytes(
                 self.records_path,
-                "\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n",
+                ("\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n").encode(
+                    "utf-8"
+                ),
             )
             self._count = len(lines)
         else:
@@ -346,7 +348,7 @@ class Store:
                 handle.seek(-1, 2)
                 if handle.read(1) != b"\n":
                     torn = "\n"
-        with self.records_path.open("a", encoding="utf-8") as handle:
+        with self.records_path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(torn + payload)
 
     def pending(self, *, max_chars: int) -> list[tuple[int, Record]]:

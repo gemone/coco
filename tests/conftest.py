@@ -9,6 +9,8 @@ edit, not seventeen.
 
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
+import os
+from pathlib import Path
 from typing import Any, Protocol
 
 import anyio
@@ -26,6 +28,42 @@ from coco.runtime.assembly import Assembler
 @pytest.fixture
 def anyio_backend():
     return "trio"
+
+
+#: Tests that need POSIX filesystem or process semantics. ``pytest.mark.posix_only``
+#: is auto-skipped on non-POSIX hosts by the collection hook below.
+POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="requires POSIX semantics")
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """Skip tests marked ``posix_only`` on hosts without POSIX semantics."""
+    if os.name == "posix":
+        return
+    skip = pytest.mark.skip(reason="requires POSIX semantics")
+    for item in items:
+        if "posix_only" in item.keywords:
+            item.add_marker(skip)
+
+
+def symlink_or_skip(link: Path, target: Path, *, directory: bool = False) -> None:
+    """Create a symlink, or skip when the platform cannot."""
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks are unusable here: {exc}")
+
+
+def set_home(monkeypatch: pytest.MonkeyPatch, home: Path | str) -> None:
+    """Point the user's home at ``home`` on both POSIX and Windows.
+
+    POSIX tools read ``HOME`` while ``os.path.expanduser`` on Windows reads
+    ``USERPROFILE``; setting both keeps a test's ``~`` independent of host.
+    """
+    value = os.fspath(home)
+    monkeypatch.setenv("HOME", value)
+    monkeypatch.setenv("USERPROFILE", value)
 
 
 def entry(key: str, cls: type, dist: str = "?", version: str = "?") -> Discovered:
@@ -104,6 +142,55 @@ def auto_learning_off(monkeypatch):
     ``.agents/coco`` into the working tree. The plugin's own module deletes
     this lever before it assembles anything."""
     monkeypatch.setenv("COCO_AUTO_LEARNING", "0")
+
+
+@pytest.fixture(autouse=True)
+def lf_write_text_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep fixture-written text at LF on Windows.
+
+    Tests seed files with ``Path.write_text("a\\n")`` and check the bytes the
+    tools read back. Windows would translate LF to CRLF unless ``newline`` is
+    explicit, so default an omitted ``newline`` to ``"\\n"`` there; an explicit
+    ``newline`` is left untouched. POSIX hosts keep the stock behavior.
+    """
+    if os.name != "nt":
+        return
+    original = Path.write_text
+
+    def write_text(
+        self: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        return original(
+            self,
+            data,
+            encoding=encoding,
+            errors=errors,
+            newline="\n" if newline is None else newline,
+        )
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+
+
+@pytest.fixture(autouse=True)
+def windows_bash_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the bash-oriented contract tests under Git Bash on Windows.
+
+    The product defaults to PowerShell on Windows; the command policy, rule
+    splitter and tool tests here spell bash. Add Git's bin directories to
+    ``PATH`` and pin ``COCO_SHELL=bash`` so those tests exercise the same
+    shell they describe. PowerShell-specific tests set the environment back.
+    """
+    if os.name != "nt":
+        return
+    for directory in (r"C:\Program Files\Git\bin", r"C:\Program Files\Git\usr\bin"):
+        if Path(directory).is_dir():
+            monkeypatch.setenv("PATH", directory + os.pathsep + os.environ.get("PATH", ""))
+    if Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
+        monkeypatch.setenv("COCO_SHELL", "bash")
 
 
 #: The capability protocols the tests use. They live here, not in ``coco.api``,

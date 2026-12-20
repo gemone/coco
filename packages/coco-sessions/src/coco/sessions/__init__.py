@@ -414,11 +414,15 @@ def _messages(
 
 class _Fold(NamedTuple):
     """One file folded: the conversation's messages, the stamp of the last
-    turn or compact line, and the decodable line count."""
+    turn or compact line, the decodable line count, and optional project and
+    model metadata carried by the latest conversation line."""
 
     messages: list[Message]
     updated: str | None
     lines: int
+    project: str = ""
+    cwd: str = ""
+    model: str = ""
 
 
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
@@ -449,6 +453,9 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
     messages: list[Message] = []
     updated: str | None = None
     lines = 0
+    project = ""
+    cwd = ""
+    model = ""
     # The asset directory is keyed by the file's stem, so a renamed transcript
     # looks for assets under its new name and degrades the images it cannot
     # find -- the "filename is the id" rule, applied to its sidecar directory.
@@ -465,7 +472,17 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
         stamp = line.get("updated")
         if kind in ("turn", "compact") and isinstance(stamp, str) and stamp:
             updated = stamp
-    return _Fold(messages, updated, lines)
+        if kind in ("begin", "turn", "compact"):
+            raw_project = line.get("project")
+            raw_cwd = line.get("cwd")
+            raw_model = line.get("model")
+            if isinstance(raw_project, str):
+                project = raw_project
+            if isinstance(raw_cwd, str):
+                cwd = raw_cwd
+            if isinstance(raw_model, str):
+                model = raw_model
+    return _Fold(messages, updated, lines, project, cwd, model)
 
 
 def _append(path: Path, line: dict[str, Any]) -> None:
@@ -571,7 +588,15 @@ class SessionStore(Plugin):
         self._dir.mkdir(parents=True, exist_ok=True)
         while True:
             path = self._dir / f"{session.id}.jsonl"
-            line = {"seq": 0, "kind": "begin", "id": session.id, "created": time.strftime(_UPDATED_FORMAT)}
+            line = {
+                "seq": 0,
+                "kind": "begin",
+                "id": session.id,
+                "created": time.strftime(_UPDATED_FORMAT),
+                "project": session.project,
+                "cwd": session.cwd,
+                "model": session.model,
+            }
             try:
                 with path.open("xb") as fh:
                     fh.write(json.dumps(line, ensure_ascii=False).encode() + b"\n")
@@ -630,6 +655,9 @@ class SessionStore(Plugin):
             "seq": live.lines,
             "kind": "compact" if folded else "turn",
             "updated": now,
+            "project": session.project,
+            "cwd": session.cwd,
+            "model": session.model,
             "messages": [
                 _raw(message, assets_dir, reasoning_path, seq=live.lines, index=index)
                 for index, message in enumerate(landed)
@@ -654,7 +682,13 @@ class SessionStore(Plugin):
         the loop's transaction boundaries clone in memory with
         ``Session.fork`` instead, which needs no id and never writes.
         """
-        forked = Session(id=_PLACEHOLDER, messages=list(source.messages))
+        forked = Session(
+            id=_PLACEHOLDER,
+            messages=list(source.messages),
+            project=source.project,
+            cwd=source.cwd,
+            model=source.model,
+        )
         self.begin(forked)
         self.turn_done(forked)
         return forked
@@ -697,6 +731,10 @@ class SessionStore(Plugin):
         picker.
         """
         return self._listing()
+
+    def list_project_sessions(self, project: str) -> tuple[SessionInfo, ...]:
+        """Stored sessions attributed to ``project``, newest first."""
+        return tuple(info for info in self._listing() if info.project == project)
 
     def _listing(self, exclude: str | None = None) -> tuple[SessionInfo, ...]:
         """The picker's rows, optionally without one id.
@@ -744,6 +782,9 @@ class SessionStore(Plugin):
                 title=_title(fold.messages),
                 updated=fold.updated,
                 turns=sum(1 for m in fold.messages if m.role == "user"),
+                project=fold.project,
+                cwd=fold.cwd,
+                model=fold.model,
             )
         self._summaries[entry.stem] = (signature, info)
         return info
@@ -817,7 +858,13 @@ class SessionStore(Plugin):
         except (OSError, msgspec.ValidationError) as exc:
             raise ValueError(f"session {session_id!r} is unreadable: {exc}") from None
         self._live_map[session_id] = _Live(messages=len(fold.messages), lines=fold.lines)
-        return Session(id=session_id, messages=list(fold.messages))
+        return Session(
+            id=session_id,
+            messages=list(fold.messages),
+            project=fold.project,
+            cwd=fold.cwd,
+            model=fold.model,
+        )
 
     def _new_id(self) -> str:
         """A fresh opaque id: uuid4 hex, 32 lowercase hex characters. The id

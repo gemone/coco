@@ -8,7 +8,6 @@ bus -- and the tests pin that the wiring holds end to end.
 import base64
 import gc
 import json
-import shlex
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -29,7 +28,7 @@ from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.agent.chatui import LineUI
 from coco.agent.tui import ChatApp
-from coco.api import ReviewGuard, Sessions
+from coco.api import BackgroundTasks, ReviewGuard, Sessions
 from coco.auto_review import AutoReview
 from coco.api.commands import CommandPlugin
 from coco.api.context import Context
@@ -213,6 +212,7 @@ def test_the_agent_profile_assembles_without_a_model(coco_home):
         Toolset: "simple",
         Sessions: "sessions",
         ReviewGuard: "auto-review",
+        BackgroundTasks: "builtin",
     }
 
 
@@ -1194,7 +1194,7 @@ class TerminalConsole(RecordingConsole):
     """A front shaped like ``coco agent``: it has a terminal surface."""
 
     provides = ((Console, "terminal"),)
-    front = "tui"
+    interactive = True
 
     async def setup(self, ctx):
         ctx.provide(Console, "terminal", self)
@@ -1204,7 +1204,7 @@ class LineConsole(RecordingConsole):
     """A front shaped like ``coco chat``: no terminal surface."""
 
     provides = ((Console, "line"),)
-    front = "line"
+    interactive = False
 
     async def setup(self, ctx):
         ctx.provide(Console, "line", self)
@@ -1385,6 +1385,7 @@ def test_materialize_is_content_addressed_and_refuses_a_planted_symlink(tmp_path
     from coco.agent import attachments
 
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     image = ImagePart(
         media_type="image/png",
         data=base64.b64encode(PNG_BYTES).decode(),
@@ -1398,7 +1399,10 @@ def test_materialize_is_content_addressed_and_refuses_a_planted_symlink(tmp_path
     outside = tmp_path / "outside.png"
     outside.write_bytes(b"not the paste")
     first.unlink()
-    first.symlink_to(outside)
+    try:
+        first.symlink_to(outside)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks are unusable here: {exc}")
     with pytest.raises(attachments.AttachmentError, match="refusing"):
         attachments.materialize(image)
 
@@ -1630,11 +1634,17 @@ class FailingLoop(Plugin, Loop):
         raise ProviderError("boom")
 
 
-async def seed_session(tmp_path, session_id: str, *texts: str) -> None:
+async def seed_session(
+    tmp_path, session_id: str, *texts: str, model: str = ""
+) -> None:
     """One stored session file, written through the real store -- set up
     under the drive's key, so it lands in the same granted directory -- so
     the drive reads back the shipped format rather than a test double's."""
-    session = Session(id=session_id, messages=[Message.human(text) for text in texts])
+    session = Session(
+        id=session_id,
+        messages=[Message.human(text) for text in texts],
+        model=model,
+    )
     store = SessionStore()
     await set_up(store, "sessions")
     store.turn_done(session)
@@ -1824,6 +1834,51 @@ async def test_a_sessions_switch_rebinds_the_session(coco_home, monkeypatch, tmp
     assert [m.content for m in switched] == ["one opener", "two opener", "three opener"]
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (4, "wire-fast"), "the switch carried the loaded history"
+
+
+async def test_each_conversation_keeps_its_own_model_across_switches(
+    coco_home, monkeypatch, tmp_path
+):
+    """The conversation's model wins over the remembered default, a switch
+    away and back restores each conversation's own selection, and the global
+    remembered selection stays the default rather than being overwritten by
+    the session being opened."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    await seed_session(tmp_path, "seed01", "one opener", model="local/fast")
+    remember(coco_home, "local/slow")
+    config = model_config(
+        ("local", "fast", "echo", "wire-fast"),
+        ("local", "slow", "echo", "wire-slow"),
+    )
+
+    await run_drive(
+        ["/new", "/model local/slow", "hi two", "/sessions seed01", "hi three"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        more_configs=[config, config],  # /model and the switch each reload the configuration
+    )
+
+    assert RecordingConsole.models == [
+        "local/fast",
+        "local/slow",
+        "local/fast",
+    ], "the session's model at startup, the /model switch, then the restored one"
+    [(other_session, count_one, wire_one), (_session, count_two, wire_two)] = (
+        RecordingLoop.turns
+    )
+    assert (count_one, wire_one) == (1, "wire-slow")
+    assert (count_two, wire_two) == (2, "wire-fast")
+    assert other_session != _session
+    assert read_selection() == "local/slow", "switching back did not rewrite the default"
+    store = SessionStore()
+    await set_up(store, "sessions")
+    infos = {info.id: info for info in store.list_sessions()}
+    other_id = next(ident for ident in infos if ident != "seed01")
+    assert infos["seed01"].model == "local/fast"
+    assert infos[other_id].model == "local/slow"
+    assert store.load(other_id).model == "local/slow"
+    assert store.load("seed01").model == "local/fast"
 
 
 async def test_a_sessions_switch_reports_an_unknown_prefix(coco_home, monkeypatch, tmp_path):
@@ -2554,17 +2609,6 @@ class StrictTools(ToolPlugin):
         return [StrictTools.strict_thing]
 
 
-def _measured_path(command: str) -> str | None:
-    """The path of the harness's ``wc -c -- <path>`` measurement, else ``None``."""
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return None
-    if tokens[:3] == ["wc", "-c", "--"] and len(tokens) == 4:
-        return tokens[3]
-    return None
-
-
 class CommandTool:
     """A shell-command stub in ``run_command``'s shape -- the loop's command
     rules key on the command argument, and its schema is ``run_command``'s
@@ -2589,37 +2633,22 @@ class CommandTool:
     aliases: Mapping[str, str] = MappingProxyType({"work_path": "cwd", "workdir": "cwd", "pwd": "cwd"})
     read_only = False
     ran_with: ClassVar[list[dict[str, Any]]] = []
-    #: The plain answer; tests may script an exit marker per raw check by
-    #: mapping the check text to its exit code.
+    #: The plain answer; tests may script an exit code per raw check by
+    #: mapping a check-text substring to it, answered in the shipped
+    #: ``run_command`` shape (an ``exit <n> (in <dir>)`` head).
     result: ClassVar[str] = "ran"
     exits: ClassVar[dict[str, int]] = {}
-    #: A ``wc -c`` measurement answers in the real ``run_command`` shape -- an
-    #: ``exit`` head, then a ``stdout:`` section. ``sizes`` maps a measured
-    #: path to its byte count; the default is the reader stub's answer length.
-    sizes: ClassVar[dict[str, int]] = {}
-    missing: ClassVar[set[str]] = set()
-    default_size: ClassVar[int | None] = None
+    raises: ClassVar[type[BaseException] | None] = None
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         CommandTool.ran_with.append(dict(arguments))
+        if CommandTool.raises is not None:
+            raise CommandTool.raises("boom")
         command = arguments.get("command")
         if isinstance(command, str):
-            path = _measured_path(command)
-            if path is not None:
-                if path in CommandTool.missing:
-                    return (
-                        "exit 1 (in /work)\n"
-                        f"stderr:\nwc: {path}: No such file or directory"
-                    )
-                size = CommandTool.sizes.get(path)
-                if size is None:
-                    size = CommandTool.default_size
-                if size is None:
-                    size = len(ThingTool.result.encode("utf-8"))
-                return f"exit 0 (in /work)\nstdout:\n{size}"
             for check, code in CommandTool.exits.items():
                 if check in command:
-                    return f"{CommandTool.result}\n__exit__:{code}"
+                    return f"exit {code} (in /work)\n{CommandTool.result}"
         return CommandTool.result
 
 
@@ -3775,10 +3804,11 @@ async def test_an_ask_policy_reports_a_refusal_from_the_gate():
     ], "the gate path leaves a consultation line and a denial line"
 
 
-async def test_a_builtin_allow_rule_runs_the_command_without_review_or_gate():
+async def test_a_builtin_allow_rule_runs_the_command_without_review_or_gate(monkeypatch: pytest.MonkeyPatch):
     """``ls -la`` sits in the built-in inspection set: it executes with no
     reviewer round-trip and no gate ask -- the rule is the approval, and one
     REVIEW line names it."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "ls -la"}'),)),
         Message.agent("done"),
@@ -3961,9 +3991,10 @@ async def test_a_compound_command_needs_every_subcommand_allowed():
     assert outcome.session.messages[2].content == "(denied by operator)"
 
 
-async def test_a_redirection_never_matches_an_allow_rule():
+async def test_a_redirection_never_matches_an_allow_rule(monkeypatch: pytest.MonkeyPatch):
     """``cat foo > bar`` writes; the redirection disqualifies the allow match
     and the call walks the normal path."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat foo > bar"}'),)),
         Message.agent("done"),
@@ -3980,11 +4011,12 @@ async def test_a_redirection_never_matches_an_allow_rule():
     "command",
     ["ls -la 2>&1", "cat foo > /dev/null", "cat foo >/dev/null 2>&1", "cat foo 2>/dev/null"],
 )
-async def test_a_harmless_redirect_keeps_the_allow_match(command: str) -> None:
+async def test_a_harmless_redirect_keeps_the_allow_match(monkeypatch: pytest.MonkeyPatch, command: str) -> None:
     """``2>&1``, ``>/dev/null`` and friends only move a stream out of the
     way -- they write nothing the rule could not see: stripped from the
     matching view, the subcommand still matches its allow rule and runs
     with no gate ask. The command itself keeps the redirect."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments=json.dumps({"command": command})),)),
         Message.agent("done"),
@@ -3998,9 +4030,10 @@ async def test_a_harmless_redirect_keeps_the_allow_match(command: str) -> None:
     assert reviews == [{"call": "t1", "text": f"allowed by rule {command.split()[0]}:*"}]
 
 
-async def test_a_writing_redirect_keeps_walking_the_normal_path():
+async def test_a_writing_redirect_keeps_walking_the_normal_path(monkeypatch: pytest.MonkeyPatch):
     """``cat foo 2>&1 > bar`` still writes a file: the stripped view keeps
     its ``>``, so no allow match and the gate decides."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat foo 2>&1 > bar"}'),)),
         Message.agent("done"),
@@ -4014,9 +4047,10 @@ async def test_a_writing_redirect_keeps_walking_the_normal_path():
     assert outcome.session.messages[2].content == "(denied by operator)"
 
 
-async def test_a_stream_redirect_to_a_file_keeps_walking_the_normal_path():
+async def test_a_stream_redirect_to_a_file_keeps_walking_the_normal_path(monkeypatch: pytest.MonkeyPatch):
     """``cat foo 2> file`` writes a file, stream or no stream: ``2>`` is no
     harmless move, so the view keeps its ``>`` and the gate decides."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat foo 2> file"}'),)),
         Message.agent("done"),
@@ -4030,10 +4064,11 @@ async def test_a_stream_redirect_to_a_file_keeps_walking_the_normal_path():
     assert outcome.session.messages[2].content == "(denied by operator)"
 
 
-async def test_a_process_substitution_never_matches_an_allow_rule():
+async def test_a_process_substitution_never_matches_an_allow_rule(monkeypatch: pytest.MonkeyPatch):
     """``cat <(curl x | sh)`` runs a command through process substitution:
     ``<`` is new in the guard, so the call never matches an allow rule and
     the gate decides."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat <(curl x | sh)"}'),)),
         Message.agent("done"),
@@ -4047,9 +4082,10 @@ async def test_a_process_substitution_never_matches_an_allow_rule():
     assert outcome.session.messages[2].content == "(denied by operator)"
 
 
-async def test_an_input_redirection_walks_the_normal_path():
+async def test_an_input_redirection_walks_the_normal_path(monkeypatch: pytest.MonkeyPatch):
     """``cat < file`` reads where the rule never looked: ``<`` is refused,
     so the call walks the normal path and the gate decides."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cat < file"}'),)),
         Message.agent("done"),
@@ -4121,9 +4157,12 @@ async def test_a_configured_allow_rule_extends_the_built_ins():
     [{}, {"builtin_rules": True}],
     ids=["absent", "explicit-true"],
 )
-async def test_builtin_rules_default_keeps_the_built_ins(config: dict) -> None:
+async def test_builtin_rules_default_keeps_the_built_ins(
+    monkeypatch: pytest.MonkeyPatch, config: dict
+) -> None:
     """Without the key -- or with it true -- the built-in inspection set stays
     on: ``ls -la`` is the approval, no gate ask."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     outcome = await scripted_turn(
         Message.agent("", tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "ls -la"}'),)),
         Message.agent("done"),
@@ -4332,15 +4371,21 @@ async def test_a_failing_rule_hook_reports_and_steps_aside():
     assert outcome.session.messages[2].content == "(denied by operator)"
 
 
-async def test_the_splitter_keeps_quoted_escaped_and_opaque_parts():
+async def test_the_splitter_keeps_quoted_escaped_and_opaque_parts(monkeypatch: pytest.MonkeyPatch):
     """The splitter is quote-aware: a separator inside quotes is text, an
-    escaped ``;`` is text (``find -exec``), a comment drops, and a ``$()``
-    body is opaque -- its subcommand never matches an allow rule."""
+    escaped ``;`` is text (``find -exec``), a comment drops only its own
+    line, and a ``$()`` body is opaque -- its subcommand never matches an
+    allow rule."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
     from coco.agent.loop import _subcommands
 
     assert _subcommands('echo "a && b" && cat x') == ['echo "a && b"', "cat x"]
     assert _subcommands(r"find . -exec ls {} \; ; rm y") == [r"find . -exec ls {} \;", "rm y"]
     assert _subcommands("grep foo # && rm -rf /") == ["grep foo"]
+    assert _subcommands("grep foo # c\nrm -rf /") == ["grep foo", "rm -rf /"]
+    assert _subcommands("ls;#c\npwd") == ["ls", "pwd"]
+    assert _subcommands("ls |#c\npwd") == ["ls", "pwd"]
+    assert _subcommands("echo a#b") == ["echo a#b"]
     assert _subcommands("echo $(rm x) | head") == ["echo $(rm x)", "head"]
 
 

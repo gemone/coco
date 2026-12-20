@@ -6,6 +6,7 @@ account. What the tests pin is that values do not sit on disk in plaintext
 and that any tampering is detected.
 """
 
+import os
 import stat
 
 import pytest
@@ -25,7 +26,8 @@ def test_the_keyfile_is_created_once_with_owner_only_permissions(tmp_path):
     key = load_or_create_keyfile(path)
 
     assert len(key) == 32
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     again = load_or_create_keyfile(path)
     assert again == key, "an existing keyfile is kept, not regenerated"
 

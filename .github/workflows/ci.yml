@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  linux:
+    name: Linux (Python 3.15)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python 3.15
+        run: uv python install 3.15
+      - name: Sync dependencies
+        run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check packages tests
+      - name: Type check
+        run: uv run pyright
+      - name: Import contracts
+        run: uv run lint-imports
+      - name: Test
+        run: uv run pytest -q
+
+  macos:
+    name: macOS (Python 3.15)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python 3.15
+        run: uv python install 3.15
+      - name: Sync dependencies
+        run: uv sync --locked
+      - name: Test
+        run: uv run pytest -q
+
+  windows:
+    name: Windows (Python 3.15)
+    runs-on: windows-latest
+    steps:
+      - name: Disable Git line-ending conversion
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Python 3.15
+        run: uv python install 3.15
+      - name: Sync dependencies
+        run: uv sync --locked
+      - name: Test
+        run: uv run pytest -q
+      - name: Smoke-test coco doctor
+        env:
+          COCO_CONFIG_HOME: ${{ runner.temp }}/coco-config
+          COCO_STATE_HOME: ${{ runner.temp }}/coco-state
+          COCO_DATA_HOME: ${{ runner.temp }}/coco-data
+        run: uv run coco doctor

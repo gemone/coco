@@ -127,9 +127,9 @@ Status: 已实现
 
 ## 图片输入
 
-输入行可以附带本地图片：`@path` 是显式声明，含 `/` 的裸路径在解析为图片文件时同样附带；文本原样保留，模型同时看到路径与图片。类型按魔数识别（PNG / JPEG / GIF / WebP），单图上限 5 MiB，每条输入最多 8 张、合计 20 MiB。斜杠命令不解析附件。
+输入行可以附带本地图片：`@path` 是显式声明，含 `/` 或 Windows `\` 的裸路径、盘符与 UNC 形式在解析为图片文件时同样附带；文本原样保留，模型同时看到路径与图片。Windows 路径解析接受盘符、UNC、反斜杠与引号包裹的路径。类型按魔数识别（PNG / JPEG / GIF / WebP），单图上限 5 MiB，每条输入最多 8 张、合计 20 MiB。斜杠命令不解析附件。
 
-`alt+v` 从剪贴板取图：图片落到系统临时目录，路径以 `@<path>` 插入光标处。剪贴板工具按 `wl-paste`（Wayland）、`xclip`（X11）、`pngpaste`（macOS）顺序探测，都不可用时以通知说明。
+`alt+v` 从剪贴板取图：图片按内容哈希命名落盘，路径以 `@<path>` 插入光标处。Windows 用 `powershell -STA` 的 WinForms 把剪贴板图片按 PNG 写到 stdout，保存到 `%LOCALAPPDATA%\coco-paste`（回退系统临时目录；0700 为 best-effort，隔离依赖用户 profile ACL）；POSIX 按 `wl-paste`（Wayland）、`xclip`（X11）、`pngpaste`（macOS）顺序探测。剪贴板读取在 reader thread 中排空管道并受 deadline 约束（不用 `select` 读管道），超过 5 MiB 即终止；工具缺失、超限、超时或读取失败都以通知说明。
 
 解析成功时编辑框上方出现附件提示，提交后用户块在正文下逐行列出图片名与大小。解析失败（`@` 指向缺失或非图片文件、超出上限）以通知呈现，编辑框内容保持不变、不发送。
 
@@ -194,6 +194,12 @@ paste_image: alt+v
 - `TOOL_FINISHED` 的 detail 带 `duration`：执行的墙钟秒数、字符串（拒绝路径没有），宿主格式化后接在铁轨行元信息后（`exit 0 · 4.2s`）；`TOOL_STARTED` 的 `args` 保留 2000 字符，前端把 JSON 解析回调用以草拟标题。
 - 会话记录改用块级控件列表（可滚动容器 + 每块一个可原地更新的静态控件），逐块更新替代整段追加；`ctrl+t` 依赖块自身保存完整结果文本。
 - 状态更新走既有 Console 通道：回合状态由事件驱动，`/model` 切换结果由驱动侧经 `Console.set_model` 上报后刷新状态带；`/reload` 的结果以一行通知呈现。
+
+## 元数据适配与共享内核
+
+工具行与面板由前端无关的 UI 元数据驱动：`coco.api.ui` 定义 `UiRole`、`UiTone`、内容节点 `UiNode`（`UiText` / `UiCode` / `UiDiff` / `UiImage`）与 `UiCapabilities`；`ToolView.content` 承载富内容，缺省时由 `body` / `syntax` 合成节点。TUI 的 `coco.agent.tui_render` 把节点、色调与身份映射为 Rich / Textual 呈现：代码与 diff 使用 `Syntax`，图片退化为 `alt` 文本，未知节点按回退文本显示。
+
+共享前端内核 `coco.agent.front.FrontHost` 承载启动快照、命令目录、工具视图转发、面板注册与服务循环、审批挂起与 `always` 记忆、事件分发、`Bridge` 接线与 `Console` / `Gate` 实现；TUI、行模式与 Flet GUI 共用这些行为。`keymap.yaml` 支持根级共享映射与 `fronts.tui` 覆盖，`status.yaml` 由前端共用加载。面板动作标签改为语义标签，快捷键提示由宿主按 `PanelAction.key` 与键位表生成。
 
 ## 明确不做
 

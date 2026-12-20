@@ -65,6 +65,12 @@ DEFAULTS: tuple[Action, ...] = (
     Action("open_usage", ("ctrl+u",), "usage", priority=True, show=True),
     Action("open_changes", ("ctrl+g",), "changes", priority=True, show=True),
     Action("paste_image", ("alt+v",), "image", priority=True, show=True),
+    Action("close_tab", ()),
+    Action("next_tab", ()),
+    Action("prev_tab", ()),
+    Action("focus_pane_next", ()),
+    Action("focus_pane_prev", ()),
+    Action("split_toggle", ()),
 )
 
 _ACTIONS = {entry.action: entry for entry in DEFAULTS}
@@ -95,31 +101,85 @@ def default_bindings() -> list[BindingType]:
     return bindings()
 
 
-def read(path: Path | None = None) -> tuple[list[BindingType], tuple[str, ...]]:
-    """The bindings and the problems found in ``keymap.yaml``.
+def read(
+    path: Path | None = None, *, front: str = "tui"
+) -> tuple[list[BindingType], tuple[str, ...]]:
+    """The TUI bindings and the problems found in ``keymap.yaml``.
 
     A missing file is the defaults. An unreadable or malformed file is one
     problem and the defaults; a bad entry is one problem and that entry is
-    ignored, so a typo costs its line, not the front.
+    ignored, so a typo costs its line, not the front. ``front`` selects the
+    ``fronts.<id>`` overrides layered over the root shared mapping.
     """
-    path = path or keymap_file()
-    try:
-        raw = read_yaml(path, what="keymap")
-    except (CocoError, OSError) as exc:
-        return default_bindings(), (f"cannot read {path}: {exc}",)
-    overrides, problems = parse(raw)
+    if path is None:
+        try:
+            raw = read_yaml(keymap_file(), what="keymap")
+        except (CocoError, OSError) as exc:
+            return default_bindings(), (f"cannot read {keymap_file()}: {exc}",)
+    else:
+        try:
+            raw = read_yaml(path, what="keymap")
+        except (CocoError, OSError) as exc:
+            return default_bindings(), (f"cannot read {path}: {exc}",)
+    overrides, problems = parse(raw, front=front)
     return bindings(overrides), problems
 
 
-def parse(raw: Any) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
-    """Validate the file's mapping, answering the overrides and the problems."""
+def read_actions(
+    path: Path | None = None, *, front: str
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+    """The validated action overrides for one front, shared root plus its
+    ``fronts.<id>`` block layered on top. Defaults are the caller's."""
+    target = path or keymap_file()
+    try:
+        raw = read_yaml(target, what="keymap")
+    except (CocoError, OSError) as exc:
+        return {}, (f"cannot read {target}: {exc}",)
+    return parse(raw, front=front)
+
+
+def parse(
+    raw: Any, *, front: str = "tui"
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+    """Validate the file's mapping, answering the merged overrides for
+    ``front`` and the problems.
+
+    Root-level entries are shared by every front; the optional ``fronts``
+    table carries per-front overrides. Unknown front ids are kept out of the
+    way; entries for the active front are validated the same way as the root.
+    """
     if raw is None:
         return {}, ()
     if not isinstance(raw, Mapping):
         return {}, ("keymap: the file must be a table of action -> key(s)",)
     overrides: dict[str, tuple[str, ...]] = {}
     problems: list[str] = []
+    root: dict[str, Any] = {}
+    fronts: Any = None
     for name, value in raw.items():
+        if str(name) == "fronts":
+            fronts = value
+        else:
+            root[str(name)] = value
+    _collect(root, overrides, problems)
+    if fronts is not None:
+        if not isinstance(fronts, Mapping):
+            problems.append("keymap: fronts must be a table of front -> actions")
+        elif front in fronts:
+            section = fronts[front]
+            if not isinstance(section, Mapping):
+                problems.append(f"keymap: fronts.{front} must be a table of action -> key(s)")
+            else:
+                _collect({str(k): v for k, v in section.items()}, overrides, problems)
+    return overrides, tuple(problems)
+
+
+def _collect(
+    table: Mapping[str, Any],
+    overrides: dict[str, tuple[str, ...]],
+    problems: list[str],
+) -> None:
+    for name, value in table.items():
         action = str(name)
         if action not in _ACTIONS:
             problems.append(f"keymap: unknown action {action!r}")
@@ -129,7 +189,6 @@ def parse(raw: Any) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
             problems.append(f"keymap: {action} must be a key or a list of keys")
             continue
         overrides[action] = keys
-    return overrides, tuple(problems)
 
 
 def _keys(value: Any) -> tuple[str, ...] | None:

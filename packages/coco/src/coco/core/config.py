@@ -8,7 +8,7 @@ both values are mappings, and any other collision takes the later layer's value.
 """
 
 from collections.abc import Mapping
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
 import msgspec
@@ -52,6 +52,15 @@ def plugin_tables(config: AppConfig, carried: Mapping[str, Any], profile: str) -
     return merge_tables(merge_tables(carried, config.plugin_config), config.profiles.get(profile, {}))
 
 
+def _has_anchor(entry: str) -> bool:
+    """Whether an import entry carries an anchor in either platform's spelling:
+    a POSIX root, a Windows drive (``C:\\...`` or drive-relative ``C:foo``), a
+    UNC share, or a leading backslash. ``PureWindowsPath`` reads all of them
+    whatever host this runs on, so a config written on Windows is refused on
+    Linux too."""
+    return bool(PureWindowsPath(entry).anchor) or PurePath(entry).is_absolute()
+
+
 def _imported(path: Path, entries: list[str]) -> list[Path]:
     """The files one ``import:`` list names, each relative to ``path``'s directory.
 
@@ -64,10 +73,14 @@ def _imported(path: Path, entries: list[str]) -> list[Path]:
     """
     found: list[Path] = []
     for entry in entries:
-        if PurePath(entry).is_absolute():
+        if _has_anchor(entry):
             raise ConfigError(f"{path}: import must be relative to the importing file: {entry}")
         if any(mark in entry for mark in _GLOB_MARKS):
-            found.extend(sorted(p for p in path.parent.glob(entry) if p.is_file()))
+            try:
+                matches = path.parent.glob(entry)
+                found.extend(sorted(p for p in matches if p.is_file()))
+            except NotImplementedError as exc:
+                raise ConfigError(f"{path}: unsupported import pattern: {entry}: {exc}") from exc
             continue
         target = path.parent / entry
         if not target.is_file():
@@ -99,17 +112,20 @@ def _document(path: Path, stack: tuple[Path, ...]) -> dict[str, Any]:
     return merge_tables(merged, document)
 
 
-def load() -> AppConfig:
+def load(root: Path | None = None) -> AppConfig:
     """Stack the layers, then validate once so every error surfaces together.
 
-    Unknown top-level sections are collected into ``plugin_config`` rather than
-    rejected: the core has no business knowing a plugin's fields. Unknown keys
-    *inside* a known section are still rejected, which is where typos show up.
+    ``root`` selects the project layer's working tree; ``None`` keeps the
+    process cwd for every existing caller.  Unknown top-level sections are
+    collected into ``plugin_config`` rather than rejected: the core has no
+    business knowing a plugin's fields.  Unknown keys *inside* a known section
+    are still rejected, which is where typos show up.
     """
     merged: dict[str, Any] = {}
+    project = paths.project_config_file(root)
     # Low to high: the user's config, then the project's. Resolved per call, not
     # at import, so a test or container can still set COCO_CONFIG_HOME.
-    for layer in (paths.config_file(), paths.project_config_file()):
+    for layer in (paths.config_file(), project):
         merged = merge_tables(merged, _document(layer, ()))
 
     known = {k: v for k, v in merged.items() if k in CORE_SECTIONS}
@@ -120,5 +136,5 @@ def load() -> AppConfig:
     except msgspec.ValidationError as exc:
         raise ConfigError(
             f"configuration failed validation ({paths.config_file()}, "
-            f"{paths.project_config_file()}): {exc}"
+            f"{project}): {exc}"
         ) from exc

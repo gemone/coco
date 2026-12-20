@@ -63,6 +63,9 @@ def sandbox(monkeypatch, tmp_path):
     touch the developer's real store."""
     monkeypatch.delenv("COCO_DATA_HOME", raising=False)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
 
 
 @pytest.fixture
@@ -279,6 +282,58 @@ async def test_a_written_session_round_trips_through_load(data_home):
     loaded = store.load(session.id)
     assert loaded.id == session.id
     assert list(loaded.messages) == list(session.messages)
+
+
+async def test_a_sessions_model_round_trips_and_follows_its_conversation(data_home):
+    """The conversation's selected model lands on its lines, folds into the
+    listing and load, updates in place with a metadata landing, and travels
+    with a fork."""
+    store = await store_for()
+
+    session = Session(id="cli", model="local/fast")
+    store.begin(session)
+    session.append(Message.human("hello"))
+    store.turn_done(session)
+    path = store_dir(data_home) / f"{session.id}.jsonl"
+    lines = _lines(path)
+    assert lines[0]["model"] == "local/fast"
+    assert lines[1]["model"] == "local/fast"
+    assert store.load(session.id).model == "local/fast"
+    assert store.list_sessions()[0].model == "local/fast"
+
+    session.model = "local/slow"
+    store.turn_done(session)
+    assert store.load(session.id).model == "local/slow"
+    assert store.list_sessions()[0].model == "local/slow"
+
+    forked = store.fork(session)
+    assert forked.model == "local/slow"
+    assert store.load(forked.id).model == "local/slow"
+
+
+async def test_a_legacy_session_without_a_model_loads_with_no_selection(data_home):
+    """Transcripts written before model metadata fold with an empty model,
+    leaving the host free to apply its own fallback."""
+    store = await store_for()
+    path = store_dir(data_home) / "legacy.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"seq": 0, "kind": "begin", "id": "legacy", "created": "2024-01-01 09:00:00"})
+        + "\n"
+        + json.dumps(
+            {
+                "seq": 1,
+                "kind": "turn",
+                "updated": "2024-01-01 09:01:00",
+                "messages": [{"role": "user", "content": "legacy question"}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert store.load("legacy").model == ""
+    assert store.list_sessions()[0].model == ""
 
 
 async def test_load_takes_the_file_id_not_the_file_field(data_home):
@@ -511,6 +566,7 @@ async def test_the_store_lands_in_the_granted_slot(data_home):
     assert not (data_home / "sessions" / f"{session.id}.jsonl").exists()
 
 
+@pytest.mark.posix_only
 async def test_without_the_override_the_platform_names_the_directory(monkeypatch, tmp_path):
     """No ``COCO_DATA_HOME``: platformdirs decides -- pinned to the Unix
     resolver here so the assertion holds on every platform the suite runs on."""
@@ -527,7 +583,9 @@ async def test_without_the_override_the_platform_names_the_directory(monkeypatch
 async def test_the_override_expanduser_tildes(data_home, tmp_path, monkeypatch):
     """``COCO_DATA_HOME=~/...`` resolves against the real home: a test can move
     ``$HOME`` instead of spelling an absolute path."""
+    import os as _os
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path)) if _os.name == "nt" else None
     monkeypatch.setenv("COCO_DATA_HOME", "~/relocated-data")
     store = await store_for()
 

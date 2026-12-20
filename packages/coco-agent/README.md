@@ -42,12 +42,24 @@ the core never imports.
 
   The shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows),
   or `COCO_SHELL`'s when a session says otherwise -- a family name such as
-  `zsh`/`pwsh` or the executable's path -- and the compound command splits
-  quote-aware on its separator row; `python -m
+  `zsh`/`pwsh` or the executable's path, matched on the case-folded basename
+  with a trailing `.exe` dropped. An unconfigured PowerShell falls back to
+  `pwsh` when `powershell` is missing on any platform; on Windows a configured
+  executable is checked against `PATHEXT`, and the PowerShell invocation
+  prepends `[Console]::OutputEncoding=[Text.Encoding]::UTF8;` so output decodes
+  as UTF-8. The compound command splits quote-aware on its separator row;
+  under PowerShell `&` and `.` stay call or dot-source operators, backtick
+  escapes and doubled quotes follow PowerShell quoting, a comment starts at
+  a token boundary and drops only its own line (later lines still meet the
+  rules), `$null`/`2>$null` stream redirects are harmless moves, rules match
+  case-insensitively, and each segment also matches in its invoked view -- a
+  leading call or dot-source operator and the first token's quotes stripped.
+  `python -m
   x` and `uv run python -m x` match the rules by their tool form -- the rules
   see `x` and `uv run x`, deny and allow alike see the raw and the module
   form, and the command that runs and the rule hooks keep what the model
-  wrote. The harmless stream moves (`2>&1`, `>/dev/null` and friends) are
+  wrote. The harmless stream moves (`2>&1`, `>/dev/null` and friends; under
+  PowerShell `2>&1` and `$null` redirects) are
   stripped from the line before the split and no longer disqualify an allow
   match; a redirect that writes a file, an input redirection (`<`) or a
   substitution still does -- process substitution runs a command. Every
@@ -109,6 +121,7 @@ the core never imports.
   key can retry; line mode still exits with the failure for scripts.
   The loop always passes `on_delta`, so a third-party `Model` implementation's
   `complete` must accept the keyword.
+- `FrontHost` (`coco.agent.front`) is the shared front kernel: startup snapshot, command catalogue, tool-view relay, panel registry/server, approval seat and `always` memory, event-to-view dispatch and `Bridge` handoff. It provides `Gate`, `Console` and `PanelFront` on behalf of whichever front is attached; `coco.agent.uiconfig` loads the shared `status.yaml` and `keymap.yaml` root/`fronts.<id>` overrides.
 - `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
   on its own thread, laid out as the Rail design in `docs/tui-design.md`:
   gutter-aligned blocks, the framed editor, and a two-line status block under
@@ -284,7 +297,11 @@ the core never imports.
   `/model` with no argument prints the usage line. `/reload` re-reads
   configuration and the
   credential cache without re-solving the assembly; a selection that still
-  resolves survives, one that does not is cleared with a report.
+  resolves survives, one that does not is cleared with a report. Model
+  selection is per conversation: a session stores its own `provider/model`,
+  switching sessions restores that conversation's selection, and a new
+  conversation inherits the current one. The remembered selection in
+  `state.yaml` is the default for conversations that do not carry a model.
 - `plan-loop` provides no capability: it is a turn scenario over the loop's
   own valves. With `[plan-loop] enabled: true` every human turn starts in
   planning (or in execution when `plan: false`) and one turn runs a fixed
@@ -295,18 +312,21 @@ the core never imports.
   (unique ids, `depends_on` naming earlier steps only, `files`, `deliverable`,
   `check`) and optional `acceptance` (`check`, `artifact` plus `max_bytes`). A
   malformed or oversized plan returns one format correction with the schema; a
-  valid one is parsed, its canonical YAML is written to
+  valid one is parsed, its canonical YAML is written with explicit LF to
   `<plan_dir>/<session>.md`, and `approval: auto` sends it into execution in
   the same turn while `approval: manual` commits it and waits for `/execute`.
   Execution's tool-less reply is offered to a bounded review loop
   (`complete_with_policy`, not streamed). Before the call the harness measures
   a work log independently of `review_tools`: every plan deliverable/file/
   artifact and every path the turn wrote gets its existence and byte size from
-  a statically allowed `wc -c` (the shipped `run_command` output is parsed),
-  while the turn's read-only tools supply only the content head; every step and
-  acceptance check runs through the statically allowed command tool with its
-  exit code captured; the model's own `run_command` calls are recorded as
-  evidence. The reviewer inspects the actual deliverables with the same
+  Python's `Path.stat()` -- only a regular file counts as present, a directory
+  is reported missing, and a failed stat stays unknown -- while the turn's
+  read-only tools supply only the content head; every step and
+  acceptance check runs verbatim through the statically allowed command tool,
+  and its exit code is read from the result header before the first
+  `stdout:`/`stderr:` section -- an `exit` line printed in stdout never
+  counts, and a header without an exit line answers unknown; the model's own
+  `run_command` calls are recorded as evidence. The reviewer inspects the actual deliverables with the same
   read-only tools and allowed commands and answers a strict JSON report --
   `verdict`, `requirements`, `steps`, `artifacts`, `checks`, `gaps`. The report
   is cross-checked against the work log: measured sizes and exits are
@@ -314,9 +334,10 @@ the core never imports.
   synthesized from the plan and the measurements (a missing entry is a gap,
   while an id the plan does not have is a broken report), and a pass
   contradicted by a missing/oversize measured artifact, a failing or unrun
-  check, or a non-`done` step becomes gaps. An artifact no harness tool can
-  measure is `exists: None`: it is not reported missing, and an acceptance
-  without a command check reports it as an unknown required check (a gap). A
+  check, or a non-`done` step becomes gaps. A path `Path.stat()` cannot inspect
+  is `exists: None`: it is not reported missing, and an acceptance without a
+  command check reports it as an unknown required check (a gap). A directory is
+  reported missing. A
   step that cannot be completed is
   reported `blocked` and is a gap even when the final answer explains it. A
   gaps verdict spends one `review_rounds` iteration and returns to planning
@@ -341,7 +362,8 @@ the core never imports.
   under `plan: false` keeps planning for the next turn. `/plan` re-enters
   planning, `/plan show` prints the
   canonical YAML, and `/execute` approves a manual plan. The plan file is the
-  durable artifact; the plugin's own state is per session and per process.
+  durable artifact and is UTF-8 with explicit LF; the plugin's own state is per
+  session and per process.
   Events: `plan-loop.phase {session, phase, from, to, reason}` on every
   transition; `plan-loop.worklog {session, artifacts, checks, failed}`;
   `plan-loop.review` with `verdict` (`pass|gaps|error|skipped`) plus
@@ -433,3 +455,16 @@ session file, and cannot be combined with `--resume`. `--model
 remembered selection alone. With `--final-only` stdout carries only the
 authoritative per-turn reply, for machine consumption; stderr keeps status,
 reasoning and tools.
+
+## Runtime hosts and workspace
+
+`coco.agent.runtime` exposes the agent application's runtimes over the
+shared `coco.api.front` ports. `LocalRuntimeHost` runs one assembly per
+in-process runtime thread; `ProcessRuntimeHost` starts
+`python -m coco.agent.runtime.daemon` and multiplexes runtimes over
+newline-delimited JSON stdio frames. Both attach a `RuntimeFrontHost` to the
+drive and forward the same semantic `RuntimeView` calls. Project lists are
+front-owned: the Flet front persists its `ProjectRegistry` in `state.yaml`.
+Session records carry optional `project`, `cwd` and
+`model` metadata so a project-scoped front can group conversations without
+guessing and each conversation keeps its selected model across switches.

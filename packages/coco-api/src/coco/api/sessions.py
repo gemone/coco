@@ -15,12 +15,33 @@ from coco.api.models import Session
 
 @dataclass(frozen=True, slots=True)
 class SessionInfo:
-    """One stored session's listing line."""
+    """One stored session's listing line.
+
+    ``project`` and ``cwd`` are optional metadata for multi-project hosts.
+    Stores that predate them leave both empty; a host classifies such sessions
+    as unassigned rather than guessing.  ``model`` is the conversation's own
+    selected ``provider/model`` when it has one; empty means it has none.
+    """
 
     id: str
     title: str
     updated: str
     turns: int
+    project: str = ""
+    cwd: str = ""
+    model: str = ""
+
+
+class SessionCatalogue(Protocol):
+    """Optional project-filtered listing capability.
+
+    The base :class:`Sessions` protocol stays unchanged so existing stores keep
+    working.  A store that can filter by project provides this capability
+    alongside ``Sessions``; hosts without it filter ``list_sessions()`` on the
+    optional metadata instead.
+    """
+
+    def list_project_sessions(self, project: str) -> tuple[SessionInfo, ...]: ...
 
 
 class Sessions(Protocol):

@@ -5,6 +5,7 @@ the commands a user types, because the acceptance claim -- "an empty profile
 starts and exits 0" -- is only true if the command does that.
 """
 
+import os
 from typing import Annotated, Literal
 
 import msgspec
@@ -692,7 +693,8 @@ def test_store_encrypts_merges_and_keeps_the_file_owner_only(coco_home):
     assert "other: plain-value" in raw, "unrelated entries survive the rewrite"
     table = read_yaml(credentials_file(), what="credentials")
     assert is_encrypted(str(table["openai_api_key"]))
-    assert stat.S_IMODE(credentials_file().stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(credentials_file().stat().st_mode) == 0o600
 
 
 # --- command discovery: application commands attach via coco.commands --------

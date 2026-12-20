@@ -15,16 +15,18 @@ import base64
 import contextlib
 import hashlib
 import os
-import select
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 from coco.api.files import file_digest
 from coco.api.models import ImagePart
+
+_WINDOWS = os.name == "nt"
 
 #: Per-image raw-byte cap, the provider-side limit for one inline image.
 _IMAGE_LIMIT = 5 * 1024 * 1024
@@ -111,7 +113,7 @@ def load_image(path: Path) -> ImagePart:
     return _part(path, data, media_type)
 
 
-def _unquote(token: str) -> str:
+def unquote(token: str) -> str:
     """A token with one matching pair of surrounding single or double quotes
     removed; anything else is returned unchanged."""
     if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
@@ -119,17 +121,76 @@ def _unquote(token: str) -> str:
     return token
 
 
-def _tokens(text: str) -> list[str]:
+def _unquote(token: str) -> str:
+    return unquote(token)
+
+
+def _windows_tokens(text: str) -> list[str]:
+    """Split a Windows line on whitespace, keeping quotes and backslashes.
+
+    A quote starts a quoted run only at the start of a token or right after
+    ``@``, so an apostrophe in prose (``don't``) stays a literal character. A
+    backslash is always part of the path, never an escape character.
+    """
+    tokens: list[str] = []
+    current: list[str] = []
+    in_token = False
+    quote: str | None = None
+    for char in text:
+        if quote is not None:
+            current.append(char)
+            in_token = True
+            if char == quote:
+                quote = None
+            continue
+        if char.isspace():
+            if in_token:
+                tokens.append("".join(current))
+                current = []
+                in_token = False
+            continue
+        if char in "\"'" and (not current or current == ["@"]):
+            quote = char
+            current.append(char)
+            in_token = True
+            continue
+        current.append(char)
+        in_token = True
+    if in_token:
+        tokens.append("".join(current))
+    return tokens
+
+
+def split_tokens(text: str) -> list[str]:
     """Whitespace-separated tokens, honouring quotes around a path.
 
-    ``shlex`` splits ``look @"/a b/shot.png"`` into one path token; text that
-    is not shell-balanced (an apostrophe in prose) falls back to plain
-    whitespace splitting rather than failing the line.
+    On POSIX ``shlex`` splits ``look @"/a b/shot.png"`` into one path token;
+    text that is not shell-balanced (an apostrophe in prose) falls back to
+    plain whitespace splitting rather than failing the line. Windows paths
+    use :func:`_windows_tokens` instead, because ``shlex`` treats a backslash
+    as an escape and would eat the separators of ``@C:\\a b\\x.png``.
     """
+    if _WINDOWS:
+        return _windows_tokens(text)
     try:
         return shlex.split(text)
     except ValueError:
         return text.split()
+
+
+def _tokens(text: str) -> list[str]:
+    return split_tokens(text)
+
+
+def _looks_like_path(token: str) -> bool:
+    """Whether a bare token names a path rather than prose.
+
+    POSIX paths carry ``/``; Windows paths carry ``\\`` (including a UNC
+    ``\\\\server\\share`` prefix) or begin with a drive letter.
+    """
+    if "/" in token or "\\" in token:
+        return True
+    return len(token) >= 2 and token[0].isalpha() and token[1] == ":"
 
 
 def parse(text: str) -> tuple[str, tuple[ImagePart, ...]]:
@@ -148,10 +209,10 @@ def parse(text: str) -> tuple[str, tuple[ImagePart, ...]]:
     for token in _tokens(text):
         token = _unquote(token)
         explicit = token.startswith("@")
-        candidate = token[1:] if explicit else token
+        candidate = _unquote(token[1:] if explicit else token)
         if not candidate:
             continue
-        if not explicit and "/" not in candidate:
+        if not explicit and not _looks_like_path(candidate):
             continue
         path = Path(candidate).expanduser()
         if explicit:
@@ -183,9 +244,24 @@ def parse(text: str) -> tuple[str, tuple[ImagePart, ...]]:
 
 
 def _paste_dir() -> Path:
-    """The paste directory: per-user and private, so another account cannot
-    pre-plant a file whose name the content hash makes predictable. A
-    directory another user pre-created is refused rather than reused."""
+    """The paste directory: per-user and private where the OS allows it.
+
+    On POSIX the directory is per-uid and mode 0700, so another account
+    cannot pre-plant a file whose name the content hash makes predictable;
+    a directory another user pre-created is refused rather than reused. On
+    Windows the per-user ``LOCALAPPDATA`` directory is used (falling back to
+    the user temp dir), and mode 0700 is best-effort only: Windows access is
+    governed by inherited profile ACLs, so the ``chmod`` cannot assert the
+    same isolation a POSIX mode bit does -- the temp/cache root's own ACL is
+    the protection.
+    """
+    if _WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+        directory = Path(base) / "coco-paste"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            directory.chmod(0o700)
+        return directory
     user = os.getuid() if hasattr(os, "getuid") else 0
     directory = Path(tempfile.gettempdir()) / f"coco-paste-{user}"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -220,7 +296,7 @@ def materialize(image: ImagePart) -> Path:
     except OSError as exc:
         raise AttachmentError(f"cannot create the paste directory: {exc}") from exc
     path = directory / f"coco-paste-{digest}.{extension}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -245,39 +321,100 @@ def materialize(image: ImagePart) -> Path:
     return path
 
 
+#: PowerShell script for the Windows clipboard: STA is required for
+#: ``System.Windows.Forms.Clipboard``, and the image is saved as PNG to stdout.
+_WINDOWS_CLIPBOARD_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "Add-Type -AssemblyName System.Windows.Forms; "
+    "Add-Type -AssemblyName System.Drawing; "
+    "$image = [System.Windows.Forms.Clipboard]::GetImage(); "
+    "if ($null -eq $image) { exit 1 }; "
+    "$stream = [Console]::OpenStandardOutput(); "
+    "$image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png); "
+    "$stream.Flush()"
+)
+
+_CLIPBOARD_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "powershell",
+        (
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            _WINDOWS_CLIPBOARD_SCRIPT,
+        ),
+    ),
+)
+
+_POSIX_CLIPBOARD_COMMANDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("wl-paste", ("wl-paste", "--type", "image/png")),
+    ("xclip", ("xclip", "-selection", "clipboard", "-t", "image/png", "-o")),
+    ("pngpaste", ("pngpaste", "-")),
+)
+
+
+def _clipboard_commands() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The clipboard probes for this platform, in preference order."""
+    return _CLIPBOARD_COMMANDS if _WINDOWS else _POSIX_CLIPBOARD_COMMANDS
+
+
 def _clipboard_bytes(command: tuple[str, ...], deadline: float) -> bytes | None:
     """One clipboard tool's stdout, capped at the per-image limit and read
     before ``deadline``.
 
-    The pipe is read here rather than by ``subprocess.run(capture_output=True)``
-    so a hostile clipboard publishing an unbounded ``image/png`` payload costs
-    at most the cap in memory; the tool is killed as soon as the cap is
-    crossed. ``None`` means no usable output: a missing tool, a non-zero exit,
-    an over-cap payload, or the deadline passing.
+    The pipe is drained by a reader thread rather than by
+    ``subprocess.run(capture_output=True)`` or ``select.select`` (Windows
+    rejects pipes in ``select`` with ``OSError``) so a hostile clipboard
+    publishing an unbounded ``image/png`` payload costs at most the cap in
+    memory; the tool is killed as soon as the cap is crossed. ``None`` means
+    no usable output: a missing tool, a non-zero exit, an over-cap payload,
+    or the deadline passing.
     """
     try:
         proc = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False
         )
-    except OSError:
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    assert proc.stdout is not None
+    stream = proc.stdout
+    assert stream is not None
     chunks: list[bytes] = []
     size = 0
+    failed = False
+    done = threading.Event()
+
+    def pump() -> None:
+        nonlocal size, failed
+        try:
+            while size <= _IMAGE_LIMIT:
+                chunk = os.read(stream.fileno(), min(65536, _IMAGE_LIMIT + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+        except (OSError, ValueError):
+            failed = True
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=pump, name="coco-clipboard-read", daemon=True)
     try:
-        while size <= _IMAGE_LIMIT:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            ready, _, _ = select.select([proc.stdout], [], [], remaining)
-            if not ready:
-                return None
-            chunk = os.read(proc.stdout.fileno(), min(65536, _IMAGE_LIMIT + 1 - size))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-        if size > _IMAGE_LIMIT:
+        thread.start()
+    except RuntimeError:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=1.0)
+        with contextlib.suppress(OSError):
+            stream.close()
+        return None
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not done.wait(remaining):
+            return None
+        if failed or size > _IMAGE_LIMIT:
             return None
         try:
             proc.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -286,29 +423,31 @@ def _clipboard_bytes(command: tuple[str, ...], deadline: float) -> bytes | None:
         return b"".join(chunks) if proc.returncode == 0 else None
     finally:
         if proc.poll() is None:
-            proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired):
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=1.0)
-        proc.stdout.close()
+        thread.join(timeout=1.0)
+        with contextlib.suppress(OSError):
+            stream.close()
 
 
 def clipboard_image(total_timeout: float | None = None) -> ImagePart:
     """The clipboard's image as an ``ImagePart``.
 
-    Probes the platform tools in turn -- ``wl-paste`` on Wayland, ``xclip`` on
-    X11, ``pngpaste`` on macOS -- and reads the first available one's output
-    without a shell. ``total_timeout`` bounds the whole probe, every tool
-    included; the default bounds each tool instead. No tool, or no image on
-    the clipboard, is an ``AttachmentError``.
+    Probes the platform tools in turn -- ``powershell`` (STA WinForms) on
+    Windows, ``wl-paste`` on Wayland, ``xclip`` on X11, ``pngpaste`` on
+    macOS -- and reads the first available one's output without a shell.
+    ``total_timeout`` bounds the whole probe, every tool included; the default
+    bounds each tool instead. Every failure, including a platform I/O error,
+    is an ``AttachmentError``: no tool, no image on the clipboard, or a
+    failed read.
     """
-    commands = (
-        ("wl-paste", ("wl-paste", "--type", "image/png")),
-        ("xclip", ("xclip", "-selection", "clipboard", "-t", "image/png", "-o")),
-        ("pngpaste", ("pngpaste", "-")),
-    )
-    available = [(tool, command) for tool, command in commands if shutil.which(tool)]
+    all_commands = _clipboard_commands()
+    available = [(tool, command) for tool, command in all_commands if shutil.which(tool)]
     if not available:
-        raise AttachmentError("no clipboard tool available (tried wl-paste, xclip, pngpaste)")
+        tried = ", ".join(tool for tool, _ in all_commands)
+        raise AttachmentError(f"no clipboard tool available (tried {tried})")
     budget = _CLIPBOARD_TIMEOUT if total_timeout is None else total_timeout
     deadline = time.monotonic() + budget
     for _, command in available:
@@ -317,7 +456,10 @@ def clipboard_image(total_timeout: float | None = None) -> ImagePart:
         tool_deadline = (
             deadline if total_timeout is not None else time.monotonic() + _CLIPBOARD_TIMEOUT
         )
-        data = _clipboard_bytes(command, tool_deadline)
+        try:
+            data = _clipboard_bytes(command, tool_deadline)
+        except OSError as exc:
+            raise AttachmentError(f"cannot read the clipboard: {exc}") from exc
         if not data:
             continue
         media_type = _sniff(data)

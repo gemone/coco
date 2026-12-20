@@ -17,10 +17,13 @@ the parameters it uses -- pluggy hands each one its declared arguments -- so a
 zero-argument implementation against a hookspec that also names the session
 and the resolved model keeps working unchanged.
 
-The display contracts are data, not widgets. `ToolView` describes one tool
-call for a front's rail and `UiSpec.tool_view` contributes such views -- first
-non-`None` wins, `None` declines, no implementations leaves the front its
-generic rail. `PanelView`, the `Panel` protocol and `PanelSpec.panels` do the
+The display contracts are data, not widgets. `UiRole`, `UiTone`, the content
+nodes `UiText` / `UiCode` / `UiDiff` / `UiImage` and `UiCapabilities` define
+front-neutral UI metadata; fronts negotiate nodes against their capabilities
+and degrade unsupported nodes to plain fallbacks. `ToolView` describes one tool
+call for a front's rail (with optional structured `content`) and
+`UiSpec.tool_view` contributes such views -- first non-`None` wins, `None`
+declines, no implementations leaves the front its generic rail. `PanelView`, the `Panel` protocol and `PanelSpec.panels` do the
 same for front panels: a panel carries a `name`, `open` renders the first
 view -- `options`, `form`, `bar` or `info` -- and `submit` answers a
 selection or a form through the host facade (`send` posts a driver line,
@@ -30,7 +33,10 @@ free, and two panels under one name resolve to the first delivered.
 `UiPlugin` and `PanelPlugin` are bases whose `setup` declares the spec,
 then registers their implementations. Views and panels are display-only: the
 host renders, `None` declines, and a display failure fails open -- the
-result text stays what the model reads and the ledger keeps.
+result text stays what the model reads and the ledger keeps. The front-side
+protocols `Gate`, `Console` and `PanelFront` live here too, so terminal, GUI
+and line fronts implement the same contract; `Console.interactive`
+distinguishes live sessions from line mode.
 
 `Model` is one wire interface: `complete(messages, *, spec, tools=None,
 on_delta=None)` returns one authoritative `Message`. `on_delta` opts into
@@ -139,3 +145,21 @@ Third-party plugins declare a dependency on this distribution:
 ```toml
 dependencies = ["coco-api>=0.1,<1"]
 ```
+
+## Assembly and runtime contracts
+
+`coco.api.assembly` defines `ProjectRef`, `PluginSource` (a plugin class plus
+optional factory and distribution metadata) and `AssemblyRequest` (profile,
+project root, optional pre-merged `AppConfig`, plugin sources, extra plugins,
+external profile files and runtime id).  The core resolves profile-driven
+assemblies and host-supplied sources through the same validation and lifecycle.
+
+`coco.api.front` defines `RuntimeRef`, `FrontEvent`, `ApprovalRequest`,
+`PanelRequest`, `FrontSnapshot`, `RuntimePort` and `RuntimeHost`: a front may
+attach one runtime (TUI) or several (desktop cockpit), and each runtime keeps
+its own approval, panel, model and task state.  `Console`, `Gate` and
+`PanelFront` remain the per-runtime adapter protocols.  `coco.api.tasks` defines
+`TaskInfo`, `BackgroundTasks` and the namespaced task event kinds used by the
+Tasks pane and attention inbox; `SessionInfo` and `Session` carry optional
+`project`, `cwd` and `model` metadata for multi-project hosts and per-conversation
+model selection while old records default to empty values.

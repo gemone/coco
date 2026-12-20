@@ -13,7 +13,7 @@ it provided.
 
 import inspect
 from collections import defaultdict
-from collections.abc import Awaitable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,6 +21,7 @@ from typing import Any, TypeVar, cast, overload
 
 import anyio
 import pluggy
+from coco.api.assembly import ProjectRef
 from coco.api.config import AppConfig, Section
 from coco.api.context import Context, EventHandler, ShutdownCallback, Subscription
 from coco.api.errors import CapabilityNotFound, ContractViolation
@@ -89,6 +90,8 @@ class RealContext(Context):
         self._current: str | None = None
         #: Decoded lazily on first `secret()` call; None means "not read yet".
         self._secrets: dict[str, str] | None = None
+        #: The runtime's profile-switch callback, bound by a hosted session.
+        self._profile_switcher: Callable[[str], Awaitable[Plan]] | None = None
 
     # --- setup time: everything registered here is charged to the installing owner
 
@@ -107,6 +110,26 @@ class RealContext(Context):
         """This plugin's entry-point key while its setup is in progress; empty
         outside it, so a stale plugin's name can never be mistaken for one's own."""
         return self._current or ""
+
+    @property
+    def root(self) -> Path:
+        """The assembly's working directory, fixed at plan time."""
+        return self._plan.root
+
+    @property
+    def project(self) -> ProjectRef | None:
+        """The project reference the host attached to this assembly, if any."""
+        return self._plan.project
+
+    @property
+    def profile(self) -> str:
+        """The active profile name."""
+        return self._plan.profile
+
+    @property
+    def app_config(self) -> AppConfig:
+        """The current configuration snapshot; runtime owns replacing it."""
+        return self._app_config
 
     @overload
     def config(self) -> Mapping[str, Any]: ...
@@ -373,12 +396,12 @@ class RealContext(Context):
         ``secret`` call sees the file as it is now. Everything is computed
         before anything is swapped in: a config that fails to load, a profile
         that fails to read or a section that fails to validate leaves the old
-        snapshot in place. Re-resolving the assembly is a restart, not a
+        snapshot in place. Re-solving the assembly is a profile switch, not a
         reload.
         """
         from coco.core.config import load
 
-        app = load()
+        app = load(self._plan.root if self._plan.project is not None else None)
         carried = registry.profile(self._plan.profile, registry.profile_files(app)).carried
         converted = sections.configs(
             self._plan.order, plugin_tables(app, carried, self._plan.profile)
@@ -386,6 +409,79 @@ class RealContext(Context):
         self._app_config = app
         self._configs = converted
         self._secrets = None
+
+    def apply_plan(self, plan: Plan, config: AppConfig) -> None:
+        """Replace the plan/config snapshot after the runtime swapped plugins.
+
+        Everything is computed before any field is replaced, so a declaration
+        or section that fails conversion leaves the previous snapshot intact.
+        Capability, hook, subscription and task registries are deliberately
+        untouched: runtime owns disposing removed plugins and setting up added
+        ones around this call.
+        """
+        config_specs = {
+            entry.key: getattr(entry.cls, "config_spec", None) for entry in plan.order
+        }
+        converted = sections.configs(plan.order, plan.plugin_config)
+        declared = {entry.key: set(entry.cls.provides) for entry in plan.order}
+        stores = {
+            entry.key: {slot.name: slot for slot in entry.cls.stores}
+            for entry in plan.order
+        }
+        self._plan = plan
+        self._app_config = config
+        self._config_specs = config_specs
+        self._configs = converted
+        self._declared = declared
+        self._stores = stores
+        self._secrets = None
+
+    def reorder_hooks(self, order: Sequence[str]) -> list[str]:
+        """Re-register hook objects in plan order; returns cleanup problems.
+
+        Pluggy calls the newest registration first, so the profile order is
+        rebuilt from scratch after a switch; plugin instances and state stay.
+        """
+        entries = [
+            (key, obj) for key in order for obj in self._hooks.get(key, [])
+        ]
+        problems: list[str] = []
+        for key, obj in entries:
+            try:
+                self._pm.unregister(obj)
+            except Exception as exc:
+                problems.append(f"{key}: hook unregister failed: {exc!r}")
+        for key, obj in entries:
+            try:
+                self._pm.register(obj)
+            except Exception as exc:
+                problems.append(f"{key}: hook re-register failed: {exc!r}")
+        return problems
+
+    def bind_profile_switcher(
+        self, switcher: Callable[[str], Awaitable[Plan]] | None
+    ) -> None:
+        """Attach the hosted runtime's profile-switch callback."""
+        self._profile_switcher = switcher
+
+    async def switch_profile(self, profile: str) -> Plan:
+        """Switch the live runtime to ``profile`` and return the new plan.
+
+        Available to a driver outside plugin setup; a runtime host binds the
+        callback. Planning or setup failures leave the previous assembly in
+        place (a failed added plugin is rolled back and removed plugins are
+        restored).
+        """
+        if self._current is not None:
+            raise ContractViolation(
+                "profile switching is only available outside plugin setup"
+            )
+        switcher = self._profile_switcher
+        if switcher is None:
+            raise ContractViolation(
+                "this context is not hosted by a runtime that can switch profiles"
+            )
+        return await switcher(profile)
 
     def secret(self, name: str) -> str | None:
         """Read a secret, decoding the credential file once.

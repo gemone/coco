@@ -138,8 +138,13 @@ def keymap_file() -> Path:
 
 
 def status_file() -> Path:
-    """The terminal front's status-bar layout, kept apart from configuration."""
+    """The shared status-bar layout, kept apart from configuration."""
     return config_home() / "status.yaml"
+
+
+def gui_file() -> Path:
+    """The desktop front's own settings, kept apart from configuration."""
+    return config_home() / "gui.yaml"
 
 
 def keyfile() -> Path:
@@ -147,7 +152,11 @@ def keyfile() -> Path:
     return config_home() / ".keyfile"
 
 
-def project_config_file() -> Path:
+def project_config_file(root: Path | None = None) -> Path:
     """Project config is relative to the working tree, not to the user's home:
-    it travels with the repository."""
-    return Path(f".{APP_NAME}") / "config.yaml"
+    it travels with the repository.  ``root`` lets an external host point at a
+    project other than the process cwd; without one the historical relative
+    path is kept."""
+    if root is None:
+        return Path(f".{APP_NAME}") / "config.yaml"
+    return root / f".{APP_NAME}" / "config.yaml"
