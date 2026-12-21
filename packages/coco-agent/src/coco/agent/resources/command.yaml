@@ -6,20 +6,7 @@ spec:
   summary: {type: text, default: ""}
   source: {type: enum, values: [runtime, plugin], default: runtime}
 status: {}
-views:
-  overlay:
-    surface: overlay
-    component: list
-    title: commands
-    columns:
-      - {label: command, bind: "{spec.name}", format: plain}
-      - {label: summary, bind: "{spec.summary}", format: plain}
-      - {label: source, bind: "{spec.source}", format: plain}
-    search: true
-    row_action: invoke
-    empty: no commands
 actions:
   invoke:
-    label: run
     input:
       arguments: {type: text, default: ""}

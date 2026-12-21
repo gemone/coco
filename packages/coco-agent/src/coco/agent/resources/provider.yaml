@@ -11,30 +11,13 @@ spec:
   models: {type: list, of: mapping, default: []}
   layer: {type: enum, values: [user, project], default: user}
 status: {}
-views:
-  overlay:
-    surface: overlay
-    component: list
-    title: providers
-    columns:
-      - {label: name, bind: "{spec.name}", format: plain}
-      - {label: type, bind: "{spec.type}", format: plain}
-      - {label: url, bind: "{spec.url}", format: plain}
-      - {label: secret, bind: "{spec.secret_name}", format: plain}
-      - {label: layer, bind: "{spec.layer}", format: plain}
-    search: true
-    row_action: add-model
-    kind_actions: [add-provider]
-    empty: no providers configured
 actions:
   add-model:
-    label: add model
     input:
       name: {type: text, required: true}
       model: {type: text, required: true}
       params: {type: text, default: ""}
   add-provider:
-    label: add provider
     kind_level: true
     input:
       provider: {type: text, required: true}

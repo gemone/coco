@@ -1,8 +1,9 @@
 # coco-flet
 
 The Flet desktop front for the coco agent. It runs each conversation in its own
-runtime tab as a resource consumer: it receives each runtime's resource
-definitions, list-watch data and projected views, renders them through generic
+runtime tab as a resource consumer: it receives each runtime's field-only
+resource definitions and list-watch data over the runtime protocol, projects
+them locally through its own `coco.flet.presentation` manifest into generic
 surface and component renderers, and sends `ResourceIntent` messages back. It
 uses `LocalRuntimeHost` (in-process) or `ProcessRuntimeHost` (stdio daemon),
 selected by `--runtime local|process` or `gui.yaml`'s `runtime`.
@@ -33,8 +34,9 @@ selector, `/model`, and the more menu's model settings open the Model resource
 overlay, while `/sessions`, `/profile`, and `/commands` open their projected
 overlays; actions with an input schema open a generic form dialog and a
 rejected form re-renders in place with its error. Row and kind actions send
-`ResourceIntent` messages through the owning runtime's port, and a reply's
-`ViewRef` opens the next projected view. New session actions (`+ 新建`, Ctrl+N,
+`ResourceIntent` messages through the owning runtime's port; structured
+errors keep form drafts and domain results are presented by the UI (for
+example a `CommandResult` toast). New session actions (`+ 新建`, Ctrl+N,
 `/new`) open another runtime tab instead of replacing the current conversation,
 so several sessions can run side by side; closing a tab only detaches its view.
 Ctrl+K opens the command and session search palette. The default theme is dark; `system` follows platform
@@ -51,9 +53,9 @@ toast.
 The file editor uses the in-repo Flutter extension `coco_editor` (`packages/coco-flet-editor/flutter/coco_editor`, wrapper in `coco.flet.code_editor`) for a single editable `TextField` monospace view with language-mapped highlight.js syntax highlighting, line numbers, soft wrap, visible selection highlight and sync, gutter issue markers, a right-click `添加笔记` action and a top-right `笔记` chip shown while text is selected. Selecting text shows a lightweight `添加笔记 · Ctrl+Alt+N` hint below the selection; clicking the hint/chip, the right-click action, the editor header button or pressing `Ctrl+Alt+N` opens the inline note input card and focuses it. Saving or sending submits a `note_submit` event without any modal dialog, and saved notes remain anchored as inline cards below their original line while `editor.py` keeps `CodeEditor.notes` in sync and renders the bottom list as batch management only (per-item selection plus 全选/删除所选/清空/发送所选/发送全部); sending notes fills the chosen session composer draft (never submits a turn directly), with an anchored session picker when several sessions are open. Notes live in a shared cross-file store persisted in the GUI state file; the sidebar `笔记` mode lists every file's notes grouped by file with per-note checkboxes, select-all/delete-selected/clear/send-selected/send-all actions, and clicking a note opens its file and selects the annotated range; the extension is compiled into the desktop client by `flet build linux` from `tools/flet_client`; LSP diagnostics from `lsp.py` are mapped into editor issues and the diagnostics list, sidebar file management (new file/folder, rename, delete), and an optional diagnostics-only LSP client (`lsp.py`, disabled with `lsp: false` in `gui.yaml`). Markdown transcript and preview controls receive theme-aware style sheets and a custom code theme derived from the active tokens; transient notices use floating SnackBar toasts while modal dialogs remain limited to input/confirmation/palette/detail surfaces. Files open as tabs in a code pane beside the chat; closing the last file collapses the pane, and narrow windows show a `会话 / 代码` switcher. Split panes keep independent drafts and route shortcuts to the focused pane. The shell modules are `app.py` (layout, keyboard, theme), `workspace.py` (pane tree, tab and focus model), `shell.py`
 (sidebar, tabs and breakpoints), `editor.py` (project file tree, editor buffer,
 diff/save/revert), `code_editor.py` (custom editor control wrapper), `workbench.py`, `inbox.py` (aggregated inbox list/detail and Inspector),
-`palette.py`, `resource_views.py` (generic renderers for every surface and
-component in the resource view contract, including UiNode primitives and
-capability fallback), `view.py` (per-runtime `RuntimeViewState` and thread
+`palette.py`, `presentation.py` (the Flet-owned presentation manifest),
+`resource_views.py` (generic renderers for every surface and component from
+plain formatted fields), `view.py` (per-runtime `RuntimeViewState` and thread
 handoff), `controller.py` (project registry, runtime host, `FrontKernel`
 resource state, overlay state and intent routing), `projects.py`, `theme.py`,
 `widgets.py`, plus the shared design abstractions: `icons.py` (semantic

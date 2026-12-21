@@ -19,6 +19,7 @@ from typing import Any, cast
 import uuid
 
 from coco.agent.front_kernel import FrontKernel, KernelView
+from coco.agent.presentation import result_message
 from coco.agent.runtime.front import RuntimeView
 from coco.api.assembly import AssemblyRequest, ProjectRef
 from coco.api.front import (
@@ -26,7 +27,6 @@ from coco.api.front import (
     FrontSnapshot,
     ResourceSnapshotFrame,
     RuntimeRef,
-    ViewRefFrame,
 )
 from coco.api.models import EventKind
 from coco.api.resources import (
@@ -34,12 +34,11 @@ from coco.api.resources import (
     Resource,
     ResourceEvent,
     ResourceIntent,
-    ViewRef,
 )
 from coco.flet import keys as gui_keys
 from coco.flet.config import GuiConfig
+from coco.flet.presentation import FLET_MANIFEST
 from coco.flet.projects import ProjectEntry, ProjectRegistry, entry_for
-from coco.flet.render import GUI_CAPABILITIES
 from coco.flet.view import Dispatcher, FletRuntimeView
 from coco.flet.workspace import Workspace
 
@@ -99,10 +98,10 @@ def create_host(mode: str, view_factory: Callable[[RuntimeRef, Any], RuntimeView
     if mode == "process":
         from coco.agent.runtime.process import ProcessRuntimeHost
 
-        return ProcessRuntimeHost(view_factory, front="gui", capabilities=GUI_CAPABILITIES)
+        return ProcessRuntimeHost(view_factory)
     from coco.agent.runtime.local import LocalRuntimeHost
 
-    return LocalRuntimeHost(view_factory, front="gui", capabilities=GUI_CAPABILITIES)
+    return LocalRuntimeHost(view_factory)
 
 
 class FrontController:
@@ -131,7 +130,7 @@ class FrontController:
         self._host_factory = host_factory or create_host
         self.ports: dict[str, Any] = {}
         self.views: dict[str, FletRuntimeView] = {}
-        self.kernel = FrontKernel(GUI_CAPABILITIES)
+        self.kernel = FrontKernel(FLET_MANIFEST)
         self.runtime_order: list[str] = []
         self.hidden_runtimes: set[str] = set()
         self._runtime_projects: dict[str, ProjectEntry] = {}
@@ -385,16 +384,6 @@ class FrontController:
         return tuple(selected)
 
     @staticmethod
-    def _view_placement(view: Any) -> str:
-        for key in ("spec", "status"):
-            mapping = view.data.get(key)
-            if isinstance(mapping, Mapping):
-                placement = mapping.get("placement")
-                if placement in ("inline", "toast"):
-                    return str(placement)
-        return ""
-
-    @staticmethod
     def _view_dismissed(view: Any) -> bool:
         status = view.data.get("status")
         return bool(isinstance(status, Mapping) and status.get("dismissed"))
@@ -403,8 +392,7 @@ class FrontController:
         return tuple(
             item
             for item in self.kernel.views(runtime=runtime, surface="inline")
-            if self._view_placement(item.view) != "toast"
-            and not self._view_dismissed(item.view)
+            if not self._view_dismissed(item.view)
         )
 
     def consume_toasts(self) -> tuple[str, ...]:
@@ -414,8 +402,6 @@ class FrontController:
         messages: list[str] = []
         for item in self.kernel.aggregate("toast"):
             view = item.view
-            if self._view_placement(view) == "inline":
-                continue
             if self._view_dismissed(view):
                 continue
             version = view.data.get("resource_version", 0)
@@ -599,14 +585,6 @@ class FrontController:
         view.state.overlay_selected = 0
         self.notify()
 
-    def open_view_ref(self, runtime: str, ref: ViewRef) -> KernelView | None:
-        found = self.kernel.resolve_view_ref(ViewRefFrame(runtime=runtime, view=ref))
-        if found is None:
-            self.toast(f"(no view {ref.kind}/{ref.view})")
-            return None
-        self.open_overlay(runtime, found)
-        return found
-
     def toast(self, text: str) -> None:
         if not text:
             return
@@ -760,11 +738,10 @@ class FrontController:
         if state is not None:
             state.form_error = ""
             state.form_values = {}
-        if reply.notice:
-            self.toast(reply.notice)
-        if reply.view is not None:
-            self.open_view_ref(runtime, reply.view)
-        elif state is not None and state.overlay is not None:
+        message = result_message(reply.result)
+        if message:
+            self.toast(message)
+        if state is not None and state.overlay is not None:
             state.overlay = None
             state.overlay_search = ""
             state.overlay_selected = 0

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from coco.api.errors import ActionRejected, ContractViolation
 from coco.api.models import Event
-from coco.api.resources import ReconcileApi, Resource, ResourceIntent, ViewRef
+from coco.api.resources import ActionResult, ReconcileApi, Resource, ResourceIntent, ResourceRef
 
 if TYPE_CHECKING:
     from coco.api.context import Context
@@ -29,6 +29,7 @@ SESSION_OPEN = "sessions.open"
 SESSION_NEW = "sessions.new"
 SESSION_RENAMED = "sessions.renamed"
 SESSION_DELETED = "sessions.deleted"
+SESSION_COMPACTING = "sessions.compacting"
 
 _STATUS_DEFAULTS: dict[str, Any] = {
     "title": "",
@@ -190,12 +191,16 @@ class SessionController:
             self._ctx.request_resource_reconcile(self._kind, "", name)
 
     def set_compacting(self, session_id: str, active: bool) -> None:
-        """Record a background compaction marker on the session's projection."""
+        """Record a background compaction marker on the session's projection.
+
+        The update is resource-driven and announces its namespaced lifecycle
+        event; no UI callback is involved.
+        """
         snapshot = self._snapshots.get(session_id)
-        if snapshot is None:
-            return
-        snapshot["compacting"] = bool(active)
-        self._request_reconcile(session_id)
+        if snapshot is not None:
+            snapshot["compacting"] = bool(active)
+            self._request_reconcile(session_id)
+        self._emit(SESSION_COMPACTING, {"id": session_id, "active": bool(active)})
 
     # -- controller protocol -------------------------------------------------
 
@@ -215,7 +220,7 @@ class SessionController:
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         if action == "new":
             session_id = self._store.begin_new()
             self._reserved.add(session_id)
@@ -232,7 +237,10 @@ class SessionController:
             )
             self._emit(SESSION_NEW, {"id": session_id})
             self._emit(SESSION_OPEN, {"id": session_id})
-            return f"new session {session_id}"
+            return ActionResult(
+                result={"session": session_id, "created": True},
+                resources=(ResourceRef(kind=self._kind, name=session_id),),
+            )
         if resource is None:
             raise ActionRejected(f"action {action!r} needs a Session target")
         name = resource.metadata.name
@@ -242,7 +250,16 @@ class SessionController:
             }:
                 raise ActionRejected(f"no stored session {name!r}")
             self._emit(SESSION_OPEN, {"id": name})
-            return f"opened {name}"
+            return ActionResult(
+                result={"session": name, "opened": True},
+                resources=(
+                    ResourceRef(
+                        kind=resource.kind,
+                        namespace=resource.metadata.namespace,
+                        name=name,
+                    ),
+                ),
+            )
         if action == "rename":
             title = args.get("title")
             if not isinstance(title, str) or not title.strip():
@@ -269,7 +286,16 @@ class SessionController:
                 raise ActionRejected(reply.error)
             self._request_reconcile(name)
             self._emit(SESSION_RENAMED, {"id": name, "title": title.strip()})
-            return f"renamed {name}"
+            return ActionResult(
+                result={"session": name, "title": title.strip(), "renamed": True},
+                resources=(
+                    ResourceRef(
+                        kind=resource.kind,
+                        namespace=resource.metadata.namespace,
+                        name=name,
+                    ),
+                ),
+            )
         if action == "delete":
             try:
                 self._store.drop(name)
@@ -290,7 +316,16 @@ class SessionController:
                 raise ActionRejected(reply.error)
             await self._ctx.purge_resource_namespace(name)
             self._emit(SESSION_DELETED, {"id": name})
-            return f"deleted {name}"
+            return ActionResult(
+                result={"session": name, "deleted": True},
+                resources=(
+                    ResourceRef(
+                        kind=resource.kind,
+                        namespace=resource.metadata.namespace,
+                        name=name,
+                    ),
+                ),
+            )
         raise ActionRejected(f"unknown action {action!r} for a Session")
 
     async def on_deleted(self, resource: Resource) -> None:
@@ -315,6 +350,7 @@ class SessionController:
 
 
 __all__ = [
+    "SESSION_COMPACTING",
     "SESSION_DELETED",
     "SESSION_NEW",
     "SESSION_OPEN",

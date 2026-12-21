@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 
 from coco.api.errors import ResourceConflict, ResourceNotFound
-from coco.api.resources import UiCode, UiDiff, UiImage, UiText
 from coco.core.resources.store import (
     MemoryStore,
     SQLiteStore,
@@ -152,23 +151,17 @@ def test_list_filters_by_kind_namespace_and_since(store):
     assert rows == ()
 
 
-def test_ui_nodes_roundtrip_through_json_storage(store):
-    nodes = [
-        UiText(text="hi", format="markdown", tone="accent"),
-        UiCode(text="x=1", language="python"),
-        UiDiff(patch="-a\n+b", path="a.py"),
-        UiImage(path="p.png", alt="alt", mime="image/png"),
-    ]
-    row = store.create_row(_row("a", status={"nodes": nodes}))
+def test_plain_data_roundtrips_through_json_storage(store):
+    payload = {
+        "text": "hi",
+        "items": ["a", 1, True],
+        "nested": {"patch": "-a\n+b", "count": 2},
+    }
+    row = store.create_row(_row("a", status=payload))
     loaded = store.get_row("demo/Note", "", "a")
     assert loaded is not None
-    restored = loaded.status["nodes"]
-    assert len(restored) == len(row.status["nodes"]) == 4
-    assert isinstance(restored[0], UiText) and restored[0].format == "markdown"
-    assert isinstance(restored[1], UiCode) and restored[1].language == "python"
-    assert isinstance(restored[2], UiDiff) and restored[2].path == "a.py"
-    assert isinstance(restored[3], UiImage) and restored[3].mime == "image/png"
-    assert decode_json(encode_json({"x": nodes}))["x"][0] == nodes[0]
+    assert loaded.status == payload == row.status
+    assert decode_json(encode_json({"x": payload}))["x"] == payload
 
 
 def test_migration_audit_records_checksum_once(store):

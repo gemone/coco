@@ -15,22 +15,8 @@ status:
   headline: {type: text, default: ""}
   meta: {type: text, default: ""}
   detail: {type: text, default: ""}
-  body: {type: nodes, default: []}
+  body: {type: text, default: ""}
   failed: {type: bool, default: false}
   duration: {type: float, nullable: true, default: null}
   syntax: {type: text, default: ""}
-views:
-  inline:
-    surface: inline
-    component: inline
-    role: tool
-    tone: neutral
-    headline: "{status.headline}"
-    meta: "{status.meta}"
-    detail: "{status.detail}"
-    body: "{status.body}"
-    format: nodes
-    failed: "{status.failed}"
-    duration: "{status.duration}"
-    syntax: "{status.syntax}"
 actions: {}

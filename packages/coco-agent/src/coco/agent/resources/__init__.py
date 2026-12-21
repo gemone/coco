@@ -24,8 +24,7 @@ import anyio
 from coco.api.context import Context
 from coco.api.errors import ActionRejected, ResourceConflict
 from coco.api.models import Event, Session, ToolCall
-from coco.api.resources import ReconcileApi, Resource, ResourceIntent, ViewRef
-from coco.api.ui import UiCode, UiDiff, UiNode, UiText
+from coco.api.resources import ActionResult, ReconcileApi, Resource, ResourceIntent, ResourceRef
 
 #: Bus event kinds the driver observes when a resource action names a turn
 #: operation it owns (the driver holds the cancel scope around the turn).
@@ -63,20 +62,6 @@ class _RailView(Protocol):
     detail: str
     duration: float | None
     syntax: str
-    content: tuple[UiNode, ...]
-
-
-def _view_nodes(view: _RailView) -> tuple[UiNode, ...]:
-    """The structured body nodes a tool display carries, without capability loss."""
-    if view.content:
-        return tuple(view.content)
-    if view.body is None:
-        return ()
-    if view.syntax == "diff":
-        return (UiDiff(view.body),)
-    if view.syntax:
-        return (UiCode(view.body, view.syntax),)
-    return (UiText(view.body),)
 
 
 def _args_headline(tool: str, arguments: Mapping[str, Any]) -> str:
@@ -521,7 +506,7 @@ class AgentProjection:
             failed = bool(view.failed)
             syntax = view.syntax
             used_duration = view.duration if view.duration is not None else duration
-            nodes = _view_nodes(view)
+            body = view.body or ""
         else:
             headline = _args_headline(tool, arguments)
             meta = ""
@@ -529,7 +514,7 @@ class AgentProjection:
             failed = bool(result is not None and _error_result(result))
             syntax = "text" if result else ""
             used_duration = duration
-            nodes = (UiText(result),) if result else ()
+            body = result or ""
         if phase == "failed" or forced_failed:
             failed = True
         return {
@@ -537,7 +522,7 @@ class AgentProjection:
             "headline": headline,
             "meta": meta,
             "detail": detail,
-            "body": nodes,
+            "body": body,
             "failed": failed,
             "duration": None if used_duration is None else float(used_duration),
             "syntax": syntax,
@@ -661,14 +646,13 @@ class AgentProjection:
         if snapshot is not None:
             turn_number = snapshot.name.removeprefix("turn-")
         self._changes[(session.id, name)] = turn_number
-        patch_nodes: tuple[UiNode, ...] = (UiDiff(diff, path=path),) if diff else ()
         spec = {
             "session": session.id,
             "path": path,
             "verb": verb,
             "added": added,
             "removed": removed,
-            "patch": patch_nodes,
+            "patch": diff,
             "order": seq,
         }
         with contextlib.suppress(Exception):
@@ -787,7 +771,7 @@ class AgentProjection:
             "session": namespace,
             "call": call.id,
             "tool": call.name,
-            "preview": (UiText(question),),
+            "preview": question,
             "facts": {
                 "cwd": str(getattr(ctx, "root", "") or ""),
                 "read_only": bool(read_only),
@@ -834,7 +818,7 @@ class _BaseController:
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del resource, args, api
         raise ActionRejected(f"unknown action {action!r}")
 
@@ -856,7 +840,7 @@ class TurnController(_BaseController):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del args
         if action != "cancel":
             raise ActionRejected(f"unknown action {action!r} for a Turn")
@@ -873,7 +857,16 @@ class TurnController(_BaseController):
             await api.status(dict(updated))
         except ResourceConflict as exc:
             raise ActionRejected(str(exc)) from None
-        return "cancelling turn"
+        return ActionResult(
+            result={"turn": name, "state": "stopped"},
+            resources=(
+                ResourceRef(
+                    kind=resource.kind,
+                    namespace=namespace,
+                    name=name,
+                ),
+            ),
+        )
 
     async def on_deleted(self, resource: Resource) -> None:
         self._projection.forget(
@@ -953,7 +946,7 @@ class ApprovalController(_BaseController):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del args
         decision = _APPROVAL_DECISIONS.get(action)
         if decision is None:

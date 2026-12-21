@@ -141,8 +141,11 @@ class RuntimeViewState:
         self.on_show_more = on_show_more
 
         #: Local ``status.yaml`` layout and runtime chrome.
-        self.status_left: tuple[str, ...] = ("model", "review")
-        self.status_right: tuple[str, ...] = ("ctx", "tok", "state")
+        from coco.agent import statusbar
+
+        left, right, _ = statusbar.read()
+        self.status_left: tuple[str, ...] = left
+        self.status_right: tuple[str, ...] = right
         self.session: str | None = ref.session
         self.title = ""
         self.error: str | None = None
@@ -195,8 +198,6 @@ class RuntimeViewState:
             self.ref = snapshot.ref
             if snapshot.ref.session:
                 self.session = snapshot.ref.session
-        self.status_left = tuple(snapshot.status_left)
-        self.status_right = tuple(snapshot.status_right)
         self.connected = True
         if snapshot.error:
             self.error = snapshot.error

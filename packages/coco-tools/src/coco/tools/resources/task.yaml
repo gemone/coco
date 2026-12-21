@@ -14,37 +14,5 @@ status:
   started_at: {type: timestamp, nullable: true, default: null}
   finished_at: {type: timestamp, nullable: true, default: null}
   log_tail: {type: text, default: ""}
-views:
-  inspector:
-    surface: inspector
-    component: inspector
-    title: "{spec.command}"
-    fields:
-      - {label: state, bind: "{status.state}", format: plain}
-      - {label: exit code, bind: "{status.exit_code}", format: plain}
-      - {label: cwd, bind: "{spec.cwd}", format: plain}
-      - {label: session, bind: "{spec.session}", format: plain}
-      - {label: started, bind: "{status.started_at}", format: timestamp}
-      - {label: finished, bind: "{status.finished_at}", format: timestamp}
-    tables: []
-    nodes: "{status.log_tail}"
-  inbox:
-    surface: inbox
-    component: inbox
-    when: {path: status.state, equals: running}
-    category: decision
-    title: "task {spec.command}"
-    summary: "{status.state}"
-    detail: "{status.log_tail}"
-    actions: [stop]
-  inbox-failed:
-    surface: inbox
-    component: inbox
-    when: {path: status.state, equals: failed}
-    category: failed
-    title: "task failed: {spec.command}"
-    summary: "{status.log_tail}"
-    detail: "{status.log_tail}"
-    actions: []
 actions:
-  stop: {label: stop, tone: error}
+  stop: {}

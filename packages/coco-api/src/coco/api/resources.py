@@ -1,16 +1,16 @@
 """The declarative resource contract.
 
 A resource definition describes one kind of plugin-visible state: its scope
-and retention, the closed schema of ``spec`` and ``status``, the views a front
-projects from it, the actions a front can send back, and the immutable spec
-paths. Plugins declare definitions as YAML inside their distribution; the core
-normalizes them into these frozen data classes, validates them at plan time and
-serves resources through the resource runtime.
+and retention, the closed schema of ``spec`` and ``status``, the actions a
+client can send, and the immutable spec paths. Plugins declare definitions as
+YAML inside their distribution; the core normalizes them into these frozen
+data classes, validates them at plan time and serves resources through the
+resource runtime.
 
-Views are data and rendering is a frontend primitive. The projection function
-here is deterministic: the same definition, resources, capabilities and
-context produce the same :class:`ProjectedView` values in every front. Display
-is never authoritative -- the stored resource is.
+The contract is presentation-free: definitions expose fields and action input
+schemas only, and instances carry plain metadata, spec and status data. Every
+user interface consumes resources over the runtime protocol and owns its own
+presentation, formatting and navigation.
 """
 
 from __future__ import annotations
@@ -19,29 +19,15 @@ import copy
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields as dataclass_fields
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 from coco.api.errors import ResourceValidationError
-from coco.api.ui import (
-    UiCode,
-    UiDiff,
-    UiCapabilities,
-    UiImage,
-    UiNode,
-    UiText,
-    UiTone,
-    adapt_nodes,
-)
 
 Scope = Literal["session", "assembly", "user"]
 Retention = Literal["ephemeral", "session", "durable"]
-Surface = Literal["bar", "overlay", "inline", "toast", "status", "inspector", "inbox"]
-Component = Literal[
-    "list", "form", "detail", "bar", "inline", "status", "inspector", "inbox"
-]
 FieldType = Literal[
     "text",
     "int",
@@ -54,44 +40,13 @@ FieldType = Literal[
     "list",
     "mapping",
     "section",
-    "nodes",
-]
-ViewFormat = Literal[
-    "plain",
-    "markdown",
-    "code",
-    "diff",
-    "image",
-    "nodes",
-    "timestamp",
-    "duration",
-    "bytes",
-    "tokens",
 ]
 IntentOp = Literal["create", "update", "patch", "delete", "action"]
 EventOp = Literal["added", "modified", "deleted"]
+CommandLevel = Literal["info", "warning", "error"]
 
 SCOPES: tuple[str, ...] = ("session", "assembly", "user")
 RETENTIONS: tuple[str, ...] = ("ephemeral", "session", "durable")
-SURFACES: tuple[str, ...] = (
-    "bar",
-    "overlay",
-    "inline",
-    "toast",
-    "status",
-    "inspector",
-    "inbox",
-)
-COMPONENTS: tuple[str, ...] = (
-    "list",
-    "form",
-    "detail",
-    "bar",
-    "inline",
-    "status",
-    "inspector",
-    "inbox",
-)
 FIELD_TYPES: tuple[str, ...] = (
     "text",
     "int",
@@ -104,19 +59,6 @@ FIELD_TYPES: tuple[str, ...] = (
     "list",
     "mapping",
     "section",
-    "nodes",
-)
-VIEW_FORMATS: tuple[str, ...] = (
-    "plain",
-    "markdown",
-    "code",
-    "diff",
-    "image",
-    "nodes",
-    "timestamp",
-    "duration",
-    "bytes",
-    "tokens",
 )
 
 #: Allowed (scope, retention) pairs. The definition declares both; the pair
@@ -217,7 +159,7 @@ def schema_hash(schema: SchemaSpec) -> str:
     """SHA-256 of the normalized spec/status field definitions only.
 
     Field names, types, required/nullable flags, defaults, constraints and
-    nested definitions participate. Views, action labels and prose do not.
+    nested definitions participate. Actions, immutable paths and prose do not.
     """
     encoded = json.dumps(
         schema.canonical(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -227,12 +169,14 @@ def schema_hash(schema: SchemaSpec) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ActionSpec:
-    """One action declared by a resource definition."""
+    """One action declared by a resource definition.
+
+    Actions are machine semantics only: a name, whether it targets the kind
+    itself or one instance, the static arguments merged into every call, and
+    the closed input schema used to validate provided arguments.
+    """
 
     name: str
-    label: str = ""
-    tone: UiTone = "neutral"
-    key: str = ""
     kind_level: bool = False
     args: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     input: tuple[FieldSpec, ...] = ()
@@ -242,36 +186,37 @@ class ActionSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class Condition:
-    """A single-path condition: truthiness, or equality when ``equals`` is set."""
+class ResourceRef:
+    """Identity reference to one resource instance."""
 
-    path: str
-    equals: Any = MISSING
+    kind: str
+    namespace: str = ""
+    name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
-class ViewSpec:
-    """One normalized view of a definition.
+class CommandResult:
+    """The domain result of a Command invocation.
 
-    ``config`` is a frozen, wire-safe mapping holding the component-specific
-    fields after normalization. The convenience properties below read the
-    common ones.
+    UIs decide how to present the level and text; the runtime only carries
+    the structured value.
     """
 
-    name: str
-    surface: Surface
-    component: Component
-    config: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    level: CommandLevel = "info"
+    text: str = ""
 
-    @property
-    def title(self) -> str:
-        value = self.config.get("title", "")
-        return value if isinstance(value, str) else ""
 
-    @property
-    def when(self) -> Condition | None:
-        value = self.config.get("when")
-        return value if isinstance(value, Condition) else None
+@dataclass(frozen=True, slots=True)
+class ActionResult:
+    """A controller's domain result for one action.
+
+    ``result`` is an optional wire-safe payload (for example a
+    :class:`CommandResult`); ``resources`` names resources affected by the
+    action.
+    """
+
+    result: Any = None
+    resources: tuple[ResourceRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +228,6 @@ class ResourceDefinition:
     scope: Scope
     retention: Retention
     schema: SchemaSpec
-    views: tuple[ViewSpec, ...]
     actions: tuple[ActionSpec, ...]
     immutable: frozenset[str]
     concurrency: int = 1
@@ -300,12 +244,6 @@ class ResourceDefinition:
 
     def action(self, name: str) -> ActionSpec | None:
         for item in self.actions:
-            if item.name == name:
-                return item
-        return None
-
-    def view(self, name: str) -> ViewSpec | None:
-        for item in self.views:
             if item.name == name:
                 return item
         return None
@@ -355,25 +293,21 @@ class ResourceIntent:
 
 
 @dataclass(frozen=True, slots=True)
-class ViewRef:
-    """A frontend-mountable reference to one view or collection."""
-
-    kind: str
-    view: str
-    namespace: str = ""
-    name: str = ""
-    payload: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True, slots=True)
 class IntentReply:
-    """The outcome of one :class:`ResourceIntent`."""
+    """The outcome of one :class:`ResourceIntent`.
+
+    Failures carry a readable ``error`` message plus machine-readable
+    ``error_code`` and optional ``error_field``. Successes may carry a
+    domain ``result`` payload and references to affected ``resources``.
+    """
 
     request_id: str
     ok: bool
     error: str = ""
-    notice: str = ""
-    view: ViewRef | None = None
+    error_code: str = ""
+    error_field: str = ""
+    result: Any = None
+    resources: tuple[ResourceRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,7 +330,7 @@ class ResourceController(Protocol):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None: ...
+    ) -> ActionResult | CommandResult | Mapping[str, Any] | str | None: ...
 
     async def on_deleted(self, resource: Resource) -> None: ...
 
@@ -466,14 +400,6 @@ class ResourceApi(Protocol):
 
 def _json_safe(value: Any) -> Any:
     """Convert a schema value into a deterministic JSON-safe form."""
-    if isinstance(value, UiText):
-        return {"node": "text", "text": value.text, "format": value.format, "tone": value.tone}
-    if isinstance(value, UiCode):
-        return {"node": "code", "text": value.text, "language": value.language}
-    if isinstance(value, UiDiff):
-        return {"node": "diff", "patch": value.patch, "path": value.path}
-    if isinstance(value, UiImage):
-        return {"node": "image", "path": value.path, "alt": value.alt, "mime": value.mime}
     if isinstance(value, Mapping):
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -683,27 +609,6 @@ def normalize_schema_fields(raw: Any, *, where: str) -> tuple[FieldSpec, ...]:
     return tuple(out)
 
 
-def _lookup(mapping: Mapping[str, Any], path: str) -> Any:
-    current: Any = mapping
-    for segment in path.split("."):
-        if not isinstance(current, Mapping) or segment not in current:
-            return MISSING
-        current = current[segment]
-    return current
-
-
-def _assign(mapping: dict[str, Any], path: str, value: Any) -> None:
-    parts = path.split(".")
-    current = mapping
-    for segment in parts[:-1]:
-        child = current.get(segment)
-        if not isinstance(child, dict):
-            child = {}
-            current[segment] = child
-        current = child
-    current[parts[-1]] = value
-
-
 def _validate_single(spec: FieldSpec, value: Any, *, path: str) -> Any:
     """Validate one value against one field spec; return a normalized copy."""
     if value is None:
@@ -778,17 +683,6 @@ def _validate_single(spec: FieldSpec, value: Any, *, path: str) -> Any:
         if not isinstance(value, Mapping):
             raise ResourceValidationError(f"{path}: expected mapping")
         return validate_fields(spec.fields, value, where=path)
-    if kind == "nodes":
-        if not isinstance(value, (list, tuple)):
-            raise ResourceValidationError(f"{path}: expected a tuple of UiNode")
-        out_nodes: list[UiNode] = []
-        for index, item in enumerate(value):
-            if not isinstance(item, (UiText, UiCode, UiDiff, UiImage)):
-                raise ResourceValidationError(
-                    f"{path}[{index}]: expected a UiNode (text, code, diff or image)"
-                )
-            out_nodes.append(item)
-        return tuple(out_nodes)
     raise ResourceValidationError(f"{path}: unsupported field type {kind!r}")
 
 
@@ -856,477 +750,3 @@ def validate_action_args(
     if provided:
         merged.update(provided)
     return validate_fields(action.input, merged, where="args")
-
-
-# --- projection --------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class ProjectionContext:
-    """Frontend-independent runtime context used while projecting views."""
-
-    session: str = ""
-    model: str = ""
-    profile: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class ProjectedView:
-    """One view value projected from a definition and its resources.
-
-    ``data`` holds the component fields with bindings resolved. For collection
-    views (``list``) it carries ``rows``; for per-resource views it carries the
-    bound fields for that resource.
-    """
-
-    kind: str
-    view: str
-    surface: Surface
-    component: Component
-    namespace: str
-    name: str
-    title: str
-    data: Mapping[str, Any]
-    context: ProjectionContext = field(default_factory=ProjectionContext)
-
-    @property
-    def payload(self) -> Mapping[str, Any]:
-        return self.data
-
-
-_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
-_PATH = re.compile(r"^(?:spec|status)(?:\.[A-Za-z_][A-Za-z0-9_-]*)+$")
-
-
-def validate_binding_path(path: str) -> tuple[str, str]:
-    """Validate and split ``spec.a.b`` / ``status.a``; return (root, subpath)."""
-    if not _PATH.fullmatch(path):
-        raise ResourceValidationError(
-            f"binding path {path!r} must start with spec. or status. and use mapping keys"
-        )
-    root, _, rest = path.partition(".")
-    return root, rest
-
-
-def binding_paths(template: Any) -> tuple[str, ...]:
-    """Every ``{spec.x}`` / ``{status.x}`` path a binding string references."""
-    if not isinstance(template, str):
-        return ()
-    return tuple(match.group(1).strip() for match in _PLACEHOLDER.finditer(template))
-
-
-def binding_references(template: Any) -> tuple[str, ...]:
-    """Validate a binding template and return its referenced paths."""
-    paths = binding_paths(template)
-    if not paths:
-        raise ResourceValidationError(f"binding {template!r} contains no path placeholder")
-    for raw in paths:
-        validate_binding_path(raw)
-    return tuple(raw for raw in paths)
-
-
-def _lookup_resource(resource: Resource, path: str) -> Any:
-    root, subpath = validate_binding_path(path)
-    source = resource.spec if root == "spec" else resource.status
-    value = _lookup(source, subpath)
-    return None if value is MISSING else value
-
-
-def bind_value(template: Any, resource: Resource) -> Any:
-    """Resolve a binding template against one resource.
-
-    A template that is exactly one placeholder returns the raw value (keeping
-    numbers, booleans, nodes and lists intact). A mixed template substitutes
-    each placeholder with its text form.
-    """
-    if not isinstance(template, str):
-        return template
-    paths = binding_paths(template)
-    if not paths:
-        return template
-    exact = _PLACEHOLDER.fullmatch(template)
-    if exact is not None:
-        return _lookup_resource(resource, exact.group(1).strip())
-    return _PLACEHOLDER.sub(
-        lambda match: _value_text(_lookup_resource(resource, match.group(1).strip())),
-        template,
-    )
-
-
-def _value_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (list, tuple)):
-        return ", ".join(_value_text(item) for item in value)
-    if isinstance(value, Mapping):
-        return json.dumps(_json_safe(value), ensure_ascii=False, sort_keys=True)
-    return str(value)
-
-
-def evaluate_condition(condition: Condition | None, resource: Resource) -> bool:
-    """Evaluate a single-path truthiness or equality condition."""
-    if condition is None:
-        return True
-    value = _lookup_resource(resource, condition.path)
-    if condition.equals is MISSING:
-        return bool(value)
-    return value == condition.equals
-
-
-def _capabilities(capabilities: Any) -> Any:
-    if capabilities is None:
-        return UiCapabilities(front="fallback")
-    return capabilities
-
-
-def _resolve_binding(
-    template: Any,
-    resource: Resource,
-    capabilities: Any,
-    *,
-    fmt: str | None = None,
-) -> Any:
-    value = bind_value(template, resource)
-    if fmt == "nodes":
-        if value is None:
-            nodes: tuple[Any, ...] = ()
-        elif isinstance(value, (UiText, UiCode, UiDiff, UiImage)):
-            nodes = (value,)
-        elif isinstance(value, (list, tuple)):
-            nodes = tuple(value)
-        else:
-            nodes = (UiText(_value_text(value)),)
-        return adapt_nodes(nodes, _capabilities(capabilities))
-    if isinstance(value, (list, tuple)) and all(
-        isinstance(item, (UiText, UiCode, UiDiff, UiImage)) for item in value
-    ):
-        return adapt_nodes(value, _capabilities(capabilities))
-    return value
-
-
-def _resolve_text(value: Any, resource: Resource, capabilities: Any) -> Any:
-    if isinstance(value, str):
-        if binding_paths(value):
-            return _resolve_binding(value, resource, capabilities)
-        return value
-    if isinstance(value, Mapping):
-        return MappingProxyType(
-            {key: _resolve_text(item, resource, capabilities) for key, item in value.items()}
-        )
-    if isinstance(value, tuple):
-        return tuple(_resolve_text(item, resource, capabilities) for item in value)
-    return value
-
-
-def _action_ref(definition: ResourceDefinition, name: str) -> Mapping[str, Any]:
-    action = definition.action(name)
-    if action is None:
-        return MappingProxyType({"name": name, "label": name, "tone": "neutral", "key": "", "kind_level": False})
-    return MappingProxyType(
-        {
-            "name": action.name,
-            "label": action.label or action.name,
-            "tone": action.tone,
-            "key": action.key,
-            "kind_level": action.kind_level,
-            "input": tuple(item.name for item in action.input),
-        }
-    )
-
-
-def _project_field(
-    raw: Mapping[str, Any],
-    resource: Resource,
-    capabilities: Any,
-    *,
-    default_format: str = "plain",
-) -> Mapping[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in raw.items():
-        if key in ("bind", "when"):
-            continue
-        out[key] = _resolve_text(value, resource, capabilities)
-    bind = raw.get("bind")
-    fmt = raw.get("format", default_format)
-    out["format"] = fmt
-    if bind is not None:
-        out["value"] = _resolve_binding(bind, resource, capabilities, fmt=fmt)
-    elif "value" in raw:
-        # Static values still pass through capability adaptation.
-        value = raw["value"]
-        if fmt == "nodes" and isinstance(value, (list, tuple)):
-            out["value"] = adapt_nodes(value, _capabilities(capabilities))
-    return MappingProxyType(out)
-
-
-def _project_list(
-    definition: ResourceDefinition,
-    view: ViewSpec,
-    resources: Sequence[Resource],
-    capabilities: Any,
-    context: ProjectionContext,
-) -> ProjectedView:
-    config = view.config
-    condition = view.when
-    matched = [item for item in resources if evaluate_condition(condition, item)]
-    columns = tuple(config.get("columns", ()))
-    rows: list[Mapping[str, Any]] = []
-    for resource in matched:
-        cells = tuple(
-            _project_field(column, resource, capabilities) for column in columns
-        )
-        values = {
-            str(column.get("label", "")): cell.get("value")
-            for column, cell in zip(columns, cells, strict=True)
-        }
-        rows.append(
-            MappingProxyType(
-                {
-                    "namespace": resource.metadata.namespace,
-                    "name": resource.metadata.name,
-                    "uid": resource.metadata.uid,
-                    "resource_version": resource.metadata.resource_version,
-                    "generation": resource.metadata.generation,
-                    "cells": cells,
-                    "values": MappingProxyType(values),
-                    "spec": resource.spec,
-                    "status": resource.status,
-                    "current": _is_current(view, resource, context),
-                }
-            )
-        )
-    namespace = ""
-    namespaces = {row["namespace"] for row in rows}
-    if len(namespaces) == 1:
-        namespace = next(iter(namespaces))
-    kind_actions = tuple(
-        _action_ref(definition, name) for name in config.get("kind_actions", ())
-    )
-    row_action = config.get("row_action")
-    data = MappingProxyType(
-        {
-            "title": _resolve_text(config.get("title", ""), resources[0] if resources else _EMPTY_RESOURCE, capabilities),
-            "columns": tuple(
-                MappingProxyType(
-                    {
-                        key: _resolve_text(value, resources[0] if resources else _EMPTY_RESOURCE, capabilities)
-                        if key not in ("bind", "format")
-                        else value
-                        for key, value in column.items()
-                    }
-                )
-                for column in columns
-            ),
-            "rows": tuple(rows),
-            "search": bool(config.get("search", False)),
-            "row_action": _action_ref(definition, row_action) if row_action else None,
-            "kind_actions": kind_actions,
-            "actions": kind_actions,
-            "empty": config.get("empty", ""),
-            "kind": definition.type,
-            "view": view.name,
-        }
-    )
-    return ProjectedView(
-        kind=definition.type,
-        view=view.name,
-        surface=view.surface,
-        component=view.component,
-        namespace=namespace,
-        name="",
-        title=_resolve_text(config.get("title", ""), resources[0] if resources else _EMPTY_RESOURCE, capabilities)
-        if isinstance(config.get("title"), str)
-        else "",
-        data=data,
-        context=context,
-    )
-
-
-_EMPTY_META = ObjectMeta()
-_EMPTY_RESOURCE = Resource(kind="", metadata=_EMPTY_META)
-
-
-def _namespace_of(resource: Resource) -> str:
-    return resource.metadata.namespace
-
-
-def _name_of(resource: Resource) -> str:
-    return resource.metadata.name
-
-
-def _is_current(view: ViewSpec, resource: Resource, context: ProjectionContext) -> bool:
-    del view
-    current = resource.status.get("current")
-    if isinstance(current, bool):
-        return current
-    if context.model and (
-        resource.metadata.name == context.model
-        or resource.status.get("model") == context.model
-    ):
-        return True
-    return bool(
-        context.profile
-        and (
-            resource.metadata.name == context.profile
-            or resource.status.get("profile") == context.profile
-            or current == context.profile
-        )
-    )
-
-
-def _project_one(
-    definition: ResourceDefinition,
-    view: ViewSpec,
-    resource: Resource,
-    capabilities: Any,
-    context: ProjectionContext,
-) -> ProjectedView:
-    config = view.config
-    namespace = _namespace_of(resource)
-    name = _name_of(resource)
-    component = view.component
-    data: dict[str, Any] = {
-        "kind": definition.type,
-        "view": view.name,
-        "namespace": namespace,
-        "name": name,
-        "uid": resource.metadata.uid,
-        "resource_version": resource.metadata.resource_version,
-        "generation": resource.metadata.generation,
-        "spec": resource.spec,
-        "status": resource.status,
-    }
-    if component == "form":
-        fields_out = tuple(
-            _project_field(item, resource, capabilities) for item in config.get("fields", ())
-        )
-        data["fields"] = fields_out
-        data["body"] = _resolve_text(config.get("body", ""), resource, capabilities)
-        submit = config.get("submit_action")
-        data["submit_action"] = _action_ref(definition, submit) if submit else None
-    elif component == "detail":
-        sections = []
-        for section in config.get("sections", ()):
-            section_fields = tuple(
-                _project_field(item, resource, capabilities)
-                for item in section.get("fields", ())
-            )
-            sections.append(
-                MappingProxyType(
-                    {
-                        "title": _resolve_text(section.get("title", ""), resource, capabilities),
-                        "fields": section_fields,
-                    }
-                )
-            )
-        data["sections"] = tuple(sections)
-    elif component == "bar":
-        data["question"] = _resolve_text(config.get("question", ""), resource, capabilities)
-        data["body"] = _resolve_text(config.get("body", ""), resource, capabilities)
-        actions = config.get("actions", ())
-        data["actions"] = tuple(
-            _action_ref(definition, item) if isinstance(item, str) else MappingProxyType(dict(item))
-            for item in actions
-        )
-    elif component == "inline":
-        for key in ("role", "tone"):
-            data[key] = _resolve_text(config.get(key, ""), resource, capabilities)
-        for key in ("headline", "meta", "detail", "syntax"):
-            data[key] = _resolve_text(config.get(key, ""), resource, capabilities)
-        body = config.get("body")
-        if body is not None:
-            fmt = config.get("format", "nodes")
-            data["body"] = _resolve_binding(body, resource, capabilities, fmt=fmt)
-        else:
-            data["body"] = None
-        for key in ("failed", "duration"):
-            value = config.get(key)
-            if isinstance(value, str) and binding_paths(value):
-                data[key] = _resolve_binding(value, resource, capabilities)
-            else:
-                data[key] = value
-    elif component == "status":
-        for key in ("label", "value"):
-            raw = config.get(key, "")
-            data[key] = _resolve_text(raw, resource, capabilities)
-        data["tone"] = _resolve_text(config.get("tone", "neutral"), resource, capabilities)
-        data["slot"] = _resolve_text(config.get("slot", "segment"), resource, capabilities)
-        data["order"] = _resolve_text(config.get("order", 0), resource, capabilities)
-    elif component == "inspector":
-        data["fields"] = tuple(
-            _project_field(item, resource, capabilities)
-            for item in config.get("fields", ())
-        )
-        data["tables"] = tuple(
-            _resolve_text(item, resource, capabilities) for item in config.get("tables", ())
-        )
-        body = config.get("nodes")
-        if body is not None:
-            data["nodes"] = (
-                _resolve_binding(body, resource, capabilities, fmt="nodes")
-                if isinstance(body, str)
-                else adapt_nodes(body, capabilities)
-            )
-        else:
-            data["nodes"] = ()
-    elif component == "inbox":
-        for key in ("category", "title", "summary", "detail"):
-            raw = config.get(key, "")
-            data[key] = _resolve_text(raw, resource, capabilities)
-        actions = config.get("actions", ())
-        data["actions"] = tuple(
-            _action_ref(definition, item) if isinstance(item, str) else MappingProxyType(dict(item))
-            for item in actions
-        )
-    else:
-        for key, value in config.items():
-            data[key] = _resolve_text(value, resource, capabilities)
-    return ProjectedView(
-        kind=definition.type,
-        view=view.name,
-        surface=view.surface,
-        component=view.component,
-        namespace=namespace,
-        name=name,
-        title=_resolve_text(config.get("title", ""), resource, capabilities)
-        if isinstance(config.get("title"), str)
-        else "",
-        data=MappingProxyType(data),
-        context=context,
-    )
-
-
-def project(
-    definition: ResourceDefinition,
-    resources: Iterable[Resource],
-    capabilities: Any,
-    context: ProjectionContext | None = None,
-) -> tuple[ProjectedView, ...]:
-    """Project a definition's views over resources deterministically.
-
-    Collection (``list``) views produce one projected view carrying every
-    matching resource as a row. Other components project once per resource.
-    Resources are ordered by identity; views keep declaration order. Bindings
-    are resolved and ``nodes`` values degrade through the front's capabilities.
-    """
-    context = context or ProjectionContext()
-    ordered = sorted(resources, key=lambda item: (_namespace_of(item), _name_of(item)))
-    output: list[ProjectedView] = []
-    for view in definition.views:
-        if view.component == "list":
-            output.append(
-                _project_list(definition, view, ordered, capabilities, context)
-            )
-            continue
-        condition = view.when
-        for resource in ordered:
-            if not evaluate_condition(condition, resource):
-                continue
-            output.append(
-                _project_one(definition, view, resource, capabilities, context)
-            )
-    return tuple(output)

@@ -176,11 +176,8 @@ async def _publish_status(ctx: Context, enabled: bool) -> None:
         return
     spec = {
         "id": _STATUS_ID,
-        "label": "monitor",
         "value": "on" if enabled else "off",
-        "tone": "accent" if enabled else "muted",
-        "slot": "badge",
-        "order": 13,
+        "active": enabled,
     }
     try:
         reply = await apply(
@@ -206,19 +203,16 @@ async def _publish_status(ctx: Context, enabled: bool) -> None:
         return
 
 
-async def _publish_notice(
-    ctx: Context, *, tone: str, text: str, placement: str = "inline"
-) -> None:
+async def _publish_notice(ctx: Context, *, level: str, text: str) -> None:
     """Publish one generic notice through the resource API, best effort."""
     apply = getattr(ctx, "apply_resource_intent", None)
     if apply is None:
         return
     spec = {
-        "tone": tone,
+        "level": level,
         "text": text,
         "source": "monitor",
         "session": None,
-        "placement": placement,
         "dismissed": False,
     }
     try:
@@ -310,10 +304,10 @@ class MonitorModel(FacadePlugin):
         with contextlib.suppress(Exception):
             self._ctx.emit(Event(kind=kind, detail=detail))
 
-    async def _notice(self, *, tone: str, text: str) -> None:
+    async def _notice(self, *, level: str, text: str) -> None:
         """Report a monitor outcome as a generic notice, best effort."""
         if self._ctx is not None:
-            await _publish_notice(self._ctx, tone=tone, text=text)
+            await _publish_notice(self._ctx, level=level, text=text)
 
     async def complete(
         self,
@@ -355,7 +349,7 @@ class MonitorModel(FacadePlugin):
                 EventKind.GUARD,
                 {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
             )
-            await self._notice(tone="warning", text="monitor review failed")
+            await self._notice(level="warning", text="monitor review failed")
             return reply
         if direction is None:
             self._emit(
@@ -369,7 +363,7 @@ class MonitorModel(FacadePlugin):
                 {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
             )
             await self._notice(
-                tone="warning", text="monitor discarded an invalid direction"
+                level="warning", text="monitor discarded an invalid direction"
             )
             return reply
         self._emit(
@@ -385,7 +379,7 @@ class MonitorModel(FacadePlugin):
             EventKind.CORRECTION,
             {"text": direction, "reason": "monitor_direction"},
         )
-        await self._notice(tone="info", text=f"monitor direction: {direction}")
+        await self._notice(level="info", text=f"monitor direction: {direction}")
         try:
             return await complete_with_policy(
                 self._inner(),

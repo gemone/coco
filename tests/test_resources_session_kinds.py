@@ -21,14 +21,16 @@ from coco.api.hooks import hookimpl
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, ModelSpec
+from coco.agent.presentation import ProjectionContext, project
+from coco.agent.tui_presentation import TUI_MANIFEST
+from coco.flet.presentation import FLET_MANIFEST
 from coco.api.resources import (
+    ActionResult,
     IntentReply,
     ObjectMeta,
-    ProjectionContext,
     Resource,
     ResourceDefinition,
     ResourceIntent,
-    project,
 )
 from coco.api.sessions import Sessions
 from coco.api.tasks import (
@@ -38,7 +40,6 @@ from coco.api.tasks import (
     TaskInfo,
 )
 from coco.api.tools import Tool, ToolPlugin
-from coco.api.ui import UiCapabilities, UiDiff, UiText
 from coco.core.bus import EventBus
 from coco.core.resolve import solve
 from coco.core.resources.definitions import load_plugin_resources
@@ -132,15 +133,25 @@ def test_catalog_definitions_declare_scope_retention_views_and_actions():
     }
     assert {a.name for a in defs["Task"].actions} == {"stop"}
     assert defs["ToolCall"].actions == ()
-    # inbox declarations: Approval, Task and Turn's error state.
-    for kind in ("Approval", "Task"):
-        assert any(view.surface == "inbox" for view in defs[kind].views), kind
-    turn_inbox = [view for view in defs["Turn"].views if view.surface == "inbox"]
-    assert len(turn_inbox) == 1
-    condition = turn_inbox[0].when
-    assert condition is not None
-    assert condition.path == "status.state"
-    assert condition.equals == "error"
+    # Definitions are field-only; UI manifests own the inbox declarations.
+    for kind in defs:
+        assert not hasattr(defs[kind], "views")
+    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
+        for kind in ("Approval", "Task"):
+            assert any(
+                view.surface == "inbox"
+                for view in manifest.views_for(defs[kind].type)
+            ), kind
+        turn_inbox = [
+            view
+            for view in manifest.views_for(defs["Turn"].type)
+            if view.surface == "inbox"
+        ]
+        assert len(turn_inbox) == 1
+        condition = turn_inbox[0].when
+        assert condition is not None
+        assert condition.path == "status.state"
+        assert condition.equals == "error"
     # Turn carries active state only; streaming prose never enters its schema.
     turn_spec = {field.name for field in defs["Turn"].schema.spec}
     turn_status = {field.name for field in defs["Turn"].schema.status}
@@ -170,7 +181,7 @@ def test_catalog_definitions_declare_scope_retention_views_and_actions():
     }
 
 
-def test_projection_is_identical_and_degrades_unsupported_nodes():
+def test_projection_is_identical_across_ui_manifests():
     defs = all_definitions()
     tool_call = Resource(
         kind=defs["ToolCall"].type,
@@ -181,26 +192,23 @@ def test_projection_is_identical_and_degrades_unsupported_nodes():
             "headline": "edit a.py",
             "meta": "+1 -1",
             "detail": "one change",
-            "body": (UiDiff("--- a\n+++ b\n+new", path="a.py"),),
+            "body": "--- a\n+++ b\n+new",
             "failed": False,
             "duration": 0.25,
             "syntax": "diff",
         },
     )
     context = ProjectionContext(session="s1", model="m", profile="p")
-    tui = UiCapabilities(front="tui", nodes=frozenset({"text"}))
-    gui = UiCapabilities(front="gui", nodes=frozenset({"text", "diff"}))
-    tui_view = project(defs["ToolCall"], [tool_call], tui, context)[0]
-    gui_view = project(defs["ToolCall"], [tool_call], gui, context)[0]
+    tui_view = project(TUI_MANIFEST, defs["ToolCall"], [tool_call], context)[0]
+    gui_view = project(FLET_MANIFEST, defs["ToolCall"], [tool_call], context)[0]
+    assert tui_view == gui_view
     assert tui_view.surface == "inline"
-    assert [type(node) for node in tui_view.data["body"]] == [UiText]
-    assert isinstance(gui_view.data["body"][0], UiDiff)
-    assert tui_view.data["headline"] == gui_view.data["headline"]
+    assert tui_view.data["headline"] == "edit a.py"
+    assert tui_view.data["body"] == "--- a\n+++ b\n+new"
+    assert tui_view.data["format"] == "code"
+    assert tui_view.data["syntax"] == "diff"
     assert tui_view.data["failed"] is False
     assert tui_view.data["duration"] == 0.25
-    # The off-process front runs the same pure projection.
-    process = project(defs["ToolCall"], [tool_call], tui, context)[0]
-    assert process == tui_view
 
 
 def test_task_and_approval_inbox_views_project_the_declared_surface():
@@ -212,13 +220,13 @@ def test_task_and_approval_inbox_views_project_the_declared_surface():
             "session": "s1",
             "call": "c1",
             "tool": "write_file",
-            "preview": (UiText("write a.py"),),
+            "preview": "write a.py",
             "facts": {"cwd": "/w", "read_only": False},
             "question": "write a.py?",
         },
         status={"decision": "pending"},
     )
-    views = project(defs["Approval"], [approval], UiCapabilities(front="tui"), ProjectionContext())
+    views = project(TUI_MANIFEST, defs["Approval"], [approval], ProjectionContext())
     surfaces = {view.surface: view for view in views}
     assert {"bar", "inbox", "inspector"} <= set(surfaces)
     assert surfaces["inbox"].data["category"] == "decision"
@@ -235,7 +243,9 @@ def test_task_and_approval_inbox_views_project_the_declared_surface():
     )
     surfaces = {
         view.surface: view
-        for view in project(defs["Approval"], [resolved], UiCapabilities(front="tui"))
+        for view in project(
+            TUI_MANIFEST, defs["Approval"], [resolved], ProjectionContext()
+        )
     }
     assert "inbox" not in surfaces, "resolved approvals leave the inbox"
     assert surfaces["inspector"].surface == "inspector"
@@ -251,7 +261,7 @@ def test_task_and_approval_inbox_views_project_the_declared_surface():
             "log_tail": "boom",
         },
     )
-    task_views = project(defs["Task"], [task], UiCapabilities(front="tui"))
+    task_views = project(TUI_MANIFEST, defs["Task"], [task], ProjectionContext())
     incoming = [view for view in task_views if view.surface == "inbox"]
     assert len(incoming) == 1
     assert incoming[0].data["category"] == "failed"
@@ -306,12 +316,7 @@ async def test_session_resources_project_store_and_actions(homes):
         # Views project from the definition and capabilities.
         definition = ctx.resource_definition("sessions/Session")
         assert definition is not None
-        views = project(
-            definition,
-            [resource],
-            UiCapabilities(front="tui"),
-            ProjectionContext(),
-        )
+        views = project(TUI_MANIFEST, definition, [resource], ProjectionContext())
         assert views[0].surface == "overlay"
         assert views[0].data["rows"][0]["values"]["title"] == "first question"
         assert views[0].data["search"] is True
@@ -326,7 +331,7 @@ async def test_session_resources_project_store_and_actions(homes):
                 action="open",
             )
         )
-        assert reply.ok and "opened" in reply.notice
+        assert reply.ok and reply.result["opened"] is True
         # rename persists a title line and updates the projection.
         reply = await ctx.apply_resource_intent(
             ResourceIntent(
@@ -383,11 +388,19 @@ async def test_session_resources_project_store_and_actions(homes):
         after = ctx.list_resources("sessions/Session")[0][0]
         assert after.status["title"] == before.status["title"]
 
-        # Compaction marker rides the status, not a spec change.
+        # Compaction marker rides the status, not a spec change, and the
+        # store announces a namespaced lifecycle event for it.
         cast(Any, store).set_compacting(session.id, True)
         await wait_until(
             lambda: ctx.list_resources("sessions/Session")[0][0].status["compacting"]
             is True
+        )
+        await wait_until(
+            lambda: any(
+                event.kind == "sessions.compacting"
+                and event.detail == {"id": session.id, "active": True}
+                for event in seen
+            )
         )
 
         # new is a kind-level action: it reserves a stored session and projects it.
@@ -398,8 +411,8 @@ async def test_session_resources_project_store_and_actions(homes):
                 action="new",
             )
         )
-        assert created.ok and "new session" in created.notice
-        new_id = created.notice.rsplit(" ", 1)[1]
+        assert created.ok and created.result["created"] is True
+        new_id = created.result["session"]
         await wait_until(
             lambda: ctx.resources.get(resource.kind, namespace, new_id) is not None
         )
@@ -454,7 +467,6 @@ spec:
   note: {{type: text, default: ""}}
 status:
   note: {{type: text, default: ""}}
-views: {{}}
 actions: {{}}
 """,
             encoding="utf-8",
@@ -676,10 +688,10 @@ class ToolDisplayPlugin(Plugin):
             headline=headline,
             meta="read",
             detail="1 line",
+            body=result,
             failed=False,
             duration=duration,
             syntax="text",
-            content=(UiText(result),),
         )
 
 
@@ -721,7 +733,7 @@ async def _agent_assembly(*extra: tuple[str, type], bus: EventBus | None = None)
 
 async def test_agent_loop_projects_turn_tool_call_change_and_usage(homes):
     plan, app = await _agent_assembly(
-        ("views", ToolDisplayPlugin), ("tools-stub", PeekTools)
+        ("tool-display", ToolDisplayPlugin), ("tools-stub", PeekTools)
     )
     bus = EventBus()
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
@@ -768,7 +780,7 @@ async def test_agent_loop_projects_turn_tool_call_change_and_usage(homes):
         }
         assert tool.status["headline"] == "peek a.txt"
         assert tool.status["meta"] == "read"
-        assert tool.status["body"] == (UiText("content of a.txt"),)
+        assert tool.status["body"] == "content of a.txt"
         assert tool.status["failed"] is False
         assert tool.status["duration"] is not None
         assert tool.metadata.generation == 1, "status writes never advance generation"
@@ -855,7 +867,6 @@ async def test_session_usage_context_window_and_headroom_from_model_resource(hom
                     "provider": "local",
                     "name": "fast",
                     "wire_id": "wire-fast",
-                    "label": "local / fast (wire-fast)",
                     "type": "echo",
                     "params": {},
                     "meta": {"context_window": 100},
@@ -896,9 +907,9 @@ async def test_session_usage_context_window_and_headroom_from_model_resource(hom
         definition = ctx.resource_definition("agent-loop/SessionUsage")
         assert definition is not None
         views = project(
+            TUI_MANIFEST,
             definition,
             [usage],
-            UiCapabilities(front="tui"),
             ProjectionContext(session=session.id),
         )
         context_view = next(view for view in views if view.view == "context")
@@ -933,7 +944,6 @@ async def test_session_usage_context_switch_leave_and_call_sequence_reset(homes)
                         "provider": "local",
                         "name": name.split("/", 1)[1],
                         "wire_id": wire,
-                        "label": name,
                         "type": "echo",
                         "params": {},
                         "meta": {"context_window": window},
@@ -1030,7 +1040,7 @@ async def test_session_usage_context_switch_leave_and_call_sequence_reset(homes)
 
 
 async def test_write_tool_change_is_projected_with_nodes(homes):
-    """A finished write/edit result becomes a Change resource with UiDiff nodes."""
+    """A finished write/edit result becomes a Change resource carrying the patch text."""
     plan, app = await _agent_assembly(("tools-stub", WriteThings))
     bus = EventBus()
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
@@ -1070,7 +1080,7 @@ async def test_write_tool_change_is_projected_with_nodes(homes):
         assert change.spec["verb"] == "created"
         assert change.spec["added"] == 1
         assert change.spec["removed"] == 0
-        assert change.spec["patch"] == (UiDiff("--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+print(1)", path="x.py"),)
+        assert change.spec["patch"] == "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+print(1)"
         assert change.spec["order"] == 1
         await wait_until(
             lambda: ctx.resources.list("agent-loop/Change", session.id)[0][0].status["turn"] == "2"
@@ -1235,7 +1245,7 @@ async def test_task_events_project_into_resources_and_inbox_views(homes):
         )
         definition = ctx.resource_definition("tools/Task")
         assert definition is not None
-        running_views = project(definition, [task], UiCapabilities(front="gui"))
+        running_views = project(TUI_MANIFEST, definition, [task], ProjectionContext())
         inbox = [view for view in running_views if view.surface == "inbox"]
         assert len(inbox) == 1
         assert inbox[0].data["actions"][0]["name"] == "stop"
@@ -1262,7 +1272,7 @@ async def test_task_events_project_into_resources_and_inbox_views(homes):
         assert task.status["finished_at"] == 101.5
         assert task.status["started_at"] == 100.0
 
-        failed_views = project(definition, [task], UiCapabilities(front="gui"))
+        failed_views = project(TUI_MANIFEST, definition, [task], ProjectionContext())
         inbox = [view for view in failed_views if view.surface == "inbox"]
         assert len(inbox) == 1
         assert inbox[0].data["category"] == "failed"
@@ -1355,7 +1365,9 @@ async def test_task_controller_stop_success_and_unknown_action():
     )
     api = FakeApi(resource)
     reply = await controller.on_action(resource, "stop", {}, api)
-    assert reply == "stopped task t1"
+    assert isinstance(reply, ActionResult)
+    assert reply.result == {"task": "t1", "stopped": True}
+    assert reply.resources[0].name == "t1"
     assert api.written and api.written[-1]["state"] == "stopped"
     with pytest.raises(ActionRejected, match="not running"):
         await controller.on_action(resource, "stop", {}, api)

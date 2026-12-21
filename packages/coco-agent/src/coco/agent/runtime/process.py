@@ -313,14 +313,10 @@ class ProcessRuntimeHost:
         self,
         view_factory: Callable[[RuntimeRef, ProcessRuntimePort], RuntimeView],
         *,
-        front: str = "gui",
-        capabilities: Any | None = None,
         python: str | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
         self._view_factory = view_factory
-        self._front = front
-        self._capabilities = capabilities
         self._python = python or sys.executable
         self._env = env
         self._ports: dict[str, ProcessRuntimePort] = {}
@@ -572,9 +568,23 @@ class _ProcessResources(ResourceApi):
                 return
             handler(event)
 
+        replayed = False
         for event in list(self._port._resource_events):
             if event.resource_version > since:
                 deliver(event)
+                replayed = True
+        if since > 0 and not replayed:
+            # Reconnect cursor: the event history may predate this port, but
+            # the resource snapshot still answers with every instance newer
+            # than the cursor as a delta.
+            for resource in self._port.list_resources(kind, namespace, since)[0]:
+                deliver(
+                    ResourceEvent(
+                        op="added",
+                        resource=resource,
+                        resource_version=resource.metadata.resource_version,
+                    )
+                )
         self._port._resource_handlers.append(deliver)
         original_cancel = watch.cancel
 

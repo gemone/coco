@@ -65,7 +65,7 @@ async def test_resource_intents_and_calls_use_the_same_queue():
 async def test_resource_call_completes_across_threads():
     bridge = Bridge()
     await bridge.start()
-    reply = IntentReply(request_id="r1", ok=True, notice="done")
+    reply = IntentReply(request_id="r1", ok=True, result="done")
 
     async def server() -> None:
         request = await bridge.next_request()

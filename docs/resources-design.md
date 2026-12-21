@@ -1,25 +1,25 @@
-Title: coco 资源层设计（资源定义与通用前端）
+Title: coco 资源层设计（字段契约与 UI 呈现独立）
 Author(s): gemo
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 Status: 已实现
 
-本文描述已实现的资源层：资源定义以插件包内的 YAML 自定义内容声明，资源类型由插件键限定，版本取自发行版 `pyproject.toml` 版本，核心提供存储、校验、watch、调谐、动作分发与迁移调度，TUI 与 GUI 作为外部消费者用通用原语渲染。实现以代码为准，本文与当前实现同步。
+本文描述已实现的资源层：资源定义只描述数据与领域行为，以插件包内的 YAML 声明，资源类型由插件键限定，版本取自发行版 `pyproject.toml` 版本；核心提供存储、校验、watch、调谐、动作分发与迁移调度。视图布局、格式、标签、颜色、键位、导航、状态栏组合与能力协商全部属于各 UI 发行版；UI 作为独立消费者通过带版本的运行时协议读取普通资源字段并本地呈现。实现以代码为准，本文与当前实现同步。
 
 ## 定位与判据
 
-核心只承载资源机制与契约（定义加载与静态校验、存储、watch、调谐、动作分发与迁移调度）；业务资源 kind 由所属插件以 YAML 声明定义、以 Python 实现控制器，资源状态由控制器经 reconcile / status / 动作维护；TUI 与 GUI 是资源消费者，只消费定义、list-watch 数据与视图投影，只回发意图消息。插件面可见状态此前由各插件逐功能提供的视图契约（`PanelView` / `PanelSpec`、`ToolView` / `UiSpec`、状态段与面板）已经退场，资源层把这些状态收束为声明式资源；TUI 与 GUI 不注册资源定义、迁移目录或控制器。核心内置通用呈现 kind（`core/Notice`、`core/StatusItem`），供插件与控制器经资源 API 发布。
+核心只承载资源机制与契约（定义加载与静态校验、存储、watch、调谐、动作分发与迁移调度）；业务资源 kind 由所属插件以 YAML 声明定义、以 Python 实现控制器，资源状态由控制器经 reconcile / status / 动作维护。资源契约只有字段与动作，不含视图定义、UI 节点树或能力描述；TUI 与 Flet 各自拥有呈现清单与渲染器，只经资源协议消费定义、list-watch 数据并回发意图。核心内置通用通知与状态 kind（`core/Notice`、`core/StatusItem`），供插件与控制器经资源 API 发布，本身也只含领域字段。
 
 判据沿用核心判据：
 
 1. 资源存储、校验、watch、调谐队列、动作分发与迁移调度是插件做资源前必须存在的机制，归核心。核心不认识业务名词。
-2. 业务资源定义由所属插件以 YAML 声明；通用呈现类 kind 由核心资源运行时内置。
-3. 视图是数据，渲染是前端原语。显示层永不权威：模型读到、账本保存、导出携带的内容始终来自原路径。
+2. 业务资源定义由所属插件以 YAML 声明；通用通知与状态 kind 由核心资源运行时内置。
+3. 资源只承载数据与行为，呈现全部属于 UI；显示层永不权威：模型读到、账本保存、导出携带的内容始终来自原路径。
 
 ## 流程图
 
 ```mermaid
 flowchart LR
-    front[TUI / GUI 外部消费者] -->|list / watch| api
+    front[TUI / Flet 独立 UI 进程] -->|资源协议 list / watch| api
     front -->|ResourceIntent| api
     pkg[插件包<br/>YAML 定义 + 迁移目录 + 控制器] -->|发现与规划期加载| api
 
@@ -34,7 +34,7 @@ flowchart LR
         mig[升级与迁移<br/>schema_hash 判定 / YAML + SQL 迁移] --> store
     end
 
-    watch -->|ResourceEvent / 投影视图| front
+    watch -->|ResourceEvent| front
     pkg --> ctrl
 ```
 
@@ -42,10 +42,10 @@ flowchart LR
 
 | 概念 | 含义 |
 |:---|:---|
-| 资源定义（ResourceDefinition） | YAML 声明经核心规范化后的类型定义：所有者插件键、本地 kind、作用域、保留级别、spec / status schema、视图、动作、不可变字段、并发度、发行版版本与 schema 哈希 |
+| 资源定义（ResourceDefinition） | YAML 声明经核心规范化后的类型定义：所有者插件键、本地 kind、作用域、保留级别、spec / status schema、动作、不可变字段、并发度、发行版版本与 schema 哈希 |
 | 资源类型 | 全称 `<plugin-key>/<Kind>`；插件键限定归属，版本不进入类型身份 |
 | 资源实例（Resource） | 一个对象：`kind`（全称）、metadata、spec（期望状态）、status（观测状态） |
-| 资源意图（ResourceIntent） | 唯一写路径：create / update / patch / delete / action；经核心校验后路由 |
+| 资源意图（ResourceIntent） | 唯一写路径：create / update / patch / delete / action；经核心校验后路由，回执携带成功/失败、结构化错误、领域结果与受影响资源引用 |
 | 资源事件（ResourceEvent） | 已提交变更的广播：总线事件留痕，watch 流送实例数据 |
 | 资源控制器（ResourceController） | 每种 kind 一个：`reconcile`、`on_action`、`on_deleted`、可选 `migrate` |
 | schema 哈希（schema_hash） | 当前 spec / status schema 规范化内容的 SHA-256；用于判定旧实例是否需要迁移 |
@@ -73,7 +73,6 @@ class ResourceDefinition:
     scope: Literal["session", "assembly", "user"]
     retention: Literal["ephemeral", "session", "durable"]
     schema: SchemaSpec                        # spec / status 字段定义
-    views: tuple[ViewSpec, ...]
     actions: tuple[ActionSpec, ...]
     immutable: frozenset[str]                 # spec 中不可修改的字段路径
     concurrency: int = 1                      # 该 kind 的调谐并发度
@@ -87,10 +86,10 @@ class ResourceDefinition:
 
 - 定义源文件是插件包内的 YAML；核心在发现与规划期读取并规范化，未知键拒绝。`Plugin.resource_files` 是相对插件包目录的 glob 元组（默认空），`Plugin.migration_dir` 是相对路径（默认 `migrations`，`None` 或空串关闭）。
 - 插件版本取自定义该插件入口点的安装分发元数据（`entry_point.dist.version`），与 `pyproject.toml` 的 `[project].version` 一致；核心内置 kind 取核心发行版版本（不可得时 `0.0.0`）。
-- 规划期校验重复全称类型（含与核心内置 kind 冲突）、schema 字段定义、作用域与保留级别组合、视图绑定路径是否存在于 spec / status schema、动作重名、动作输入 schema、静态参数合法性、不可变字段存在性、迁移目录结构与 YAML 迁移内容；校验在 `resolve.solve` 末步完成，结果作为 `Plan.resources` 传入运行时。
-- 定义与控制器一一对应，所有权记在注册者的插件键或运行时应用键下。`Notice`、`StatusItem` 属于通用呈现，由核心资源运行时以所有者 `core` 内置（全称类型 `core/Notice`、`core/StatusItem`）。
+- 规划期校验重复全称类型（含与核心内置 kind 冲突）、schema 字段定义、作用域与保留级别组合、动作重名、动作输入 schema、静态参数合法性、不可变字段存在性、迁移目录结构与 YAML 迁移内容；呈现类顶层键与动作呈现键作为未知键被拒绝；校验在 `resolve.solve` 末步完成，结果作为 `Plan.resources` 传入运行时。
+- 定义与控制器一一对应，所有权记在注册者的插件键或运行时应用键下。`Notice`、`StatusItem` 属于通用通知与状态，由核心资源运行时以所有者 `core` 内置（全称类型 `core/Notice`、`core/StatusItem`），schema 只含领域字段。
 
-`schema` 规范为 `SchemaSpec(spec=..., status=...)`，字段是 `FieldSpec` 元组（含类型、必填、可空、默认值、约束、`of` 与嵌套 `fields`）；视图是 `ViewSpec(name, surface, component, config)`，`config` 是冻结且 wire 安全的映射；动作是 `ActionSpec(name, label, tone, key, kind_level, args, input)`；条件为 `Condition(path, equals)`。缺省 `schema_hash` 时由 `SchemaSpec.hash` 计算；视图、动作标签与说明文字不进入哈希，字段名、类型、必填、可空、默认值、约束与嵌套定义进入哈希。
+`schema` 规范为 `SchemaSpec(spec=..., status=...)`，字段是 `FieldSpec` 元组（含类型、必填、可空、默认值、约束、`of` 与嵌套 `fields`）；动作是 `ActionSpec(name, kind_level, args, input)`，只含机器语义；动作结果类型为 `ActionResult` / `CommandResult`，资源引用为 `ResourceRef`。缺省 `schema_hash` 时由 `SchemaSpec.hash` 计算；字段名、类型、必填、可空、默认值、约束与嵌套定义进入哈希，动作与说明文字不进入。
 
 ### 插件包与 YAML 定义
 
@@ -124,45 +123,17 @@ spec:
   tags: {type: list, of: text, default: []}
 status:
   checked_at: {type: timestamp, nullable: true}
-views:
-  list:
-    surface: overlay
-    component: list
-    title: bookmarks
-    columns:
-      - {label: title, bind: "{spec.title}"}
-      - {label: url, bind: "{spec.url}"}
-    search: true
-    row_action: open
-    kind_actions: [add]
-    empty: no bookmarks
-  add:
-    surface: overlay
-    component: form
-    title: add bookmark
-    fields:
-      - {name: url, label: url, required: true}
-      - {name: title, label: title, placeholder: optional}
-    submit_action: add
-  detail:
-    surface: inspector
-    component: detail
-    title: bookmark
-    sections:
-      - fields:
-          - {label: url, bind: "{spec.url}"}
-          - {label: checked, bind: "{status.checked_at}", format: timestamp}
 actions:
   add:
-    label: add
     kind_level: true
-    key: a
     input:
       url: {type: text, required: true}
       title: {type: text, default: ""}
-  open: {label: open}
-  remove: {label: remove, tone: error}
+  open: {}
+  remove: {}
 ```
+
+定义只声明资源字段与动作输入；视图布局、字段标签、动作文案、键位与颜色由各 UI 发行版的呈现清单（如 `coco.agent.tui_presentation` 与 `coco.flet.presentation`）声明。
 
 schema 字段词汇保持闭集，与配置字段规约同源：
 
@@ -178,9 +149,8 @@ schema 字段词汇保持闭集，与配置字段规约同源：
 | `list` | 列表，配 `of` 子类型 |
 | `mapping` | 自由映射 |
 | `section` | 嵌套对象，配 `fields` |
-| `nodes` | `UiNode` 元组（文本、Markdown、代码、diff、图片） |
 
-字段修饰符：`required`、`nullable`、`default`、值域与长度约束。默认值即生效值；未知字段拒绝；动作 `input` 使用同一字段词汇。动作参数由静态 `args` 与表单输入合并后按 schema 校验。
+字段修饰符：`required`、`nullable`、`default`、值域与长度约束。默认值即生效值；未知字段拒绝；动作 `input` 使用同一字段词汇，足以让 UI 本地生成表单与列表列。动作参数由静态 `args` 与表单输入合并后按 schema 校验。
 
 ### 实例、意图与回执
 
@@ -205,20 +175,30 @@ class ResourceIntent:
     request_id: str = ""
 
 @dataclass(frozen=True, slots=True)
-class ViewRef:
-    kind: str                                  # "<plugin-key>/<Kind>"
-    view: str
+class ResourceRef:
+    kind: str
     namespace: str = ""
     name: str = ""
-    payload: Mapping[str, Any] = field(default_factory=dict)
+
+@dataclass(frozen=True, slots=True)
+class CommandResult:
+    level: Literal["info", "warning", "error"] = "info"
+    text: str = ""
+
+@dataclass(frozen=True, slots=True)
+class ActionResult:
+    result: Any = None                        # 领域结果载荷
+    resources: tuple[ResourceRef, ...] = ()   # 受影响资源
 
 @dataclass(frozen=True, slots=True)
 class IntentReply:
     request_id: str
     ok: bool
-    error: str = ""
-    notice: str = ""
-    view: ViewRef | None = None
+    error: str = ""                            # 可读错误消息
+    error_code: str = ""                       # 结构化错误类别
+    error_field: str = ""                      # 可选字段路径
+    result: Any = None                         # 可选领域结果载荷
+    resources: tuple[ResourceRef, ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class ResourceEvent:
@@ -229,7 +209,7 @@ class ResourceEvent:
 
 - 前端与插件只经 `ResourceIntent` 写资源。`update` / `patch` / `delete` 携带 `resource_version` 做乐观并发；未携带时按当前版本处理。`update` 要求完整 spec，`patch` 是 spec 顶层字段替换，合并后按完整 schema 校验；未知字段、类型错误、不可变字段修改都在核心被拒。spec 规范化后与旧值相同的写入幂等成功，不推进版本、不广播。
 - `status` 不从意图写入，由控制器经 `ReconcileApi` 写入。核心校验 status schema；status 写入不推进 generation，不入队调谐；status 相同时不写不广播。
-- 意图被拒时回 `IntentReply(ok=False, error=...)`，错误文本给字段路径、未知动作或版本冲突，资源保持不变。动作成功可回 `notice` 文本或 `ViewRef`（下一步表单、新列表、详情）。
+- 意图被拒时回 `IntentReply(ok=False, error=..., error_code=..., error_field=...)`，错误文本给字段路径、未知动作或版本冲突，资源保持不变。动作成功回 `ActionResult`：可选领域 `result`（例如 `Command` 调用的 `CommandResult`）与受影响资源引用 `resources`；UI 自行决定如何呈现 info / warning / error。
 - 总线事件词汇为 `RESOURCE_ADDED`（`resource.added`）/ `RESOURCE_MODIFIED`（`resource.modified`）/ `RESOURCE_DELETED`（`resource.deleted`），detail 为 `{kind, namespace, name, resource_version}`，供 journal、trace 与插件订阅留痕；事件不携带资源全文，watch 流单独送实例。
 
 ### 控制器与写接口
@@ -244,7 +224,7 @@ class ResourceController(Protocol):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None: ...
+    ) -> ActionResult | CommandResult | Mapping[str, Any] | str | None: ...
 
     async def on_deleted(self, resource: Resource) -> None: ...
 
@@ -287,55 +267,55 @@ class ResourceApi(Protocol):
 - `request_reconcile` 为已有资源排队一次调谐，不推进 generation / resourceVersion、不发事件；未知 kind 或资源、未注册控制器、未启动或已关闭的运行时静默忽略。投影控制器（如 `Session`、目录投影）在领域状态变化后用它刷新 status。
 - `api.status` 按调谐快照的 `resource_version` 乐观写入；期间出现更新则抛 `ResourceConflict`，调谐标记过期并补跑一次，丢弃这次 status。`write_status` 在资源消失或版本不等时同样报 `ResourceConflict`。
 - `api.apply` 让控制器创建、更新或删除其他资源或发动作，走同一条意图校验。
-- `on_action` 返回字符串（通知文本）、`ViewRef`（打开视图）或 `None`；校验失败抛 `ActionRejected`，错误成为 `IntentReply.error`；其他异常记 `ERROR {category: "resource"}` 并回错误回执。`kind_level: true` 的动作不要求目标实例存在，按 kind 级键串行执行。
+- `on_action` 返回领域结果（`ActionResult`、`CommandResult`、映射、字符串）或 `None`；校验失败抛 `ActionRejected`，错误成为 `IntentReply.error` 并带 `error_code="rejected"`；其他异常记 `ERROR {category: "resource"}` 并回错误回执。`kind_level: true` 的动作不要求目标实例存在，按 kind 级键串行执行。
 - `on_deleted` 在删除提交后异步通知，用于取消在途工作与释放外部资源。删除一次完成，不设终结器与 `deletionTimestamp`。
 - 控制器可实现可选 `migrate(resource, api)`；返回 `{"spec": ..., "status": ...}` 时核心按当前 schema 校验并写回重盖章；返回 `None` 保留隔离行；删除可用 `api.apply` 发删除意图。没有该方法的控制器不处理隔离行。
 - 契约层错误类型：`ResourceNotFound`、`ResourceConflict`、`ResourceValidationError`、`ActionRejected`、`MigrationError`；定义、控制器与迁移文件的坏声明沿用 `ContractViolation`。
 
 ## 资源目录
 
-下列 kind 是插件面可见状态的完整枚举。资源类型全称为 `<所有者键>/<Kind>`；字段列出关键项，完整 schema 由插件 YAML 声明。视图列给出落点 surface；动作输入 schema 投影为表单。
+下列 kind 是插件面可见状态的完整枚举。资源类型全称为 `<所有者键>/<Kind>`；字段列出关键项，完整 schema 由插件 YAML 声明。各 UI 发行版在自己的呈现清单里把 kind 与字段映射到布局与动作标签。
 
 ### 会话与运行态
 
-| 资源 | 类型与字段 | 动作 | 视图 | 作用域 / 保留 | 控制器 |
-|:---|:---|:---|:---|:---|:---|
-| `Session` | spec: `title`；status: `title, updated, turns, project{key,root,name}, cwd, model, compacting` | `open`、`new`（kind 级）、`rename`（输入 title）、`delete` | `overlay`（选择列表，搜索） | `assembly` / `ephemeral` | `sessions` 插件 + 驱动 |
-| `Turn` | status: `session, state(idle/thinking/streaming/retrying/tool_running/waiting_approval/done/error/stopped), model, started_at, retry{reason,attempt}, rounds, model_calls, tool_calls, error{category,text}, closing` | `cancel` | `status`、`inbox`（错误态） | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
-| `Approval` | spec: `session, call, tool, preview[nodes], facts{cwd,read_only}, question`；status: `decision(pending/allowed/denied/always)` | `allow`、`deny`、`always` | `bar`、`inbox`、`inspector` | `session` / `ephemeral` | agent-loop 投影控制器（loop 创建审批并等待动作） |
-| `ToolCall` | spec: `session, call, tool, args`（`session` / `call` / `tool` 不可变）；status: `phase(running/succeeded/failed/denied/interrupted), headline, meta, detail, body[nodes], failed, duration, syntax` | — | `inline` | `session` / `ephemeral` | agent-loop 投影控制器 + 工具呈现提供者（`ToolDisplay`） |
-| `Change` | spec: `session, path, verb, added, removed, patch[nodes], order`；status: `turn` | — | `inspector`、`inline` | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
-| `Task` | spec: `command, cwd, session`；status: `state(running/exited/failed/stopped), exit_code, started_at, finished_at, log_tail` | `stop` | `inspector`、`inbox`（运行/失败态） | `assembly` / `ephemeral` | `coco-tools` 后台任务控制器 |
-| `SessionUsage` | status: `session, input_tokens, output_tokens, last_input_tokens, peak_input_tokens, context_window, headroom, calls` | — | `status`（`ctx`、`tok` 两段）、`inspector` | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
-| `UsageRecord` | spec: `session, call, model, input_tokens, output_tokens, ts` | — | `overlay`、`inspector` | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
-| `Notice` | spec/status: `tone(info/warning/error), text, source, session?, placement(inline/toast), dismissed` | `dismiss` | `inline`、`toast`、`inbox` | `assembly` / `ephemeral` | 核心内置 `NoticeController`；插件经资源 API 发布 |
-| `StatusItem` | spec/status: `id, label, value, tone, slot(segment/badge), order` | — | `status`、`inspector` | `assembly` / `ephemeral` | 核心内置 `StatusItemController`；插件贡献条目 |
+| 资源 | 类型与字段 | 动作 | 作用域 / 保留 | 控制器 |
+|:---|:---|:---|:---|:---|
+| `Session` | spec: `title`；status: `title, updated, turns, project{key,root,name}, cwd, model, compacting` | `open`、`new`（kind 级）、`rename`（输入 title）、`delete` | `assembly` / `ephemeral` | `sessions` 插件 + 驱动 |
+| `Turn` | status: `session, state(idle/thinking/streaming/retrying/tool_running/waiting_approval/done/error/stopped), model, started_at, retry{reason,attempt}, rounds, model_calls, tool_calls, error{category,text}, closing` | `cancel` | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
+| `Approval` | spec: `session, call, tool, preview, facts{cwd,read_only}, question`；status: `decision(pending/allowed/denied/always)` | `allow`、`deny`、`always` | `session` / `ephemeral` | agent-loop 投影控制器（loop 创建审批并等待动作） |
+| `ToolCall` | spec: `session, call, tool, args`（`session` / `call` / `tool` 不可变）；status: `phase(running/succeeded/failed/denied/interrupted), headline, meta, detail, body, failed, duration, syntax` | — | `session` / `ephemeral` | agent-loop 投影控制器 + 工具呈现提供者（`ToolDisplay`） |
+| `Change` | spec: `session, path, verb, added, removed, patch, order`；status: `turn` | — | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
+| `Task` | spec: `command, cwd, session`；status: `state(running/exited/failed/stopped), exit_code, started_at, finished_at, log_tail` | `stop` | `assembly` / `ephemeral` | `coco-tools` 后台任务控制器 |
+| `SessionUsage` | status: `session, input_tokens, output_tokens, last_input_tokens, peak_input_tokens, context_window, headroom, calls` | — | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
+| `UsageRecord` | spec: `session, call, model, input_tokens, output_tokens, ts` | — | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
+| `Notice` | spec/status: `level(info/warning/error), text, source, session?, dismissed` | `dismiss` | `assembly` / `ephemeral` | 核心内置 `NoticeController`；插件经资源 API 发布 |
+| `StatusItem` | spec/status: `id, value, active` | — | `assembly` / `ephemeral` | 核心内置 `StatusItemController`；插件贡献条目 |
 
 补充规则：
 
 - `Turn` 只承载活动状态与计数；正文与思考的流式片段继续走总线事件。时长类显示由前端从 `started_at`、`finished_at` 与 `duration` 计算，减少 status 写入。
-- `Session.status.compacting` 承载后台压缩标记；压缩结果、超限提醒与守卫提示等提示文本经既有通知/事件通道呈现；需要声明式瞬态通知的扩展控制器（auto-review、auto-learning、monitor）发布 `Notice` 资源。
-- `ToolCall` 的 `headline / meta / detail / body / syntax / failed` 由工具呈现提供者（`ToolDisplay`）经投影控制器填进 status；`body` 由 `UiNode` 组成（文本、Markdown、代码、diff、图片），前端按能力降级。
+- `Session.status.compacting` 承载后台压缩标记；后台压缩更新该领域资源并发 `sessions.compacting` 命名空间生命周期事件，不依赖 UI 回调；压缩结果、超限提醒与守卫提示等提示文本经既有通知/事件通道呈现；需要声明式通知的扩展控制器（auto-review、auto-learning、monitor）发布 `Notice` 资源。
+- `ToolCall` 的 `headline / meta / detail / body / syntax / failed` 由工具数据提供者（`ToolDisplay`）经投影控制器填进 status；`body` 是纯文本，`syntax` 提示代码语言或 diff，UI 呈现清单决定如何格式化。
 - `ToolCall` 的历史从会话账本重放；资源实例只表示活动会话中的调用。
-- `Approval`、`Task`、`Turn`（错误态）、`Notice` 在定义里声明 `inbox` 视图；收件箱由前端跨 runtime 聚合这些资源，不单设聚合资源。
+- 收件箱等跨 runtime 聚合由各 UI 的呈现清单把 `Approval`、`Task`、`Turn`（错误态）、`Notice` 映射到自己的收件箱视图；资源定义不声明视图。
 - `Session` 是会话存储的投影，会话转录与元数据仍由 `coco-sessions` 存储持有。`Session.status.project` 用于前端分组；项目注册表是前端宿主状态。
 - 本仓的定义 YAML 随所属发行版分发：`coco-sessions/resources/session.yaml`；`coco-agent/resources/{session_usage,turn,approval,tool_call,change,usage_record,model,provider,profile,command}.yaml`；`coco-tools/resources/task.yaml`；`coco-skill/resources/skill.yaml`。`core/Notice` 与 `core/StatusItem` 由核心资源运行时内置，不依赖外部定义文件。
 
 ### 目录与配置投影
 
-| 资源 | 类型与字段 | 动作 | 视图 | 作用域 / 保留 | 控制器 |
-|:---|:---|:---|:---|:---|:---|
-| `Model` | `provider, name, wire_id, label, type, params{reasoning_effort,…}, meta{context_window, display_name}` | `select`（参数 `session`）、`set-effort`（参数 `level`） | `overlay`、`status` | `assembly` / `ephemeral` | `coco-agent` 目录投影控制器 |
-| `Provider` | `name, type, url, secret_name, timeout, extra_body, models, layer(user/project)`；凭据值不进入资源 | `add-model`（输入表单）、`add-provider`（kind 级，输入表单） | `overlay` | `assembly` / `ephemeral` | `coco-agent` 目录投影控制器 |
-| `Profile` | `name, summary`；status `current` | `select` | `overlay` | `assembly` / `ephemeral` | profile 注册表 + 目录投影控制器 + 驱动 |
-| `Command` | `name, summary, source(runtime/plugin)` | `invoke`（参数 `arguments`） | `overlay` | `assembly` / `ephemeral` | 目录投影控制器 + 驱动 + 命令插件 |
-| `Skill` | `name, description, path, source_dir, warnings, unchecked` | `load`（参数 `arguments`）、`check`（kind 级） | `overlay` | `assembly` / `ephemeral` | `coco-skill` 控制器 |
+| 资源 | 类型与字段 | 动作 | 作用域 / 保留 | 控制器 |
+|:---|:---|:---|:---|:---|
+| `Model` | `provider, name, wire_id, type, params{reasoning_effort,…}, meta{context_window, display_name}` | `select`（参数 `session`）、`set-effort`（参数 `level`） | `assembly` / `ephemeral` | `coco-agent` 目录投影控制器 |
+| `Provider` | `name, type, url, secret_name, timeout, extra_body, models, layer(user/project)`；凭据值不进入资源 | `add-model`（输入表单）、`add-provider`（kind 级，输入表单） | `assembly` / `ephemeral` | `coco-agent` 目录投影控制器 |
+| `Profile` | `name, summary`；status `current` | `select` | `assembly` / `ephemeral` | profile 注册表 + 目录投影控制器 + 驱动 |
+| `Command` | `name, summary, source(runtime/plugin)` | `invoke`（参数 `arguments`） | `assembly` / `ephemeral` | 目录投影控制器 + 驱动 + 命令插件 |
+| `Skill` | `name, description, path, source_dir, warnings, unchecked` | `load`（参数 `arguments`）、`check`（kind 级） | `assembly` / `ephemeral` | `coco-skill` 控制器 |
 
 - 目录资源是配置、profile 与能力求解的只读投影，前端（`ResourceFront`）就绪后由目录投影控制器同步，配置重载或 profile 切换时重建。配置层、`state.yaml` 与 profile 文件仍是权威源。
-- 表单字段由动作输入 schema 投影；提交校验失败时控制器抛 `ActionRejected`，回执错误文本由前端在原地重渲染。
+- 表单字段由 UI 从动作输入 schema 本地生成；提交校验失败时控制器抛 `ActionRejected`，结构化错误回执由 UI 在原地重渲染。
 - 当前选中项由投影上下文给出：`Session.status.model` 标记当前模型，`Profile.status.current` 标记当前 profile，前端不各存一份选择。
 - 前端内置命令（如 `/export`、前端键位动作）由前端自行合并进补全与命令面板；`Command` 资源承载运行时命令与插件命令。
-- 扩展插件的状态发布走核心内置 kind：`StatusItem` 承载状态带条目（auto-review、work-guard、auto-learning、monitor、instruction 均创建）；`Notice` 承载瞬态通知，由具备异步发布能力的 auto-review（deny/ask）、auto-learning（初始化失败/蒸馏完成）与 monitor（方向/失败）发布，work-guard 与 instruction 的同步钩子只发布 `StatusItem`。领域存储（转录、trace、记忆正文）保持权威。
+- 扩展插件的状态发布走核心内置 kind：`StatusItem` 承载状态条目（auto-review、work-guard、auto-learning、monitor、instruction 均创建，字段为 `id / value / active`）；`Notice` 承载通知（`level / text / source / session / dismissed`），由具备异步发布能力的 auto-review（deny/ask）、auto-learning（初始化失败/蒸馏完成）与 monitor（方向/失败）发布，work-guard 与 instruction 的同步钩子只发布 `StatusItem`。各 UI 自行决定状态条位置、徽标样式与通知落点；领域存储（转录、trace、记忆正文）保持权威。
 
 ## 核心资源运行时
 
@@ -368,7 +348,7 @@ class ResourceApi(Protocol):
 - 工作队列按资源身份建 worker；触发源：创建、spec 变更（generation 推进）、启动重同步、`reload_sync`、`request_reconcile`、失败重试。排队去重：运行中的 worker 再被触发只标记补跑（`rerun`），未运行只置 `pending`，结束后最多补跑一次。
 - 每种 kind 的并发度取定义的 `concurrency`（按 kind 建信号量）；失败按核心常量指数退避（`RESOURCE_BACKOFF_BASE`、`RESOURCE_BACKOFF_CAP`），成功后清零；除 `ResourceConflict` 外的失败记一条 `ERROR {category: "resource"}`，不中止其他资源。调谐写入 status 时快照过期即标脏补跑。
 - status 写入不入队。删除只通知 `on_deleted`，不调谐已删除资源；`request_reconcile` 不改变 generation / resourceVersion，不发事件，只为已缓存资源排一次调谐。
-- 动作先做静态校验（kind、动作名、控制器、输入 schema 与静态参数合并），失败立即回执且不入队；实例动作要求目标资源存在并按资源键加锁串行执行 `on_action`，kind 级动作（`kind_level: true`）按 kind 键加锁。动作结果字符串成为 `notice`，`ViewRef` 成为 `view`，`None` 为空回执；`ActionRejected` 与其他异常转成 `ok=False` 的错误回执。
+- 动作先做静态校验（kind、动作名、控制器、输入 schema 与静态参数合并），失败立即回执且不入队；实例动作要求目标资源存在并按资源键加锁串行执行 `on_action`，kind 级动作（`kind_level: true`）按 kind 键加锁。动作结果成为 `IntentReply.result` 与 `IntentReply.resources`（领域结果载荷与受影响资源引用），`None` 为空回执；`ActionRejected` 与其他异常转成 `ok=False`、带 `error_code` 的结构化错误回执。
 - 启动流程：加载定义与迁移 → 加载持久行并执行升级与迁移 → 触发已加载资源的重同步 → 控制器创建初始 ephemeral 资源。
 - 关闭：停止接受意图 → 取消队列与在途调谐 → 关闭 watchers → 停止轮询 → 关闭 SQLite 连接并做 WAL checkpoint。
 
@@ -532,106 +512,64 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 - 文件执行结束后核心读回 `resources` 表：保留行更新 spec / status（`schema_version` 列写回后仍按当前定义打戳），删除行从存储移除，新增行按正常创建规则生成 uid、generation 与版本并盖章；重复主键、非法 JSON 或非对象的 spec / status 报 `MigrationError`。
 - 同一组内 YAML 与 SQL 文件按顺序作用于同一工作集；全组结束按当前 schema 校验所有行，再经单次 `replace_rows` 事务写回；任一步失败整组回滚并隔离。
 
-## 视图与通用前端
+## UI 呈现与独立进程协议
 
-### 落点与组件
+### UI 呈现清单
 
-视图声明是 YAML 数据，由核心规范化为冻结的视图数据类，只含字符串、数字、布尔、元组与映射，跨线程与进程 wire 安全。视图项由名称、落点 surface 与组件组成：
+呈现完全属于 UI 发行版：`coco.agent.presentation` 提供 UI 侧的视图数据模型与投影辅助，TUI 的清单在 `coco.agent.tui_presentation`，Flet 的清单在 `coco.flet.presentation`。每个清单把资源 kind（全称或本地名）映射到自己的视图声明：落点、组件、字段绑定、格式、标签、动作文案、色调与键位。资源定义、YAML 与 wire 均不含视图、落点、组件、标签、色调、键位或能力协商数据。
 
-| surface | 语义 | TUI 映射 | GUI 映射 |
-|:---|:---|:---|:---|
-| `bar` | 停靠的操作栏 | 输入框上方栏 | 输入坞上方审批条 |
-| `overlay` | 浮动选择、表单、详情 | 浮动层 | 输入卡内联菜单或模态对话框 |
-| `inline` | 记录区 / 铁轨块 | 转写区与铁轨块 | 转写区卡片 |
-| `toast` | 瞬态通知 | 通知行 | SnackBar toast |
-| `status` | 状态带段或徽标 | 状态带段 | 状态条段 |
-| `inspector` | 侧栏信息区 | 查看浮层 | 右侧上下文栏 |
-| `inbox` | 待处理项 | 列表浮层 | 收件箱列表与详情 |
+- UI 清单绑定只读普通 `Resource` 的 `spec` / `status` 字段，在 UI 进程内解析；格式词汇是闭集：`plain`、`markdown`、`code`、`diff`、`timestamp`、`duration`、`bytes`、`tokens`（`SCALAR_FORMATS` / `BODY_FORMATS` 划分标量显示与正文）；正文的代码语言或 diff 选择走独立的 `syntax` 字段/绑定（如 `format="code", syntax="{status.syntax}"`），语言名不作为 format。恰好一个占位符保留原值，混合模板按文本插值。条件只支持单路径真值或等值判断。
+- 集合视图把匹配资源按 `(namespace, name)` 排序后合成行，每行带身份、版本、`cells`、`values`、`current`；其他组件对每个资源各产出一份 UI 侧投影结果。`IntentReply.result`（如 `CommandResult`）与 `errors` 的呈现由 UI 决定。
+- TUI（`coco.agent.tui` + `tui_render`）与 Flet（`coco.flet`）各自持有 `FrontKernel(manifest)`：按 runtime 保存定义帧、list 快照、watch 增量与上下文，`views` / `aggregate` / `items` 本地投影出带 runtime 前缀身份的视图，`action_form` 从动作输入 schema 生成通用表单。搜索文本、选中行、草稿、折叠、滚动与打开的浮层等状态留在 UI 进程。
+- 资源只经运行时协议进入 UI：定义（字段与动作输入 schema）、资源快照、list/watch 增量、意图、动作结果、对话事件、审批与 runtime 身份。`coco.api.front` 定义 `RuntimeRef`、`FrontEvent`、`ApprovalRequest`、`FrontSnapshot`（仅含身份、任务、上下文窗口与字段级定义）、`RuntimePort` / `RuntimeHost` / `FrontPort`，以及 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame`。`RuntimePort` 暴露 `resources`、`resource_definitions()`、`list_resources()`、`watch_resources()`、`apply_resource_intent()`。
+- 进程运行时（`coco.agent.runtime.daemon` + `ProcessRuntimeHost`）经换行分隔 JSON 与 UI 进程通信，wire 版本在每帧 `wire` 字段声明；帧只携带字段级定义、普通资源 metadata/spec/status、意图与动作结果。runtime 不知道附着 UI 的工具包、布局或能力；多个 UI 可各自消费同一 runtime 的资源通道独立呈现。
+- 断线重连按资源版本游标恢复：先以 `list(kind, namespace, since)` 取回游标之后变更的实例，再以 `watch(..., since=cursor)` 续订增量；进程端口对游标之前缺失的事件从当前快照合成增量补放。资源实例以 `resource_version` 全局单调递增。
+- 跨 runtime 聚合（收件箱、Inspector、状态条）由各 UI 自己的清单投影后按 runtime 前缀身份汇总，不设专用聚合资源。
 
-组件词汇保持闭集：
-
-| 组件 | 字段 |
-|:---|:---|
-| `list` | `title`、`columns`（标签、绑定、格式、宽度）、`search`、`row_action`、`kind_actions`、`empty` |
-| `form` | `title`、`fields`（名、标签、类型、占位、密钥掩码、选项绑定）、`submit_action`、`body` |
-| `detail` | `title`、`sections`（标题、字段：标签、绑定、格式、tone） |
-| `bar` | `title`、`question`、`body`、动作引用 |
-| `inline` | `role`、`tone`、`headline`、`meta`、`body`（节点绑定）、`detail`、`failed`、`duration`、`syntax` |
-| `status` | `label`、`value`、`tone`、`slot(segment/badge)`、`order` |
-| `inspector` | `title`、字段 / 表格 / 节点；前端按 kind 分组 |
-| `inbox` | `category(decision/done/failed)`、`title`、`summary`、`detail`、动作引用 |
-
-- 字段绑定写作 `{spec.path}` 与 `{status.path}` 插值加封闭格式枚举：`plain`、`markdown`、`code`、`diff`、`image`、`nodes`、`timestamp`、`duration`、`bytes`、`tokens`。恰好一个占位符的绑定保留原始值（数字、布尔、节点与列表不被字符串化），混合模板按文本形式插值。
-- 条件字段 `when` 只支持单路径真值或等值判断。视图不引入模板表达式或求值器；计算值由控制器写进 status。
-- 富内容字段类型为 `nodes`，值为 `UiNode`（文本、Markdown、代码、diff、图片，各带纯文本回退），复用共享的 `UiTone`、`UiRole`、`UiNode` 与 `UiCapabilities`。
-- 动作按钮的键位提示经前端键位配置解析；同一动作在 TUI 与 GUI 的键位可以不同。`FrontKernel.action_form` 把动作输入 schema 投影为通用 `form` 视图，前端不按功能写表单。
-
-### 投影、能力协商与交互
-
-- 契约层提供确定性投影 `project(definition, resources, capabilities, context) -> tuple[ProjectedView, ...]`，返回 `ProjectedView(kind, view, surface, component, namespace, name, title, data, context)`。`ProjectionContext` 携带当前会话、当前模型、当前 profile，取自运行时资源（`Session.status.model`、`Profile.status.current`）；两端传入同一上下文，投影结果一致。
-- 集合视图（`list`）把匹配资源按 `(namespace, name)` 排序后合成一行集合，每行带身份、版本、`cells`、`values`、`current` 标记；其他组件对每个资源各产出一个投影视图。视图声明顺序保留；`when` 不匹配的资源不投影。
-- 前端能力 `UiCapabilities(front, nodes, mouse, modal)` 声明支持的节点种类与交互能力；TUI 支持 `text / markdown / code / diff`，GUI 额外支持 `image`；不支持的节点经 `adapt_nodes` / `fallback()` 降级为带 tone 的纯文本。所有前端都支持全部 surface，差异只在节点丰富度与控件形态。
-- 打开视图按引用进行：命令与动作回执携带 `ViewRef`（kind、namespace、资源名或集合、视图名、参数），前端按定义投影并挂载对应 surface；前端不按功能名硬编码面板。
-- 用户操作（行选择、按钮、表单提交、按键）回发 `ResourceIntent`。动作回执携带错误文本时前端在原地重渲染表单；携带 `ViewRef` 时打开下一个视图；携带通知文本时渲染为 `Notice` 或 toast。
-- 搜索过滤文本、选中行、焦点、折叠、滚动位置、未提交表单草稿属于前端本地状态。
-
-### 共享前端内核与渲染器
-
-- `coco.agent.front_kernel.FrontKernel` 是 TUI、行模式与 Flet 共用的前端消费内核：按 runtime 保存定义帧、list 快照、watch 增量与快照上下文；`apply_definitions` / `apply_snapshot` / `apply_resource_event` 更新视图状态；`context(runtime)` 从资源推导 `ProjectionContext`；`project_runtime` / `views` / `aggregate(surface)` / `items(surface)` 产出带 runtime 前缀身份的 `KernelView` 与 `AggregatedItem`；`resolve_view_ref` 按 `ViewRef` 查视图；`intent_for` / `action_form` 构造动作意图与表单。身份格式为 `runtime:kind/view` 与 `runtime:kind/namespace/name/view`，跨 runtime 不冲突。
-- `coco.agent.front.FrontHost` 是共享前端宿主：`provides` 只提供 `ResourceFront`；`setup` 调 `ctx.provide(ResourceFront, "ui", self)`、读取 `ctx.resource_definitions()`、调用子类 `_start`、订阅对话事件与资源动作事件，并提供资源意图服务器 `_serve`（子类以 `ctx.task` 启动：`ctx.apply_resource_intent`，回复交给 `show_intent_reply`，失败重渲染、`ViewRef` 打开下一视图、notice 作为通知）；`_on_action_event` 把资源控制器发出的动作事件转成驱动命令。`DriverChannel` 是 `coco-agent` 的内部驱动协议，`FrontHost` 不提供它；`cli._drive` 先 `try_select(DriverChannel)`，无实现时回退 `ctx.select(ResourceFront)`。`ChatUI` 提供 `ApprovalSeat`（行模式与无头装配的内部审批接缝）并继承 `ResourceFront`；交互式资源前端走 `Approval` 资源的 status 与动作。
-- TUI（`coco.agent.tui` + `tui_render`）是资源消费者：`ChatApp` 持有 `FrontKernel(TUI_CAPABILITIES)`，启动时接收定义、list 快照与 `resource_version`，经 `ctx.watch_resources` 接收增量；`tui_render.render_view` 把全部 surface / component 映射为 Rich / Textual 呈现（`render_list`、`render_form`、`render_detail`、`render_bar`、`render_inline`、`render_status`、`render_inspector`、`render_inbox`）；`refresh_surfaces` 渲染 `bar / inline / inspector / toast / inbox` 视图与 `overlay`（`status` 视图只在状态带渲染），`open_kind_surface` 按 kind 提示打开浮层，`open_view_ref` 挂载回执视图，行选择/动作/表单经 `Bridge.resource_intent` 回发意图；`y / n / a` 落到挂起 `bar` 视图的动作键上。
-- Flet（`coco.flet`）是资源消费者：`FletUI` 继承 `FrontHost`，`FrontController` 持有 `FrontKernel(GUI_CAPABILITIES)`；定义取自 `FrontSnapshot.definitions`，初始快照与周期对账经 `port.list_resources()`，`FrontEvent.resource` 增量经 `port.subscribe` 送入 kernel（本地运行时由 `RuntimeFrontHost` 的 `ctx.watch_resources` 转发，进程运行时来自 wire 帧），`sync_resources` 对 list 与缓存做 diff 补充；`FrontController` 不直接调用 `resource_definitions()` 或 `watch_resources()`。`resource_views.render_view` 把全部组件映射到 Flet 控件；`status.py` 按 `status.yaml` 排序 status surface 视图并合并工作区 chrome；`inbox.py` 与 Inspector 聚合 `inbox` / `inspector` surface 视图并按 kind 分组；`consume_toasts` 消费 `toast` surface；`open_view_ref`、`trigger_action`、`submit_intent` 回发意图。会话标签、工作区布局、编辑器、笔记、草稿与项目注册表留在 Flet 前端或宿主状态。
-
-### 前端边界
+### 归属边界
 
 | 内容 | 归属 |
 |:---|:---|
 | 资源定义、控制器、调谐、存储、watch、迁移 | 核心与插件 |
 | 对话提示词输入通道、取消回合 | runtime 端口输入通道；`Turn.cancel` 动作与输入通道等价 |
-| 斜杠命令执行 | `Command` 资源动作；前端内置命令由前端处理 |
-| 对话账本与流式事件（正文、思考、工具结果文本、回合事件） | 总线事件与会话存储；块渲染与资源视图共用节点原语与色调 |
-| 工具行显示数据 | 工具呈现提供者经 `ToolDisplay` 输出，投影控制器写入 `ToolCall.status`；账本与导出保留原始结果文本 |
-| 审批、通知与状态段 | 由 `Approval`、`Notice`、`StatusItem` 与 `Turn` / `SessionUsage` 等资源投影驱动；动作经意图提交 |
-| 草稿、输入历史、补全候选、附件路径提示 | 前端本地状态 |
+| 斜杠命令执行 | `Command` 资源动作；前端内置命令由 UI 处理 |
+| 对话账本与流式事件（正文、思考、工具结果文本、回合事件） | 总线事件与会话存储 |
+| 工具调用显示数据 | 工具数据提供者经 `ToolDisplay` 输出，投影控制器写入 `ToolCall.status`；账本与导出保留原始结果文本 |
+| 审批、通知与状态条目 | `Approval`、`Notice`、`StatusItem` 与 `Turn` / `SessionUsage` 等资源字段；UI 自己的清单决定落点与样式，动作经意图提交 |
+| 视图布局、格式、标签、色调、键位、导航、状态栏组合 | 各 UI 发行版的呈现清单与渲染器 |
+| 草稿、输入历史、选中行、过滤文本、滚动位置、打开的浮层 | UI 进程本地状态 |
 | 编辑器标签、文件内容、diff 基线、LSP 诊断、文件树 | GUI 前端本地或宿主状态 |
 | 笔记、工作区布局与停靠、主题、语言、窗口偏好 | GUI 前端本地状态与自身状态文件 |
-| `keymap.yaml`、`status.yaml` 布局 | 前端配置；标准段值取自 status surface 视图与 `StatusItem` |
+| `keymap.yaml`、`status.yaml` 布局 | UI 配置；标准段值由 UI 清单从资源投影 |
 | 项目注册表 | GUI 宿主状态（`ProjectRegistry` 与 `state.yaml`）；资源目录不含项目 kind |
-| runtime 身份、`FrontSnapshot`、`FrontEvent`、跨进程 wire 帧 | 宿主与传输层信封；资源按 runtime 分区提供定义帧、list-watch 帧、意图与 `ViewRef` 帧 |
-
-### 多 runtime 与跨进程
-
-- 每个 runtime 提供独立的定义帧、资源 list-watch 与意图入口。进程内前端经共享前端内核与 `RuntimePort` 的资源方法接入，进程外前端经 runtime 端口与 wire 帧接入。
-- `coco.api.front` 定义 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame`、`ViewRefFrame` 与 `FrontSnapshot.definitions`；`RuntimePort` 暴露 `resources`、`resource_definitions()`、`list_resources()`、`watch_resources()`、`apply_resource_intent()`；进程运行时经换行分隔 JSON stdio 帧编解码定义、资源、事件、意图与回执。
-- 前端跨 runtime 的资源身份带 runtime 前缀；`FrontKernel.items(surface)` 从各 runtime 声明对应 surface 视图的资源聚合收件箱、Inspector 与状态条，不另设聚合资源。
-- 对话流式事件、会话账本与 runtime 快照沿用既有通道；资源通道承载声明式状态与操作。
+| runtime 身份、`FrontSnapshot`、`FrontEvent`、跨进程 wire 帧 | 运行时协议信封：字段级定义、资源快照/增量、意图、动作结果与对话事件 |
 
 ## 与现有机制的关系
 
 | 现有机制 | 现状 |
 |:---|:---|
-| `PanelSpec` / `Panel` / `PanelView` 与 `agent-panels` | 已退场；面板契约由资源定义与视图取代，审批、会话、模型、profile 面板语义在对应资源控制器中，前端保留 surface 与组件渲染器 |
-| `UiSpec` / `ToolView` | 已退场；`coco-tools` 的呈现提供者改为中性 `ToolDisplay` 数据与内部 `ToolDisplaySpec.tool_view` hook，投影控制器向 `ToolCall` 资源填 status 字段，前端用统一的 `inline` 视图渲染轨行与折叠体 |
-| `Console` / `Gate` / `PanelHost` | 已退场；状态报告、审批与面板回程由资源 status、动作与 `IntentReply` 承接；`coco-agent` 内部以 `DriverChannel` / `ApprovalSeat` 连接驱动与无审批面前端，交互前端只提供 `ResourceFront` |
-| `coco.api.ui` | 只保留共享呈现词表与能力原语：`UiRole`、`UiTone`、`NodeFormat`、`UiText` / `UiCode` / `UiDiff` / `UiImage`、`UiNode`、`UiCapabilities`、`adapt_nodes`、`node_fallback`、`node_kind` |
-| 状态带（`statusbar`、`status.yaml`） | 布局配置留在前端；标准段值取自 `status` surface 视图与 `StatusItem` |
-| `RuntimeFrontHost` / `RuntimePort` / `FrontSnapshot` / `FrontEvent` | 保留事件与快照通道；补充定义帧、资源快照/事件帧、意图、回执与 `ViewRef` 通道，移除旧面板通道 |
+| 旧面板契约与 `agent-panels` | 已退场；面板语义由资源字段、动作与各 UI 呈现清单承接，UI 保留自己的布局与渲染器 |
+| 旧工具视图与呈现契约 | 已退场；`coco-tools` 的工具数据提供者改为中性 `ToolDisplay` 数据与内部 `ToolDisplaySpec.tool_view` hook，投影控制器向 `ToolCall` 资源填 status 字段，UI 用本地清单格式化轨行与折叠体 |
+| 旧控制台 / 门槛 / 面板宿主 | 已退场；状态报告、审批与面板回程由资源 status、动作与 `IntentReply` 承接；`coco-agent` 内部以 `DriverChannel` / `ApprovalSeat` 连接驱动与无审批面前端，交互前端只提供 `ResourceFront` |
+| 旧共享 UI 词表模块 | 已移除；`coco-api` 不再携带任何 UI 节点词表、视图或能力协商原语 |
+| 状态带（`statusbar`、`status.yaml`） | 布局配置留在前端；标准段值由 UI 清单从资源字段投影并合并 `StatusItem` |
+| `RuntimeFrontHost` / `RuntimePort` / `FrontSnapshot` / `FrontEvent` | 保留事件与快照通道；份定义帧、资源快照/事件帧、意图、回执；移除 UI 能力、状态栏布局与视图引用数据 |
 | 会话存储与 `Sessions` 能力（`coco-sessions`） | 仍是转录与会话元数据权威源；`Session` 资源是投影，动作调用存储与驱动 |
 | 模型目录与配置层（`catalogue`、`provider` 节、`state.yaml`） | 仍是配置权威源；`Model` / `Provider` 资源是投影，动作写配置层并刷新 |
 | Profile 注册表与 `core.profile` | 保持不变；`Profile` 资源是投影，`select` 写配置并重启 |
 | `CommandsSpec` / `CommandPlugin` | 保持不变；`Command` 资源投影命令并提供 `invoke` |
 | `coco-skill`、`coco-auto-review`、`coco-tools` 后台任务 | 分别投影 `Skill`、`StatusItem` / `Notice`、`Task`；领域机制保持不变 |
-| 对话事件与账本、流式输出 | 保持现有总线与会话存储；沿用节点原语渲染 |
-| 前端本地状态 | 留在前端或前端宿主，不进入资源存储 |
+| 对话事件与账本、流式输出 | 保持现有总线与会话存储；由 UI 自行渲染 |
+| UI 本地状态 | 留在 UI 进程或宿主，不进入资源存储 |
 
 ## 明确不做
 
 - 不实现完整 Kubernetes API 机器：无 etcd / raft、准入 webhook、RBAC、标签选择器、终结器与软删除、API 聚合。
 - 资源定义不携带 `group`、`api_version` 或每类型独立版本号；版本只取发行版版本，类型身份由插件键限定。
-- 不引入模板表达式、CEL 或任意求值器；视图绑定限于路径插值、封闭格式与单字段条件。
-- 不提供前端按功能编写的控件或面板注册；新增界面能力通过新增组件原语与定义声明完成。
+- 不引入模板表达式、CEL 或任意求值器；UI 清单的绑定限于路径插值、封闭格式与单字段条件。
+- 不提供运行时按功能编写的控件或面板注册；新增界面由各 UI 发行版自己的呈现清单与渲染器完成。
 - 资源存储不承载流式 token 增量、正文与思考片段；这些继续走总线事件与会话账本。
-- 编辑器、工作区布局、笔记、草稿、键位与状态带布局属于前端或其宿主状态，不进入资源目录。
+- 编辑器、工作区布局、笔记、草稿、键位、状态带布局与视图定义属于 UI 进程或其宿主状态，不进入资源层。
 - SQL 迁移只在隔离数据库内执行，不向插件开放核心资源库的任意 DDL 或跨表访问。
 - 不提供跨网络多租户 API 服务；资源接口只服务 runtime 端口与本地 IPC。
 
@@ -639,8 +577,8 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 
 | 检验 | 结果 |
 |:---|:---|
-| 前端不含按功能编写的面板与工具视图代码 | 审批、会话、模型、profile、变更、任务、用量与状态段均由定义与视图驱动，两端共用 surface 与组件渲染器 |
-| YAML 定义规划期校验 | 坏 YAML、未知字段、重复全称类型、坏作用域/保留组合、视图绑定不存在字段、坏动作与坏迁移目录在规划期或注册期失败 |
+| UI 不含按功能硬编码的领域面板 | 审批、会话、模型、profile、变更、任务、用量与状态段均由 UI 清单从普通字段本地投影渲染 |
+| YAML 定义规划期校验 | 坏 YAML、未知字段（含呈现类顶层键）、重复全称类型、坏作用域/保留组合、坏动作与坏迁移目录在规划期或注册期失败 |
 | 版本来源 | 插件版本取入口点分发元数据，与 `pyproject.toml` 版本一致；实例落库带 `schema_version` 与 `schema_hash` |
 | 非法意图被核心拒绝 | 未知 kind、未知动作、字段类型、未知字段、不可变字段、版本冲突均回可读错误，资源不变 |
 | spec 与 status 分权 | spec 写入推进 generation 并入队；status 写入只广播；陈旧 status 写入冲突后重调谐 |
@@ -652,7 +590,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 | 显式降级 | 实例 `schema_version` 高于当前定义 `version` 时，区间 `(定义, 实例]` 的配对 down 按 PEP 440 降序、up 文件逆序执行；有 down 待跑时不以当前 schema 校验通过为前置，终验通过单事务写回打戳；缺 down 或失败整组回滚并隔离 |
 | SQL 隔离 | SQL 只看到并改写隔离库的 `resources` 表；新增、删除与改写结果经当前 schema 校验后单事务写回 |
 | 迁移留痕 | `migrations` 按 `direction`（up / down）记录校验和；已应用文件被修改时报错并跳过 |
-| 投影一致与降级 | 同一资源在 TUI、GUI 与进程外前端投影结果一致；不支持节点降级为纯文本回退 |
+| 字段契约与 UI 独立 | `coco-api` 不导出视图/UI 节点/能力类型；TUI 与 Flet 各自的清单从普通字段本地投影；资源 YAML 与 wire 不含呈现数据 |
 | 领域存储权威 | 转录、trace、记忆正文仍写入所属插件存储；资源层不写这些文件 |
-| 聚合无专用 kind | 收件箱、Inspector 与状态条由声明对应 surface 视图的资源聚合 |
+| 聚合无专用 kind | 收件箱、Inspector 与状态条由 UI 清单从资源字段本地投影并跨 runtime 聚合 |
 | 前端本地状态不落资源 | 草稿、编辑器、工作区、笔记与项目注册表不出现在资源存储中 |

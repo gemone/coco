@@ -32,7 +32,7 @@ from coco.api.context import Context
 from coco.api.errors import ActionRejected, CocoError, DiscoveryError
 from coco.api.models import Event
 from coco.api.provider import Model
-from coco.api.resources import ReconcileApi, Resource, ResourceIntent, ViewRef
+from coco.api.resources import ActionResult, CommandResult, ReconcileApi, Resource, ResourceIntent, ResourceRef
 from coco.core import registry
 from coco.core.config import load
 from coco.core.discovery import plugins
@@ -102,7 +102,6 @@ def _desired_models(config: Any) -> dict[str, dict[str, Any]] | None:
                 "provider": choice.provider,
                 "name": choice.name,
                 "wire_id": choice.spec.id,
-                "label": choice.label,
                 "type": choice.type,
                 "params": dict(choice.spec.params),
                 "meta": dict(choice.meta),
@@ -331,7 +330,7 @@ class _CatalogController:
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del resource, args, api
         raise ActionRejected(f"unknown action {action!r}")
 
@@ -349,7 +348,7 @@ class ModelController(_CatalogController):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del api
         if action not in ("select", "set-effort"):
             raise ActionRejected(f"unknown action {action!r} for a Model")
@@ -381,14 +380,32 @@ class ModelController(_CatalogController):
                 MODEL_SELECTED,
                 {"selection": selection, "session": str(args.get("session", ""))},
             )
-            return f"selected {selection}"
+            return ActionResult(
+                result={"model": selection, "selected": True},
+                resources=(
+                    ResourceRef(
+                        kind=resource.kind,
+                        namespace=resource.metadata.namespace,
+                        name=resource.metadata.name,
+                    ),
+                ),
+            )
         level = str(args.get("level", ""))
         try:
             shown = set_effort(selection, level, root=_root(ctx))
         except (ValueError, CocoError, OSError) as exc:
             raise ActionRejected(str(exc)) from None
         await self._catalog.sync()
-        return f"{selection}: reasoning_effort {shown}"
+        return ActionResult(
+            result={"model": selection, "reasoning_effort": shown},
+            resources=(
+                ResourceRef(
+                    kind=resource.kind,
+                    namespace=resource.metadata.namespace,
+                    name=resource.metadata.name,
+                ),
+            ),
+        )
 
 
 class ProviderController(_CatalogController):
@@ -401,7 +418,7 @@ class ProviderController(_CatalogController):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del api
         ctx = self.ctx
         root = _root(ctx)
@@ -434,7 +451,7 @@ class ProviderController(_CatalogController):
                 )
             except (ValueError, CocoError, OSError) as exc:
                 raise ActionRejected(str(exc)) from None
-            return await self._selected(ctx, selection)
+            return await self._selected(ctx, selection, provider=provider, name=name)
         if action == "add-provider":
             provider = str(args.get("provider", "")).strip()
             type_name = str(args.get("type", "")).strip()
@@ -473,17 +490,22 @@ class ProviderController(_CatalogController):
                 )
             except (ValueError, CocoError, OSError) as exc:
                 raise ActionRejected(str(exc)) from None
-            return await self._selected(ctx, selection)
+            return await self._selected(ctx, selection, provider=provider, name=name)
         raise ActionRejected(f"unknown action {action!r} for a Provider")
 
-    async def _selected(self, ctx: Context, selection: str) -> str:
+    async def _selected(
+        self, ctx: Context, selection: str, *, provider: str, name: str
+    ) -> ActionResult:
         try:
             state.write_selection(selection)
         except (CocoError, OSError) as exc:
             raise ActionRejected(f"cannot remember selection: {exc}") from None
         _emit(ctx, MODEL_SELECTED, {"selection": selection, "session": ""})
         await self._catalog.sync()
-        return f"selected {selection}"
+        return ActionResult(
+            result={"model": selection, "provider": provider, "name": name},
+            resources=(ResourceRef(kind=self._catalog.kind["Model"], name=selection),),
+        )
 
 
 class ProfileController(_CatalogController):
@@ -502,7 +524,7 @@ class ProfileController(_CatalogController):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del args, api
         if action != "select":
             raise ActionRejected(f"unknown action {action!r} for a Profile")
@@ -526,7 +548,16 @@ class ProfileController(_CatalogController):
             raise ActionRejected(f"cannot save profile: {exc}") from None
         await self._catalog.sync()
         _emit(ctx, PROFILE_SELECTED, {"profile": name})
-        return f"selected profile {name}; restart to apply"
+        return ActionResult(
+            result={"profile": name, "restart": True},
+            resources=(
+                ResourceRef(
+                    kind=resource.kind,
+                    namespace=resource.metadata.namespace,
+                    name=name,
+                ),
+            ),
+        )
 
 
 class CommandController(_CatalogController):
@@ -539,7 +570,7 @@ class CommandController(_CatalogController):
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del api
         if action != "invoke":
             raise ActionRejected(f"unknown action {action!r} for a Command")
@@ -551,7 +582,16 @@ class CommandController(_CatalogController):
         runtime = {item for item, _ in RUNTIME_COMMANDS}
         if name in runtime:
             _emit(ctx, COMMAND_INVOKE, {"name": name, "arguments": arguments})
-            return None
+            return ActionResult(
+                result={"command": name, "arguments": arguments, "delegated": True},
+                resources=(
+                    ResourceRef(
+                        kind=resource.kind,
+                        namespace=resource.metadata.namespace,
+                        name=name,
+                    ),
+                ),
+            )
         caller = getattr(ctx.hook, "commands", None)
         matches: list[Any] = []
         if caller is not None:
@@ -571,7 +611,16 @@ class CommandController(_CatalogController):
                 result = await result
         except Exception as exc:
             raise ActionRejected(str(exc)) from None
-        return None if result is None else str(result)
+        return ActionResult(
+            result=None if result is None else CommandResult(level="info", text=str(result)),
+            resources=(
+                ResourceRef(
+                    kind=resource.kind,
+                    namespace=resource.metadata.namespace,
+                    name=name,
+                ),
+            ),
+        )
 
 
 __all__ = [

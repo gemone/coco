@@ -36,7 +36,6 @@ from coco.api.context import Context
 from coco.api.errors import CocoError
 from coco.api.models import Event, EventKind
 from coco.api.resources import ResourceEvent
-from coco.agent.tui_render import TUI_CAPABILITIES
 
 if TYPE_CHECKING:
     from coco.agent.tui import ChatApp
@@ -168,7 +167,6 @@ class ChatUI(FrontHost):
             definitions=definitions,
             resources=resources,
             resource_version=version,
-            capabilities=TUI_CAPABILITIES,
         )
         self._bridge = bridge
         self._app = app

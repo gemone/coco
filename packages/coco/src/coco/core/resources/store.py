@@ -20,33 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from coco.api.errors import ResourceConflict, ResourceNotFound
-from coco.api.resources import (
-    ObjectMeta,
-    Resource,
-    UiCode,
-    UiDiff,
-    UiImage,
-    UiText,
-)
-
-_NODE_TAG = "__coco_node__"
+from coco.api.resources import ObjectMeta, Resource
 
 
 def encode_value(value: Any) -> Any:
-    """Encode a spec/status value for JSON storage, tagging UI nodes."""
-    if isinstance(value, UiText):
-        return {
-            _NODE_TAG: "text",
-            "text": value.text,
-            "format": value.format,
-            "tone": value.tone,
-        }
-    if isinstance(value, UiCode):
-        return {_NODE_TAG: "code", "text": value.text, "language": value.language}
-    if isinstance(value, UiDiff):
-        return {_NODE_TAG: "diff", "patch": value.patch, "path": value.path}
-    if isinstance(value, UiImage):
-        return {_NODE_TAG: "image", "path": value.path, "alt": value.alt, "mime": value.mime}
+    """Convert a spec/status value into its JSON-serializable form."""
     if isinstance(value, dict):
         return {str(key): encode_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -55,25 +33,8 @@ def encode_value(value: Any) -> Any:
 
 
 def decode_value(value: Any) -> Any:
-    """Decode tagged UI nodes back out of JSON storage."""
+    """Decode a stored JSON value back into plain Python data."""
     if isinstance(value, dict):
-        tag = value.get(_NODE_TAG)
-        if tag == "text":
-            return UiText(
-                text=str(value.get("text", "")),
-                format=value.get("format", "plain"),
-                tone=value.get("tone", "neutral"),
-            )
-        if tag == "code":
-            return UiCode(text=str(value.get("text", "")), language=str(value.get("language", "")))
-        if tag == "diff":
-            return UiDiff(patch=str(value.get("patch", "")), path=str(value.get("path", "")))
-        if tag == "image":
-            return UiImage(
-                path=str(value.get("path", "")),
-                alt=str(value.get("alt", "")),
-                mime=str(value.get("mime", "")),
-            )
         return {str(key): decode_value(item) for key, item in value.items()}
     if isinstance(value, list):
         return [decode_value(item) for item in value]

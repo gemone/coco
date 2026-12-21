@@ -1,15 +1,17 @@
-"""Contracts between a front and one or more live agent runtimes.
+"""Contracts between a UI and one or more live agent runtimes.
 
-A runtime is one assembly in a project. A front may attach to one runtime
-(TUI) or several (the Flet session workbench). This module holds the identity
-and routing data a controller needs when more than one runtime is alive, plus
-the front-facing runtime port and its resource channel.
+A runtime is one assembly in a project. A UI may attach to one runtime (TUI,
+line mode) or several (the Flet session workbench). The protocol is
+serializable and toolkit-neutral: runtimes exchange resource definitions
+(schema and actions), resource snapshots and deltas, intents, action results,
+conversation events, approvals and runtime identity. Layout, formatting,
+labels, key bindings and navigation live in the UI process.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from coco.api.assembly import ProjectRef
@@ -22,14 +24,10 @@ from coco.api.resources import (
     ResourceEvent,
     ResourceIntent,
     ResourceWatch,
-    ViewRef,
 )
 from coco.api.tasks import TaskInfo
-from coco.api.ui import UiCapabilities
 
 RuntimeId = str
-FrontId = str
-FrontMode = Literal["auto", "tui", "gui", "line"]
 RuntimeState = Literal[
     "starting",
     "idle",
@@ -60,9 +58,8 @@ class FrontEvent:
     """One drive event, tagged with the runtime and session it belongs to.
 
     A resource delta may ride the same envelope beside the drive event: a
-    runtime that watches resources forwards each committed :class:`ResourceEvent`
-    with ``resource`` set, and the front projects it through the definition it
-    was handed in :class:`FrontSnapshot`.
+    runtime that watches resources forwards each committed
+    :class:`ResourceEvent` with ``resource`` set.
     """
 
     runtime: RuntimeId
@@ -73,12 +70,11 @@ class FrontEvent:
 
 @dataclass(frozen=True, slots=True)
 class DefinitionFrame:
-    """The resource definitions one runtime advertises to a front.
+    """The resource definitions one runtime advertises to a UI.
 
-    Definitions are data: the front projects them over resources it lists or
-    watches. ``definitions`` is the runtime's active set, ordered as the runtime
-    registered it; ``resource_version`` is the runtime's current list-watch
-    cursor when the frame was produced.
+    Definitions are field-only data: the UI maps resource kinds, fields and
+    action input schemas to its own presentation. ``resource_version`` is the
+    runtime's current list-watch cursor when the frame was produced.
     """
 
     runtime: RuntimeId
@@ -108,30 +104,18 @@ class ResourceEventFrame:
 
 @dataclass(frozen=True, slots=True)
 class IntentFrame:
-    """A front's :class:`ResourceIntent` addressed to one runtime."""
+    """A UI's :class:`ResourceIntent` addressed to one runtime."""
 
     runtime: RuntimeId
     intent: ResourceIntent
 
 
 @dataclass(frozen=True, slots=True)
-class ViewRefFrame:
-    """A front-facing request to mount one :class:`ViewRef` on a runtime."""
-
-    runtime: RuntimeId
-    view: ViewRef
-
-
-@dataclass(frozen=True, slots=True)
 class IntentReplyFrame:
-    """The answer to an :class:`IntentFrame`; may carry a :class:`ViewRef`."""
+    """The answer to an :class:`IntentFrame`."""
 
     runtime: RuntimeId
     reply: IntentReply
-
-    @property
-    def view(self) -> ViewRef | None:
-        return self.reply.view
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,24 +131,16 @@ class ApprovalRequest:
 
 @dataclass(frozen=True, slots=True)
 class FrontSnapshot:
-    """What a front knows about a runtime as it becomes ready."""
+    """What a UI knows about a runtime as it becomes ready."""
 
     ref: RuntimeRef | None = None
-    front: FrontId = ""
-    capabilities: UiCapabilities | None = None
-    labels: Mapping[str, str] = field(default_factory=dict)
-    selection: str | None = None
     error: str | None = None
     notice: str | None = None
-    commands: tuple[tuple[str, str], ...] = ()
-    status_left: tuple[str, ...] = ("model", "review")
-    status_right: tuple[str, ...] = ("ctx", "tok", "state")
     tasks: tuple[TaskInfo, ...] = ()
     #: The active model's context window in tokens, when its metadata declares
-    #: one; the front uses it to draw the composer's context usage ring.
+    #: one; a UI uses it to draw usage chrome.
     context_window: int | None = None
-    #: The runtime's resource definitions, advertised in the snapshot so a front
-    #: can project list-watch data without hard-coding functional views.
+    #: The runtime's resource definitions (field schemas and actions only).
     definitions: tuple[ResourceDefinition, ...] = ()
 
 
@@ -172,8 +148,8 @@ class FrontSnapshot:
 class RuntimePort(Protocol):
     """The front-facing handle to one runtime.
 
-    The front controller subscribes before ``start`` and routes approvals and
-    resource intents through this port with the request ids it receives.
+    The UI subscribes before ``start`` and routes approvals and resource
+    intents through this port with the request ids it receives.
     """
 
     @property
@@ -242,6 +218,7 @@ class RuntimePort(Protocol):
                 request_id=intent.request_id,
                 ok=False,
                 error="this runtime exposes no resource channel",
+                error_code="no_resource_channel",
             )
         return await api.apply(intent)
 

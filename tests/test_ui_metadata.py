@@ -8,29 +8,22 @@ import pytest
 from rich.text import Text
 
 from coco.agent import present
-from coco.agent.front_kernel import FrontKernel, action_hint
+from coco.agent.front_kernel import action_hint
+from coco.agent.presentation import ProjectedView
 from coco.agent.tui_render import (
-    TUI_CAPABILITIES,
     format_value,
     list_rows,
+    plain_text,
     render_bar,
+    render_body,
     render_detail,
     render_form,
     render_inbox,
     render_inline,
     render_inspector,
     render_list,
-    render_node,
-    render_nodes,
     render_status,
-    plain_text,
     render_view,
-)
-from coco.api.resources import (
-    ObjectMeta,
-    ProjectedView,
-    Resource,
-    ResourceDefinition,
 )
 
 
@@ -48,44 +41,18 @@ def _view(component: str, surface: str, data: Mapping[str, object], **extra: obj
     )
 
 
-def test_tui_capabilities_and_tone_style():
-    assert TUI_CAPABILITIES.front == "tui"
-    assert {"text", "markdown", "code", "diff"} <= TUI_CAPABILITIES.nodes
-    assert "image" not in TUI_CAPABILITIES.nodes
-    assert TUI_CAPABILITIES.modal is True
+def test_render_body_formats_plain_diff_and_code():
+    from rich.console import Group
 
-
-def test_render_node_degrades_unknown_values_preserving_tone():
-    from coco.api.ui import UiText
-
-    rendered = render_node(UiText("hello", tone="warning"))
-    assert isinstance(rendered, Text)
-    assert str(rendered) == "hello"
-    assert rendered.style == "yellow"
-
-    class Custom:
-        def fallback(self) -> str:
-            return "plain fallback"
-
-        tone = "error"
-
-    fallback = render_node(Custom())
-    assert str(fallback) == "plain fallback"
-    assert "red" in str(fallback.style)
-
-
-def test_render_nodes_handles_text_blocks_and_unknown():
-    from coco.api.ui import UiCode, UiDiff, UiText
-
-    nodes = render_nodes(
-        (
-            UiText("line one\nline two", tone="success"),
-            UiCode("x = 1", "python"),
-            UiDiff("+new", "a.py"),
-        )
-    )
-    assert len(nodes) == 4
-    assert "line one" in str(nodes[0])
+    assert "hello" in plain_text(Group(*render_body("hello", "plain")))
+    diff = plain_text(Group(*render_body("+a\n-b", "diff")))
+    assert "+a" in diff and "-b" in diff
+    code = plain_text(Group(*render_body("x = 1", "code", syntax="python")))
+    assert "x = 1" in code
+    diff_by_syntax = plain_text(Group(*render_body("+a\n-b", "code", syntax="diff")))
+    assert "+a" in diff_by_syntax and "-b" in diff_by_syntax
+    markdown = plain_text(Group(*render_body("# title", "markdown")))
+    assert "title" in markdown
 
 
 def test_format_value_closed_formats():
@@ -189,10 +156,12 @@ def test_form_detail_bar_status_inspector_inbox_renderers():
         "inspector",
         {
             "title": "usage",
-            "sections": ({
-                "title": "tokens",
-                "fields": ({"label": "input", "value": 10, "format": "tokens", "tone": "muted"},),
-            },),
+            "sections": (
+                {
+                    "title": "tokens",
+                    "fields": ({"label": "input", "value": 10, "format": "tokens", "tone": "muted"},),
+                },
+            ),
         },
     )
     assert "usage" in plain_text(render_detail(detail))

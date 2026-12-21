@@ -21,24 +21,8 @@ status:
     of: text
     default: []
   unchecked: {type: bool, default: false}
-views:
-  list:
-    surface: overlay
-    component: list
-    title: skills
-    columns:
-      - {label: name, bind: "{spec.name}"}
-      - {label: description, bind: "{spec.description}"}
-      - {label: source, bind: "{spec.source_dir}"}
-    search: true
-    row_action: load
-    kind_actions: [check]
-    empty: no skills
 actions:
   load:
-    label: load
     input:
       arguments: {type: text, default: ""}
-  check:
-    label: check
-    kind_level: true
+  check: {kind_level: true}

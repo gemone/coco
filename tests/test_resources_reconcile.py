@@ -15,10 +15,11 @@ import pytest
 import coco.core.constants as constants
 from coco.api.models import Event, EventKind
 from coco.api.resources import (
+    ActionResult,
+    CommandResult,
     Resource,
     ResourceController,
     ResourceIntent,
-    ViewRef,
 )
 from coco.core.discovery import PluginSource
 from coco.core.resources.definitions import load_plugin_resources
@@ -37,12 +38,9 @@ spec:
 status:
   seen: {type: text, default: ""}
 concurrency: {concurrency}
-views: {}
 actions:
-  slow:
-    label: slow
+  slow: {}
   ping:
-    label: ping
     kind_level: true
     input:
       value: {type: int, default: 1}
@@ -87,7 +85,7 @@ class QueueController(ResourceController):
         self.action_gate: anyio.Event | None = None
         self.action_started: anyio.Event | None = None
         self.action_block_first = False
-        self.action_result: str | ViewRef | None = None
+        self.action_result: ActionResult | CommandResult | str | None = None
         self.cancelled = False
 
     async def reconcile(self, resource: Resource, api: Any) -> None:
@@ -115,7 +113,7 @@ class QueueController(ResourceController):
         action: str,
         args: Mapping[str, Any],
         api: Any,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | CommandResult | str | None:
         del api
         self.action_calls.append((resource, action, dict(args)))
         if self.action_block_first and len(self.action_calls) == 1:

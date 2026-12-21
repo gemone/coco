@@ -1,10 +1,11 @@
-"""Generic Flet renderers for projected resource views.
+"""Generic Flet renderers for UI-projected resource views.
 
-Every surface and component in the resource contract maps to one generic
-renderer here: the front renders projected ``ProjectedView`` data and never
-branches on functional panel or tool names. Search text, selected rows and
-uncommitted form drafts stay in local front state; actions are reported back
-to the controller, which turns them into ``ResourceIntent`` messages.
+Every surface and component in this front's manifest maps to one generic
+renderer here: the front renders ``ProjectedView`` data projected from plain
+resources and never branches on functional panel or tool names. Search text,
+selected rows and uncommitted form drafts stay in local front state; actions
+are reported back to the controller, which turns them into
+``ResourceIntent`` messages.
 """
 
 from __future__ import annotations
@@ -15,29 +16,16 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import flet as ft
-from coco.agent.front_kernel import action_hint, node_fallback_text
-from coco.api.resources import ProjectedView
-from coco.api.ui import UiCode, UiDiff, UiImage, UiText
+from coco.agent.front_kernel import action_hint
+from coco.agent.presentation import ProjectedView
 from coco.flet import components, icons, theme, widgets
 from coco.flet.i18n import t
-from coco.flet.render import node_control, tone_color
+from coco.flet.render import body_control, tone_color
 
 _MONO = "monospace"
 
 
 # --- value formatting ---------------------------------------------------------
-
-
-def _node_fallback(value: Any) -> str:
-    if isinstance(value, UiText):
-        return value.text
-    if isinstance(value, UiCode):
-        return value.text
-    if isinstance(value, UiDiff):
-        return value.patch
-    if isinstance(value, UiImage):
-        return value.alt or value.path
-    return node_fallback_text(value)
 
 
 def format_value(value: Any, fmt: str = "plain") -> str:
@@ -47,13 +35,13 @@ def format_value(value: Any, fmt: str = "plain") -> str:
     if fmt == "timestamp":
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(number))
     if fmt == "duration":
         try:
             seconds = float(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         if seconds < 0.05:
             return ""
@@ -64,7 +52,7 @@ def format_value(value: Any, fmt: str = "plain") -> str:
     if fmt == "bytes":
         try:
             size = float(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         if size < 1024:
             return f"{int(size)} B"
@@ -72,14 +60,10 @@ def format_value(value: Any, fmt: str = "plain") -> str:
     if fmt == "tokens":
         try:
             count = int(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
-    if isinstance(value, (UiText, UiCode, UiDiff, UiImage)):
-        return _node_fallback(value)
     if isinstance(value, (list, tuple)):
-        if all(isinstance(item, (UiText, UiCode, UiDiff, UiImage)) for item in value):
-            return " ".join(_node_fallback(item) for item in value)
         return ", ".join(format_value(item, "plain") for item in value)
     if isinstance(value, Mapping):
         return json.dumps(dict(value), ensure_ascii=False, sort_keys=True)
@@ -92,42 +76,47 @@ def format_field(field: Mapping[str, Any]) -> str:
     return format_value(field.get("value"), str(field.get("format", "plain")))
 
 
-def node_controls(
+def body_controls(
     value: Any,
+    fmt: str = "plain",
     *,
+    syntax: str = "",
+    tokens: Any = None,
     code_theme: str = "auto",
+    path: str = "",
 ) -> list[ft.Control]:
-    """Render projected nodes (or a single node) into Flet controls."""
-    if value is None:
-        return []
-    nodes: Sequence[Any] = (
-        value if isinstance(value, (list, tuple)) else (value,)
-    )
-    return [node_control(node, code_theme=code_theme) for node in nodes]
-
-
-def _nodes_or_text(
-    value: Any,
-    tokens: Any,
-    *,
-    code_theme: str = "auto",
-) -> list[ft.Control]:
+    """Render body text (or a sequence of strings) in its closed format."""
     if value is None or value == () or value == [] or value == "":
         return []
+    colors = tokens if tokens is not None else theme.DARK
     if isinstance(value, (list, tuple)):
-        if value and all(
-            isinstance(item, (UiText, UiCode, UiDiff, UiImage)) for item in value
-        ):
-            return node_controls(value, code_theme=code_theme)
-        return [ft.Text(format_value(value), size=12, color=tokens.text_secondary, selectable=True)]
-    if isinstance(value, (UiText, UiCode, UiDiff, UiImage)):
-        return node_controls(value, code_theme=code_theme)
+        if all(isinstance(item, str) for item in value):
+            return [
+                body_control(
+                    item,
+                    fmt,
+                    syntax=syntax,
+                    code_theme=code_theme,
+                    tokens=colors,
+                )
+                for item in value
+            ]
+        return [
+            ft.Text(
+                format_value(value),
+                size=12,
+                color=colors.text_secondary,
+                selectable=True,
+            )
+        ]
     return [
-        ft.Text(
-            format_value(value),
-            size=12,
-            color=tokens.text_secondary,
-            selectable=True,
+        body_control(
+            value,
+            fmt,
+            syntax=syntax,
+            code_theme=code_theme,
+            tokens=colors,
+            path=path,
         )
     ]
 
@@ -282,9 +271,7 @@ def render_list(
                 content=ft.Row(
                     controls=[
                         ft.Container(
-                            content=icons.glyph("success", size=11, tokens=colors)
-                            if current
-                            else None,
+                            content=icons.glyph("success", size=11, tokens=colors) if current else None,
                             width=14,
                             alignment=ft.Alignment.CENTER,
                         ),
@@ -415,24 +402,27 @@ def _detail_fields(
     for field in fields:
         label = str(field.get("label", ""))
         fmt = str(field.get("format", "plain"))
+        syntax = str(field.get("syntax", "") or "")
         value = field.get("value")
-        if fmt == "nodes":
+        if fmt in ("diff", "code", "markdown") or syntax:
             out.append(
                 ft.Column(
                     controls=[
                         ft.Text(label, size=11, color=tokens.text_tertiary),
-                        *_nodes_or_text(value, tokens, code_theme=code_theme),
+                        *body_controls(
+                            value,
+                            fmt,
+                            syntax=syntax,
+                            tokens=tokens,
+                            code_theme=code_theme,
+                        ),
                     ],
                     spacing=3,
                     tight=True,
                 )
             )
             continue
-        color = (
-            tone_color(str(field.get("tone")))
-            if field.get("tone")
-            else tokens.text_primary
-        )
+        color = tone_color(str(field.get("tone"))) if field.get("tone") else tokens.text_primary
         out.append(
             ft.Row(
                 controls=[
@@ -519,8 +509,6 @@ def render_inspector(
         )
         for table in view.data.get("tables", ()) or ()
     )
-    nodes = view.data.get("nodes") or ()
-    rows.extend(_nodes_or_text(nodes, colors, code_theme=code_theme))
     return ft.Column(controls=rows, spacing=6, tight=True)
 
 
@@ -624,9 +612,7 @@ def render_inline(
         )
     )
     if meta:
-        header.append(
-            ft.Text(meta, font_family=_MONO, size=11, color=colors.text_secondary)
-        )
+        header.append(ft.Text(meta, font_family=_MONO, size=11, color=colors.text_secondary))
     rows.append(
         ft.Row(
             controls=header,
@@ -644,8 +630,16 @@ def render_inline(
             )
         )
     body = data.get("body")
-    body_controls = _nodes_or_text(body, colors, code_theme=code_theme)
-    rows.extend(body_controls)
+    rows.extend(
+        body_controls(
+            body,
+            str(data.get("format", "plain") or "plain"),
+            syntax=str(data.get("syntax", "") or ""),
+            tokens=colors,
+            code_theme=code_theme,
+            path=str(data.get("spec", {}).get("path", "") or ""),
+        )
+    )
     return ft.Container(
         content=ft.Column(controls=rows, spacing=5, tight=True),
         padding=ft.Padding.only(left=4, top=2, bottom=2),
@@ -823,11 +817,7 @@ def render_view(
             keys=keys,
             search=search,
             on_row=on_row,
-            on_action=(
-                (lambda action, _kind=False: on_action(action))
-                if on_action is not None
-                else None
-            ),
+            on_action=((lambda action, _kind=False: on_action(action)) if on_action is not None else None),
         )
     if component == "form":
         control, _fields = render_form(
@@ -862,10 +852,10 @@ def render_view(
 
 __all__ = [
     "action_control",
+    "body_controls",
     "format_field",
     "format_value",
     "list_rows",
-    "node_controls",
     "render_bar",
     "render_detail",
     "render_form",

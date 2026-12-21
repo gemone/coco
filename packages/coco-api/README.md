@@ -17,39 +17,27 @@ the parameters it uses -- pluggy hands each one its declared arguments -- so a
 zero-argument implementation against a hookspec that also names the session
 and the resolved model keeps working unchanged.
 
-The display vocabulary is data, not widgets. `UiRole`, `UiTone`, `NodeFormat`,
-the content nodes `UiText` / `UiCode` / `UiDiff` / `UiImage` and
-`UiCapabilities` define
-front-neutral UI metadata; fronts negotiate nodes against their capabilities
-and degrade unsupported nodes to plain fallbacks (`adapt_nodes`,
-`node_fallback`, `node_kind`). The module holds only this shared vocabulary and
-capability negotiation -- the retired presentation contracts (`ToolView`,
-`UiSpec`, `PanelView`, `PanelSpec`, `PanelHost`, `PanelFront`, `Gate`,
-`Console` and the old panel request) no longer exist here.
-
-Functional surfaces are declared as resources. `coco.api.resources` defines
-the resource contract: `ResourceDefinition` (plugin owner, local kind, scope
-and retention, normalized `SchemaSpec` / `FieldSpec`, `ViewSpec`,
-`ActionSpec`, immutable paths, concurrency, distribution version and
-`schema_hash`), `Resource`, `ResourceIntent`, `ViewRef`, `IntentReply`,
-`ResourceEvent`, `ResourceController`, `ReconcileApi`, `ResourceWatch`,
-`ResourceApi`, the deterministic projection `project(definition, resources,
-capabilities, context)` with `ProjectionContext` / `ProjectedView`, and the
-resource errors (`ResourceNotFound`, `ResourceConflict`,
+The resource contract is field-only and presentation-free. `coco.api.resources`
+defines `ResourceDefinition` (plugin owner, local kind, scope and retention,
+normalized `SchemaSpec` / `FieldSpec`, `ActionSpec`, immutable paths,
+concurrency, distribution version and `schema_hash`), `Resource`,
+`ResourceIntent`, `ResourceRef`, `ActionResult` / `CommandResult`,
+`IntentReply` (success/failure, structured error code/field, optional domain
+result payload and affected-resource references), `ResourceEvent`,
+`ResourceController`, `ReconcileApi`, `ResourceWatch` and `ResourceApi`, plus
+the resource errors (`ResourceNotFound`, `ResourceConflict`,
 `ResourceValidationError`, `ActionRejected`, `MigrationError`). Resource
 definitions are YAML files shipped in a plugin package; the core loads and
 validates them at discovery/planning time, stamps instances with
 `schema_version` / `schema_hash`, and serves them through the resource
 runtime.
 
-Views are data and rendering stays a frontend primitive. A front receives the
-runtime's resource definitions, lists and watches resources, projects views
-through `project()`, and sends `ResourceIntent` values back; display is never
-authoritative -- the stored resource and the original result text remain the
-truth. Business resources are defined by their owning plugins with Python
-controllers; the core runtime only provides storage, validation, watch,
-reconcile, action dispatch and migration scheduling, and carries no functional
-panel, tool view or UI rendering code.
+There is no view, UI-node or capability vocabulary in `coco-api`: view
+definitions, projections, references, node trees and capability descriptors
+live on the UI side. Every UI distribution owns a presentation manifest, reads plain
+resource `spec` / `status` fields and action results over the runtime
+protocol, and renders in its own process; the stored resource and original
+result text remain the truth.
 
 `Model` is one wire interface: `complete(messages, *, spec, tools=None,
 on_delta=None)` returns one authoritative `Message`. `on_delta` opts into
@@ -169,7 +157,7 @@ class MyPlugin(Plugin):
 ```
 
 Definitions are validated at discovery/planning time: unknown keys, illegal
-scope/retention pairs, unknown binding fields, bad actions or immutable paths,
+scope/retention pairs, presentation keys such as views/labels/tone, bad actions or immutable paths,
 malformed migration directories, bad YAML migrations and duplicate fully
 qualified types fail the plan with a `ContractViolation`. The plugin version
 is taken from the entry point's distribution metadata (`dist.version`). The
@@ -195,24 +183,24 @@ project root, optional pre-merged `AppConfig`, plugin sources, extra plugins,
 external profile files and runtime id).  The core resolves profile-driven
 assemblies and host-supplied sources through the same validation and lifecycle.
 
-`coco.api.front` defines the public boundary between fronts and runtimes:
-`RuntimeRef`, `FrontEvent`, `ApprovalRequest`, `FrontSnapshot` (carrying the
-runtime's resource `definitions`), `RuntimePort`, `RuntimeHost`, `FrontPort`,
-and the resource-channel frames `DefinitionFrame`, `ResourceSnapshotFrame`,
-`ResourceEventFrame`, `IntentFrame`, `IntentReplyFrame` and `ViewRefFrame`. A
-front may attach one runtime (TUI) or several (the Flet workbench); each
-runtime keeps its own resource list-watch channel, approval, model and task
-state. `RuntimePort` exposes the resource channel through `resources`,
-`resource_definitions()`, `list_resources()`, `watch_resources()` and
-`apply_resource_intent()`. The old runtime-side adapters (`Console`, `Gate`,
+`coco.api.front` defines the versioned, serializable boundary between UIs and
+runtimes: `RuntimeRef`, `FrontEvent`, `ApprovalRequest`, `FrontSnapshot`
+(identity, tasks, context window and field-level `definitions`),
+`RuntimePort`, `RuntimeHost`, `FrontPort`, and protocol frames
+`DefinitionFrame`, `ResourceSnapshotFrame`, `ResourceEventFrame`,
+`IntentFrame` and `IntentReplyFrame`. A UI may attach one runtime (TUI) or
+several (the Flet workbench); each runtime keeps its own resource list-watch
+channel, approval, model and task state. `RuntimePort` exposes the resource
+channel through `resources`, `resource_definitions()`, `list_resources()`,
+`watch_resources()` and `apply_resource_intent()`; wire frames carry only
+plain resource data and UI-agnostic action payloads. The old runtime-side adapters (`Console`, `Gate`,
 `PanelFront`, `PanelRequest`) are removed; interactive fronts are resource
 consumers and provide the `ResourceFront` marker capability declared by the
 `coco-agent` application, while line mode and headless assemblies use the
 internal `ApprovalSeat` / `DriverChannel` seams there.
 
 `coco.api.tasks` defines `TaskInfo`, `BackgroundTasks` and the namespaced task
-event kinds; the `Task` resource projects background jobs and the front inbox
-aggregates resources that declare an `inbox` surface view. `SessionInfo` and
+event kinds; the `Task` resource projects background jobs and each UI manifest maps resources into its own inbox presentation. `SessionInfo` and
 `Session` carry optional `project`, `cwd` and `model` metadata for
 multi-project hosts and per-conversation model selection while old records
 default to empty values.

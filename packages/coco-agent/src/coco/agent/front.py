@@ -22,6 +22,7 @@ import anyio
 import typer
 from coco.agent import state
 from coco.agent.bridge import Bridge, ResourceCall
+from coco.agent.presentation import result_message
 from coco.agent.capabilities import ResourceFront
 from coco.agent.catalogue import CatalogueError, choices
 from coco.api.context import Context
@@ -267,7 +268,7 @@ class FrontHost(Plugin):
 
         Every intent goes through the core's validation and routing; the reply
         crosses back to the app so a rejected form re-renders in place and a
-        :class:`ViewRef` opens the next view. A failure inside one intent is
+        domain result is presented by the UI. A failure inside one intent is
         reported and the server goes on.
         """
         target = app if app is not None else self._app
@@ -299,8 +300,10 @@ class FrontHost(Plugin):
             )
         elif not reply.ok:
             self.report(f"({reply.error})")
-        elif reply.notice:
-            self.report(reply.notice)
+        else:
+            message = result_message(reply.result)
+            if message:
+                self.report(message)
 
     def _deliver(self, target: Any, method: Callable[..., None], *args: object) -> None:
         if target is self._app and target is not None:

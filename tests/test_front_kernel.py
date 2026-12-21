@@ -10,11 +10,12 @@ import pytest
 
 from coco.agent.front_kernel import FrontKernel
 from coco.agent.loop import AgentLoop
+from coco.agent.presentation import ProjectionContext, project
 from coco.agent.runtime import wire
 from coco.agent.runtime.front import RuntimeFrontHost, RuntimeView
 from coco.agent.runtime.local import LocalRuntimeHost
 from coco.agent.runtime.process import ProcessRuntimeHost
-from coco.agent.tui_render import TUI_CAPABILITIES
+from coco.agent.tui_presentation import TUI_MANIFEST
 from coco.api.assembly import AssemblyRequest, PluginSource, ProjectRef
 from coco.api.config import AppConfig
 from coco.api.front import (
@@ -22,24 +23,17 @@ from coco.api.front import (
     FrontSnapshot,
     ResourceEventFrame,
     ResourceSnapshotFrame,
-    ViewRefFrame,
 )
 from coco.api.resources import (
+    CommandResult,
     IntentReply,
     ObjectMeta,
     Resource,
     ResourceEvent,
     ResourceIntent,
-    ViewRef,
+    ResourceRef,
 )
-from coco.api.ui import (
-    UiCapabilities,
-    UiCode,
-    UiDiff,
-    UiImage,
-    UiText,
-    node_fallback,
-)
+from coco.flet.presentation import FLET_MANIFEST
 from coco.core.paths import config_file
 from coco.core.resources.definitions import load_plugin_resources
 from coco.core.yaml import read_yaml, write_yaml
@@ -94,14 +88,13 @@ def _resource(
 # --- kernel -------------------------------------------------------------------
 
 
-def test_kernel_projects_context_and_degrades_nodes_by_capabilities():
+def test_kernel_projects_context_and_manifest_views_from_plain_fields():
     definitions = _definitions()
     session = _def(definitions, "Session")
     profile = _def(definitions, "Profile")
     tool_call = _def(definitions, "ToolCall")
     model = _def(definitions, "Model")
-    capabilities = UiCapabilities(front="tui", nodes=frozenset({"text"}))
-    kernel = FrontKernel(capabilities)
+    kernel = FrontKernel()
     kernel.configure(
         "r1",
         FrontSnapshot(
@@ -159,7 +152,7 @@ def test_kernel_projects_context_and_degrades_nodes_by_capabilities():
                         "headline": "edit a.py",
                         "meta": "",
                         "detail": "",
-                        "body": (UiDiff("+new", "a.py"),),
+                        "body": "+new",
                         "failed": False,
                         "duration": 0.25,
                         "syntax": "diff",
@@ -176,42 +169,47 @@ def test_kernel_projects_context_and_degrades_nodes_by_capabilities():
     projected = kernel.views(
         runtime="r1", surface="inline", kind=tool_call.type
     )[0]
-    assert isinstance(projected.view.data["body"][0], UiText)
+    assert projected.view.data["body"] == "+new"
+    assert projected.view.data["format"] == "code"
+    assert projected.view.data["syntax"] == "diff"
     directed = kernel.views(runtime="r1", surface="status", kind=model.type)
     assert directed[0].data["value"] == "local / fast (echo-1)"
-    # A richer front keeps the diff node.
-    richer = FrontKernel(
-        UiCapabilities(front="gui", nodes=frozenset({"text", "diff"}))
+    assert projected.identity.startswith("r1:")
+    # Both UI manifests project the same plain body; presentation stays UI-side.
+    resource = kernel.resource("r1", tool_call.type, "s1", "c1")
+    assert resource is not None
+    gui = project(
+        FLET_MANIFEST, tool_call, [resource], ProjectionContext(session="s1")
+    )[0]
+    assert gui.data["body"] == "+new"
+    assert gui.data["format"] == "code"
+    assert gui.data["syntax"] == "diff"
+
+
+def test_ui_manifest_formatting_stays_on_the_ui_side():
+    definitions = _definitions()
+    tool_call = _def(definitions, "ToolCall")
+    resource = _resource(
+        tool_call,
+        "c1",
+        namespace="s1",
+        spec={"session": "s1", "call": "c1", "tool": "edit", "args": {}},
+        status={
+            "phase": "succeeded",
+            "headline": "edit a.py",
+            "meta": "",
+            "detail": "",
+            "body": "x = 1",
+            "failed": False,
+            "duration": 0.5,
+            "syntax": "python",
+        },
     )
-    richer.configure("r1", FrontSnapshot(definitions=definitions))
-    projected_resource = kernel.resource("r1", tool_call.type, "s1", "c1")
-    assert projected_resource is not None
-    richer.apply_snapshot(
-        ResourceSnapshotFrame(
-            runtime="r1",
-            resources=(projected_resource,),
-            resource_version=4,
-        )
-    )
-    rich_view = richer.views(runtime="r1", surface="inline", kind=tool_call.type)[0]
-    assert isinstance(rich_view.view.data["body"][0], UiDiff)
-    assert rich_view.identity.startswith("r1:")
-
-
-def test_node_fallback_preserves_tone_for_unknown_nodes():
-    class Unknown:
-        tone = "error"
-
-        def fallback(self) -> str:
-            return "plain"
-
-    assert node_fallback(Unknown()) == "plain"
-    degraded = FrontKernel(UiCapabilities(front="plain", nodes=frozenset({"text"})))
-    degraded.configure("r", FrontSnapshot())
-    node = UiImage("a.png", "alt text", "image/png")
-    assert node_fallback(node) == "alt text"
-    text = degraded.capabilities
-    assert text.nodes == frozenset({"text"})
+    tui = project(TUI_MANIFEST, tool_call, [resource], ProjectionContext())[0]
+    gui = project(FLET_MANIFEST, tool_call, [resource], ProjectionContext())[0]
+    assert tui.data["format"] == gui.data["format"] == "code"
+    assert tui.data["syntax"] == gui.data["syntax"] == "python"
+    assert tui.data["body"] == gui.data["body"] == "x = 1"
 
 
 def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
@@ -219,7 +217,7 @@ def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
     approval_def = _def(definitions, "Approval")
     task_def = _def(definitions, "Task")
     status_def = _def(definitions, "Model")
-    kernel = FrontKernel(TUI_CAPABILITIES)
+    kernel = FrontKernel()
     for runtime in ("alpha", "beta"):
         kernel.configure(runtime, FrontSnapshot(definitions=definitions))
     kernel.apply_snapshot(
@@ -234,7 +232,7 @@ def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
                         "session": "s1",
                         "call": "c1",
                         "tool": "write_file",
-                        "preview": (UiText("write a.py"),),
+                        "preview": "write a.py",
                         "facts": {"cwd": "/w", "read_only": False},
                         "question": "write a.py?",
                     },
@@ -281,7 +279,7 @@ def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
                         "session": "s2",
                         "call": "c2",
                         "tool": "run_command",
-                        "preview": (UiText("run ls"),),
+                        "preview": "run ls",
                         "facts": {"cwd": "/w", "read_only": False},
                         "question": "run ls?",
                     },
@@ -314,8 +312,8 @@ def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
     status_items = kernel.items("status")
     assert {item.runtime for item in status_items} == {"alpha", "beta"}
     assert {item.payload["value"] for item in status_items} == {
-        "alpha model",
-        "beta model",
+        "local / fast (echo-1)",
+        "other / fast (x-1)",
     }
     # Runtime-prefixed views project independently.
     beta_inbox = kernel.views(runtime="beta", surface="inbox")
@@ -327,18 +325,11 @@ def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
     )
 
 
-def test_kernel_view_ref_and_action_intents():
+def test_kernel_action_intents_and_forms():
     definitions = _definitions()
     provider_def = _def(definitions, "Provider")
-    kernel = FrontKernel(TUI_CAPABILITIES)
+    kernel = FrontKernel()
     kernel.configure("r1", FrontSnapshot(definitions=definitions))
-    resolved = kernel.resolve_view_ref(
-        ViewRefFrame(
-            runtime="r1",
-            view=ViewRef(kind=provider_def.type, view="overlay"),
-        )
-    )
-    assert resolved is not None
     form = kernel.action_form(
         "r1", provider_def.type, "add-model", namespace="", name="local"
     )
@@ -349,13 +340,14 @@ def test_kernel_view_ref_and_action_intents():
     assert intent.action == "add-model"
     spec = kernel.action_spec("r1", provider_def.type, "add-provider")
     assert spec is not None and spec["kind_level"] is True
+    assert spec["label"] == "add provider"
     assert kernel.action_spec("r1", provider_def.type, "nope") is None
 
 
 def test_kernel_apply_definition_event_updates_resources():
     definitions = _definitions()
     session = _def(definitions, "Session")
-    kernel = FrontKernel(TUI_CAPABILITIES)
+    kernel = FrontKernel()
     kernel.apply_definitions(DefinitionFrame(runtime="r", definitions=definitions))
     resource = _resource(session, "s1", spec={"title": "a"})
     kernel.apply_event(ResourceEventFrame(runtime="r", event=ResourceEvent(op="added", resource=resource, resource_version=1)))
@@ -368,7 +360,7 @@ def test_kernel_apply_definition_event_updates_resources():
 # --- wire codec -----------------------------------------------------------------
 
 
-def test_wire_round_trips_definitions_resources_intents_and_replies():
+def test_wire_round_trips_field_only_definitions_resources_intents_and_replies():
     definitions = _definitions()
     for definition in definitions:
         decoded = wire.decode_definition(wire.encode_definition(definition))
@@ -376,12 +368,11 @@ def test_wire_round_trips_definitions_resources_intents_and_replies():
         assert decoded.scope == definition.scope
         assert decoded.retention == definition.retention
         assert decoded.schema.hash == definition.schema.hash
-        assert [view.name for view in decoded.views] == [
-            view.name for view in definition.views
-        ]
+        assert not hasattr(decoded, "views")
         assert [action.name for action in decoded.actions] == [
             action.name for action in definition.actions
         ]
+        assert not hasattr(decoded.actions[0], "label") if decoded.actions else True
         assert decoded.immutable == definition.immutable
         assert decoded.version == definition.version
         assert decoded.schema_hash == definition.schema_hash
@@ -394,7 +385,7 @@ def test_wire_round_trips_definitions_resources_intents_and_replies():
             "session": "s1",
             "call": "c1",
             "tool": "write_file",
-            "preview": (UiText("write a.py", tone="warning"),),
+            "preview": "write a.py",
             "facts": {"cwd": "/w", "read_only": False},
             "question": "write a.py?",
         },
@@ -405,8 +396,7 @@ def test_wire_round_trips_definitions_resources_intents_and_replies():
     assert decoded.metadata.uid == resource.metadata.uid
     assert decoded.metadata.namespace == "s1"
     assert decoded.metadata.resource_version == 1
-    assert isinstance(decoded.spec["preview"][0], UiText)
-    assert decoded.spec["preview"][0].tone == "warning"
+    assert decoded.spec["preview"] == "write a.py"
     assert decoded.status == {"decision": "pending"}
 
     event = ResourceEvent(op="modified", resource=resource, resource_version=4)
@@ -425,37 +415,55 @@ def test_wire_round_trips_definitions_resources_intents_and_replies():
         name="a1",
         spec={"question": "next"},
         action="allow",
-        args={"x": [UiCode("a", "text")]},
+        args={"x": ["a"]},
         resource_version=4,
         request_id="r1",
     )
     decoded_intent = wire.decode_intent(wire.encode_intent(intent))
     assert decoded_intent.kind == intent.kind
     assert decoded_intent.spec == intent.spec
-    assert decoded_intent.args["x"][0].text == "a"
+    assert decoded_intent.args["x"] == ["a"]
 
+    ref = ResourceRef(kind=approval.type, namespace="s1", name="a1")
     reply = IntentReply(
         request_id="r1",
-        ok=False,
-        error="spec.title: required",
-        notice="",
-        view=ViewRef(kind=approval.type, view="bar", namespace="s1", name="a1"),
+        ok=True,
+        result=CommandResult(level="warning", text="careful"),
+        resources=(ref,),
     )
     decoded_reply = wire.decode_intent_reply(wire.encode_intent_reply(reply))
     assert decoded_reply.request_id == "r1"
-    assert decoded_reply.ok is False
-    assert decoded_reply.error == "spec.title: required"
-    assert decoded_reply.view is not None and decoded_reply.view.view == "bar"
+    assert decoded_reply.ok is True
+    assert decoded_reply.result == CommandResult(level="warning", text="careful")
+    assert decoded_reply.resources == (ref,)
+    failure = IntentReply(
+        request_id="r2",
+        ok=False,
+        error="spec.title: required",
+        error_code="validation",
+        error_field="spec.title",
+    )
+    decoded_failure = wire.decode_intent_reply(wire.encode_intent_reply(failure))
+    assert decoded_failure.error == "spec.title: required"
+    assert decoded_failure.error_code == "validation"
+    assert decoded_failure.error_field == "spec.title"
+    encoded_definition = wire.encode_definition(approval)
+    assert "views" not in encoded_definition
+    for action in encoded_definition["actions"]:
+        assert "label" not in action and "tone" not in action and "key" not in action
 
 
-def test_snapshot_carries_definitions_and_resources_on_the_wire():
+def test_snapshot_carries_definitions_without_ui_capabilities():
     definitions = _definitions()
-    snapshot = FrontSnapshot(ref=None, definitions=definitions, commands=(("a", "b"),))
-    decoded = wire.decode_snapshot(wire.encode_snapshot(snapshot))
+    snapshot = FrontSnapshot(ref=None, definitions=definitions)
+    encoded = wire.encode_snapshot(snapshot)
+    assert "capabilities" not in encoded
+    assert "status_left" not in encoded and "status_right" not in encoded
+    assert "labels" not in encoded and "commands" not in encoded
+    decoded = wire.decode_snapshot(encoded)
     assert [item.type for item in decoded.definitions] == [
         item.type for item in definitions
     ]
-    assert decoded.commands == (("a", "b"),)
 
 
 # --- local runtime resource channel ---------------------------------------------
@@ -524,7 +532,7 @@ async def test_local_runtime_port_exposes_definitions_list_watch_and_intents(res
         views.append(view)
         return cast(RuntimeView, view)
 
-    host = LocalRuntimeHost(factory, front="gui")
+    host = LocalRuntimeHost(factory)
     request = AssemblyRequest(
         profile="echo",
         project=ProjectRef(key="proj", root=res_homes, name="proj"),
@@ -570,7 +578,7 @@ async def test_local_runtime_port_exposes_definitions_list_watch_and_intents(res
                 args={"level": "high"},
             )
         )
-        assert reply.ok and "reasoning_effort high" in reply.notice
+        assert reply.ok and reply.result["reasoning_effort"] == "high"
         assert await _wait_until(lambda: events or None)
         assert any(event.resource.metadata.name == model.metadata.name for event in events)
         assert any(event.resource.kind == model.kind for event in events)
@@ -592,7 +600,7 @@ async def test_local_runtime_port_exposes_definitions_list_watch_and_intents(res
                 action="explode",
             )
         )
-        assert not bad.ok and "unknown action" in bad.error
+        assert not bad.ok and "unknown action" in bad.error and bad.error_code == "unknown_action"
     finally:
         await port.close()
         await host.close()
@@ -615,7 +623,7 @@ async def test_process_runtime_port_round_trips_resources_and_watch(res_homes):
     def factory(ref: Any, port: Any) -> RuntimeView:
         return cast(RuntimeView, _CapturingView(ref, port))
 
-    host = ProcessRuntimeHost(factory, front="gui")
+    host = ProcessRuntimeHost(factory)
     request = AssemblyRequest(
         profile="echo",
         project=ProjectRef(key="proj", root=res_homes, name="proj"),
@@ -661,7 +669,7 @@ async def test_process_runtime_port_round_trips_resources_and_watch(res_homes):
                 args={"level": "low"},
             )
         )
-        assert reply.ok and "reasoning_effort low" in reply.notice
+        assert reply.ok and reply.result["reasoning_effort"] == "low"
         await _wait_until(lambda: events or None)
         assert any(event.resource.kind == model.kind for event in events)
         watch.cancel()
@@ -674,7 +682,7 @@ async def test_process_runtime_port_round_trips_resources_and_watch(res_homes):
                 action="explode",
             )
         )
-        assert not bad.ok and "unknown action" in bad.error
+        assert not bad.ok and "unknown action" in bad.error and bad.error_code == "unknown_action"
     finally:
         await port.close()
         await host.close()

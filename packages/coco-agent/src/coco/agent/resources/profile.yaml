@@ -6,16 +6,5 @@ spec:
   summary: {type: text, default: ""}
 status:
   current: {type: bool, default: false}
-views:
-  overlay:
-    surface: overlay
-    component: list
-    title: profiles
-    columns:
-      - {label: profile, bind: "{spec.name}", format: plain}
-      - {label: plugins, bind: "{spec.summary}", format: plain}
-    search: true
-    row_action: select
-    empty: no profiles installed
 actions:
-  select: {label: select}
+  select: {}

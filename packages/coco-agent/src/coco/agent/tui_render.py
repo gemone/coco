@@ -1,10 +1,9 @@
 """The terminal front's generic resource renderer.
 
-The TUI renders projected views, never panel names or tool names: every
-surface and component in the contract maps to one generic renderer here.
-Nodes are negotiated against :data:`TUI_CAPABILITIES` by the projection
-(unsupported nodes degrade through ``adapt_nodes``) and rendered by node kind;
-unknown values fall back to their plain text while keeping their tone.
+The TUI renders views projected from the terminal manifest over plain resource
+fields: every surface and component maps to one generic renderer here.
+Formatting follows the manifest's closed format names; body text renders as
+plain, markdown, diff or code according to its format.
 """
 
 from __future__ import annotations
@@ -16,31 +15,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from coco.agent.front_kernel import action_hint, node_fallback_text, tone_of
-from coco.api.resources import ProjectedView
-from coco.api.ui import (
-    UiCapabilities,
-    UiCode,
-    UiDiff,
-    UiImage,
-    UiText,
-    UiTone,
-)
+from coco.agent.front_kernel import action_hint
+from coco.agent.presentation import BODY_FORMATS, SCALAR_FORMATS, ProjectedView
 from rich.console import Group
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-#: What the terminal adapter renders. Images and rich markdown bodies degrade
-#: to their plain-text fallbacks.
-TUI_CAPABILITIES = UiCapabilities(
-    front="tui",
-    nodes=frozenset({"text", "markdown", "code", "diff"}),
-    mouse=False,
-    modal=True,
-)
-
-_TONE_STYLES: dict[UiTone, str] = {
+_TONE_STYLES: dict[str, str] = {
     "neutral": "",
     "accent": "cyan",
     "success": "green",
@@ -51,7 +33,7 @@ _TONE_STYLES: dict[UiTone, str] = {
 
 
 def tone_style(tone: str, fallback: str = "") -> str:
-    return _TONE_STYLES.get(tone, fallback)  # type: ignore[arg-type]
+    return _TONE_STYLES.get(tone, fallback)
 
 
 def plain_text(renderable: Any, *, width: int = 120) -> str:
@@ -64,81 +46,77 @@ def plain_text(renderable: Any, *, width: int = 120) -> str:
     return buffer.getvalue()
 
 
-def render_node(
-    node: Any,
+def render_body(
+    value: Any,
+    fmt: str = "plain",
     *,
-    muted: str = "dim",
-    indent: str = "  │ ",
-) -> Any:
-    """One metadata node as a Rich renderable.
-
-    A code node becomes a highlighted Syntax block; a diff uses the diff
-    lexer; text is a plain or muted Text; an unsupported node degrades to its
-    plain fallback and keeps its tone.
-    """
-    if isinstance(node, UiCode):
-        return Syntax(
-            node.text,
-            node.language or "text",
-            theme="ansi_dark",
-            word_wrap=True,
-            line_numbers=False,
-            padding=(0, 0, 0, 4),
-        )
-    if isinstance(node, UiDiff):
-        return Syntax(
-            node.patch,
-            "diff",
-            theme="ansi_dark",
-            word_wrap=True,
-            line_numbers=False,
-            padding=(0, 0, 0, 4),
-        )
-    if isinstance(node, UiImage):
-        return Text(f"{indent}{node.fallback()}", style=muted)
-    if isinstance(node, UiText):
-        style = (
-            muted
-            if node.tone in ("neutral", "muted") or node.format == "markdown"
-            else tone_style(node.tone, muted)
-        )
-        return Text(node.text, style=style or muted)
-    return Text(node_fallback_text(node), style=tone_style(tone_of(node), muted) or muted)
-
-
-def render_nodes(
-    nodes: Sequence[Any],
-    *,
+    syntax: str = "",
     muted: str = "dim",
     indent: str = "  │ ",
 ) -> list[Any]:
-    """Every node rendered, with an unsupported value degrading to plain text."""
-    rendered: list[Any] = []
-    for node in nodes:
-        if isinstance(node, UiText) and node.format != "markdown":
-            rendered.extend(
-                Text(f"{indent}{line}", style=tone_style(node.tone, muted) or muted)
-                for line in node.text.splitlines() or [""]
+    """Render a body string in its closed manifest format.
+
+    ``diff`` becomes a diff-highlighted block, ``code`` is highlighted in the
+    separate ``syntax`` language (``diff`` selects the diff lexer too),
+    ``markdown`` is kept as text and ``plain`` splits into indented lines.
+    """
+    if value is None or value == "":
+        return []
+    text = str(value)
+    language = syntax.strip()
+    if fmt == "diff" or language == "diff":
+        return [
+            Syntax(
+                text,
+                "diff",
+                theme="ansi_dark",
+                word_wrap=True,
+                line_numbers=False,
+                padding=(0, 0, 0, 4),
             )
-            continue
-        rendered.append(render_node(node, muted=muted, indent=indent))
-    return rendered
+        ]
+    if fmt == "markdown":
+        return [Text(text, style=muted)]
+    if fmt == "code":
+        return [
+            Syntax(
+                text,
+                language or "text",
+                theme="ansi_dark",
+                word_wrap=True,
+                line_numbers=False,
+                padding=(0, 0, 0, 4),
+            )
+        ]
+    if fmt and fmt != "plain":
+        # Compatibility for a direct language name in a caller's format.
+        return [
+            Syntax(
+                text,
+                fmt,
+                theme="ansi_dark",
+                word_wrap=True,
+                line_numbers=False,
+                padding=(0, 0, 0, 4),
+            )
+        ]
+    return [Text(f"{indent}{line}", style=muted) for line in text.splitlines() or [""]]
 
 
-def format_value(value: Any, fmt: str) -> str:
+def format_value(value: Any, fmt: str = "plain") -> str:
     """Display text for one projected value and its closed format."""
     if value is None:
         return ""
     if fmt == "timestamp":
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(number))
     if fmt == "duration":
         try:
             seconds = float(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         if seconds < 0.05:
             return ""
@@ -149,7 +127,7 @@ def format_value(value: Any, fmt: str) -> str:
     if fmt == "bytes":
         try:
             size = float(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         if size < 1024:
             return f"{int(size)} B"
@@ -157,14 +135,10 @@ def format_value(value: Any, fmt: str) -> str:
     if fmt == "tokens":
         try:
             count = int(value)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return str(value)
         return f"{count / 1000:.1f}k" if count >= 1000 else str(count)
-    if isinstance(value, (UiText, UiCode, UiDiff, UiImage)):
-        return str(value.fallback())
     if isinstance(value, (list, tuple)):
-        if all(isinstance(item, (UiText, UiCode, UiDiff, UiImage)) for item in value):
-            return " ".join(node_fallback_text(item) for item in value)
         return ", ".join(format_value(item, "plain") for item in value)
     if isinstance(value, Mapping):
         return json.dumps(dict(value), ensure_ascii=False, sort_keys=True)
@@ -217,16 +191,16 @@ def render_list(view: ProjectedView, *, keys: Mapping[str, str] | None = None, s
     for column in view.data.get("columns", ()):
         table.add_column(str(column.get("label", "")))
     for row in list_rows(view, search):
-        values = [
-            format_value(cell.get("value"), str(cell.get("format", "plain")))
-            for cell in row.cells
-        ]
+        values = [format_value(cell.get("value"), str(cell.get("format", "plain"))) for cell in row.cells]
         if row.current:
             values = [f"● {value}" for value in values]
         table.add_row(*values)
     if not list_rows(view, search):
         empty = str(view.data.get("empty", ""))
-        return Group(Text(str(view.data.get("title", "")), style="bold"), Text(empty, style="dim"))
+        return Group(
+            Text(str(view.data.get("title", "")), style="bold"),
+            Text(empty, style="dim"),
+        )
     return table
 
 
@@ -276,7 +250,10 @@ def render_bar(view: ProjectedView, *, keys: Mapping[str, str] | None = None) ->
     if body:
         lines.append(Text(str(body)))
     actions = [
-        Text(f" {action_hint(action, keys or {})} ", style=tone_style(str(action.get("tone", "neutral"))) or "")
+        Text(
+            f" {action_hint(action, keys or {})} ",
+            style=tone_style(str(action.get("tone", "neutral"))) or "",
+        )
         for action in view.data.get("actions", ())
         if isinstance(action, Mapping)
     ]
@@ -293,13 +270,12 @@ def render_detail_sections(view: ProjectedView) -> tuple[Mapping[str, Any], ...]
                 "label": str(field.get("label", "")),
                 "value": field.get("value"),
                 "format": str(field.get("format", "plain")),
+                "syntax": str(field.get("syntax", "") or ""),
                 "tone": field.get("tone", "neutral"),
             }
             for field in section.get("fields", ())
         ]
-        sections.append(
-            {"title": str(section.get("title", "")), "fields": tuple(fields)}
-        )
+        sections.append({"title": str(section.get("title", "")), "fields": tuple(fields)})
     return tuple(sections)
 
 
@@ -310,14 +286,24 @@ def render_detail(view: ProjectedView, *, keys: Mapping[str, str] | None = None)
         if section["title"]:
             lines.append(Text(str(section["title"]), style="cyan"))
         for field in section["fields"]:
-            value = format_value(field["value"], field["format"])
             style = tone_style(str(field.get("tone", "neutral"))) or ""
+            format_name = field["format"]
+            if (format_name in BODY_FORMATS and format_name != "plain") or field["syntax"]:
+                lines.append(Text(f"{field['label']}:", style="cyan"))
+                lines.extend(render_body(field["value"], format_name, syntax=field["syntax"]))
+                continue
+            value = format_value(field["value"], field["format"])
             lines.append(Text(f"{field['label']}: {value}", style=style))
     return Group(*lines)
 
 
 def render_inline(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
-    """A generic inline record: headline, meta, body nodes, duration/syntax."""
+    """A compact inline record: role/headline, meta and detail only.
+
+    Tool output and diffs stay hidden by default; the ``inspector`` opened
+    with ``ctrl+o`` renders the full body in its manifest format. Raw tool
+    output must not crowd the transcript out of the terminal.
+    """
     del keys
     tone = str(view.data.get("tone", "neutral"))
     role = str(view.data.get("role", ""))
@@ -337,10 +323,6 @@ def render_inline(view: ProjectedView, *, keys: Mapping[str, str] | None = None)
         lines.append(Text(f"  {meta}", style="dim"))
     if detail:
         lines.append(Text(f"  {detail}", style="dim"))
-    body = view.data.get("body")
-    if body:
-        nodes = body if isinstance(body, (list, tuple)) else [body]
-        lines.extend(render_nodes(nodes))
     return Group(*lines)
 
 
@@ -359,6 +341,7 @@ def inspector_fields(view: ProjectedView) -> tuple[Mapping[str, Any], ...]:
             "label": str(field.get("label", "")),
             "value": field.get("value"),
             "format": str(field.get("format", "plain")),
+            "syntax": str(field.get("syntax", "") or ""),
             "tone": field.get("tone", "neutral"),
         }
         for field in view.data.get("fields", ())
@@ -368,25 +351,32 @@ def inspector_fields(view: ProjectedView) -> tuple[Mapping[str, Any], ...]:
 def render_inspector(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
     del keys
     lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style="bold")]
-    lines.extend(
-        Text(
-            f"{field['label']}: {format_value(field['value'], field['format'])}",
-            style=tone_style(str(field.get("tone", "neutral"))) or "",
+    for field in inspector_fields(view):
+        format_name = field["format"]
+        if (
+            (format_name in BODY_FORMATS and format_name != "plain")
+            or field["syntax"]
+            or format_name not in SCALAR_FORMATS
+        ):
+            lines.append(Text(f"{field['label']}:", style="cyan"))
+            lines.extend(render_body(field["value"], format_name, syntax=field["syntax"]))
+            continue
+        lines.append(
+            Text(
+                f"{field['label']}: {format_value(field['value'], field['format'])}",
+                style=tone_style(str(field.get("tone", "neutral"))) or "",
+            )
         )
-        for field in inspector_fields(view)
-    )
-    lines.extend(
-        Text(format_value(table, "plain"))
-        for table in view.data.get("tables", ())
-    )
-    nodes = view.data.get("nodes") or ()
-    lines.extend(render_nodes(nodes))
+    lines.extend(Text(format_value(table, "plain")) for table in view.data.get("tables", ()))
     return Group(*lines)
 
 
 def render_inbox(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
     lines: list[Any] = [
-        Text(f"{view.data.get('category', '')}: {view.data.get('title', '')}", style="bold"),
+        Text(
+            f"{view.data.get('category', '')}: {view.data.get('title', '')}",
+            style="bold",
+        ),
     ]
     summary = str(view.data.get("summary", ""))
     detail = str(view.data.get("detail", ""))
@@ -395,7 +385,10 @@ def render_inbox(view: ProjectedView, *, keys: Mapping[str, str] | None = None) 
     if detail and detail != summary:
         lines.append(Text(detail, style="dim"))
     actions = [
-        Text(f" {action_hint(action, keys or {})} ", style=tone_style(str(action.get("tone", "neutral"))) or "")
+        Text(
+            f" {action_hint(action, keys or {})} ",
+            style=tone_style(str(action.get("tone", "neutral"))) or "",
+        )
         for action in view.data.get("actions", ())
         if isinstance(action, Mapping)
     ]
@@ -427,21 +420,21 @@ def render_view(view: ProjectedView, *, keys: Mapping[str, str] | None = None, s
 
 
 __all__ = [
-    "TUI_CAPABILITIES",
     "RowPresentation",
     "form_fields",
     "format_value",
     "inspector_fields",
     "list_rows",
+    "plain_text",
     "render_bar",
+    "render_body",
     "render_detail",
+    "render_detail_sections",
     "render_form",
     "render_inbox",
     "render_inline",
     "render_inspector",
     "render_list",
-    "render_node",
-    "render_nodes",
     "render_status",
     "render_view",
     "tone_style",

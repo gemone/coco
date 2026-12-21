@@ -2,10 +2,11 @@
 
 Definitions are YAML custom content shipped inside a plugin package. Loading
 normalizes them into the contract's frozen data classes and validates every
-static rule: unknown keys, closed field/view/action vocabularies, binding
-paths against the declared schema, action references, immutable paths,
-scope/retention pairs, duplicate types, and the migrations directory.
-Failures are declaration problems and raise :class:`ContractViolation`.
+static rule: unknown keys, the closed field vocabulary, action input schemas,
+immutable paths, scope/retention pairs, duplicate types, and the migrations
+directory. Definitions describe data and behaviour only; presentation belongs
+to each UI distribution. Failures are declaration problems and raise
+:class:`ContractViolation`.
 """
 
 from __future__ import annotations
@@ -24,44 +25,25 @@ from packaging.version import InvalidVersion, Version
 from coco.api.assembly import PluginSource
 from coco.api.errors import ContractViolation
 from coco.api.resources import (
-    COMPONENTS,
     FIELD_TYPES,
     MISSING,
     SCOPE_RETENTIONS,
     SCOPES,
-    SURFACES,
-    VIEW_FORMATS,
     ActionSpec,
-    Condition,
     FieldSpec,
     ResourceDefinition,
     SchemaSpec,
-    ViewSpec,
-    binding_paths,
     normalize_schema_fields,
     schema_hash,
-    validate_binding_path,
     validate_fields,
 )
 from coco.api.yaml import YAMLTextError, loads
 
-#: The owner key under which the core's generic presentation kinds live.
+#: The owner key under which the core's generic notice and status kinds live.
 CORE_OWNER = "core"
 
-_UI_TONES = ("neutral", "accent", "success", "warning", "error", "muted")
-_UI_ROLES = (
-    "prompt",
-    "agent",
-    "thinking",
-    "tool",
-    "notice",
-    "error",
-    "change",
-    "review",
-    "status",
-    "approval",
-)
 _KIND_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_PATH = re.compile(r"^(?:spec|status)(?:\.[A-Za-z_][A-Za-z0-9_-]*)+$")
 _PATH_SEGMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _TOP_KEYS = {
     "kind",
@@ -69,23 +51,22 @@ _TOP_KEYS = {
     "retention",
     "spec",
     "status",
-    "views",
     "actions",
     "immutable",
     "concurrency",
 }
-_ACTION_KEYS = {"label", "tone", "key", "kind_level", "args", "input"}
-_VIEW_COMMON = {"surface", "component", "title", "when"}
-_COMPONENT_KEYS: dict[str, set[str]] = {
-    "list": {"columns", "search", "row_action", "kind_actions", "empty"},
-    "form": {"fields", "submit_action", "body"},
-    "detail": {"sections"},
-    "bar": {"question", "body", "actions"},
-    "inline": {"role", "tone", "headline", "meta", "body", "detail", "failed", "duration", "syntax", "format"},
-    "status": {"label", "value", "tone", "slot", "order"},
-    "inspector": {"fields", "tables", "nodes"},
-    "inbox": {"category", "title", "summary", "detail", "actions"},
-}
+_ACTION_KEYS = {"kind_level", "args", "input"}
+
+
+def _validate_path(raw: str) -> tuple[str, str]:
+    """Validate a ``spec.x`` / ``status.x`` path; return (root, subpath)."""
+    if _PATH.fullmatch(raw) is None:
+        raise ValueError(
+            f"path {raw!r} must start with spec. or status. and use mapping keys"
+        )
+    root, _, rest = raw.partition(".")
+    return root, rest
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,127 +147,57 @@ def core_version() -> str:
 
 
 def builtin_definitions(version: str | None = None) -> tuple[ResourceDefinition, ...]:
-    """The generic presentation kinds built into the core resource runtime."""
+    """The generic notice and status kinds built into the core runtime.
+
+    The definitions carry domain fields only; every UI distribution renders
+    them with its own presentation.
+    """
     ver = core_version() if version is None else version
+    notice_schema = SchemaSpec(
+        spec=_fields(
+            {
+                "level": {"type": "enum", "values": ["info", "warning", "error"], "default": "info"},
+                "text": {"type": "text", "required": True},
+                "source": {"type": "text", "default": ""},
+                "session": {"type": "text", "nullable": True},
+                "dismissed": {"type": "bool", "default": False},
+            }
+        ),
+        status=_fields(
+            {
+                "level": {"type": "enum", "values": ["info", "warning", "error"], "default": "info"},
+                "text": {"type": "text", "required": True},
+                "source": {"type": "text", "default": ""},
+                "session": {"type": "text", "nullable": True},
+                "dismissed": {"type": "bool", "default": False},
+            }
+        ),
+    )
     notice = ResourceDefinition(
         owner=CORE_OWNER,
         kind="Notice",
         scope="assembly",
         retention="ephemeral",
-        schema=SchemaSpec(
-            spec=_fields(
-                {
-                    "tone": {"type": "enum", "values": ["info", "warning", "error"], "default": "info"},
-                    "text": {"type": "text", "required": True},
-                    "source": {"type": "text", "default": ""},
-                    "session": {"type": "text", "nullable": True},
-                    "placement": {"type": "enum", "values": ["inline", "toast"], "default": "inline"},
-                    "dismissed": {"type": "bool", "default": False},
-                }
-            ),
-            status=_fields(
-                {
-                    "tone": {"type": "enum", "values": ["info", "warning", "error"], "default": "info"},
-                    "text": {"type": "text", "required": True},
-                    "source": {"type": "text", "default": ""},
-                    "session": {"type": "text", "nullable": True},
-                    "placement": {"type": "enum", "values": ["inline", "toast"], "default": "inline"},
-                    "dismissed": {"type": "bool", "default": False},
-                }
-            ),
-        ),
-        views=(
-            ViewSpec(
-                name="inline",
-                surface="inline",
-                component="inline",
-                config=_freeze(
-                    {
-                        "role": "notice",
-                        "tone": "accent",
-                        "headline": "{spec.text}",
-                        "meta": "{spec.source}",
-                        "failed": False,
-                    }
-                ),
-            ),
-            ViewSpec(
-                name="toast",
-                surface="toast",
-                component="inline",
-                config=_freeze(
-                    {
-                        "role": "notice",
-                        "tone": "accent",
-                        "headline": "{spec.text}",
-                    }
-                ),
-            ),
-            ViewSpec(
-                name="inbox",
-                surface="inbox",
-                component="inbox",
-                config=_freeze(
-                    {
-                        "category": "decision",
-                        "title": "{spec.text}",
-                        "summary": "{spec.source}",
-                        "detail": "{spec.text}",
-                        "actions": ("dismiss",),
-                    }
-                ),
-            ),
-        ),
-        actions=(
-            ActionSpec(name="dismiss", label="dismiss"),
-        ),
+        schema=notice_schema,
+        actions=(ActionSpec(name="dismiss"),),
         immutable=frozenset(),
         concurrency=1,
         version=ver,
-        schema_hash=schema_hash(
-            SchemaSpec(
-                spec=_fields(
-                    {
-                        "tone": {"type": "enum", "values": ["info", "warning", "error"], "default": "info"},
-                        "text": {"type": "text", "required": True},
-                        "source": {"type": "text", "default": ""},
-                        "session": {"type": "text", "nullable": True},
-                        "placement": {"type": "enum", "values": ["inline", "toast"], "default": "inline"},
-                        "dismissed": {"type": "bool", "default": False},
-                    }
-                ),
-                status=_fields(
-                    {
-                        "tone": {"type": "enum", "values": ["info", "warning", "error"], "default": "info"},
-                        "text": {"type": "text", "required": True},
-                        "source": {"type": "text", "default": ""},
-                        "session": {"type": "text", "nullable": True},
-                        "placement": {"type": "enum", "values": ["inline", "toast"], "default": "inline"},
-                        "dismissed": {"type": "bool", "default": False},
-                    }
-                ),
-            )
-        ),
+        schema_hash=notice_schema.hash,
     )
     status_schema = SchemaSpec(
         spec=_fields(
             {
                 "id": {"type": "text", "required": True},
-                "label": {"type": "text", "default": ""},
                 "value": {"type": "text", "default": ""},
-                "tone": {"type": "enum", "values": ["neutral", "accent", "success", "warning", "error", "muted"], "default": "neutral"},
-                "slot": {"type": "enum", "values": ["segment", "badge"], "default": "segment"},
-                "order": {"type": "int", "default": 0},
+                "active": {"type": "bool", "default": True},
             }
         ),
         status=_fields(
             {
                 "id": {"type": "text", "required": True},
-                "label": {"type": "text", "default": ""},
                 "value": {"type": "text", "default": ""},
-                "tone": {"type": "enum", "values": ["neutral", "accent", "success", "warning", "error", "muted"], "default": "neutral"},
-                "slot": {"type": "enum", "values": ["segment", "badge"], "default": "segment"},
-                "order": {"type": "int", "default": 0},
+                "active": {"type": "bool", "default": True},
             }
         ),
     )
@@ -296,40 +207,6 @@ def builtin_definitions(version: str | None = None) -> tuple[ResourceDefinition,
         scope="assembly",
         retention="ephemeral",
         schema=status_schema,
-        views=(
-            ViewSpec(
-                name="status",
-                surface="status",
-                component="status",
-                config=_freeze(
-                    {
-                        "label": "{spec.label}",
-                        "value": "{spec.value}",
-                        "tone": "{spec.tone}",
-                        "slot": "{spec.slot}",
-                        "order": "{spec.order}",
-                    }
-                ),
-            ),
-            ViewSpec(
-                name="detail",
-                surface="inspector",
-                component="detail",
-                config=_freeze(
-                    {
-                        "title": "{spec.label}",
-                        "sections": (
-                            {
-                                "title": "",
-                                "fields": (
-                                    {"label": "value", "bind": "{spec.value}", "format": "plain"},
-                                ),
-                            },
-                        ),
-                    }
-                ),
-            ),
-        ),
         actions=(),
         immutable=frozenset(),
         concurrency=1,
@@ -495,26 +372,18 @@ def _load_definition(owner: str, version: str, path: Path) -> ResourceDefinition
         raise ContractViolation(f"{path}: concurrency must be an integer >= 1")
 
     actions = _normalize_actions(path, data.get("actions"), schema)
-    views = _normalize_views(path, data.get("views"), schema, actions)
     return ResourceDefinition(
         owner=owner,
         kind=kind,
         scope=scope,
         retention=retention,
         schema=schema,
-        views=views,
         actions=actions,
         immutable=immutable,
         concurrency=concurrency,
         version=version,
         schema_hash=schema_hash(schema),
     )
-
-
-def _atomic_path(path: Path, raw: Any, *, where: str) -> tuple[str, str]:
-    if not isinstance(raw, str):
-        raise ContractViolation(f"{path}: {where} must be a text path")
-    return validate_binding_path(raw)
 
 
 def _field_exists(fields: Sequence[FieldSpec], subpath: str) -> bool:
@@ -532,31 +401,6 @@ def _field_exists(fields: Sequence[FieldSpec], subpath: str) -> bool:
     return False
 
 
-def _check_path(path: Path, raw: str, schema: SchemaSpec, *, where: str) -> str:
-    try:
-        root, subpath = validate_binding_path(raw)
-    except Exception as exc:
-        raise ContractViolation(f"{path}: {where}: {exc}") from None
-    fields = schema.spec if root == "spec" else schema.status
-    if not _field_exists(fields, subpath):
-        raise ContractViolation(
-            f"{path}: {where}: binding path {raw!r} does not exist in the {root} schema"
-        )
-    return raw
-
-
-def _check_string_bindings(path: Path, value: Any, schema: SchemaSpec, *, where: str) -> None:
-    if isinstance(value, str):
-        for raw in binding_paths(value):
-            _check_path(path, raw, schema, where=where)
-    elif isinstance(value, Mapping):
-        for item in value.values():
-            _check_string_bindings(path, item, schema, where=where)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _check_string_bindings(path, item, schema, where=where)
-
-
 def _normalize_immutable(
     path: Path, raw: Any, schema: SchemaSpec
 ) -> frozenset[str]:
@@ -570,7 +414,7 @@ def _normalize_immutable(
         if not candidate or "[" in item or "]" in item:
             raise ContractViolation(f"{path}: invalid immutable path {item!r}")
         root, subpath = "spec", candidate
-        validate_binding_path(f"{root}.{subpath}")
+        _validate_path(f"{root}.{subpath}")
         if not _field_exists(schema.spec, subpath):
             raise ContractViolation(
                 f"{path}: immutable path {item!r} does not exist in the spec schema"
@@ -599,15 +443,6 @@ def _normalize_actions(path: Path, raw: Any, schema: SchemaSpec) -> tuple[Action
             raise ContractViolation(
                 f"{path}: action {name!r}: unknown key {min(unknown)!r}"
             )
-        label = decl.get("label", "")
-        if not isinstance(label, str):
-            raise ContractViolation(f"{path}: action {name!r}.label must be text")
-        tone = decl.get("tone", "neutral")
-        if tone not in _UI_TONES:
-            raise ContractViolation(f"{path}: action {name!r}.tone {tone!r} is not a known tone")
-        key = decl.get("key", "")
-        if not isinstance(key, str):
-            raise ContractViolation(f"{path}: action {name!r}.key must be text")
         kind_level = decl.get("kind_level", False)
         if not isinstance(kind_level, bool):
             raise ContractViolation(f"{path}: action {name!r}.kind_level must be bool")
@@ -655,605 +490,12 @@ def _normalize_actions(path: Path, raw: Any, schema: SchemaSpec) -> tuple[Action
         actions.append(
             ActionSpec(
                 name=name,
-                label=label,
-                tone=tone,
-                key=key,
                 kind_level=kind_level,
                 args=_freeze(args),
                 input=input_fields,
             )
         )
     return tuple(actions)
-
-
-def _parse_condition(path: Path, raw: Any, schema: SchemaSpec, where: str) -> Condition:
-    if isinstance(raw, str):
-        text = raw.strip()
-        if text.startswith("{") and text.endswith("}"):
-            text = text[1:-1].strip()
-        _check_path(path, text, schema, where=f"{where}.when")
-        return Condition(path=text)
-    if isinstance(raw, Mapping):
-        unknown = set(raw) - {"path", "bind", "equals"}
-        if unknown:
-            raise ContractViolation(f"{path}: {where}.when: unknown key {min(unknown)!r}")
-        raw_path = raw.get("path", raw.get("bind"))
-        if not isinstance(raw_path, str) or not raw_path:
-            raise ContractViolation(f"{path}: {where}.when: path is required")
-        text = raw_path.strip()
-        if text.startswith("{") and text.endswith("}"):
-            text = text[1:-1].strip()
-        _check_path(path, text, schema, where=f"{where}.when")
-        equals = raw.get("equals", MISSING)
-        return Condition(path=text, equals=equals)
-    raise ContractViolation(
-        f"{path}: {where}.when must be a path or a {{path, equals}} mapping"
-    )
-
-
-def _normalize_views(
-    path: Path,
-    raw: Any,
-    schema: SchemaSpec,
-    actions: tuple[ActionSpec, ...],
-) -> tuple[ViewSpec, ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, Mapping):
-        raise ContractViolation(f"{path}: views must be a mapping")
-    action_names = {action.name for action in actions}
-    views: list[ViewSpec] = []
-    seen: set[str] = set()
-    for name, decl in raw.items():
-        if not isinstance(name, str) or not name:
-            raise ContractViolation(f"{path}: view names must be non-empty strings")
-        if name in seen:
-            raise ContractViolation(f"{path}: duplicate view {name!r}")
-        seen.add(name)
-        if not isinstance(decl, Mapping):
-            raise ContractViolation(f"{path}: view {name!r} must be a mapping")
-        where = f"view {name!r}"
-        surface = decl.get("surface")
-        if surface not in SURFACES:
-            raise ContractViolation(
-                f"{path}: {where}: surface must be one of {', '.join(SURFACES)}"
-            )
-        component = decl.get("component")
-        if component not in COMPONENTS:
-            raise ContractViolation(
-                f"{path}: {where}: component must be one of {', '.join(COMPONENTS)}"
-            )
-        allowed = _VIEW_COMMON | _COMPONENT_KEYS[str(component)]
-        unknown = set(decl) - allowed
-        if unknown:
-            raise ContractViolation(
-                f"{path}: {where}: unknown key {min(unknown)!r}"
-            )
-        if not isinstance(decl.get("title", ""), str):
-            raise ContractViolation(f"{path}: {where}: title must be text")
-        config: dict[str, Any] = {"title": decl.get("title", "")}
-        if "when" in decl:
-            config["when"] = _parse_condition(path, decl["when"], schema, where)
-        _normalize_view_component(
-            str(component), path, decl, schema, action_names, config, where
-        )
-        _check_string_bindings(path, {k: v for k, v in config.items() if k != "when"}, schema, where=where)
-        views.append(
-            ViewSpec(
-                name=name,
-                surface=surface,
-                component=component,
-                config=_freeze(config),
-            )
-        )
-    return tuple(views)
-
-
-def _normalize_view_component(
-    component: str,
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    action_names: set[str],
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    if component == "list":
-        _normalize_list(path, decl, schema, action_names, config, where)
-    elif component == "form":
-        _normalize_form(path, decl, schema, action_names, config, where)
-    elif component == "detail":
-        _normalize_detail(path, decl, schema, config, where)
-    elif component == "bar":
-        _normalize_bar(path, decl, schema, action_names, config, where)
-    elif component == "inline":
-        _normalize_inline(path, decl, schema, config, where)
-    elif component == "status":
-        _normalize_status(path, decl, schema, config, where)
-    elif component == "inspector":
-        _normalize_inspector(path, decl, schema, config, where)
-    elif component == "inbox":
-        _normalize_inbox(path, decl, schema, action_names, config, where)
-    else:  # pragma: no cover - guarded by COMPONENTS above
-        raise ContractViolation(f"{path}: {where}: unknown component {component!r}")
-
-
-def _require_binding(
-    path: Path, raw: Any, schema: SchemaSpec, *, where: str
-) -> str:
-    if not isinstance(raw, str):
-        raise ContractViolation(f"{path}: {where}: binding must be text")
-    paths = binding_paths(raw)
-    if not paths:
-        raise ContractViolation(f"{path}: {where}: binding {raw!r} contains no {{spec.x}} or {{status.x}} path")
-    for item in paths:
-        _check_path(path, item, schema, where=where)
-    return raw
-
-
-def _check_format(path: Path, value: Any, where: str) -> str:
-    if value not in VIEW_FORMATS:
-        raise ContractViolation(
-            f"{path}: {where}: format must be one of {', '.join(VIEW_FORMATS)}"
-        )
-    return str(value)
-
-
-def _check_tone(path: Path, value: Any, where: str) -> str:
-    if value not in _UI_TONES:
-        raise ContractViolation(f"{path}: {where}: tone must be one of {', '.join(_UI_TONES)}")
-    return str(value)
-
-
-def _check_action_ref(path: Path, name: Any, action_names: set[str], where: str) -> str:
-    if not isinstance(name, str) or name not in action_names:
-        raise ContractViolation(f"{path}: {where}: unknown action {name!r}")
-    return name
-
-
-def _normalize_columns(
-    path: Path, raw: Any, schema: SchemaSpec, where: str
-) -> tuple[Mapping[str, Any], ...]:
-    if not isinstance(raw, (list, tuple)):
-        raise ContractViolation(f"{path}: {where}: columns must be a list")
-    out: list[Mapping[str, Any]] = []
-    for index, item in enumerate(raw):
-        if not isinstance(item, Mapping):
-            raise ContractViolation(f"{path}: {where}[{index}]: must be a mapping")
-        unknown = set(item) - {"label", "bind", "format", "width", "tone"}
-        if unknown:
-            raise ContractViolation(
-                f"{path}: {where}[{index}]: unknown key {min(unknown)!r}"
-            )
-        label = item.get("label")
-        if not isinstance(label, str):
-            raise ContractViolation(f"{path}: {where}[{index}]: label must be text")
-        bind = _require_binding(
-            path, item.get("bind"), schema, where=f"{where}[{index}]"
-        )
-        column: dict[str, Any] = {
-            "label": label,
-            "bind": bind,
-            "format": _check_format(path, item.get("format", "plain"), f"{where}[{index}]"),
-        }
-        if "width" in item:
-            width = item["width"]
-            if not isinstance(width, (int, str)) or isinstance(width, bool):
-                raise ContractViolation(f"{path}: {where}[{index}]: width must be int or text")
-            column["width"] = width
-        if "tone" in item:
-            tone_value = item["tone"]
-            if not isinstance(tone_value, str):
-                raise ContractViolation(f"{path}: {where}[{index}]: tone must be one of {', '.join(_UI_TONES)}")
-            if binding_paths(tone_value):
-                column["tone"] = tone_value
-            else:
-                column["tone"] = _check_tone(path, tone_value, f"{where}[{index}]")
-        out.append(column)
-    return tuple(out)
-
-
-def _normalize_list(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    action_names: set[str],
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    config["columns"] = _normalize_columns(
-        path, decl.get("columns", ()), schema, f"{where}.columns"
-    )
-    search = decl.get("search", False)
-    if not isinstance(search, bool):
-        raise ContractViolation(f"{path}: {where}: search must be bool")
-    config["search"] = search
-    config["empty"] = decl.get("empty", "")
-    if not isinstance(config["empty"], str):
-        raise ContractViolation(f"{path}: {where}: empty must be text")
-    if "row_action" in decl and decl["row_action"] is not None:
-        config["row_action"] = _check_action_ref(
-            path, decl["row_action"], action_names, f"{where}.row_action"
-        )
-    kind_actions = decl.get("kind_actions", ())
-    if not isinstance(kind_actions, (list, tuple)):
-        raise ContractViolation(f"{path}: {where}: kind_actions must be a list")
-    config["kind_actions"] = tuple(
-        _check_action_ref(path, item, action_names, f"{where}.kind_actions")
-        for item in kind_actions
-    )
-
-
-def _normalize_form(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    action_names: set[str],
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    raw_fields = decl.get("fields", ())
-    if not isinstance(raw_fields, (list, tuple)):
-        raise ContractViolation(f"{path}: {where}: fields must be a list")
-    fields_out: list[Mapping[str, Any]] = []
-    for index, item in enumerate(raw_fields):
-        if not isinstance(item, Mapping):
-            raise ContractViolation(f"{path}: {where}.fields[{index}]: must be a mapping")
-        unknown = set(item) - {
-            "name",
-            "label",
-            "type",
-            "placeholder",
-            "secret",
-            "options",
-            "bind",
-            "format",
-            "default",
-            "required",
-        }
-        if unknown:
-            raise ContractViolation(
-                f"{path}: {where}.fields[{index}]: unknown key {min(unknown)!r}"
-            )
-        name = item.get("name")
-        if not isinstance(name, str) or not name:
-            raise ContractViolation(f"{path}: {where}.fields[{index}]: name is required")
-        label = item.get("label", name)
-        if not isinstance(label, str):
-            raise ContractViolation(f"{path}: {where}.fields[{index}]: label must be text")
-        field_type = item.get("type", "text")
-        if field_type not in FIELD_TYPES:
-            raise ContractViolation(
-                f"{path}: {where}.fields[{index}]: unknown field type {field_type!r}"
-            )
-        placeholder = item.get("placeholder", "")
-        if not isinstance(placeholder, str):
-            raise ContractViolation(
-                f"{path}: {where}.fields[{index}]: placeholder must be text"
-            )
-        secret = item.get("secret", field_type == "secret")
-        if not isinstance(secret, bool):
-            raise ContractViolation(f"{path}: {where}.fields[{index}]: secret must be bool")
-        field: dict[str, Any] = {
-            "name": name,
-            "label": label,
-            "type": field_type,
-            "placeholder": placeholder,
-            "secret": secret,
-        }
-        if "bind" in item:
-            field["bind"] = _require_binding(
-                path, item["bind"], schema, where=f"{where}.fields[{index}]"
-            )
-        if "format" in item:
-            field["format"] = _check_format(
-                path, item["format"], f"{where}.fields[{index}]"
-            )
-        if "options" in item:
-            options = item["options"]
-            if isinstance(options, str):
-                _require_binding(path, options, schema, where=f"{where}.fields[{index}].options")
-                field["options"] = options
-            elif isinstance(options, (list, tuple)):
-                field["options"] = tuple(str(option) for option in options)
-            else:
-                raise ContractViolation(
-                    f"{path}: {where}.fields[{index}]: options must be a list or binding"
-                )
-        if "default" in item:
-            field["default"] = item["default"]
-        if "required" in item:
-            if not isinstance(item["required"], bool):
-                raise ContractViolation(
-                    f"{path}: {where}.fields[{index}]: required must be bool"
-                )
-            field["required"] = item["required"]
-        fields_out.append(field)
-    config["fields"] = tuple(fields_out)
-    config["body"] = decl.get("body", "")
-    if not isinstance(config["body"], str):
-        raise ContractViolation(f"{path}: {where}: body must be text")
-    if "submit_action" in decl and decl["submit_action"] is not None:
-        config["submit_action"] = _check_action_ref(
-            path, decl["submit_action"], action_names, f"{where}.submit_action"
-        )
-
-
-def _normalize_detail(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    raw_sections = decl.get("sections", ())
-    if not isinstance(raw_sections, (list, tuple)):
-        raise ContractViolation(f"{path}: {where}: sections must be a list")
-    sections: list[Mapping[str, Any]] = []
-    for index, section in enumerate(raw_sections):
-        if not isinstance(section, Mapping):
-            raise ContractViolation(f"{path}: {where}.sections[{index}]: must be a mapping")
-        unknown = set(section) - {"title", "fields"}
-        if unknown:
-            raise ContractViolation(
-                f"{path}: {where}.sections[{index}]: unknown key {min(unknown)!r}"
-            )
-        title = section.get("title", "")
-        if not isinstance(title, str):
-            raise ContractViolation(f"{path}: {where}.sections[{index}]: title must be text")
-        fields_out = []
-        raw_fields = section.get("fields", ())
-        if not isinstance(raw_fields, (list, tuple)):
-            raise ContractViolation(
-                f"{path}: {where}.sections[{index}]: fields must be a list"
-            )
-        for field_index, item in enumerate(raw_fields):
-            if not isinstance(item, Mapping):
-                raise ContractViolation(
-                    f"{path}: {where}.sections[{index}].fields[{field_index}]: must be a mapping"
-                )
-            unknown_field = set(item) - {"label", "bind", "format", "tone"}
-            if unknown_field:
-                raise ContractViolation(
-                    f"{path}: {where}.sections[{index}].fields[{field_index}]: "
-                    f"unknown key {min(unknown_field)!r}"
-                )
-            label = item.get("label")
-            if not isinstance(label, str):
-                raise ContractViolation(
-                    f"{path}: {where}.sections[{index}].fields[{field_index}]: label must be text"
-                )
-            bind = _require_binding(
-                path,
-                item.get("bind"),
-                schema,
-                where=f"{where}.sections[{index}].fields[{field_index}]",
-            )
-            field: dict[str, Any] = {
-                "label": label,
-                "bind": bind,
-                "format": _check_format(
-                    path,
-                    item.get("format", "plain"),
-                    f"{where}.sections[{index}].fields[{field_index}]",
-                ),
-            }
-            if "tone" in item:
-                field["tone"] = _check_tone(
-                    path,
-                    item["tone"],
-                    f"{where}.sections[{index}].fields[{field_index}]",
-                )
-            fields_out.append(field)
-        sections.append({"title": title, "fields": tuple(fields_out)})
-    config["sections"] = tuple(sections)
-
-
-def _normalize_action_list(
-    path: Path, raw: Any, action_names: set[str], where: str
-) -> tuple[Any, ...]:
-    if not isinstance(raw, (list, tuple)):
-        raise ContractViolation(f"{path}: {where}: actions must be a list")
-    out: list[Any] = []
-    for index, item in enumerate(raw):
-        if isinstance(item, str):
-            out.append(_check_action_ref(path, item, action_names, f"{where}[{index}]"))
-            continue
-        if isinstance(item, Mapping):
-            unknown = set(item) - {"action", "name", "label", "tone", "key"}
-            if unknown:
-                raise ContractViolation(
-                    f"{path}: {where}[{index}]: unknown key {min(unknown)!r}"
-                )
-            name = item.get("action", item.get("name"))
-            _check_action_ref(path, name, action_names, f"{where}[{index}]")
-            ref: dict[str, Any] = {"action": name}
-            for extra in ("label", "tone", "key"):
-                if extra in item:
-                    if extra == "tone":
-                        _check_tone(path, item[extra], f"{where}[{index}]")
-                    elif not isinstance(item[extra], str):
-                        raise ContractViolation(
-                            f"{path}: {where}[{index}]: {extra} must be text"
-                        )
-                    ref[extra] = item[extra]
-            out.append(ref)
-            continue
-        raise ContractViolation(f"{path}: {where}[{index}]: expected action name or mapping")
-    return tuple(out)
-
-
-def _normalize_bar(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    action_names: set[str],
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    del schema
-    for key in ("question", "body"):
-        value = decl.get(key, "")
-        if not isinstance(value, str):
-            raise ContractViolation(f"{path}: {where}: {key} must be text")
-        config[key] = value
-    config["actions"] = _normalize_action_list(
-        path, decl.get("actions", ()), action_names, f"{where}.actions"
-    )
-
-
-def _normalize_inline(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    role = decl.get("role", "")
-    if not isinstance(role, str):
-        raise ContractViolation(f"{path}: {where}: role must be text")
-    if role and not binding_paths(role) and role not in _UI_ROLES:
-        raise ContractViolation(f"{path}: {where}: unknown role {role!r}")
-    config["role"] = role
-    tone = decl.get("tone", "neutral")
-    if not isinstance(tone, str):
-        raise ContractViolation(f"{path}: {where}.tone: tone must be one of {', '.join(_UI_TONES)}")
-    config["tone"] = tone if binding_paths(tone) else _check_tone(path, tone, f"{where}.tone")
-    for key in ("headline", "meta", "detail", "syntax"):
-        value = decl.get(key, "")
-        if not isinstance(value, str):
-            raise ContractViolation(f"{path}: {where}: {key} must be text")
-        config[key] = value
-    if "body" in decl and decl["body"] is not None:
-        body = decl["body"]
-        if isinstance(body, str):
-            if binding_paths(body):
-                _require_binding(path, body, schema, where=f"{where}.body")
-            config["body"] = body
-        else:
-            raise ContractViolation(f"{path}: {where}: body must be a binding")
-        if "format" in decl:
-            config["format"] = _check_format(path, decl["format"], f"{where}.format")
-    for key in ("failed", "duration"):
-        value = decl.get(key)
-        if isinstance(value, str):
-            if binding_paths(value):
-                _require_binding(path, value, schema, where=f"{where}.{key}")
-            config[key] = value
-        elif isinstance(value, (int, float, bool)):
-            config[key] = value
-        elif value is not None:
-            raise ContractViolation(f"{path}: {where}: {key} must be a literal or binding")
-
-
-def _normalize_status(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    del schema
-    label = decl.get("label", "")
-    value = decl.get("value", "")
-    if not isinstance(label, str) or not isinstance(value, str):
-        raise ContractViolation(f"{path}: {where}: label and value must be text")
-    config["label"] = label
-    config["value"] = value
-    tone = decl.get("tone", "neutral")
-    if not isinstance(tone, str):
-        raise ContractViolation(f"{path}: {where}.tone: tone must be one of {', '.join(_UI_TONES)}")
-    config["tone"] = tone if binding_paths(tone) else _check_tone(path, tone, f"{where}.tone")
-    slot = decl.get("slot", "segment")
-    if not isinstance(slot, str):
-        raise ContractViolation(f"{path}: {where}: slot must be segment or badge")
-    if not binding_paths(slot) and slot not in ("segment", "badge"):
-        raise ContractViolation(f"{path}: {where}: slot must be segment or badge")
-    config["slot"] = slot
-    order = decl.get("order", 0)
-    if isinstance(order, str):
-        if not binding_paths(order):
-            raise ContractViolation(f"{path}: {where}: order must be an integer")
-        config["order"] = order
-    elif not isinstance(order, int) or isinstance(order, bool):
-        raise ContractViolation(f"{path}: {where}: order must be an integer")
-    else:
-        config["order"] = order
-
-
-def _normalize_inspector(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    raw_fields = decl.get("fields", ())
-    if not isinstance(raw_fields, (list, tuple)):
-        raise ContractViolation(f"{path}: {where}: fields must be a list")
-    fields_out = []
-    for index, item in enumerate(raw_fields):
-        if not isinstance(item, Mapping):
-            raise ContractViolation(f"{path}: {where}.fields[{index}]: must be a mapping")
-        unknown = set(item) - {"label", "bind", "format", "tone"}
-        if unknown:
-            raise ContractViolation(
-                f"{path}: {where}.fields[{index}]: unknown key {min(unknown)!r}"
-            )
-        label = item.get("label")
-        if not isinstance(label, str):
-            raise ContractViolation(f"{path}: {where}.fields[{index}]: label must be text")
-        bind = _require_binding(
-            path, item.get("bind"), schema, where=f"{where}.fields[{index}]"
-        )
-        field: dict[str, Any] = {
-            "label": label,
-            "bind": bind,
-            "format": _check_format(path, item.get("format", "plain"), f"{where}.fields[{index}]"),
-        }
-        if "tone" in item:
-            field["tone"] = _check_tone(path, item["tone"], f"{where}.fields[{index}]")
-        fields_out.append(field)
-    config["fields"] = tuple(fields_out)
-    for key in ("tables", "nodes"):
-        value = decl.get(key)
-        if value is None:
-            config[key] = () if key == "tables" else None
-        elif key == "tables":
-            if not isinstance(value, (list, tuple)):
-                raise ContractViolation(f"{path}: {where}: tables must be a list")
-            config[key] = tuple(value)
-        elif isinstance(value, str):
-            if binding_paths(value):
-                _require_binding(path, value, schema, where=f"{where}.nodes")
-            config[key] = value
-        else:
-            raise ContractViolation(f"{path}: {where}: nodes must be a binding")
-
-
-def _normalize_inbox(
-    path: Path,
-    decl: Mapping[str, Any],
-    schema: SchemaSpec,
-    action_names: set[str],
-    config: dict[str, Any],
-    where: str,
-) -> None:
-    del schema
-    category = decl.get("category", "decision")
-    if category not in ("decision", "done", "failed"):
-        raise ContractViolation(
-            f"{path}: {where}: category must be decision, done or failed"
-        )
-    config["category"] = category
-    for key in ("title", "summary", "detail"):
-        value = decl.get(key, "")
-        if not isinstance(value, str):
-            raise ContractViolation(f"{path}: {where}: {key} must be text")
-        config[key] = value
-    config["actions"] = _normalize_action_list(
-        path, decl.get("actions", ()), action_names, f"{where}.actions"
-    )
 
 
 # --- migrations --------------------------------------------------------------
@@ -1417,7 +659,7 @@ def _migration_path(path: Path, raw: Any, where: str) -> str:
             f"{path}: {where}: path {raw!r} must use mapping keys only (no array indexing)"
         )
     try:
-        validate_binding_path(raw)
+        _validate_path(raw)
     except Exception as exc:
         raise ContractViolation(
             f"{path}: {where}: path {raw!r} must start with spec. or status.: {exc}"
@@ -1551,7 +793,7 @@ def _normalize_migration_op(
 
 
 def _freeze(value: Any) -> Any:
-    """Recursively freeze a normalized view config into mappings and tuples."""
+    """Recursively freeze a normalized config mapping into mappings and tuples."""
     from types import MappingProxyType
 
     if isinstance(value, Mapping):

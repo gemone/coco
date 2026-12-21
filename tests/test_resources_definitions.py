@@ -31,53 +31,14 @@ spec:
   tags: {type: list, of: text, default: []}
 status:
   checked_at: {type: timestamp, nullable: true}
-views:
-  list:
-    surface: overlay
-    component: list
-    title: bookmarks
-    columns:
-      - {label: title, bind: "{spec.title}"}
-      - {label: url, bind: "{spec.url}"}
-    search: true
-    row_action: open
-    kind_actions: [add]
-    empty: no bookmarks
-  add:
-    surface: overlay
-    component: form
-    title: add bookmark
-    fields:
-      - {name: url, label: url, required: true}
-      - {name: title, label: title, placeholder: optional}
-      - {name: tags, label: tags, options: "{spec.tags}"}
-    submit_action: add
-  detail:
-    surface: inspector
-    component: detail
-    title: bookmark
-    sections:
-      - fields:
-          - {label: url, bind: "{spec.url}"}
-          - {label: checked, bind: "{status.checked_at}", format: timestamp}
-  status:
-    surface: status
-    component: status
-    label: "{spec.title}"
-    value: "{spec.tags}"
-    tone: "{status.checked_at}"
-    slot: segment
-    order: 2
 actions:
   add:
-    label: add
     kind_level: true
-    key: a
     input:
       url: {type: text, required: true}
       title: {type: text, default: ""}
-  open: {label: open}
-  remove: {label: remove, tone: error}
+  open: {}
+  remove: {}
 immutable: [url]
 concurrency: 2
 """
@@ -147,12 +108,13 @@ def test_valid_definition_loads_with_version_and_schema_hash(tmp_path):
     assert definition.schema.spec[0].required is True
     assert definition.schema.spec[1].default == ""
     assert definition.schema.status[0].nullable is True
-    assert [view.name for view in definition.views] == ["list", "add", "detail", "status"]
-    assert definition.view("list").surface == "overlay"
-    assert definition.view("list").config["row_action"] == "open"
-    assert definition.view("list").config["kind_actions"] == ("add",)
+    assert not hasattr(definition, "views")
+    assert not hasattr(definition, "view")
+    assert [action.name for action in definition.actions] == ["add", "open", "remove"]
     assert definition.action("add").kind_level is True
-    assert definition.action("remove").tone == "error"
+    assert definition.action("remove").kind_level is False
+    assert [field.name for field in definition.action("add").input] == ["url", "title"]
+    assert not hasattr(definition.action("add"), "label")
     assert loaded.migrations == ()
 
 
@@ -177,6 +139,7 @@ def test_scope_and_retention_pairs_are_enforced(tmp_path):
     [
         ("kind: [unclosed", "not valid YAML"),
         ("kind: Note\nscope: user\nretention: durable\nbogus: 1\n", "unknown key"),
+        ("kind: Note\nscope: user\nretention: durable\nviews: {}\n", "unknown key"),
         ("kind: Note\nscope: nowher\nretention: durable\n", "scope must be one of"),
         (
             "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text, nope: 1}\n",
@@ -187,23 +150,23 @@ def test_scope_and_retention_pairs_are_enforced(tmp_path):
             "unknown field type",
         ),
         (
-            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nviews:\n  l:\n    surface: overlay\n    component: list\n    columns:\n      - {label: x, bind: '{spec.missing}'}\n",
-            "does not exist in the spec schema",
+            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: nodes}\n",
+            "unknown field type",
         ),
         (
-            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nviews:\n  l:\n    surface: overlay\n    component: list\n    row_action: ghost\n",
-            "unknown action",
+            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nactions:\n  a:\n    label: a\n",
+            "unknown key 'label'",
         ),
         (
-            "kind: Note\nscope: user\nretention: durable\nviews:\n  l:\n    surface: overlay\n    component: ghost\n",
-            "component must be one of",
+            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nactions:\n  a:\n    tone: error\n",
+            "unknown key 'tone'",
         ),
         (
-            "kind: Note\nscope: user\nretention: durable\nviews:\n  l:\n    surface: ghost\n    component: list\n",
-            "surface must be one of",
+            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nactions:\n  a:\n    key: a\n",
+            "unknown key 'key'",
         ),
         (
-            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nactions:\n  a:\n    label: a\n    input:\n      n: {type: int}\n    args: {n: oops}\n",
+            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nactions:\n  a:\n    input:\n      n: {type: int}\n    args: {n: oops}\n",
             "static argument",
         ),
         (
@@ -213,18 +176,6 @@ def test_scope_and_retention_pairs_are_enforced(tmp_path):
         (
             "kind: Note\nscope: user\nretention: durable\nconcurrency: 0\n",
             "concurrency must be an integer >= 1",
-        ),
-        (
-            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nviews:\n  l:\n    surface: overlay\n    component: list\n    columns:\n      - {label: x, bind: '{spec.x}', format: ghost}\n",
-            "format must be one of",
-        ),
-        (
-            "kind: Note\nscope: user\nretention: durable\nviews:\n  l:\n    surface: overlay\n    component: status\n    tone: ghost\n",
-            "tone must be one of",
-        ),
-        (
-            "kind: Note\nscope: user\nretention: durable\nspec:\n  x: {type: text}\nviews:\n  l:\n    surface: overlay\n    component: detail\n    when: '{spec.missing}'\n",
-            "does not exist in the spec schema",
         ),
     ],
 )
@@ -261,16 +212,21 @@ def test_builtin_definitions_cover_notice_and_status_item():
     assert notice.owner == CORE_OWNER
     assert notice.scope == "assembly" and notice.retention == "ephemeral"
     assert notice.action("dismiss") is not None
-    inline = notice.view("inline")
-    toast = notice.view("toast")
-    assert inline is not None and inline.surface == "inline"
-    assert toast is not None and toast.surface == "toast"
+    assert [field.name for field in notice.schema.spec] == [
+        "level",
+        "text",
+        "source",
+        "session",
+        "dismissed",
+    ]
     assert notice.version == core_version()
+    assert not hasattr(notice, "views")
     status = definitions["core/StatusItem"]
     assert status.action("none") is None
-    status_view = status.view("status")
-    assert status_view is not None and status_view.surface == "status"
-    assert status_view.component == "status"
+    assert [field.name for field in status.schema.spec] == ["id", "value", "active"]
+    for definition in definitions.values():
+        for token in ("label", "tone", "slot", "placement", "order"):
+            assert token not in {field.name for field in definition.schema.spec}
 
 
 def test_plan_loads_plugin_resources_and_rejects_builtin_collision(tmp_path):
