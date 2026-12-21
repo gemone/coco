@@ -98,7 +98,7 @@ GUI 收敛为单一会话工作区，打开后直接进入当前会话的工作�
 
 ### 5.2 转录块
 
-保留用户 `❯`、助手 Markdown、思考折叠行、错误与通知块。工具行与改动行由 `controller.inline_views(runtime)` 从 `inline` surface 的投影视图取得，经 `coco.flet.resource_views.render_inline` 通用渲染并插入转写列；节点按 `GUI_CAPABILITIES` 协商（`text / markdown / code / diff / image`），不支持节点降级为纯文本回退。Markdown 使用按当前主题令牌生成的样式表（正文、标题、列表、引用、内联代码与代码块圆角背景）以及随主题切换的代码高亮主题，代码块与面板表面颜色一致。`Notice` 资源声明 `placement: inline` 时作为记录渲染，`placement: toast` 时由 `controller.consume_toasts` 消费并显示为底部浮动 toast（SnackBar），不写入会话转写；模态对话框用于 overlay 的 `form` / `detail` / `info` 视图、删除确认、命令面板与文本查看，`list` 视图作为输入卡内联菜单呈现。文本流式输出保留强调色游标，增量 chunk 直接更新已挂载块，整树重建最多每秒一次且侧栏控制树在签名不变时保持缓存挂载，避免流式期间按钮失效或界面卡死。运行时线程的 `FletRuntimeView` 调用进入线程安全 outbox，相邻的流式 chunk 合并后由 UI 线程一次排空；`FrontController` 对纯流式 `FrontEvent` 只记录事件日志、不触发全量界面刷新。侧栏、上下文面板、标签条与转写列按内容签名或控件实例缓存，重绘时保持同一批可滚动控件挂载，避免滚动条反复重挂闪烁与滚动位置丢失。用户正文 13.5px，代码与路径使用等宽字体。
+保留用户 `❯`、助手 Markdown、思考折叠行、错误与通知块。工具行与改动行由 `controller.inline_views(runtime)` 从 Flet 呈现清单的 `inline` 视图取得，经 `coco.flet.resource_views.render_inline` 通用渲染并插入转写列；正文按其清单格式（plain / markdown / diff / code）渲染，不支持的形式由 Flet 自己降级为纯文本。Markdown 使用按当前主题令牌生成的样式表以及随主题切换的代码高亮主题，代码块与面板表面颜色一致。`Notice` 资源的字段（`level / text / source / session / dismissed`）由 Flet 清单呈现为记录与收件箱项；模态对话框用于 overlay 的 `form` / `detail` / `info` 视图、删除确认、命令面板与文本查看，`list` 视图作为输入卡内联菜单呈现。文本流式输出保留强调色游标，增量 chunk 直接更新已挂载块，整树重建最多每秒一次且侧栏控制树在签名不变时保持缓存挂载，避免流式期间按钮失效或界面卡死。运行时线程的 `FletRuntimeView` 调用进入线程安全 outbox，相邻的流式 chunk 合并后由 UI 线程一次排空；`FrontController` 对纯流式 `FrontEvent` 只记录事件日志、不触发全量界面刷新。侧栏、上下文面板、标签条与转写列按内容签名或控件实例缓存，重绘时保持同一批可滚动控件挂载，避免滚动条反复重挂闪烁与滚动位置丢失。用户正文 13.5px，代码与路径使用等宽字体。
 
 ### 5.3 审批态
 
@@ -108,7 +108,7 @@ GUI 收敛为单一会话工作区，打开后直接进入当前会话的工作�
 
 功能选择器由资源定义驱动：`Model`、`Session`、`Profile`、`Command` 各声明 `overlay` 的 `list` 视图，`list` 组件在输入卡内渲染为内联菜单（不打开模态对话框），`form` / `detail` 按通用对话框或视图表面渲染。`add model`、`add provider` 等动作的输入 schema 由 `FrontKernel.action_form` 投影为通用 `form` 视图，字段词汇沿用闭集（文本、枚举、必填、密钥掩码等）。模型列表列出当前目录中的模型并标记当前项；`Session` 列表列出已保存会话，其行选择与 kind 级 `new` 动作只提交意图，由运行时控制器事件驱动 `/sessions <id>` 发给驱动；profile 列表的 `select` 动作发出 `agent.profile.selected` 事件并由前端宿主转成 `/profile <name>`。
 
-`FrontController.trigger_action` 在动作有输入时打开通用表单，否则直接经 `submit_intent` 发送 `ResourceIntent`；`_apply_intent_reply` 把拒绝文本留在表单并保留草稿，成功时关闭浮层、把 `notice` 显示为 toast，并把 `ViewRef` 交给 `open_view_ref` 打开下一视图。补全浮层仍为前端本地状态，由 `keymap.yaml` 与 `status.yaml` 的共享配置读取。
+`FrontController.trigger_action` 在动作有输入时打开通用表单，否则直接经 `submit_intent` 发送 `ResourceIntent`；`_apply_intent_reply` 把结构化错误留在表单并保留草稿，成功时关闭浮层并按 UI 决定呈现领域结果（例如 `CommandResult` 文本显示为 toast）。补全浮层仍为前端本地状态，由 `keymap.yaml` 与 `status.yaml` 的共享配置读取。
 
 ## 6. 模型选择与对话
 
@@ -124,13 +124,13 @@ GUI 收敛为单一会话工作区，打开后直接进入当前会话的工作�
 
 ### 7.1 Inspector
 
-工作台默认右栏显示 Inspector，它是资源 `inspector` surface 的跨 runtime 聚合视图：
+工作台默认右栏显示 Inspector，它是 Flet 呈现清单的 `inspector` 视图跨 runtime 的聚合：
 
 - 头部：标题、当前会话与项目、`LIVE` / `快照` 标记、关闭按钮。
 - 内容按投影的 `kind` 与 runtime 分组（当前 runtime 优先，组标题带项目、runtime 与 kind 名），每组用 `render_view` 渲染对应 `inspector` 视图；没有固定页签，也不按功能名硬编码栏目。
 - 当前定义声明 inspector 视图的资源包括：`Approval`（审批详情与节点预览）、`Task`（运行 / 退出状态与日志尾部）、`Change`（改动路径、增删计数与 diff 节点）、`SessionUsage`（上下文与累计用量）、`UsageRecord`（单次调用详情）、`StatusItem`（状态条目详情）等；声明相应视图的插件资源同样进入聚合。
 - Inspector 不设独立的「需要决定」区；待处理审批经 `Approval` 的 `inspector` 视图与收件箱的 `decision` 过滤呈现。
-- 同一资源在 TUI、GUI 与进程外前端使用同一 `project()` 与同一 `ProjectionContext` 投影，结果一致。
+- TUI 与 Flet 各自在 UI 进程内用本发行版的呈现清单从同一普通资源字段投影，视图定义与布局差异留在各自包内。
 
 ### 7.2 收件箱
 
@@ -168,11 +168,11 @@ GUI 收敛为单一会话工作区，打开后直接进入当前会话的工作�
 
 ## 9. 运行时与共享契约
 
-- `coco.api.assembly`、`coco.api.front`、`coco.api.tasks` 与 `coco.api.resources` 定义装配请求、运行时端口（含资源通道 `resources` / `resource_definitions()` / `list_resources()` / `watch_resources()` / `apply_resource_intent()`）、资源通道帧（`DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame`、`ViewRefFrame` 与 `FrontSnapshot.definitions`）、资源契约与结构化任务；`coco.core.plan.plan(request)` 统一内部组装与外部来源。
-- `LocalRuntimeHost` 在同进程按装配创建运行时，每个运行时拥有独立线程、根目录、任务表与事件总线；`ProcessRuntimeHost` 通过 `python -m coco.agent.runtime.daemon` 的换行分隔 JSON stdio 帧连接进程外运行时，并在 wire 层编解码定义、资源快照、资源事件、意图与 `ViewRef`。
+- `coco.api.assembly`、`coco.api.front`、`coco.api.tasks` 与 `coco.api.resources` 定义装配请求、运行时端口（含资源通道 `resources` / `resource_definitions()` / `list_resources()` / `watch_resources()` / `apply_resource_intent()`）、协议帧（`DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame` 与 `FrontSnapshot.definitions`）、资源契约与结构化任务；`coco.core.plan.plan(request)` 统一内部组装与外部来源。
+- `LocalRuntimeHost` 在同进程按装配创建运行时，每个运行时拥有独立线程、根目录、任务表与事件总线；`ProcessRuntimeHost` 通过 `python -m coco.agent.runtime.daemon` 的换行分隔 JSON stdio 帧连接进程外运行时，并在 wire 层编解码字段级定义、普通资源快照、资源事件、意图与领域结果（如 `CommandResult`）。
 - 两者都经 `RuntimeFrontHost` 把语义 `RuntimeView` 调用转给 Flet 的每运行时 `FletRuntimeView`；运行时线程到 UI 线程的调用先进入每视图 outbox，合并连续流式 chunk 后经共享 `Dispatcher` 排到 UI 线程。UI 线程只负责控件修改与补丁发送，重计算与会话驱动留在运行时线程（或 `--runtime process` 的守护进程）。
-- `FletUI` 继承共享 `FrontHost`，只提供 `ResourceFront` 标记；`FrontController` 持有共享 `FrontKernel(GUI_CAPABILITIES)`，从 `FrontSnapshot.definitions` 取定义、用 `port.list_resources()` 取初始快照；资源增量来自 `port.subscribe` 收到的 `FrontEvent.resource`（本地运行时由 `RuntimeFrontHost` 的 `ctx.watch_resources` 转发，进程运行时来自 wire 帧），送入 kernel；`sync_resources` 周期用 `port.list_resources()` 做 list diff 补充缓存。`FrontController` 本身不调用 `resource_definitions()` 或 `watch_resources()`。资源投影、`ViewRef` 解析、动作表单、`action_hint` 与节点降级复用 `coco.agent.front_kernel` 与 `coco.api.resources.project`；`render.py` 声明 `GUI_CAPABILITIES`（节点 `text / markdown / code / diff / image`，`mouse` / `modal` 为真）。
-- `coco.flet.resource_views` 为闭集 surface / component 提供通用 Flet 渲染器；`workbench.py` 用 `inline_views` 渲染转写内联行并用 `bar_views` 渲染审批条，`status.py` 按 `status.yaml` 排序 status surface 视图并合并工作区状态，`inbox.py` 聚合 `inbox` surface 与按 kind 分组的 `inspector` surface，`controller.consume_toasts` 消费 toast surface 视图。Inspector、收件箱与状态条跨 runtime 聚合，身份带 runtime 前缀。
+- `FletUI` 继承共享 `FrontHost`，只提供 `ResourceFront` 标记；`FrontController` 持有共享 `FrontKernel(FLET_MANIFEST)`（Flet 自己的呈现清单 `coco.flet.presentation`），从 `FrontSnapshot.definitions` 取定义、用 `port.list_resources()` 取初始快照；资源增量来自 `port.subscribe` 收到的 `FrontEvent.resource`（本地运行时由 `RuntimeFrontHost` 的 `ctx.watch_resources` 转发，进程运行时来自 wire 帧），送入 kernel；`sync_resources` 周期用 `port.list_resources()` 做 list diff 补充缓存。`FrontController` 本身不调用 `resource_definitions()` 或 `watch_resources()`。资源投影、动作表单与 `action_hint` 由 `coco.agent.front_kernel` / `coco.agent.presentation` 在 UI 侧完成；`render.py` 按清单格式渲染正文，不依赖运行时能力协商。
+- `coco.flet.resource_views` 为闭集 surface / component 提供通用 Flet 渲染器；`workbench.py` 用 `inline_views` 渲染转写内联行并用 `bar_views` 渲染审批条，`status.py` 按 `status.yaml` 排序 status surface 视图并合并工作区状态，`inbox.py` 聚合 `inbox` surface 与按 kind 分组的 `inspector` surface，`Notice` 领域资源由清单投影为记录与收件箱项；UI 自己的瞬时提示继续走 toast。Inspector、收件箱与状态条跨 runtime 聚合，身份带 runtime 前缀。
 - `coco-sessions` 保存可选的 `project` / `cwd` / `model` 元数据并投影 `Session` 资源；`coco-tools` 提供按装配隔离的 `BackgroundTasks` 与任务事件并投影 `Task` 资源；`coco-agent` 投影 `Turn`、`Approval`、`ToolCall`、`Change`、`SessionUsage`、`UsageRecord`、`Model`、`Provider`、`Profile`、`Command`；`coco-skill` 投影 `Skill`；扩展插件按需发布 `core/StatusItem`（auto-review、work-guard、auto-learning、monitor、instruction）与 `core/Notice`（auto-review、auto-learning、monitor）；`coco.flet.projects.ProjectRegistry` 提供 GUI 项目注册表并持久化在 `state.yaml` 的 `gui.projects`。
 - `FrontController` 管理项目注册表、运行时端口、可见标签、收件箱与 Inspector 状态、动作意图路由与资源视图缓存；`RuntimeViewState` 保存每个运行时的转写块、草稿、附件、本地浮层、表单草稿与 workbench 局部视图状态。资源数据不进入这些本地状态，本地状态也不进入资源存储或意图。
 
@@ -204,7 +204,7 @@ GUI 收敛为单一会话工作区，打开后直接进入当前会话的工作�
 
 ## 11. 实现说明与边界
 
-- Flet 壳层由 `app.py`、`shell.py`、`editor.py`、`workbench.py`、`inbox.py`、`palette.py`、`view.py`、`controller.py`、`projects.py`、`theme.py`、`workspace.py`、`widgets.py`、`resource_views.py`、`status.py`、`blocks.py`、`composer.py`、`render.py`、`dialogs.py`、`components.py`、`icons.py`、`keys.py`、`config.py`、`session.py` 等模块组成；`workspace.py` 保存面板树、标签、焦点与分割比例状态，并提供标签移动、边缘拆分、面板合并与折叠、按目标面板打开文件/会话的操作；`app.py` 递归渲染面板树并实现四边面板停靠与内容拖动落点，`shell.py` 的 `build_pane_tabs` 与会话行生成带 `Draggable`/`DragTarget` 的拖动源，`editor.py` 文件树行与 `workbench.py` 输入框分别提供文件拖动源与放置目标；会话与文件都作为面板内的一等标签；共享视觉抽象位于 `icons.py`（语义字形/Material 图标与状态色调表）、`components.py`（徽标、图标徽标、卡片、空态、分隔条、停靠手柄）与 `dialogs.py`（响应式对话框边界与通用表单/菜单表面）。`FletUI` 插件（`coco.flet.front`，由 `session.py` 承载旧单会话兼容路径）注册为 `coco.plugins` 的 `flet-ui` 入口并只提供 `ResourceFront`；`coco gui` 使用标签式工作台前端。`panels.py`、`inspector.py` 与旧 `ToolBlock` / 审批 / 用量值逻辑已移除，旧呈现契约 `ToolView`、`PanelView`、`Gate`、`Console` 不再被引用。
+- Flet 壳层由 `app.py`、`shell.py`、`editor.py`、`workbench.py`、`inbox.py`、`palette.py`、`view.py`、`controller.py`、`projects.py`、`theme.py`、`workspace.py`、`widgets.py`、`resource_views.py`、`status.py`、`blocks.py`、`composer.py`、`render.py`、`dialogs.py`、`components.py`、`icons.py`、`keys.py`、`config.py`、`session.py` 等模块组成；`workspace.py` 保存面板树、标签、焦点与分割比例状态，并提供标签移动、边缘拆分、面板合并与折叠、按目标面板打开文件/会话的操作；`app.py` 递归渲染面板树并实现四边面板停靠与内容拖动落点，`shell.py` 的 `build_pane_tabs` 与会话行生成带 `Draggable`/`DragTarget` 的拖动源，`editor.py` 文件树行与 `workbench.py` 输入框分别提供文件拖动源与放置目标；会话与文件都作为面板内的一等标签；共享视觉抽象位于 `icons.py`（语义字形/Material 图标与状态色调表）、`components.py`（徽标、图标徽标、卡片、空态、分隔条、停靠手柄）与 `dialogs.py`（响应式对话框边界与通用表单/菜单表面）。`FletUI` 插件（`coco.flet.front`，由 `session.py` 承载旧单会话兼容路径）注册为 `coco.plugins` 的 `flet-ui` 入口并只提供 `ResourceFront`；`coco gui` 使用标签式工作台前端。`panels.py`、`inspector.py` 与旧 `ToolBlock` / 审批 / 用量值逻辑已移除，旧呈现与面板契约不再被引用。
 - 原生窗口标题栏通过 `window.title_bar_hidden` 与 `window.frameless` 隐藏；应用栏提供关闭按钮。使用 sway 等自带服务端窗口装饰的合成器若仍显示标题栏，需要给 `app_id=com.appveyor.flet` 配置 `border none`。
 - 会话列表由 `Session` 资源投影提供，运行时端口不提供独立的历史会话目录接口。`Profile` 资源的 `select` 动作发出 `agent.profile.selected` 事件，由共享 `FrontHost` 转成 `/profile <name>` 发回驱动；profile 重启路径沿用驱动既有行为。
 - 小于 1280 宽度时右栏默认收起，按需切换显示；分屏在窄宽度下自动改为上下堆叠，保留两侧独立草稿与聚焦路由。

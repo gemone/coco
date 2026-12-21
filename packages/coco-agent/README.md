@@ -128,33 +128,41 @@ the core never imports.
   `status.yaml` and `keymap.yaml` root/`fronts.<id>` overrides.
 - `ChatUI` is the resource front: on a tty it runs a Textual app on its own
   thread. `ChatApp.compose` lays out a `VerticalScroll` transcript (`Static`
-  blocks), the `#surfaces` static area for projected `bar` / `inline` /
-  `inspector` / `toast` / `inbox` views and the current `overlay` view, a
-  `TextArea` prompt editor, and a single-line `#status` bar (as described in
-  `docs/tui-design.md`). The app consumes the runtime's resource definitions,
-  list snapshots and watch deltas through the shared `FrontKernel`: definitions
-  drive capability-aware node degradation and the generic
-  `list`/`form`/`detail`/`bar`/`inline`/`status`/`inspector`/`inbox` renderers,
-  and every action becomes a `ResourceIntent` whose `IntentReply` re-renders a
-  rejected form in place, shows a notice line, or opens the next `ViewRef`.
-  Tool calls, turns, approvals, changes and usage come from their
-  session-scoped resources: `coco-tools` contributes neutral `ToolDisplay` data
-  that the agent projects into `ToolCall.status` as headline, meta, detail,
-  body nodes, syntax, failure and duration, and the TUI renders the body nodes
-  generically; the TUI ignores `TOOL_STARTED` / `TOOL_FINISHED` for transcript
-  rendering (line mode prints them to stderr).
-  The status bar consumes only `status` surface projections, ordered by the
-  `status.yaml` layout with extra `core/StatusItem` segments/badges appended by
-  `order`; it has no local review/state/model fallbacks and `status` views are
-  not repeated in `#surfaces`. Conversation blocks stay on the bus event
-  channel: user input is appended as `❯ text`, reasoning streams as dim italic
-  plain-text blocks, body deltas grow one live plain-text block that
-  `ASSISTANT_FINISHED` replaces with the authoritative reply (no Markdown
-  rendering or folding), review lines append in warning color, and notices
-  append as notice lines. ctrl+c cancels the
-  in-flight turn and arms exit; a second press within 1.5 seconds quits. `quit`
-  ships unbound; action chords (`approve`/`refuse`/`always`, history,
-  `prompt_newline`, etc.) are remapped through `keymap.yaml` root/`fronts.tui`
+  blocks), the `#surfaces` static area for the TUI manifest's `bar` / `toast` /
+  `inbox` views and the current `overlay` view, a rounded prompt
+  row with a `❯` prefix and `TextArea` editor, and a single-line `#status` bar
+  (as described in `docs/tui-design.md`). `inspector` views are shown only
+  while toggled with `ctrl+o`, not as a permanent dump beside the conversation. The app consumes the runtime's field-only resource
+  definitions, list snapshots and watch deltas through
+  `FrontKernel(TUI_MANIFEST)`: `coco.agent.tui_presentation` owns every view,
+  label, key hint and status-bar order, and the generic
+  `list`/`form`/`detail`/`bar`/`inline`/`status`/`inspector`/`inbox` renderers
+  consume the local projection. Every action becomes a `ResourceIntent` whose
+  structured `IntentReply` re-renders a rejected form in place or presents its
+  domain result in the UI. Tool calls, turns, approvals, changes and usage
+  come from their session-scoped resources: `coco-tools` contributes neutral
+  `ToolDisplay` data that the agent projects into `ToolCall.status` as
+  headline, meta, detail, plain-text body, syntax, failure and duration; the
+  TUI inline row enters the transcript in resource arrival order, updates in
+  place on resource events, and shows only role/headline, meta and detail --
+  tool output and diff bodies stay hidden by default; the `ToolCall` inspector
+  opened with `ctrl+o` shows the full body in the format its manifest selects;
+  the TUI ignores
+  `TOOL_STARTED` / `TOOL_FINISHED` for transcript rendering (line mode prints
+  them to stderr).
+  The status bar consumes only the TUI manifest's local `status` projections,
+  ordered by the `status.yaml` layout with extra `core/StatusItem` items
+  (`id` / `value` / `active`) appended by the manifest's order map; it has no
+  local review/state/model fallbacks and `status` views are not repeated in
+  `#surfaces`; `inline` resource views (tool calls, changes, notices) append to
+  the transcript flow instead of the pinned surface area. Conversation blocks stay on the bus event channel: user input
+  is appended as `❯ text`, reasoning fragments accumulate into one folded
+  dim-italic block that shows only `thinking · N chars` until
+  `ctrl+t` expands it, body deltas grow one live Markdown block that `ASSISTANT_FINISHED`
+  replaces with the authoritative reply, review lines append in warning color,
+  and notices append as notice lines. ctrl+c cancels the in-flight turn and
+  arms exit; a second press within 1.5 seconds quits. `quit` ships unbound;
+  action chords are remapped through `keymap.yaml` root/`fronts.tui`
   overrides, and unknown actions or bad values are reported at startup and
   ignored. Everywhere else it is line mode: stdin lines, no prompt surface,
   approvals refused; each body delta is written as it arrives, the line closes
@@ -162,19 +170,21 @@ the core never imports.
   injects it through `run_session`'s `extra` parameter, which registers it
   under the driver's own key and distribution name.
 - Runtime controllers project sessions, models, providers, profiles and
-  commands as resources; overlay list views open from them, and kind-level
-  actions carry their `kind_level` and `input` metadata. The TUI renders these
-  overlays generically in its surface area (lists/Tables and generated forms);
-  an action with inputs opens a form view from the action input schema and
-  submits it as a resource intent. The core validates and routes each intent;
-  the reply reports the validation error back into the form or opens the view
-  the action names. Resource action events (`sessions.open`, `sessions.new`,
-  `agent.model.selected`, `agent.profile.selected`, `agent.command.invoke`,
-  `agent.turn.cancel`) are translated by the shared front into the driver's
-  existing input/cancel channel, so the drive stays mode-agnostic. Approvals
-  are `Approval` resources: pending ones project a `bar` view whose
-  `approve`/`refuse`/`always` actions (`y`/`n`/`a` by default) become intents;
-  line mode provides a refusing internal approval seat.
+  commands as field-only resources; overlay list views open from the TUI
+  manifest, and kind-level actions carry their `kind_level` and `input`
+  metadata. The TUI renders these overlays generically in its surface area
+  (lists/Tables and generated forms); an action with inputs opens a form from
+  the action input schema and submits it as a resource intent. The core
+  validates and routes each intent; the reply reports structured validation
+  errors back into the form and domain results (for example `CommandResult`)
+  for the UI to present. Resource action events (`sessions.open`,
+  `sessions.new`, `agent.model.selected`, `agent.profile.selected`,
+  `agent.command.invoke`, `agent.turn.cancel`) are translated by the shared
+  front into the driver's existing input/cancel channel, so the drive stays
+  mode-agnostic. Approvals are `Approval` resources: pending ones project a
+  `bar` view in the TUI manifest whose `approve`/`refuse`/`always` actions
+  (`y`/`n`/`a` by default) become intents; line mode provides a refusing
+  internal approval seat.
 - Selection is explicit. `coco agent` and `coco chat` inject every installed `Model` adapter
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing

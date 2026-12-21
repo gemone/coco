@@ -177,7 +177,7 @@ The toolset also ships the front's rail views: `views.py` holds a neutral
 `ToolDisplaySpec.tool_view` extension point, and they are display-only -- the
 result text stays what the model read, what the ledger keeps and what an
 export carries. The agent loop projects each display into the `ToolCall`
-resource's status (`headline`, `meta`, `detail`, `body` nodes, `syntax`,
+resource's status (`headline`, `meta`, `detail`, plain-text `body`, `syntax`,
 `failed`, `duration`). Each
 view reads its row off the call's arguments and result: `read_file` shows the
 path decorated with the read mode (`/{glob}`, ` ~pattern`, `:offset[-end]`)
