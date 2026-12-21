@@ -16,11 +16,44 @@ from __future__ import annotations
 import difflib
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from coco.api.hooks import hookimpl
+from coco.api.hooks import hookimpl, hookspec
 from coco.api.text import clip
-from coco.api.ui import ToolView
+from coco.api.ui import UiNode
+
+#: The neutral display data one tool call carries. Tool providers return it
+#: through ``tool_view``; the agent loop projects it into a ``ToolCall``
+#: resource's status without any shared presentation class.
+@dataclass(frozen=True, slots=True)
+class ToolDisplay:
+    """The rail/banner data for one tool call: display-only, result text stays
+    authoritative."""
+
+    headline: str
+    meta: str = ""
+    body: str | None = None
+    failed: bool = False
+    detail: str = ""
+    duration: float | None = None
+    syntax: str = ""
+    content: tuple[UiNode, ...] = ()
+
+
+class ToolDisplaySpec:
+    """Extension point: contribute a neutral view for one tool call."""
+
+    @hookspec
+    def tool_view(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        result: str | None,
+        duration: float | None,
+    ) -> ToolDisplay | None:
+        """Return this provider's display data, or ``None`` to decline."""
+
 
 #: A headline clips at this many characters; a front may clip again to its
 #: own rail width.
@@ -59,15 +92,15 @@ def _convention(
     headline: str,
     result: str | None,
     duration: float | None,
-) -> ToolView | None:
+) -> ToolDisplay | None:
     """The branches every view shares: the running row sketches the call
     from its arguments, and a refusal wrapper returns the failed rail with
     the reason as its status. ``None`` hands the result on."""
     if result is None:
-        return ToolView(headline=headline, duration=duration)
+        return ToolDisplay(headline=headline, duration=duration)
     reason, failed = _error(result)
     if failed:
-        return ToolView(headline=headline, meta=reason, failed=True, duration=duration)
+        return ToolDisplay(headline=headline, meta=reason, failed=True, duration=duration)
     return None
 
 
@@ -87,7 +120,7 @@ def _plain(text: str) -> bool:
 
 def _read_file(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``read_file``: the path, decorated with the mode the
     arguments name -- ``/{glob}``, `` ~pattern``, ``:offset[-end]`` -- with
     the full read's digest footer as the status and the text as the body."""
@@ -121,7 +154,7 @@ def _read_file(
         body = text
         if "… (clipped at" in text:
             detail = f"{len(text.splitlines())} lines · clipped"
-    return ToolView(
+    return ToolDisplay(
         headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=body, detail=detail
     )
 
@@ -149,7 +182,7 @@ def _peel(result: str) -> tuple[list[str], re.Match[str] | None]:
 
 def _write_file(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``write_file``: the path as headline, the result's
     first line minus its path as the status with the digest after it, the
     diff of an overwrite (and any hook note) as the folded body."""
@@ -163,7 +196,7 @@ def _write_file(
     if (written := _WRITE_RESULT.fullmatch(head)) is not None:
         meta = f"{written[1]} ({written[2]} lines, {written[3]} bytes)"
     body, meta = _fold(rest, meta)
-    return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=body, syntax="diff")
+    return ToolDisplay(headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=body, syntax="diff")
 
 
 #: The first line of the results ``write_file`` and ``edit_file`` answer
@@ -184,7 +217,7 @@ def _fold(rest: str, meta: str) -> tuple[str | None, str]:
 
 def _edit_file(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``edit_file``: the path as headline, the line delta
     -- with the replacement count under ``replace_all`` -- as the status with
     the digest after it, the diff the result carries (and any hook note) as
@@ -216,12 +249,12 @@ def _edit_file(
                 )
             )
         body = body or None
-    return ToolView(headline=clip(path, _HEADLINE_CHARS), meta=meta, body=body, syntax="diff")
+    return ToolDisplay(headline=clip(path, _HEADLINE_CHARS), meta=meta, body=body, syntax="diff")
 
 
 def _glob(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``glob``: the pattern as headline, the file count as
     the status, the listing as the folded body."""
     headline = str(arguments.get("pattern", ""))
@@ -230,15 +263,15 @@ def _glob(
         return early
     assert isinstance(result, str)
     if result == "(no matches)":
-        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no matches")
+        return ToolDisplay(headline=clip(headline, _HEADLINE_CHARS), meta="no matches")
     lines = result.splitlines()
     if (stopped := _STOPPED_ENTRIES.search(result)) is not None:
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=f"{stopped[1]}+ files",
             body="\n".join(lines[:-1]) or None,
         )
-    return ToolView(
+    return ToolDisplay(
         headline=clip(headline, _HEADLINE_CHARS), meta=f"{len(lines)} files", body=result
     )
 
@@ -252,7 +285,7 @@ _SKIPPED = re.compile(r"\(skipped (\d+) oversized files?\)")
 
 def _grep(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``grep``: the pattern -- with the searched path when
     one was named -- as headline, the hit count and the file count as the
     status, the hits as the folded body. The detail line stays the host's
@@ -265,7 +298,7 @@ def _grep(
         return early
     assert isinstance(result, str)
     if result == "(no matches)":
-        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no hits")
+        return ToolDisplay(headline=clip(headline, _HEADLINE_CHARS), meta="no hits")
     hits = [line for line in result.splitlines() if not line.startswith("(")]
     stopped = _STOPPED_HITS.search(result)
     files = {line.split(":", 1)[0] for line in hits}
@@ -274,7 +307,7 @@ def _grep(
         meta += f" · {len(files)} files"
     if (skipped := _SKIPPED.search(result)) is not None:
         meta += f" · skipped {skipped[1]} oversized"
-    return ToolView(
+    return ToolDisplay(
         headline=clip(headline, _HEADLINE_CHARS),
         meta=meta,
         body="\n".join(hits) or None,
@@ -283,7 +316,7 @@ def _grep(
 
 def _run_command(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``run_command``: the collapsed command line as
     headline, the exit line on the rail, the output sections as the folded
     body -- under a first line naming the directory the command ran in,
@@ -310,7 +343,7 @@ def _run_command(
         where = ran[2]
         first = ran[1] or ""
     if (served := _SERVED.fullmatch(first)) is not None:
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=f"→ {served[1]}",
             body=_ran_in(where, tail or None),
@@ -318,7 +351,7 @@ def _run_command(
             syntax="text",
         )
     if first.startswith("task ") and first.endswith(": running"):
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=first,
             body=_ran_in(where, None),
@@ -327,7 +360,7 @@ def _run_command(
         )
     lines = result.splitlines()
     if (timed_out := _TIMED_OUT.search(result)) is not None:
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=f"timed out after {timed_out[1]}s",
             body=_ran_in(where, _command_body(lines)),
@@ -338,7 +371,7 @@ def _run_command(
     exit_line = next((match for line in lines if (match := _EXIT.match(line))), None)
     if exit_line is not None:
         code = int(exit_line[1])
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=f"exit {code}",
             body=_ran_in(where or exit_line[2] or "", _command_body(lines)),
@@ -346,7 +379,7 @@ def _run_command(
             duration=duration,
             syntax="text",
         )
-    return ToolView(
+    return ToolDisplay(
         headline=clip(headline, _HEADLINE_CHARS), duration=duration, syntax="text"
     )
 
@@ -387,7 +420,7 @@ def _command_body(lines: list[str]) -> str | None:
 
 def _task(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``task``: the action -- with the id, and the line
     count for ``logs`` -- as headline, the job's state as the status, the
     log tail or the listing as the folded body."""
@@ -401,29 +434,29 @@ def _task(
         return early
     assert isinstance(result, str)
     if (running := _TASK_RUNNING.match(result)) is not None:
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS), meta=f"running · {running[3]}s"
         )
     if (exited := _TASK_EXITED.match(result)) is not None:
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=f"exited {exited[2]} · {exited[3]}s",
         )
     if (stopped := _TASK_STOPPED.match(result)) is not None:
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=f"stopped (exit {stopped[2]})",
         )
     if result == "(no tasks)":
-        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no tasks")
+        return ToolDisplay(headline=clip(headline, _HEADLINE_CHARS), meta="no tasks")
     lines = result.splitlines()
     if action == "list":
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS),
             meta=f"{len(lines)} tasks",
             body=result,
         )
-    return ToolView(headline=clip(headline, _HEADLINE_CHARS), body=result)
+    return ToolDisplay(headline=clip(headline, _HEADLINE_CHARS), body=result)
 
 
 #: The result shapes the ``task`` tool answers with.
@@ -434,7 +467,7 @@ _TASK_STOPPED = re.compile(r"^task (\S+): stopped \(exit (-?\d+)\)$")
 
 def _web_fetch(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``web_fetch``: the URL minus its scheme as headline,
     the body size as the status, the page as the folded body. The
     no-content fallback names its retry pointer on the status; a rendered
@@ -450,7 +483,7 @@ def _web_fetch(
         meta = "no content"
         if not rendered:
             meta += " · retry render=true"
-        return ToolView(
+        return ToolDisplay(
             headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=result, duration=duration
         )
     if _plain(result):
@@ -459,7 +492,7 @@ def _web_fetch(
         meta = f"{len(result)} chars"
         if rendered:
             meta += " · rendered"
-    return ToolView(
+    return ToolDisplay(
         headline=clip(headline, _HEADLINE_CHARS), meta=meta, body=result, duration=duration
     )
 
@@ -471,7 +504,7 @@ _SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*://")
 
 def _web_search(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``web_search``: the query as headline, the result
     count as the status, the title-url lines as the folded body."""
     headline = str(arguments.get("query", ""))
@@ -480,8 +513,8 @@ def _web_search(
         return early
     assert isinstance(result, str)
     if result == "(web_search: no results)":
-        return ToolView(headline=clip(headline, _HEADLINE_CHARS), meta="no results")
-    return ToolView(
+        return ToolDisplay(headline=clip(headline, _HEADLINE_CHARS), meta="no results")
+    return ToolDisplay(
         headline=clip(headline, _HEADLINE_CHARS),
         meta=f"{len(result.splitlines())} results",
         body=result,
@@ -496,7 +529,7 @@ _HELP_SOURCE = re.compile(r"^\[([^\]]+)\] ?(.*)")
 
 def _shell_help(
     arguments: Mapping[str, Any], result: str | None, duration: float | None
-) -> ToolView:
+) -> ToolDisplay:
     """The rail row for ``shell_help``: the command as headline, the source
     it was read from as the status, the documentation as the folded body."""
     headline = str(arguments.get("command", ""))
@@ -507,7 +540,7 @@ def _shell_help(
     first = result.partition("\n")[0]
     source = _HELP_SOURCE.fullmatch(first)
     meta = f"via {source[1]}" if source is not None else ""
-    return ToolView(
+    return ToolDisplay(
         headline=clip(headline, _HEADLINE_CHARS),
         meta=meta,
         body=result,
@@ -518,7 +551,7 @@ def _shell_help(
 
 #: The built-in and web dispatch tables: a name the module knows gets its
 #: view, any other name declines to the generic rail.
-_BUILTIN_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None], ToolView]] = {
+_BUILTIN_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None], ToolDisplay]] = {
     "read_file": _read_file,
     "write_file": _write_file,
     "edit_file": _edit_file,
@@ -529,13 +562,13 @@ _BUILTIN_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None]
     "shell_help": _shell_help,
 }
 
-_WEB_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None], ToolView]] = {
+_WEB_VIEWS: dict[str, Callable[[Mapping[str, Any], str | None, float | None], ToolDisplay]] = {
     "web_fetch": _web_fetch,
     "web_search": _web_search,
 }
 
 
-class ToolViews:
+class ToolDisplays:
     """The built-in tools' views through the tool-view extension point.
 
     Dispatch is by tool name; a name the module does not know declines, so
@@ -549,7 +582,7 @@ class ToolViews:
         arguments: Mapping[str, Any],
         result: str | None,
         duration: float | None,
-    ) -> ToolView | None:
+    ) -> ToolDisplay | None:
         view = _BUILTIN_VIEWS.get(tool)
         if view is None:
             return None
@@ -567,7 +600,7 @@ class WebViews:
         arguments: Mapping[str, Any],
         result: str | None,
         duration: float | None,
-    ) -> ToolView | None:
+    ) -> ToolDisplay | None:
         view = _WEB_VIEWS.get(tool)
         if view is None:
             return None

@@ -10,9 +10,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from typing import Any
 from dataclasses import dataclass
 
-from coco.api.ui import PanelAction
 
 
 def char_count(count: int) -> str:
@@ -89,12 +89,17 @@ def file_change(detail: Mapping[str, str]) -> FileChange | None:
     return FileChange(path=path, verb=verb, diff=patch, added=added, removed=removed)
 
 
-def action_label(action: PanelAction, action_keys: Mapping[str, str] | Sequence[tuple[str, str]]) -> str:
+def action_label(action: Any, action_keys: Mapping[str, str] | Sequence[tuple[str, str]]) -> str:
     """The button text for a bar action: its semantic label plus the first
     chord bound to its action key, unless the label already carries a hint."""
-    label = action.label
-    if not action.key or "(" in label:
+    if isinstance(action, Mapping):
+        label = str(action.get("label") or action.get("name") or "")
+        key = str(action.get("key") or "")
+    else:
+        label = str(getattr(action, "label", ""))
+        key = str(getattr(action, "key", ""))
+    if not key or "(" in label:
         return label
     keys = dict(action_keys)
-    chord = keys.get(action.key, "")
+    chord = keys.get(key, "")
     return f"{label} ({chord})" if chord else label

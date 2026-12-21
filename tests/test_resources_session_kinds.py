@@ -1,0 +1,1363 @@
+"""Session and runtime resource kinds: definitions, controllers and projection."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, cast
+
+import anyio
+import msgspec
+import pytest
+from conftest import TEST_PROFILE, assembly, entry
+
+from coco.agent.capabilities import Loop
+from coco.agent.loop import AgentLoop
+from coco.api.assembly import PluginSource
+from coco.api.config import AppConfig
+from coco.api.context import Context
+from coco.api.errors import ActionRejected
+from coco.api.hooks import hookimpl
+from coco.api.models import Event, EventKind, Message, Session, ToolCall
+from coco.api.plugin import Plugin
+from coco.api.provider import Delta, DeltaKind, ModelSpec
+from coco.api.resources import (
+    IntentReply,
+    ObjectMeta,
+    ProjectionContext,
+    Resource,
+    ResourceDefinition,
+    ResourceIntent,
+    project,
+)
+from coco.api.sessions import Sessions
+from coco.api.tasks import (
+    TASK_FINISHED,
+    TASK_STARTED,
+    TASK_UPDATED,
+    TaskInfo,
+)
+from coco.api.tools import Tool, ToolPlugin
+from coco.api.ui import UiCapabilities, UiDiff, UiText
+from coco.core.bus import EventBus
+from coco.core.resolve import solve
+from coco.core.resources.definitions import load_plugin_resources
+from coco.sessions import SessionStore
+from coco.tools.builtin import CodingTools
+from coco.tools.views import ToolDisplay, ToolDisplaySpec
+from coco.tools.resources import TaskController
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    """Every coco home relocated under the test's tmp directory."""
+    for name, key in (
+        ("config", "COCO_CONFIG_HOME"),
+        ("state", "COCO_STATE_HOME"),
+        ("data", "COCO_DATA_HOME"),
+    ):
+        path = tmp_path / name
+        path.mkdir()
+        monkeypatch.setenv(key, str(path))
+    return tmp_path
+
+
+async def wait_until(predicate: Any, *, timeout: float = 3.0) -> Any:
+    """Poll until ``predicate`` is truthy or the deadline expires."""
+    with anyio.fail_after(timeout):
+        while True:
+            value = predicate()
+            if value:
+                return value
+            await anyio.sleep(0.01)
+
+
+def definitions_of(key: str, cls: type) -> dict[str, ResourceDefinition]:
+    loaded = load_plugin_resources(
+        PluginSource(key=key, cls=cls, version="0.1.0")
+    )
+    return {definition.kind: definition for definition in loaded.definitions}
+
+
+def all_definitions() -> dict[str, ResourceDefinition]:
+    merged: dict[str, ResourceDefinition] = {}
+    merged.update(definitions_of("sessions", SessionStore))
+    merged.update(definitions_of("agent-loop", AgentLoop))
+    merged.update(definitions_of("tools", CodingTools))
+    return merged
+
+
+# --- definitions and projection -----------------------------------------------
+
+
+def test_catalog_definitions_declare_scope_retention_views_and_actions():
+    defs = all_definitions()
+    assert {
+        "Session",
+        "Turn",
+        "Approval",
+        "ToolCall",
+        "Change",
+        "Task",
+        "SessionUsage",
+        "UsageRecord",
+    } <= set(defs)
+    expected_scope = {
+        "Session": ("assembly", "ephemeral"),
+        "Turn": ("session", "ephemeral"),
+        "Approval": ("session", "ephemeral"),
+        "ToolCall": ("session", "ephemeral"),
+        "Change": ("session", "ephemeral"),
+        "Task": ("assembly", "ephemeral"),
+        "SessionUsage": ("session", "ephemeral"),
+        "UsageRecord": ("session", "ephemeral"),
+    }
+    for kind, pair in expected_scope.items():
+        assert (defs[kind].scope, defs[kind].retention) == pair, kind
+    assert {a.name for a in defs["Session"].actions} == {
+        "open",
+        "new",
+        "rename",
+        "delete",
+    }
+    new = defs["Session"].action("new")
+    assert new is not None and new.kind_level
+    assert {a.name for a in defs["Turn"].actions} == {"cancel"}
+    assert {a.name for a in defs["Approval"].actions} == {
+        "allow",
+        "deny",
+        "always",
+    }
+    assert {a.name for a in defs["Task"].actions} == {"stop"}
+    assert defs["ToolCall"].actions == ()
+    # inbox declarations: Approval, Task and Turn's error state.
+    for kind in ("Approval", "Task"):
+        assert any(view.surface == "inbox" for view in defs[kind].views), kind
+    turn_inbox = [view for view in defs["Turn"].views if view.surface == "inbox"]
+    assert len(turn_inbox) == 1
+    condition = turn_inbox[0].when
+    assert condition is not None
+    assert condition.path == "status.state"
+    assert condition.equals == "error"
+    # Turn carries active state only; streaming prose never enters its schema.
+    turn_spec = {field.name for field in defs["Turn"].schema.spec}
+    turn_status = {field.name for field in defs["Turn"].schema.status}
+    assert turn_spec == set()
+    assert {
+        "session",
+        "state",
+        "model",
+        "started_at",
+        "retry",
+        "rounds",
+        "model_calls",
+        "tool_calls",
+        "error",
+        "closing",
+    } <= turn_status
+    assert "text" not in turn_spec and "reply" not in turn_status
+    # Scope/retention pairs the loader enforces are the PRD's table.
+    assert "compacting" in {
+        field.name for field in defs["Session"].schema.status
+    }
+    assert {"command", "cwd", "session"} <= {
+        field.name for field in defs["Task"].schema.spec
+    }
+    assert {"state", "exit_code", "started_at", "finished_at", "log_tail"} <= {
+        field.name for field in defs["Task"].schema.status
+    }
+
+
+def test_projection_is_identical_and_degrades_unsupported_nodes():
+    defs = all_definitions()
+    tool_call = Resource(
+        kind=defs["ToolCall"].type,
+        metadata=ObjectMeta(namespace="s1", name="c1", resource_version=2),
+        spec={"session": "s1", "call": "c1", "tool": "edit_file", "args": {"path": "a.py"}},
+        status={
+            "phase": "succeeded",
+            "headline": "edit a.py",
+            "meta": "+1 -1",
+            "detail": "one change",
+            "body": (UiDiff("--- a\n+++ b\n+new", path="a.py"),),
+            "failed": False,
+            "duration": 0.25,
+            "syntax": "diff",
+        },
+    )
+    context = ProjectionContext(session="s1", model="m", profile="p")
+    tui = UiCapabilities(front="tui", nodes=frozenset({"text"}))
+    gui = UiCapabilities(front="gui", nodes=frozenset({"text", "diff"}))
+    tui_view = project(defs["ToolCall"], [tool_call], tui, context)[0]
+    gui_view = project(defs["ToolCall"], [tool_call], gui, context)[0]
+    assert tui_view.surface == "inline"
+    assert [type(node) for node in tui_view.data["body"]] == [UiText]
+    assert isinstance(gui_view.data["body"][0], UiDiff)
+    assert tui_view.data["headline"] == gui_view.data["headline"]
+    assert tui_view.data["failed"] is False
+    assert tui_view.data["duration"] == 0.25
+    # The off-process front runs the same pure projection.
+    process = project(defs["ToolCall"], [tool_call], tui, context)[0]
+    assert process == tui_view
+
+
+def test_task_and_approval_inbox_views_project_the_declared_surface():
+    defs = all_definitions()
+    approval = Resource(
+        kind=defs["Approval"].type,
+        metadata=ObjectMeta(namespace="s1", name="a1", resource_version=1),
+        spec={
+            "session": "s1",
+            "call": "c1",
+            "tool": "write_file",
+            "preview": (UiText("write a.py"),),
+            "facts": {"cwd": "/w", "read_only": False},
+            "question": "write a.py?",
+        },
+        status={"decision": "pending"},
+    )
+    views = project(defs["Approval"], [approval], UiCapabilities(front="tui"), ProjectionContext())
+    surfaces = {view.surface: view for view in views}
+    assert {"bar", "inbox", "inspector"} <= set(surfaces)
+    assert surfaces["inbox"].data["category"] == "decision"
+    assert [action["name"] for action in surfaces["inbox"].data["actions"]] == [
+        "allow",
+        "deny",
+        "always",
+    ]
+    resolved = Resource(
+        kind=approval.kind,
+        metadata=approval.metadata,
+        spec=approval.spec,
+        status={"decision": "allowed"},
+    )
+    surfaces = {
+        view.surface: view
+        for view in project(defs["Approval"], [resolved], UiCapabilities(front="tui"))
+    }
+    assert "inbox" not in surfaces, "resolved approvals leave the inbox"
+    assert surfaces["inspector"].surface == "inspector"
+    task = Resource(
+        kind=defs["Task"].type,
+        metadata=ObjectMeta(namespace="", name="t1", resource_version=1),
+        spec={"command": "pytest -q", "cwd": "/w", "session": "s1"},
+        status={
+            "state": "failed",
+            "exit_code": 1,
+            "started_at": 10.0,
+            "finished_at": 12.0,
+            "log_tail": "boom",
+        },
+    )
+    task_views = project(defs["Task"], [task], UiCapabilities(front="tui"))
+    incoming = [view for view in task_views if view.surface == "inbox"]
+    assert len(incoming) == 1
+    assert incoming[0].data["category"] == "failed"
+
+
+# --- session controller --------------------------------------------------------
+
+
+async def test_session_resources_project_store_and_actions(homes):
+    seen: list[Event] = []
+
+    class Audit(Plugin):
+        provides = ()
+
+        async def setup(self, ctx: Context) -> None:
+            async def handler(event: Event) -> None:
+                seen.append(event)
+
+            ctx.subscribe(handler, name="audit-session-resources")
+
+    found = {"sessions": entry("sessions", SessionStore), "audit": entry("audit", Audit)}
+    app = AppConfig()
+    plan = solve(list(found), found, app, TEST_PROFILE)
+    bus = EventBus()
+
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        store = ctx.select(Sessions)
+        session = Session(id="cli", cwd="/w/proj", model="p/m")
+        store.begin(session)
+        session.append(Message.human("first question"))
+        store.turn_done(session)
+
+        resources = await wait_until(
+            lambda: list(ctx.list_resources("sessions/Session")[0]) or None
+        )
+        assert [item.metadata.name for item in resources] == [session.id]
+        resource = resources[0]
+        assert resource.spec["title"] == "first question"
+        await wait_until(
+            lambda: ctx.list_resources("sessions/Session")[0][0].status["updated"]
+        )
+        [resource] = ctx.list_resources("sessions/Session")[0]
+        assert resource.status["title"] == "first question"
+        assert resource.status["turns"] == 1
+        assert resource.status["cwd"] == "/w/proj"
+        assert resource.status["model"] == "p/m"
+        assert resource.status["project"] == {"key": "", "root": "/w/proj", "name": "proj"}
+        assert resource.status["compacting"] is False
+        namespace = resource.metadata.namespace
+
+        # Views project from the definition and capabilities.
+        definition = ctx.resource_definition("sessions/Session")
+        assert definition is not None
+        views = project(
+            definition,
+            [resource],
+            UiCapabilities(front="tui"),
+            ProjectionContext(),
+        )
+        assert views[0].surface == "overlay"
+        assert views[0].data["rows"][0]["values"]["title"] == "first question"
+        assert views[0].data["search"] is True
+
+        # open emits the driver-facing event and reports success.
+        reply = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=namespace,
+                name=session.id,
+                action="open",
+            )
+        )
+        assert reply.ok and "opened" in reply.notice
+        # rename persists a title line and updates the projection.
+        reply = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=namespace,
+                name=session.id,
+                action="rename",
+                args={"title": "renamed chat"},
+            )
+        )
+        assert reply.ok
+        await wait_until(
+            lambda: ctx.list_resources("sessions/Session")[0][0].status["title"]
+            == "renamed chat"
+        )
+        assert store.list_sessions()[0].title == "renamed chat"
+        assert ctx.list_resources("sessions/Session")[0][0].spec["title"] == "renamed chat"
+
+        # Invalid action input is rejected readably and changes nothing.
+        before = ctx.list_resources("sessions/Session")[0][0]
+        for args, needle in (({}, "title"), ({"title": ""}, "title")):
+            bad = await ctx.apply_resource_intent(
+                ResourceIntent(
+                    op="action",
+                    kind=resource.kind,
+                    namespace=namespace,
+                    name=session.id,
+                    action="rename",
+                    args=args,
+                )
+            )
+            assert not bad.ok and needle in bad.error
+        unknown = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=namespace,
+                name=session.id,
+                action="explode",
+            )
+        )
+        assert not unknown.ok and "unknown action" in unknown.error
+        missing = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=namespace,
+                name="missing",
+                action="open",
+            )
+        )
+        assert not missing.ok and "not found" in missing.error
+        after = ctx.list_resources("sessions/Session")[0][0]
+        assert after.status["title"] == before.status["title"]
+
+        # Compaction marker rides the status, not a spec change.
+        cast(Any, store).set_compacting(session.id, True)
+        await wait_until(
+            lambda: ctx.list_resources("sessions/Session")[0][0].status["compacting"]
+            is True
+        )
+
+        # new is a kind-level action: it reserves a stored session and projects it.
+        created = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                action="new",
+            )
+        )
+        assert created.ok and "new session" in created.notice
+        new_id = created.notice.rsplit(" ", 1)[1]
+        await wait_until(
+            lambda: ctx.resources.get(resource.kind, namespace, new_id) is not None
+        )
+
+        # delete drops the stored session and its resource.
+        reply = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=namespace,
+                name=session.id,
+                action="delete",
+            )
+        )
+        assert reply.ok
+        await wait_until(
+            lambda: ctx.resources.get(resource.kind, namespace, session.id) is None
+        )
+        assert all(info.id != session.id for info in store.list_sessions())
+        await bus.drain()
+        kinds = {event.kind for event in seen}
+        assert {"sessions.open", "sessions.renamed", "sessions.deleted"} <= kinds
+        # Domain events remain separate from resource lifecycle events.
+        assert EventKind.RESOURCE_ADDED in kinds
+
+
+
+async def test_session_delete_purges_session_namespace_resources(homes, tmp_path):
+    """Deleting a session clears its session-scoped resources: persisted
+    session rows and ephemeral cache go away with deletion broadcasts, while
+    user-scoped durable rows stay."""
+    import importlib.util
+    import sys
+
+    from coco.core.paths import state_home
+    from coco.core.resources.store import SQLiteStore
+
+    package = tmp_path / "lifecycle_pkg"
+    resources_dir = package / "resources"
+    resources_dir.mkdir(parents=True)
+    kinds = (
+        ("Ephemeral", "session", "ephemeral"),
+        ("Persistent", "session", "session"),
+        ("Durable", "user", "durable"),
+    )
+    for kind, scope, retention in kinds:
+        (resources_dir / f"{kind.lower()}.yaml").write_text(
+            f"""kind: {kind}
+scope: {scope}
+retention: {retention}
+spec:
+  note: {{type: text, default: ""}}
+status:
+  note: {{type: text, default: ""}}
+views: {{}}
+actions: {{}}
+""",
+            encoding="utf-8",
+        )
+    module_file = package / "lifecycle_plugin.py"
+    module_file.write_text(
+        """from coco.api.plugin import Plugin
+
+
+class LifecyclePlugin(Plugin):
+    provides = ()
+    resource_files = ("resources/*.yaml",)
+
+    async def setup(self, ctx):
+        class Controller:
+            async def reconcile(self, resource, api):
+                await api.status({"note": str(resource.spec.get("note", ""))})
+
+            async def on_action(self, resource, action, args, api):
+                return None
+
+            async def on_deleted(self, resource):
+                pass
+
+        for kind in ("Ephemeral", "Persistent", "Durable"):
+            ctx.register_resource_controller(kind, Controller())
+""",
+        encoding="utf-8",
+    )
+    module_name = f"lifecycle_plugin_{id(tmp_path)}"
+    spec = importlib.util.spec_from_file_location(module_name, module_file)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+
+    seen: list[Event] = []
+
+    class Audit(Plugin):
+        provides = ()
+
+        async def setup(self, ctx: Context) -> None:
+            async def handler(event: Event) -> None:
+                seen.append(event)
+
+            ctx.subscribe(handler, name="audit-purge")
+
+    found = {
+        "sessions": entry("sessions", SessionStore),
+        "lifecycle": entry("lifecycle", module.LifecyclePlugin),
+        "audit": entry("audit", Audit),
+    }
+    app = AppConfig()
+    plan = solve(list(found), found, app, TEST_PROFILE)
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        watch_events: list[Any] = []
+        watch = ctx.watch_resources(lambda event: watch_events.append(event))
+        store = ctx.select(Sessions)
+        session = Session(id="sess-del")
+        store.begin(session)
+        session.append(Message.human("delete me"))
+        store.turn_done(session)
+        session_resource = await wait_until(
+            lambda: next(
+                (
+                    item
+                    for item in ctx.list_resources("sessions/Session")[0]
+                    if item.metadata.name == session.id
+                ),
+                None,
+            )
+        )
+        await ctx.set_resource_session(session.id)
+        for kind, name, note in (
+            ("lifecycle/Ephemeral", "e1", "ephemeral"),
+            ("lifecycle/Persistent", "s1", "persist"),
+            ("lifecycle/Durable", "d1", "durable"),
+        ):
+            reply = await ctx.apply_resource_intent(
+                ResourceIntent(
+                    op="create", kind=kind, name=name, spec={"note": note}
+                )
+            )
+            assert reply.ok, reply.error
+        assert ctx.resources.get("lifecycle/Ephemeral", session.id, "e1") is not None
+        assert ctx.resources.get("lifecycle/Persistent", session.id, "s1") is not None
+        assert ctx.resources.get("lifecycle/Durable", "", "d1") is not None
+        db_path = state_home() / "resources" / "resources.db"
+        check = SQLiteStore(db_path)
+        try:
+            assert check.get_row("lifecycle/Persistent", session.id, "s1") is not None
+            assert check.get_row("lifecycle/Durable", "", "d1") is not None
+        finally:
+            check.close()
+
+        reply = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=session_resource.kind,
+                namespace=session_resource.metadata.namespace,
+                name=session.id,
+                action="delete",
+            )
+        )
+        assert reply.ok, reply.error
+        await wait_until(
+            lambda: ctx.resources.get("sessions/Session", session_resource.metadata.namespace, session.id)
+            is None
+        )
+        await bus.drain()
+        watch.cancel()
+
+        assert ctx.resources.get("lifecycle/Ephemeral", session.id, "e1") is None
+        assert ctx.resources.get("lifecycle/Persistent", session.id, "s1") is None
+        assert ctx.list_resources("lifecycle/Ephemeral", session.id)[0] == ()
+        assert ctx.list_resources("lifecycle/Persistent", session.id)[0] == ()
+        durable = ctx.resources.get("lifecycle/Durable", "", "d1")
+        assert durable is not None and durable.spec["note"] == "durable"
+
+        check = SQLiteStore(db_path)
+        try:
+            assert check.get_row("lifecycle/Persistent", session.id, "s1") is None
+            assert check.get_row("lifecycle/Ephemeral", session.id, "e1") is None
+            assert check.get_row("lifecycle/Durable", "", "d1") is not None
+        finally:
+            check.close()
+
+        deleted_watch = {
+            (event.resource.kind, event.resource.metadata.namespace, event.resource.metadata.name)
+            for event in watch_events
+            if event.op == "deleted"
+        }
+        assert {"lifecycle/Ephemeral", "lifecycle/Persistent"} <= {
+            kind for kind, _, _ in deleted_watch
+        }
+        assert ("lifecycle/Ephemeral", session.id, "e1") in deleted_watch
+        assert ("lifecycle/Persistent", session.id, "s1") in deleted_watch
+        assert not any(kind == "lifecycle/Durable" for kind, _, _ in deleted_watch)
+        broadcast = {
+            (event.detail or {}).get("kind")
+            for event in seen
+            if event.kind is EventKind.RESOURCE_DELETED
+        }
+        assert {"lifecycle/Ephemeral", "lifecycle/Persistent"} <= broadcast
+        assert "lifecycle/Durable" not in broadcast
+        assert all(info.id != session.id for info in store.list_sessions())
+
+
+# --- agent loop projections ----------------------------------------------------
+
+
+class PeekTool:
+    name = "peek"
+    description = "reads one file's preview"
+    parameters: Mapping[str, Any] = MappingProxyType(
+        {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "path to read"}},
+            "required": ["path"],
+        }
+    )
+    read_only = True
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        return f"content of {arguments['path']}"
+
+
+class PeekTools(ToolPlugin):
+    @hookimpl
+    def tools(self) -> list[Tool]:
+        return [PeekTool()]
+
+
+class WriteThing:
+    name = "write_file"
+    description = "writes one file"
+    parameters: Mapping[str, Any] = MappingProxyType(
+        {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "target path"}},
+            "required": ["path"],
+        }
+    )
+    read_only = False
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        return f"created {arguments['path']}"
+
+
+class WriteThings(ToolPlugin):
+    @hookimpl
+    def tools(self) -> list[Tool]:
+        return [WriteThing()]
+
+
+class ToolDisplayPlugin(Plugin):
+    provides = ()
+
+    async def setup(self, ctx: Context) -> None:
+        ctx.register_hookspecs(ToolDisplaySpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    def tool_view(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        result: str | None,
+        duration: float | None,
+    ) -> ToolDisplay | None:
+        if tool != "peek":
+            return None
+        headline = f"peek {arguments.get('path', '')}"
+        if result is None:
+            return ToolDisplay(headline=headline, duration=duration)
+        return ToolDisplay(
+            headline=headline,
+            meta="read",
+            detail="1 line",
+            failed=False,
+            duration=duration,
+            syntax="text",
+            content=(UiText(result),),
+        )
+
+
+class ScriptedModel:
+    def __init__(self, replies: Sequence[Message]) -> None:
+        self._replies = list(replies)
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Sequence[Tool] | None = None,
+        on_delta: Any = None,
+    ) -> Message:
+        del messages, spec, tools
+        reply = self._replies.pop(0)
+        if on_delta is not None and reply.text:
+            on_delta(Delta(kind=DeltaKind.TEXT, text=reply.text))
+        return reply
+
+
+def _assistant_with_usage(text: str, inp: int, out: int, calls: Sequence[ToolCall] = ()) -> Message:
+    return msgspec.structs.replace(
+        Message.agent(text, tuple(calls)),
+        usage={"input_tokens": inp, "output_tokens": out},
+    )
+
+
+async def _agent_assembly(*extra: tuple[str, type], bus: EventBus | None = None):
+    found = {
+        "agent-loop": entry("agent-loop", AgentLoop),
+        **{key: entry(key, cls) for key, cls in extra},
+    }
+    app = AppConfig()
+    plan = solve(list(found), found, app, TEST_PROFILE)
+    return plan, app
+
+
+async def test_agent_loop_projects_turn_tool_call_change_and_usage(homes):
+    plan, app = await _agent_assembly(
+        ("views", ToolDisplayPlugin), ("tools-stub", PeekTools)
+    )
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(__import__("coco.agent.capabilities", fromlist=["Loop"]).Loop)
+        session = Session(id="s1")
+        session.append(Message.human("look at a.txt"))
+        await ctx.set_resource_session(session.id)
+        call = ToolCall(id="c1", name="peek", arguments='{"path": "a.txt"}')
+        model = ScriptedModel(
+            [
+                _assistant_with_usage("", 10, 2, (call,)),
+                _assistant_with_usage("done", 30, 4),
+            ]
+        )
+        await loop.run_turn(ctx, session, model=model, spec=ModelSpec(id="fake-model"))
+        await bus.drain()
+
+        turn = await wait_until(
+            lambda: (
+                lambda items: items[0] if items and items[0].status["state"] == "done" else None
+            )(ctx.resources.list("agent-loop/Turn", session.id)[0])
+        )
+        assert turn.status["session"] == "s1"
+        assert turn.status["model"] == "fake-model"
+        assert turn.status["rounds"] == 1
+        assert turn.status["model_calls"] == 2
+        assert turn.status["tool_calls"] == 1
+        assert turn.status["closing"] is False
+        assert turn.status["error"] == {"category": "", "text": ""}
+        assert turn.status["retry"] == {"reason": "", "attempt": 0}
+        assert turn.status["started_at"] is not None
+
+        tool = await wait_until(
+            lambda: (
+                lambda items: items[0] if items and items[0].status["phase"] == "succeeded" else None
+            )(ctx.resources.list("agent-loop/ToolCall", session.id)[0])
+        )
+        assert tool.spec == {
+            "session": "s1",
+            "call": "c1",
+            "tool": "peek",
+            "args": {"path": "a.txt"},
+        }
+        assert tool.status["headline"] == "peek a.txt"
+        assert tool.status["meta"] == "read"
+        assert tool.status["body"] == (UiText("content of a.txt"),)
+        assert tool.status["failed"] is False
+        assert tool.status["duration"] is not None
+        assert tool.metadata.generation == 1, "status writes never advance generation"
+
+        # Usage: one summary per session and one record per reported call.
+        usage = await wait_until(
+            lambda: (
+                lambda items: items[0]
+                if items and items[0].status["calls"] == 2
+                else None
+            )(ctx.resources.list("agent-loop/SessionUsage", session.id)[0])
+        )
+        assert usage.status["session"] == "s1"
+        assert usage.status["input_tokens"] == 40
+        assert usage.status["output_tokens"] == 6
+        assert usage.status["last_input_tokens"] == 30
+        assert usage.status["peak_input_tokens"] == 30
+        assert usage.status["calls"] == 2
+        assert usage.status["context_window"] == 0
+        assert usage.status["headroom"] == 0
+        records = ctx.resources.list("agent-loop/UsageRecord", session.id)[0]
+        await wait_until(
+            lambda: len(ctx.resources.list("agent-loop/UsageRecord", session.id)[0]) == 2
+        )
+        records = ctx.resources.list("agent-loop/UsageRecord", session.id)[0]
+        assert [record.spec["call"] for record in records] == [1, 2]
+        assert [record.spec["input_tokens"] for record in records] == [10, 30]
+        assert [record.spec["model"] for record in records] == [
+            "fake-model",
+            "fake-model",
+        ]
+
+        # An invalid intent leaves the resource unchanged.
+        bad = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="patch",
+                kind="agent-loop/ToolCall",
+                namespace=session.id,
+                name="c1",
+                spec={"session": "other"},
+            )
+        )
+        assert not bad.ok and "immutable" in bad.error
+        bad = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="patch",
+                kind="agent-loop/ToolCall",
+                namespace=session.id,
+                name="c1",
+                spec={"bogus": 1},
+            )
+        )
+        assert not bad.ok and "unknown field" in bad.error
+        unchanged = ctx.resources.get("agent-loop/ToolCall", session.id, "c1")
+        assert unchanged is not None and unchanged.spec["session"] == "s1"
+
+        # Turn.cancel rejects a turn that already finished.
+        cancel = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="agent-loop/Turn",
+                namespace=session.id,
+                name=turn.metadata.name,
+                action="cancel",
+            )
+        )
+        assert not cancel.ok and "already done" in cancel.error
+
+
+
+async def test_session_usage_context_window_and_headroom_from_model_resource(homes):
+    """A projected Model's meta.context_window drives SessionUsage context and
+    peak-based headroom; the ctx view formats last/window."""
+    plan, app = await _agent_assembly(("tools-stub", PeekTools))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        created = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="create",
+                kind="agent-loop/Model",
+                name="local/fast",
+                spec={
+                    "provider": "local",
+                    "name": "fast",
+                    "wire_id": "wire-fast",
+                    "label": "local / fast (wire-fast)",
+                    "type": "echo",
+                    "params": {},
+                    "meta": {"context_window": 100},
+                },
+            )
+        )
+        assert created.ok, created.error
+        loop = ctx.select(Loop)
+        session = Session(id="usage-window", model="local/fast")
+        session.append(Message.human("look"))
+        await ctx.set_resource_session(session.id)
+        call = ToolCall(id="u1", name="peek", arguments='{"path": "a.txt"}')
+        model = ScriptedModel(
+            [
+                _assistant_with_usage("", 40, 2, (call,)),
+                _assistant_with_usage("done", 10, 3),
+            ]
+        )
+        await loop.run_turn(
+            ctx, session, model=model, spec=ModelSpec(id="wire-fast")
+        )
+        await bus.drain()
+        usage = await wait_until(
+            lambda: (
+                lambda items: items[0]
+                if items
+                and items[0].status["calls"] == 2
+                and items[0].status["context_window"] == 100
+                else None
+            )(ctx.resources.list("agent-loop/SessionUsage", session.id)[0])
+        )
+        assert usage.status["input_tokens"] == 50
+        assert usage.status["output_tokens"] == 5
+        assert usage.status["last_input_tokens"] == 10
+        assert usage.status["peak_input_tokens"] == 40
+        assert usage.status["context_window"] == 100
+        assert usage.status["headroom"] == 60
+        definition = ctx.resource_definition("agent-loop/SessionUsage")
+        assert definition is not None
+        views = project(
+            definition,
+            [usage],
+            UiCapabilities(front="tui"),
+            ProjectionContext(session=session.id),
+        )
+        context_view = next(view for view in views if view.view == "context")
+        assert context_view.data["value"] == "10/100"
+        inspector = next(view for view in views if view.view == "inspector")
+        fields = {
+            field["label"]: field["value"]
+            for section in inspector.data["sections"]
+            for field in section["fields"]
+        }
+        assert fields["context window"] == 100
+        assert fields["headroom"] == 60
+
+
+async def test_session_usage_context_switch_leave_and_call_sequence_reset(homes):
+    """Switching models updates the window and peak-based headroom; leaving
+    and purging a session resets usage totals and UsageRecord call numbering."""
+    plan, app = await _agent_assembly(("tools-stub", PeekTools))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        for name, wire, window in (
+            ("local/fast", "wire-fast", 100),
+            ("local/slow", "wire-slow", 50),
+        ):
+            reply = await ctx.apply_resource_intent(
+                ResourceIntent(
+                    op="create",
+                    kind="agent-loop/Model",
+                    name=name,
+                    spec={
+                        "provider": "local",
+                        "name": name.split("/", 1)[1],
+                        "wire_id": wire,
+                        "label": name,
+                        "type": "echo",
+                        "params": {},
+                        "meta": {"context_window": window},
+                    },
+                )
+            )
+            assert reply.ok, reply.error
+        loop = ctx.select(Loop)
+        session = Session(id="usage-switch", model="local/fast")
+        session.append(Message.human("first"))
+        await ctx.set_resource_session(session.id)
+        await loop.run_turn(
+            ctx,
+            session,
+            model=ScriptedModel([_assistant_with_usage("one", 40, 1)]),
+            spec=ModelSpec(id="wire-fast"),
+        )
+        await bus.drain()
+        usage = await wait_until(
+            lambda: (
+                lambda items: items[0]
+                if items
+                and items[0].status["context_window"] == 100
+                else None
+            )(ctx.resources.list("agent-loop/SessionUsage", session.id)[0])
+        )
+        assert (usage.status["peak_input_tokens"], usage.status["headroom"]) == (40, 60)
+
+        session.model = "local/slow"
+        session.append(Message.human("second"))
+        await loop.run_turn(
+            ctx,
+            session,
+            model=ScriptedModel([_assistant_with_usage("two", 10, 1)]),
+            spec=ModelSpec(id="wire-slow"),
+        )
+        await bus.drain()
+        await wait_until(
+            lambda: ctx.resources.list("agent-loop/SessionUsage", session.id)[0][0].status[
+                "context_window"
+            ]
+            == 50
+        )
+        [usage] = ctx.resources.list("agent-loop/SessionUsage", session.id)[0]
+        assert usage.status["calls"] == 2
+        assert usage.status["input_tokens"] == 50
+        assert usage.status["last_input_tokens"] == 10
+        assert usage.status["peak_input_tokens"] == 40
+        assert usage.status["headroom"] == 10
+        records = ctx.resources.list("agent-loop/UsageRecord", session.id)[0]
+        assert [record.spec["call"] for record in records] == [1, 2]
+
+        # A selection change before the next turn updates the live snapshot.
+        cast(Any, loop).set_usage_context(session.id, 200)
+        await wait_until(
+            lambda: ctx.resources.list("agent-loop/SessionUsage", session.id)[0][0].status[
+                "context_window"
+            ]
+            == 200
+        )
+        [usage] = ctx.resources.list("agent-loop/SessionUsage", session.id)[0]
+        assert usage.status["headroom"] == 160
+
+        # Leave the session and purge its namespace; a same-id recreation
+        # starts with fresh usage totals and call numbering.
+        await ctx.set_resource_session(None)
+        await ctx.purge_resource_namespace(session.id)
+        await ctx.set_resource_session(session.id)
+        session.append(Message.human("fresh"))
+        await cast(Any, loop).run_turn(
+            ctx,
+            session,
+            model=ScriptedModel([_assistant_with_usage("new", 20, 1)]),
+            spec=ModelSpec(id="wire-slow"),
+            context_window=80,
+        )
+        await bus.drain()
+        usage = await wait_until(
+            lambda: (
+                lambda items: items[0]
+                if items and items[0].status["calls"] == 1
+                else None
+            )(ctx.resources.list("agent-loop/SessionUsage", session.id)[0])
+        )
+        assert usage.status["input_tokens"] == 20
+        assert usage.status["last_input_tokens"] == 20
+        assert usage.status["peak_input_tokens"] == 20
+        assert usage.status["context_window"] == 80
+        assert usage.status["headroom"] == 60
+        records = ctx.resources.list("agent-loop/UsageRecord", session.id)[0]
+        assert [(record.spec["call"], record.spec["input_tokens"]) for record in records] == [
+            (1, 20)
+        ]
+
+
+async def test_write_tool_change_is_projected_with_nodes(homes):
+    """A finished write/edit result becomes a Change resource with UiDiff nodes."""
+    plan, app = await _agent_assembly(("tools-stub", WriteThings))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop_obj = ctx.select(__import__("coco.agent.capabilities", fromlist=["Loop"]).Loop)
+        session = Session(id="s2")
+        session.append(Message.human("edit"))
+        await ctx.set_resource_session(session.id)
+        call = ToolCall(id="w1", name="write_file", arguments='{"path": "x.py"}')
+        fake_result = "created x.py\n--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+print(1)\n"
+        original_run = WriteThing.run
+
+        async def patched_run(self: WriteThing, arguments: Mapping[str, Any]) -> str:
+            del self, arguments
+            return fake_result
+
+        WriteThing.run = patched_run
+        try:
+            # Allow the non-read-only tool without using the approval flow.
+            # The config snapshot is immutable here, so the approval path is
+            # exercised separately; this turn installs a permissive policy.
+            loop_obj._permissions["write_file"] = "allow"
+            model = ScriptedModel([_assistant_with_usage("", 5, 1, (call,)), _assistant_with_usage("ok", 6, 2)])
+            await loop_obj.run_turn(
+                ctx, session, model=model, spec=ModelSpec(id="fake-model")
+            )
+        finally:
+            WriteThing.run = original_run
+        await bus.drain()
+
+        change = await wait_until(
+            lambda: (
+                lambda items: items[0] if items else None
+            )(ctx.resources.list("agent-loop/Change", session.id)[0])
+        )
+        assert change.spec["path"] == "x.py"
+        assert change.spec["verb"] == "created"
+        assert change.spec["added"] == 1
+        assert change.spec["removed"] == 0
+        assert change.spec["patch"] == (UiDiff("--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+print(1)", path="x.py"),)
+        assert change.spec["order"] == 1
+        await wait_until(
+            lambda: ctx.resources.list("agent-loop/Change", session.id)[0][0].status["turn"] == "2"
+        )
+        assert ctx.resources.list("agent-loop/Change", session.id)[0][0].status["turn"] == "2"
+
+
+async def test_approval_resource_waits_for_action_and_records_decision(homes):
+    plan, app = await _agent_assembly(("tools-stub", WriteThings))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(__import__("coco.agent.capabilities", fromlist=["Loop"]).Loop)
+        session = Session(id="s3")
+        session.append(Message.human("write"))
+        await ctx.set_resource_session(session.id)
+        call = ToolCall(id="a1", name="write_file", arguments='{"path": "b.py"}')
+        model = ScriptedModel(
+            [
+                _assistant_with_usage("", 4, 1, (call,)),
+                _assistant_with_usage("done", 8, 2),
+            ]
+        )
+
+        async def drive_turn() -> None:
+            await loop.run_turn(
+                ctx, session, model=model, spec=ModelSpec(id="fake-model")
+            )
+
+        approval: Any = None
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive_turn)
+            approval = await wait_until(
+                lambda: (
+                    lambda items: items[0] if items else None
+                )(ctx.resources.list("agent-loop/Approval", session.id)[0])
+            )
+            assert approval.spec["call"] == "a1"
+            assert approval.spec["tool"] == "write_file"
+            assert approval.spec["session"] == "s3"
+            assert approval.spec["facts"]["read_only"] is False
+            assert approval.spec["question"]
+            assert approval.status["decision"] == "pending"
+            assert approval.metadata.generation == 1
+
+            reply = await ctx.apply_resource_intent(
+                ResourceIntent(
+                    op="action",
+                    kind="agent-loop/Approval",
+                    namespace=session.id,
+                    name=approval.metadata.name,
+                    action="allow",
+                )
+            )
+            assert reply.ok
+            await wait_until(
+                lambda: ctx.resources.get(
+                    "agent-loop/Approval", session.id, approval.metadata.name
+                ).status["decision"]
+                == "allowed"
+            )
+            await wait_until(
+                lambda: any(
+                    item.status["state"] == "done"
+                    for item in ctx.resources.list("agent-loop/Turn", session.id)[0]
+                )
+            )
+
+        assert approval is not None
+        # Resolving an approved record again is a readable error.
+        again = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="agent-loop/Approval",
+                namespace=session.id,
+                name=approval.metadata.name,
+                action="deny",
+            )
+        )
+        assert not again.ok and "already allowed" in again.error
+        unknown = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="agent-loop/Approval",
+                namespace=session.id,
+                name=approval.metadata.name,
+                action="maybe",
+            )
+        )
+        assert not unknown.ok and "unknown action" in unknown.error
+
+
+async def test_turn_cancel_marks_a_running_resource_stopped(homes):
+    plan, app = await _agent_assembly()
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        await ctx.set_resource_session("s9")
+        created = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="create",
+                kind="agent-loop/Turn",
+                name="turn-1",
+                spec={},
+            )
+        )
+        assert created.ok
+        resource = ctx.resources.get("agent-loop/Turn", "s9", "turn-1")
+        assert resource is not None
+        reply = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="agent-loop/Turn",
+                namespace="s9",
+                name="turn-1",
+                action="cancel",
+            )
+        )
+        assert reply.ok
+        await wait_until(
+            lambda: ctx.resources.get("agent-loop/Turn", "s9", "turn-1").status["state"]
+            == "stopped"
+        )
+        again = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="agent-loop/Turn",
+                namespace="s9",
+                name="turn-1",
+                action="cancel",
+            )
+        )
+        assert not again.ok and "already stopped" in again.error
+
+
+# --- task resource -------------------------------------------------------------
+
+
+async def test_task_events_project_into_resources_and_inbox_views(homes):
+    plan, app = await _agent_assembly(("tools", CodingTools))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        info = TaskInfo(
+            id="t1",
+            command="pytest -q",
+            cwd="/w",
+            state="running",
+            started_at=100.0,
+            session="s1",
+        )
+        ctx.emit(Event(kind=TASK_STARTED, detail={"task": msgspec.to_builtins(info)}))
+        await bus.drain()
+        task = await wait_until(
+            lambda: (
+                lambda items: items[0] if items else None
+            )(ctx.resources.list("tools/Task")[0])
+        )
+        assert task.spec == {"command": "pytest -q", "cwd": "/w", "session": "s1"}
+        await wait_until(
+            lambda: ctx.resources.list("tools/Task")[0][0].status["state"] == "running"
+        )
+        definition = ctx.resource_definition("tools/Task")
+        assert definition is not None
+        running_views = project(definition, [task], UiCapabilities(front="gui"))
+        inbox = [view for view in running_views if view.surface == "inbox"]
+        assert len(inbox) == 1
+        assert inbox[0].data["actions"][0]["name"] == "stop"
+
+        finished = TaskInfo(
+            id="t1",
+            command="pytest -q",
+            cwd="/w",
+            state="failed",
+            exit_code=1,
+            started_at=100.0,
+            finished_at=101.5,
+            session="s1",
+        )
+        ctx.emit(
+            Event(kind=TASK_FINISHED, detail={"task": msgspec.to_builtins(finished)})
+        )
+        await bus.drain()
+        await wait_until(
+            lambda: ctx.resources.list("tools/Task")[0][0].status["state"] == "failed"
+        )
+        [task] = ctx.resources.list("tools/Task")[0]
+        assert task.status["exit_code"] == 1
+        assert task.status["finished_at"] == 101.5
+        assert task.status["started_at"] == 100.0
+
+        failed_views = project(definition, [task], UiCapabilities(front="gui"))
+        inbox = [view for view in failed_views if view.surface == "inbox"]
+        assert len(inbox) == 1
+        assert inbox[0].data["category"] == "failed"
+
+        stop = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="tools/Task",
+                namespace=task.metadata.namespace,
+                name="t1",
+                action="stop",
+            )
+        )
+        assert not stop.ok and "not running" in stop.error
+        updated = TaskInfo(
+            id="t1",
+            command="pytest -q",
+            cwd="/w",
+            state="stopped",
+            exit_code=1,
+            started_at=100.0,
+            finished_at=101.5,
+            session="s1",
+        )
+        ctx.emit(Event(kind=TASK_UPDATED, detail={"task": msgspec.to_builtins(updated)}))
+        await bus.drain()
+        await wait_until(
+            lambda: ctx.resources.list("tools/Task")[0][0].status["state"] == "stopped"
+        )
+
+
+async def test_task_controller_stop_success_and_unknown_action():
+    class FakeSource:
+        stopped = False
+
+        def get(self, task_id: str) -> TaskInfo | None:
+            if task_id != "t1":
+                return None
+            return TaskInfo(
+                id="t1",
+                command="sleep 9",
+                state="running" if not self.stopped else "stopped",
+                exit_code=None if not self.stopped else -15,
+            )
+
+        def logs(self, task_id: str, tail: int | None = None) -> str:
+            del task_id, tail
+            return "log"
+
+        def stop(self, task_id: str) -> bool:
+            if task_id != "t1" or self.stopped:
+                return False
+            self.stopped = True
+            return True
+
+    class FakeCtx:
+        def request_resource_reconcile(
+            self, kind: str, namespace: str = "", name: str = ""
+        ) -> None:
+            del kind, namespace, name
+
+        async def apply_resource_intent(self, intent: Any) -> IntentReply:
+            return IntentReply(request_id=intent.request_id, ok=True)
+
+    class FakeApi:
+        def __init__(self, resource: Resource) -> None:
+            self.resource = resource
+            self.written: list[Mapping[str, Any]] = []
+
+        async def status(self, status: Mapping[str, Any]) -> Resource:
+            self.written.append(dict(status))
+            return self.resource
+
+        async def apply(self, intent: ResourceIntent) -> IntentReply:
+            return IntentReply(request_id=intent.request_id, ok=True)
+
+    source = FakeSource()
+    controller = TaskController(cast(Context, FakeCtx()), "tools/Task", source)
+    resource = Resource(
+        kind="tools/Task",
+        metadata=ObjectMeta(namespace="rt", name="t1", resource_version=1),
+        spec={"command": "sleep 9", "cwd": "", "session": ""},
+        status={
+            "state": "running",
+            "exit_code": None,
+            "started_at": None,
+            "finished_at": None,
+            "log_tail": "",
+        },
+    )
+    api = FakeApi(resource)
+    reply = await controller.on_action(resource, "stop", {}, api)
+    assert reply == "stopped task t1"
+    assert api.written and api.written[-1]["state"] == "stopped"
+    with pytest.raises(ActionRejected, match="not running"):
+        await controller.on_action(resource, "stop", {}, api)
+    with pytest.raises(ActionRejected, match="unknown action"):
+        await controller.on_action(resource, "explode", {}, api)

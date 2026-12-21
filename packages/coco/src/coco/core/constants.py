@@ -32,3 +32,14 @@ SHUTDOWN_TIMEOUT = 5.0
 
 #: How long teardown of the whole assembly may take.
 SHUTDOWN_GRACE = 10.0
+
+# --- resource runtime --------------------------------------------------------
+
+#: First reconcile retry delay in seconds; doubled per consecutive failure.
+RESOURCE_BACKOFF_BASE = 0.5
+
+#: Upper bound on the reconcile retry delay in seconds.
+RESOURCE_BACKOFF_CAP = 30.0
+
+#: How often the SQLite backend polls for commits made by another process.
+RESOURCE_POLL_INTERVAL = 0.25

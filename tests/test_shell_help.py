@@ -20,11 +20,11 @@ from coco.tools.shell_help import (
     _tldr_urls,
     _trim,
 )
-from coco.tools.views import ToolViews
+from coco.tools.views import ToolDisplays
 
 pytestmark = pytest.mark.anyio
 
-VIEWS = ToolViews()
+VIEWS = ToolDisplays()
 
 PAGES = "https://pages.example/tldr"
 

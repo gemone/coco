@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from coco.agent import keymap, uiconfig
-from coco.agent.present import char_count
+from coco.agent.front_kernel import KernelView
+from coco.api.resources import ProjectedView
 from coco.core.paths import gui_file, keymap_file
 from coco.core.yaml import write_yaml
 from coco.flet import config as gui_config
 from coco.flet import keys as gui_keys
-from coco.flet.status import compose
+from coco.flet.status import ordered_status_views, status_line
 
 
 def pairs(bindings) -> set[tuple[str, str]]:
@@ -147,33 +148,46 @@ def test_state_gui_preferences_preserve_chat_model(coco_home):
     assert state.read_gui()["theme"] == "light"
 
 
-def test_status_compose_uses_shared_segments_and_narrow_hides_extras():
-    snapshot = compose(
-        ("model", "review"),
-        ("ctx", "tok", "state"),
-        model="p / m",
-        review=True,
-        usage=[(1500, 500)],
-        state="running",
-        tool="pytest",
-        elapsed="0:12",
+def _status_view(label: str, value: str, *, order: int = 0) -> KernelView:
+    view = ProjectedView(
+        kind="p/Kind",
+        view=label,
+        surface="status",
+        component="status",
+        namespace="",
+        name=label,
+        title=label,
+        data={
+            "label": label,
+            "value": value,
+            "tone": "neutral",
+            "slot": "segment",
+            "order": order,
+        },
     )
-    assert "p / m" in snapshot.left and "auto-review" in snapshot.left
-    assert "ctx 1.5k" in snapshot.right and "tok 2.0k" in snapshot.right
-    assert "running pytest" in snapshot.right
-    narrow = compose(
-        ("model", "review"),
-        ("ctx", "tok", "state"),
-        model="p / m",
-        review=True,
-        usage=[(1500, 500)],
-        state="running",
-        tool="pytest",
-        elapsed="0:12",
-        narrow=True,
-    )
-    assert "ctx" not in narrow.right and "tok" not in narrow.right
-    assert char_count(1500) == "1.5k"
+    return KernelView(runtime="r1", view=view)
+
+
+def test_status_line_orders_projected_views_and_narrow_hides_extras():
+    views = [
+        _status_view("state", "running", order=3),
+        _status_view("model", "p / m", order=1),
+        _status_view("ctx", "1.5k", order=2),
+        _status_view("extra", "on", order=9),
+    ]
+    line = status_line(views, ("model",), ("ctx", "state"))
+    assert "model p / m" in line and "ctx 1.5k" in line and "state running" in line
+    assert "extra on" in line
+    ordered = ordered_status_views(views, ("model",), ("ctx", "state"))
+    assert [item.view.data["label"] for item in ordered] == [
+        "model",
+        "ctx",
+        "state",
+        "extra",
+    ]
+    narrow = status_line(views, ("model",), ("ctx", "state"), narrow=True)
+    assert "model p / m" in narrow and "state running" in narrow
+    assert "ctx" not in narrow and "extra" not in narrow
 
 
 def test_status_layout_wrapper_matches_shared_loader(coco_home):
@@ -261,3 +275,15 @@ def test_translation_lookup_and_formatting():
         assert i18n.t("missing {value}", value=3) == "missing 3"
     finally:
         i18n.set_language("zh")
+
+
+def test_flet_front_plugin_inherits_resource_front_only():
+    from coco.agent.capabilities import ResourceFront
+    from coco.agent.front import FrontHost
+    from coco.flet.front import FletUI
+
+    assert FletUI.provides == ((ResourceFront, "ui"),)
+    assert FletUI.provides == FrontHost.provides
+    assert FletUI.setup is FrontHost.setup
+    assert not hasattr(FletUI, "_always_session")
+    assert not hasattr(FletUI, "_ask_ui")

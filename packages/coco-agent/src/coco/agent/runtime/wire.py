@@ -11,11 +11,29 @@ from pathlib import Path
 from typing import Any, cast
 
 import msgspec
+from collections.abc import Mapping
+from types import MappingProxyType
+
 from coco.api.assembly import ProjectRef
-from coco.api.front import FrontSnapshot, PanelRequest, RuntimeRef
+from coco.api.front import FrontSnapshot, RuntimeRef
 from coco.api.models import Event, ImagePart, Message
+from coco.api.resources import (
+    MISSING,
+    ActionSpec,
+    Condition,
+    FieldSpec,
+    IntentReply,
+    ObjectMeta,
+    Resource,
+    ResourceDefinition,
+    ResourceEvent,
+    ResourceIntent,
+    SchemaSpec,
+    ViewRef,
+    ViewSpec,
+)
 from coco.api.tasks import TaskInfo
-from coco.api.ui import PanelView, ToolView, UiCapabilities, UiCode, UiDiff, UiImage, UiText
+from coco.api.ui import UiCapabilities, UiCode, UiDiff, UiImage, UiText
 
 WIRE_VERSION = 1
 
@@ -78,7 +96,6 @@ def encode_snapshot(snapshot: FrontSnapshot) -> Any:
         "capabilities": capabilities,
         "labels": dict(snapshot.labels),
         "selection": snapshot.selection,
-        "open_panel": snapshot.open_panel,
         "error": snapshot.error,
         "notice": snapshot.notice,
         "commands": [list(pair) for pair in snapshot.commands],
@@ -86,6 +103,7 @@ def encode_snapshot(snapshot: FrontSnapshot) -> Any:
         "status_right": list(snapshot.status_right),
         "tasks": [msgspec.to_builtins(task) for task in snapshot.tasks],
         "context_window": snapshot.context_window,
+        "definitions": [encode_definition(item) for item in snapshot.definitions],
     }
 
 
@@ -135,7 +153,6 @@ def decode_snapshot(data: Any) -> FrontSnapshot:
         capabilities=capabilities,
         labels=dict(raw.get("labels") or {}),
         selection=raw.get("selection"),
-        open_panel=raw.get("open_panel"),
         error=raw.get("error"),
         notice=raw.get("notice"),
         commands=tuple((str(pair[0]), str(pair[1])) for pair in (raw.get("commands") or ())),
@@ -143,6 +160,9 @@ def decode_snapshot(data: Any) -> FrontSnapshot:
         status_right=tuple(raw.get("status_right") or ("ctx", "tok", "state")),
         tasks=tasks,
         context_window=context_window,
+        definitions=tuple(
+            decode_definition(item) for item in (raw.get("definitions") or ())
+        ),
     )
 
 
@@ -152,14 +172,6 @@ def encode_event(event: Event) -> Any:
 
 def decode_event(data: Any) -> Event:
     return msgspec.convert(data, Event)
-
-
-def encode_panel_request(request: PanelRequest) -> Any:
-    return msgspec.to_builtins(request)
-
-
-def decode_panel_request(data: Any) -> PanelRequest:
-    return msgspec.convert(data, PanelRequest)
 
 
 def _decode_node(data: Any) -> Any:
@@ -178,34 +190,11 @@ def _decode_node(data: Any) -> Any:
     )
 
 
-def decode_tool_view(data: Any) -> ToolView | None:
-    if data is None:
-        return None
-    if not isinstance(data, dict):
-        return None
-    content = tuple(_decode_node(node) for node in data.get("content", ()) or ())
-    return ToolView(
-        headline=str(data.get("headline", "")),
-        meta=str(data.get("meta", "")),
-        body=data.get("body"),
-        failed=bool(data.get("failed", False)),
-        detail=str(data.get("detail", "")),
-        duration=data.get("duration"),
-        syntax=str(data.get("syntax", "")),
-        content=content,
-    )
-
-
 def decode_args(method: str, args: list[Any]) -> tuple[Any, ...]:
     if method == "configure":
         return (decode_snapshot(args[0]),)
-    if method == "show_panel":
-        return (str(args[0]), msgspec.convert(args[1], PanelView))
     if method == "show_tool":
-        return (
-            dict(args[0] or {}),
-            decode_tool_view(args[1]) if len(args) > 1 else None,
-        )
+        return (dict(args[0] or {}), None)
     if method == "load_history":
         return (msgspec.convert(args[0], list[Message]),)
     if method == "show_user":
@@ -220,3 +209,342 @@ def decode_args(method: str, args: list[Any]) -> tuple[Any, ...]:
     if method in {"set_model_labels", "show_usage"}:
         return (dict(args[0] or {}),)
     return tuple(args)
+
+
+# --- resource layer codec ------------------------------------------------------
+
+
+def _encode_value(value: Any) -> Any:
+    if isinstance(value, UiText):
+        return {
+            "$node": "text",
+            "text": value.text,
+            "format": value.format,
+            "tone": value.tone,
+        }
+    if isinstance(value, UiCode):
+        return {"$node": "code", "text": value.text, "language": value.language}
+    if isinstance(value, UiDiff):
+        return {"$node": "diff", "patch": value.patch, "path": value.path}
+    if isinstance(value, UiImage):
+        return {
+            "$node": "image",
+            "path": value.path,
+            "alt": value.alt,
+            "mime": value.mime,
+        }
+    if isinstance(value, Mapping):
+        return {str(key): _encode_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_value(item) for item in value]
+    return value
+
+
+def _decode_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        tag = value.get("$node")
+        if tag == "text":
+            return UiText(
+                str(value.get("text", "")),
+                format=value.get("format", "plain"),
+                tone=value.get("tone", "neutral"),
+            )
+        if tag == "code":
+            return UiCode(str(value.get("text", "")), str(value.get("language", "")))
+        if tag == "diff":
+            return UiDiff(str(value.get("patch", "")), str(value.get("path", "")))
+        if tag == "image":
+            return UiImage(
+                str(value.get("path", "")),
+                str(value.get("alt", "")),
+                str(value.get("mime", "")),
+            )
+        return {str(key): _decode_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode_value(item) for item in value]
+    return value
+
+
+def _encode_field(field: FieldSpec) -> Any:
+    data: dict[str, Any] = {
+        "name": field.name,
+        "type": field.type,
+        "required": field.required,
+        "nullable": field.nullable,
+    }
+    if field.default is not MISSING:
+        data["has_default"] = True
+        data["default"] = _encode_value(field.default)
+    for key in ("min_length", "max_length", "pattern", "min", "max"):
+        value = getattr(field, key)
+        if value is not None:
+            data[key] = value
+    if field.values:
+        data["values"] = [_encode_value(item) for item in field.values]
+    if field.of is not None:
+        data["of"] = _encode_field(field.of)
+    if field.fields:
+        data["fields"] = [_encode_field(item) for item in field.fields]
+    return data
+
+
+def _decode_field(data: Any) -> FieldSpec:
+    raw = dict(data)
+    default = _decode_value(raw["default"]) if raw.get("has_default") else MISSING
+    return FieldSpec(
+        name=str(raw["name"]),
+        type=raw["type"],
+        required=bool(raw.get("required", False)),
+        nullable=bool(raw.get("nullable", False)),
+        default=default,
+        min_length=raw.get("min_length"),
+        max_length=raw.get("max_length"),
+        pattern=raw.get("pattern"),
+        min=raw.get("min"),
+        max=raw.get("max"),
+        values=tuple(_decode_value(item) for item in raw.get("values", ())),
+        of=_decode_field(raw["of"]) if raw.get("of") is not None else None,
+        fields=tuple(_decode_field(item) for item in raw.get("fields", ())),
+    )
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        tag = value.get("$condition")
+        if tag is not None:
+            raw = dict(tag)
+            return Condition(
+                path=str(raw["path"]),
+                equals=_decode_value(raw["equals"]) if "equals" in raw else MISSING,
+            )
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def _encode_config(value: Any) -> Any:
+    if isinstance(value, Condition):
+        data = {"path": value.path}
+        if value.equals is not MISSING:
+            data["equals"] = _encode_value(value.equals)
+        return {"$condition": data}
+    if isinstance(value, Mapping):
+        return {str(key): _encode_config(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_config(item) for item in value]
+    return _encode_value(value)
+
+
+def encode_definition(definition: ResourceDefinition) -> Any:
+    return {
+        "owner": definition.owner,
+        "kind": definition.kind,
+        "scope": definition.scope,
+        "retention": definition.retention,
+        "schema": {
+            "spec": [_encode_field(item) for item in definition.schema.spec],
+            "status": [_encode_field(item) for item in definition.schema.status],
+        },
+        "views": [
+            {
+                "name": view.name,
+                "surface": view.surface,
+                "component": view.component,
+                "config": _encode_config(view.config),
+            }
+            for view in definition.views
+        ],
+        "actions": [
+            {
+                "name": action.name,
+                "label": action.label,
+                "tone": action.tone,
+                "key": action.key,
+                "kind_level": action.kind_level,
+                "args": _encode_value(action.args),
+                "input": [_encode_field(item) for item in action.input],
+            }
+            for action in definition.actions
+        ],
+        "immutable": sorted(definition.immutable),
+        "concurrency": definition.concurrency,
+        "version": definition.version,
+        "schema_hash": definition.schema_hash,
+    }
+
+
+def decode_definition(data: Any) -> ResourceDefinition:
+    raw = dict(data)
+    schema_raw = dict(raw["schema"])
+    return ResourceDefinition(
+        owner=str(raw["owner"]),
+        kind=str(raw["kind"]),
+        scope=raw["scope"],
+        retention=raw["retention"],
+        schema=SchemaSpec(
+            spec=tuple(_decode_field(item) for item in schema_raw.get("spec", ())),
+            status=tuple(_decode_field(item) for item in schema_raw.get("status", ())),
+        ),
+        views=tuple(
+            ViewSpec(
+                name=str(view["name"]),
+                surface=view["surface"],
+                component=view["component"],
+                config=_freeze(view.get("config") or {}),
+            )
+            for view in raw.get("views", ())
+        ),
+        actions=tuple(
+            ActionSpec(
+                name=str(action["name"]),
+                label=str(action.get("label", "")),
+                tone=action.get("tone", "neutral"),
+                key=str(action.get("key", "")),
+                kind_level=bool(action.get("kind_level", False)),
+                args=_freeze(_decode_value(action.get("args") or {})),
+                input=tuple(
+                    _decode_field(item) for item in action.get("input", ())
+                ),
+            )
+            for action in raw.get("actions", ())
+        ),
+        immutable=frozenset(str(item) for item in raw.get("immutable", ())),
+        concurrency=int(raw.get("concurrency", 1)),
+        version=str(raw.get("version", "")),
+        schema_hash=str(raw.get("schema_hash", "")),
+    )
+
+
+def encode_resource(resource: Resource) -> Any:
+    meta = resource.metadata
+    return {
+        "kind": resource.kind,
+        "metadata": {
+            "uid": meta.uid,
+            "resource_version": meta.resource_version,
+            "generation": meta.generation,
+            "labels": dict(meta.labels),
+            "annotations": dict(meta.annotations),
+            "created_at": meta.created_at,
+            "schema_version": meta.schema_version,
+            "schema_hash": meta.schema_hash,
+            "namespace": meta.namespace,
+            "name": meta.name,
+        },
+        "spec": _encode_value(dict(resource.spec)),
+        "status": _encode_value(dict(resource.status)),
+    }
+
+
+def decode_resource(data: Any) -> Resource:
+    raw = dict(data)
+    meta_raw = dict(raw.get("metadata") or {})
+    return Resource(
+        kind=str(raw["kind"]),
+        metadata=ObjectMeta(
+            uid=str(meta_raw.get("uid", "")),
+            resource_version=int(meta_raw.get("resource_version", 0)),
+            generation=int(meta_raw.get("generation", 0)),
+            labels=MappingProxyType(dict(meta_raw.get("labels") or {})),
+            annotations=MappingProxyType(dict(meta_raw.get("annotations") or {})),
+            created_at=float(meta_raw.get("created_at", 0.0)),
+            schema_version=str(meta_raw.get("schema_version", "")),
+            schema_hash=str(meta_raw.get("schema_hash", "")),
+            namespace=str(meta_raw.get("namespace", "")),
+            name=str(meta_raw.get("name", "")),
+        ),
+        spec=MappingProxyType(dict(_decode_value(raw.get("spec") or {}))),
+        status=MappingProxyType(dict(_decode_value(raw.get("status") or {}))),
+    )
+
+
+def encode_resource_event(event: ResourceEvent) -> Any:
+    return {
+        "op": event.op,
+        "resource": encode_resource(event.resource),
+        "resource_version": event.resource_version,
+    }
+
+
+def decode_resource_event(data: Any) -> ResourceEvent:
+    raw = dict(data)
+    return ResourceEvent(
+        op=raw["op"],
+        resource=decode_resource(raw["resource"]),
+        resource_version=int(raw["resource_version"]),
+    )
+
+
+def encode_intent(intent: ResourceIntent) -> Any:
+    return {
+        "op": intent.op,
+        "kind": intent.kind,
+        "namespace": intent.namespace,
+        "name": intent.name,
+        "spec": _encode_value(intent.spec) if intent.spec is not None else None,
+        "action": intent.action,
+        "args": _encode_value(dict(intent.args)),
+        "resource_version": intent.resource_version,
+        "request_id": intent.request_id,
+    }
+
+
+def decode_intent(data: Any) -> ResourceIntent:
+    raw = dict(data)
+    spec = _decode_value(raw["spec"]) if raw.get("spec") is not None else None
+    return ResourceIntent(
+        op=raw["op"],
+        kind=str(raw["kind"]),
+        namespace=str(raw.get("namespace", "")),
+        name=str(raw.get("name", "")),
+        spec=spec,
+        action=str(raw.get("action", "")),
+        args=dict(_decode_value(raw.get("args") or {})),
+        resource_version=raw.get("resource_version"),
+        request_id=str(raw.get("request_id", "")),
+    )
+
+
+def encode_view_ref(ref: ViewRef) -> Any:
+    return {
+        "kind": ref.kind,
+        "view": ref.view,
+        "namespace": ref.namespace,
+        "name": ref.name,
+        "payload": _encode_value(dict(ref.payload)),
+    }
+
+
+def decode_view_ref(data: Any) -> ViewRef:
+    raw = dict(data)
+    return ViewRef(
+        kind=str(raw["kind"]),
+        view=str(raw["view"]),
+        namespace=str(raw.get("namespace", "")),
+        name=str(raw.get("name", "")),
+        payload=MappingProxyType(dict(_decode_value(raw.get("payload") or {}))),
+    )
+
+
+def encode_intent_reply(reply: IntentReply) -> Any:
+    return {
+        "request_id": reply.request_id,
+        "ok": reply.ok,
+        "error": reply.error,
+        "notice": reply.notice,
+        "view": encode_view_ref(reply.view) if reply.view is not None else None,
+    }
+
+
+def decode_intent_reply(data: Any) -> IntentReply:
+    raw = dict(data)
+    return IntentReply(
+        request_id=str(raw.get("request_id", "")),
+        ok=bool(raw.get("ok", False)),
+        error=str(raw.get("error", "")),
+        notice=str(raw.get("notice", "")),
+        view=(
+            decode_view_ref(raw["view"]) if raw.get("view") is not None else None
+        ),
+    )

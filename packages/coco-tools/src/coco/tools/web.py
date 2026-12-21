@@ -30,8 +30,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.api.tools import Tool, ToolPlugin
-from coco.api.ui import UiSpec
-from coco.tools.views import WebViews
+from coco.tools.views import ToolDisplaySpec, WebViews
 
 #: How much raw HTML the no-content fallback keeps: enough to see the shell's
 #: shape, never enough to bury the model.
@@ -242,7 +241,7 @@ class WebFetchPlugin(ToolPlugin):
         """Register the extension points and this module's implementations --
         the tools and their views; the toolset is built once, after setup, on
         the first round."""
-        ctx.register_hookspecs(UiSpec)
+        ctx.register_hookspecs(ToolDisplaySpec)
         await super().setup(ctx)
         ctx.register_hooks(WebViews())
         self._key = _brave_key(ctx.config(WebFetchConfig), ctx)

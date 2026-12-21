@@ -20,7 +20,7 @@ from coco.core.paths import gui_file
 from coco.core.yaml import read_yaml
 
 #: The configurable actions, in the order they appear in the front's keymap
-#: table. Both fronts reference these names from PanelAction.key and gesture
+#: table. Both fronts reference these names from projected action keys and gesture
 #: handlers.
 ACTION_NAMES: tuple[str, ...] = tuple(entry.action for entry in keymap.DEFAULTS)
 

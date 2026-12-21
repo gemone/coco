@@ -33,6 +33,7 @@ import msgspec
 
 from coco.api.config import Section
 from coco.api.context import Context
+from coco.api.errors import ContractViolation
 from coco.api.files import atomic_write_bytes
 from coco.api.hooks import (
     CommandSpec,
@@ -45,6 +46,7 @@ from coco.api.hooks import (
 from coco.api.models import Event, Session
 from coco.api.provider import ModelSpec
 from coco.api.tasks import (
+    TASK_EVENT_KINDS,
     TASK_FINISHED,
     TASK_STARTED,
     TASK_UPDATED,
@@ -61,8 +63,8 @@ from coco.api.shells import (
     shell_syntax,
     shell_text,
 )
-from coco.api.ui import UiSpec
 from coco.tools.ignore import walk_files
+from coco.tools.resources import TaskController
 from coco.tools.shell_help import ShellHelp
 from coco.tools.textfile import (
     DecodeError,
@@ -71,7 +73,7 @@ from coco.tools.textfile import (
     encode_new,
     normalize_lf,
 )
-from coco.tools.views import ToolViews
+from coco.tools.views import ToolDisplaySpec, ToolDisplays
 from coco.tools.web import WebFetchTool
 
 #: ``run_command`` head-clips each output stream to this many characters.
@@ -2729,11 +2731,13 @@ class CodingTools(ToolPlugin):
 
     config_spec = ToolsConfig
     provides = ((BackgroundTasks, "builtin"),)
+    resource_files = ("resources/task.yaml",)
 
     def __init__(self) -> None:
         self._timeout_cap = _FOREGROUND_CAP
         self._tools_by_session: dict[tuple[str, str], tuple[Tool, ...]] = {}
         self._tasks: _TaskService | None = None
+        self._task_controller: TaskController | None = None
         self._policy: Callable[[str, Path], CommandVerdict | None] | None = None
         self._after_write: AfterWrite | None = None
         #: Per session, the changed files already reported to the model:
@@ -2780,18 +2784,38 @@ class CodingTools(ToolPlugin):
         #: registration guard must know ``command_policy``'s spec by then.
         ctx.register_hookspecs(CommandSpec)
         ctx.register_hookspecs(WriteSpec)
-        ctx.register_hookspecs(UiSpec)
+        ctx.register_hookspecs(ToolDisplaySpec)
         # The changed-file note works in any assembly that has the tools,
         # not only where the plan plugin already declared the spec.
         ctx.register_hookspecs(TurnNotesSpec)
         await super().setup(ctx)
-        ctx.register_hooks(ToolViews())
+        ctx.register_hooks(ToolDisplays())
         self._tasks = _TaskService(
             emit=lambda kind, info: ctx.emit(
                 Event(kind=kind, detail={"task": msgspec.to_builtins(info)})
             )
         )
         ctx.provide(BackgroundTasks, "builtin", self._tasks)
+        owner = ctx.plugin or "tools"
+        controller = TaskController(ctx, f"{owner}/Task", self._tasks)
+        ctx.register_resource_controller("Task", controller)
+        self._task_controller = controller
+
+        async def project_task(event: Event) -> None:
+            raw = (event.detail or {}).get("task")
+            if not isinstance(raw, Mapping):
+                return
+            try:
+                info = msgspec.convert(dict(raw), TaskInfo)
+            except Exception:
+                return
+            with contextlib.suppress(Exception):
+                await controller.handle_event(info)
+
+        with contextlib.suppress(ContractViolation):
+            ctx.subscribe(
+                project_task, kinds=TASK_EVENT_KINDS, name="task-resources"
+            )
         cfg = ctx.config(ToolsConfig)
         self._timeout_cap = cfg.timeout_cap
         caller = getattr(ctx.hook, "command_policy", None) if cfg.intercept_commands else None

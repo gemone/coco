@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,25 +19,28 @@ import anyio
 import flet as ft
 import pytest
 from coco.agent.bridge import Bridge
-from coco.agent.present import action_label
-from coco.api import Console, Gate, PanelView
-from coco.api.assembly import ProjectRef
-from coco.api.front import APPROVAL_RESOLVED_EVENT, FrontEvent, FrontSnapshot, PanelRequest, RuntimeRef
+from coco.agent.front_kernel import action_hint
+from coco.agent.loop import AgentLoop
+from coco.api.assembly import PluginSource, ProjectRef
+from coco.api.front import FrontEvent, FrontSnapshot, RuntimeRef
 from coco.api.models import Event, EventKind, ImagePart, Message
-from coco.api.tasks import TaskInfo
-from coco.api.ui import (
-    PanelAction,
-    PanelField,
-    PanelOption,
-    ToolView,
-    UiCode,
-    UiDiff,
-    UiImage,
-    UiText,
+from coco.api.resources import (
+    IntentReply,
+    ObjectMeta,
+    Resource,
+    ResourceDefinition,
+    ResourceEvent,
+    ResourceIntent,
+    ViewRef,
+)
+from coco.api.ui import UiCapabilities, UiCode, UiDiff, UiImage, UiText
+from coco.core.resources.definitions import (
+    builtin_definitions,
+    load_plugin_resources,
 )
 from coco.flet import theme
 from coco.flet.app import FletApp
-from coco.flet.blocks import AgentBlock, NoticeBlock, ReasoningBlock, ToolBlock, UserBlock
+from coco.flet.blocks import AgentBlock, NoticeBlock, ReasoningBlock, UserBlock
 from coco.flet.config import GuiConfig
 from coco.flet.controller import FrontController, LaunchOptions
 from coco.flet.keys import GUI_DEFAULTS
@@ -45,6 +49,8 @@ from coco.flet.projects import ProjectRegistry
 from coco.flet.session import FletSession, activate, current_session, deactivate
 from coco.flet.view import Dispatcher, FletRuntimeView
 from coco.flet.workspace import Pane, SplitNode, Workspace
+from coco.sessions import SessionStore
+from coco.tools.builtin import CodingTools
 
 
 @pytest.fixture(autouse=True)
@@ -59,6 +65,125 @@ def _reset_ui_language():
     i18n.set_language("zh")
     yield
     i18n.set_language("zh")
+
+
+_DEFINITIONS: tuple[ResourceDefinition, ...] | None = None
+
+
+def _definitions() -> tuple[ResourceDefinition, ...]:
+    """The active definition set the workbench projects in tests."""
+    global _DEFINITIONS
+    if _DEFINITIONS is None:
+        loaded: list[ResourceDefinition] = []
+        for key, cls in (
+            ("agent-loop", AgentLoop),
+            ("sessions", SessionStore),
+            ("tools", CodingTools),
+        ):
+            loaded.extend(
+                load_plugin_resources(
+                    PluginSource(key=key, cls=cls, version="0.1.0")
+                ).definitions
+            )
+        loaded.extend(builtin_definitions("0.1.0"))
+        _DEFINITIONS = tuple(loaded)
+    return _DEFINITIONS
+
+
+def _definition(kind: str) -> ResourceDefinition:
+    return next(item for item in _definitions() if item.kind == kind)
+
+
+def _resource(
+    kind: str,
+    name: str,
+    *,
+    spec: dict[str, Any] | None = None,
+    status: dict[str, Any] | None = None,
+    namespace: str = "",
+    version: int = 1,
+) -> Resource:
+    definition = _definition(kind)
+    return Resource(
+        kind=definition.type,
+        metadata=ObjectMeta(
+            namespace=namespace,
+            name=name,
+            resource_version=version,
+            generation=1,
+            uid=f"{namespace}-{name}",
+        ),
+        spec=dict(spec or {}),
+        status=dict(status or {}),
+    )
+
+
+def _session_resource(
+    session_id: str,
+    *,
+    title: str = "chat",
+    model: str = "local/fast",
+    namespace: str = "runtime-1",
+    version: int = 1,
+) -> Resource:
+    return _resource(
+        "Session",
+        session_id,
+        namespace=namespace,
+        version=version,
+        spec={"title": title},
+        status={
+            "title": title,
+            "updated": None,
+            "turns": 0,
+            "project": {"key": "", "root": "", "name": ""},
+            "cwd": "",
+            "model": model,
+            "compacting": False,
+        },
+    )
+
+
+def _model_resource(
+    selection: str = "local/fast",
+    *,
+    label: str = "local / fast (echo-1)",
+    namespace: str = "runtime-1",
+    version: int = 1,
+) -> Resource:
+    provider, _, name = selection.partition("/")
+    return _resource(
+        "Model",
+        selection,
+        namespace=namespace,
+        version=version,
+        spec={
+            "provider": provider,
+            "name": name,
+            "wire_id": "echo-1",
+            "label": label,
+            "type": "echo",
+            "params": {},
+            "meta": {},
+        },
+    )
+
+
+def _profile_resource(
+    name: str = "agent",
+    *,
+    current: bool = True,
+    namespace: str = "runtime-1",
+    version: int = 1,
+) -> Resource:
+    return _resource(
+        "Profile",
+        name,
+        namespace=namespace,
+        version=version,
+        spec={"name": name, "summary": "agent plugins"},
+        status={"current": current},
+    )
 
 
 class FakeWindow:
@@ -143,7 +268,14 @@ class DeferredLoop:
 
 
 class FakePort:
-    def __init__(self, ref: RuntimeRef) -> None:
+    def __init__(
+        self,
+        ref: RuntimeRef,
+        *,
+        definitions: tuple[ResourceDefinition, ...] = (),
+        resources: tuple[Resource, ...] = (),
+        on_intent: Any = None,
+    ) -> None:
         self.ref = ref
         self.state = "starting"
         self.snapshot: FrontSnapshot | None = None
@@ -151,12 +283,21 @@ class FakePort:
         self._initial_snapshot: FrontSnapshot | None = None
         self._subscribers: list[Any] = []
         self.sent: list[str] = []
-        self.answered: list[tuple[str, str]] = []
-        self.panels: list[PanelRequest] = []
+        self.panels: list[Any] = []
         self.stopped: list[str] = []
         self.cancel_count = 0
         self.closed = False
         self.started = False
+        self._definitions = tuple(definitions)
+        self._resources: dict[tuple[str, str, str], Resource] = {
+            (item.kind, item.metadata.namespace, item.metadata.name): item
+            for item in resources
+        }
+        self._resource_version = max(
+            (item.metadata.resource_version for item in resources), default=0
+        )
+        self.intents: list[ResourceIntent] = []
+        self.on_intent = on_intent
 
     async def start(self) -> FrontSnapshot:
         self.started = True
@@ -173,10 +314,7 @@ class FakePort:
         self.cancel_count += 1
 
     async def answer(self, request_id: str, decision: str) -> None:
-        self.answered.append((request_id, decision))
-
-    async def panel(self, request: PanelRequest) -> None:
-        self.panels.append(request)
+        del request_id, decision
 
     async def stop_task(self, task_id: str) -> None:
         self.stopped.append(task_id)
@@ -194,10 +332,68 @@ class FakePort:
 
         return unsubscribe
 
-    def emit(self, event: Event, *, session: str | None = None) -> None:
-        update = FrontEvent(runtime=self.ref.runtime, event=event, session=session)
+    @property
+    def resources(self) -> Any:
+        return self
+
+    def definitions(self) -> tuple[ResourceDefinition, ...]:
+        return self._definitions
+
+    def list_resources(
+        self, kind: str | None = None, namespace: str = "", since: int | None = None
+    ) -> tuple[tuple[Resource, ...], int]:
+        rows = [
+            resource
+            for resource in self._resources.values()
+            if (kind is None or resource.kind == kind)
+            and (not namespace or resource.metadata.namespace == namespace)
+            and (
+                since is None
+                or resource.metadata.resource_version > since
+            )
+        ]
+        rows.sort(key=lambda item: (item.kind, item.metadata.namespace, item.metadata.name))
+        return tuple(rows), self._resource_version
+
+    async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+        self.intents.append(intent)
+        if self.on_intent is not None:
+            return self.on_intent(intent)
+        return IntentReply(request_id=intent.request_id, ok=True)
+
+    def emit(
+        self,
+        event: Event,
+        *,
+        session: str | None = None,
+        resource: ResourceEvent | None = None,
+    ) -> None:
+        update = FrontEvent(
+            runtime=self.ref.runtime,
+            event=event,
+            session=session,
+            resource=resource,
+        )
         for handler in list(self._subscribers):
             handler(update)
+
+    def push_resource(self, op: Any, resource: Resource) -> ResourceEvent:
+        key = (resource.kind, resource.metadata.namespace, resource.metadata.name)
+        if op == "deleted":
+            self._resources.pop(key, None)
+        else:
+            self._resources[key] = resource
+        self._resource_version = max(
+            self._resource_version, resource.metadata.resource_version
+        )
+        event = ResourceEvent(
+            op=op, resource=resource, resource_version=resource.metadata.resource_version
+        )
+        self.emit(
+            Event(kind=f"resource.{op}", detail={"kind": resource.kind}),
+            resource=event,
+        )
+        return event
 
 
 class FakeHost:
@@ -209,12 +405,14 @@ class FakeHost:
         labels: dict[str, str] | None = None,
         selection: str | None = None,
         commands: tuple[tuple[str, str], ...] = (),
-        tasks: tuple[TaskInfo, ...] = (),
-        open_panel: str | None = None,
+        tasks: tuple[Any, ...] = (),
         notice: str | None = None,
         error: str | None = None,
         status_left: tuple[str, ...] = ("model", "review"),
         status_right: tuple[str, ...] = ("ctx", "tok", "state"),
+        definitions: tuple[ResourceDefinition, ...] | None = None,
+        resources: tuple[Resource, ...] = (),
+        on_intent: Any = None,
     ) -> None:
         self.mode = mode
         self._view_factory = view_factory
@@ -222,11 +420,13 @@ class FakeHost:
         self.selection = selection
         self.commands = tuple(commands)
         self.tasks = tuple(tasks)
-        self.open_panel = open_panel
         self.notice = notice
         self.error = error
         self.status_left = tuple(status_left)
         self.status_right = tuple(status_right)
+        self.definitions = tuple(definitions) if definitions is not None else _definitions()
+        self.resources = tuple(resources)
+        self.on_intent = on_intent
         self.ports: list[FakePort] = []
         self.requests: list[tuple[Any, bool, str | None]] = []
         self.model_overrides: list[str | None] = []
@@ -252,20 +452,25 @@ class FakeHost:
             profile=request.profile or "agent",
             session=resume,
         )
-        port = FakePort(ref)
+        port = FakePort(
+            ref,
+            definitions=self.definitions,
+            resources=self.resources,
+            on_intent=self.on_intent,
+        )
         port._view = self._view_factory(ref, port)
         port._initial_snapshot = FrontSnapshot(
             ref=ref,
             front="gui",
             labels=dict(self.labels),
             selection=self.selection,
-            open_panel=self.open_panel,
             notice=self.notice,
             error=self.error,
             commands=self.commands,
             status_left=self.status_left,
             status_right=self.status_right,
             tasks=self.tasks,
+            definitions=self.definitions,
         )
         self.ports.append(port)
         self.requests.append((request, new, resume))
@@ -288,6 +493,7 @@ async def build_app(
     launch: dict[str, Any] | None = None,
     width: int = 1440,
     height: int = 900,
+    chords: dict[str, tuple[str, ...]] | None = None,
     **snapshot: Any,
 ) -> tuple[FletApp, FakePage, FrontController, FakeHost, list[str]]:
     settings = config or GuiConfig(theme="dark", lsp=False)
@@ -308,6 +514,7 @@ async def build_app(
         config=settings,
         registry=registry,
         launch=options,
+        chords=chords,
         host_factory=factory,
         dispatcher=Dispatcher(),
     )
@@ -1152,33 +1359,43 @@ async def test_restored_file_tabs_start_lsp(tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_options_panels_render_as_inline_menus_not_dialogs(tmp_path):
-    app, page, controller, host, _modes = await build_app(tmp_path)
+async def test_list_overlay_renders_as_inline_menu_not_dialog(tmp_path):
+    profile = _profile_resource("agent", current=True, namespace="runtime-1")
+    app, page, controller, host, _modes = await build_app(
+        tmp_path, resources=(profile,)
+    )
     rid = controller.runtime_order[0]
-    view = controller.views[rid]
+    port = host.ports[0]
     controller.open_workbench(rid)
     app._tick()
-    view.show_panel(
-        "profile",
-        PanelView(
-            kind="options",
-            title="profile",
-            options=(PanelOption("agent", "agent", current=True),),
-        ),
-    )
+    controller.open_kind_surface(rid, "Profile")
     app._tick()
-    assert page.dialogs == []
     workbench = app._workbench(rid)
-    assert workbench._model_menu_box.visible is True
+    assert workbench._overlay_menu_box.visible is True
+    assert not page.dialogs
+    assert any("profiles" in text for text in walk_texts(workbench._overlay_menu_box))
+    assert any("agent" in text for text in walk_texts(workbench._overlay_menu_box))
     assert workbench.editor.visible is False
-    menu = cast(Any, workbench._model_menu_box.content)
-    assert "profile" in walk_texts(menu)
-    option_rows = cast(Any, menu.controls[-1]).controls
-    cast(Any, option_rows[0]).on_click(None)
+
+    # Activating a row sends the profile's select action as a ResourceIntent.
+    menu = cast(Any, workbench._overlay_menu_box.content)
+    rows = [
+        control
+        for control in walk_controls(menu)
+        if getattr(control, "on_click", None) is not None
+        and any("agent" in text for text in walk_texts(control))
+    ]
+    row = rows[0]
+    row.on_click(None)
     await anyio.sleep(0.01)
-    assert host.ports[0].panels[-1].action == "submit"
-    assert host.ports[0].panels[-1].name == "profile"
-    assert host.ports[0].panels[-1].value == "agent"
+    app._tick()
+    sent = port.intents[-1]
+    assert sent.op == "action"
+    assert sent.kind == _definition("Profile").type
+    assert sent.action == "select"
+    assert sent.name == "agent"
+    assert controller.views[rid].state.overlay is None
+    assert workbench._overlay_menu_box.visible is False
 
 
 @pytest.mark.anyio
@@ -1978,12 +2195,10 @@ def test_runtime_view_delivers_calls_through_dispatcher_thread_safely():
     port = FakePort(ref)
     view = FletRuntimeView(ref, port, controller, dispatcher=dispatcher)
     snapshot = FrontSnapshot(
-        ref=ref,
+        ref=RuntimeRef(runtime="rt-1", profile="agent", session="s1"),
         front="gui",
-        labels={"p/m": "p / m"},
-        selection="p/m",
-        commands=(("model", "pick"),),
-        tasks=(TaskInfo(id="t1", command="pytest", state="running"),),
+        status_left=("model",),
+        status_right=("ctx", "state"),
     )
 
     worker = threading.Thread(target=view.configure, args=(snapshot,))
@@ -1993,10 +2208,9 @@ def test_runtime_view_delivers_calls_through_dispatcher_thread_safely():
     assert view.state.connected is False
     assert loop.run_all() >= 1
     assert view.state.connected is True
-    assert view.state.selection == "p/m"
-    assert view.state.labels == {"p/m": "p / m"}
-    assert view.state.commands == [("model", "pick")]
-    assert list(view.state.tasks) == ["t1"]
+    assert view.state.session == "s1"
+    assert view.state.status_left == ("model",)
+    assert view.state.status_right == ("ctx", "state")
 
     # Streaming calls cross the same seam and stay buffered until the tick.
     worker = threading.Thread(target=view.show_delta, args=("hello",))
@@ -2015,7 +2229,7 @@ def test_runtime_view_delivers_calls_through_dispatcher_thread_safely():
     immediate.bind(ImmediateLoop())
     view2 = FletRuntimeView(ref, port, controller, dispatcher=immediate)
     view2.configure(snapshot)
-    assert view2.state.connected is True and view2.state.selection == "p/m"
+    assert view2.state.connected is True and view2.state.session == "s1"
 
 
 def test_runtime_view_outbox_coalesces_stream_chunks_and_keeps_order():
@@ -2050,48 +2264,106 @@ def test_runtime_view_outbox_coalesces_stream_chunks_and_keeps_order():
 
 
 @pytest.mark.anyio
-async def test_snapshot_configures_model_tasks_commands_and_status(tmp_path):
-    task = TaskInfo(id="t1", command="pytest -q", state="running", started_at=1.0, cwd=str(tmp_path))
+async def test_resources_configure_model_tasks_commands_status_and_inspector(tmp_path):
+    session = _session_resource(
+        "sess-1", title="chat", model="local/fast", namespace="runtime-1"
+    )
+    model = _model_resource(
+        "local/fast", label="local / fast (echo-1)", namespace="runtime-1"
+    )
+    commands = (
+        _resource(
+            "Command",
+            "model",
+            namespace="runtime-1",
+            spec={"name": "model", "summary": "switch the model", "source": "runtime"},
+        ),
+        _resource(
+            "Command",
+            "new",
+            namespace="runtime-1",
+            spec={"name": "new", "summary": "start a fresh session", "source": "runtime"},
+        ),
+    )
+    task = _resource(
+        "Task",
+        "t1",
+        namespace="runtime-1",
+        spec={"command": "pytest -q", "cwd": str(tmp_path), "session": "sess-1"},
+        status={
+            "state": "running",
+            "exit_code": None,
+            "started_at": 1.0,
+            "finished_at": None,
+            "log_tail": "",
+        },
+    )
+    usage = _resource(
+        "SessionUsage",
+        "usage",
+        namespace="sess-1",
+        status={
+            "session": "sess-1",
+            "input_tokens": 1500,
+            "output_tokens": 500,
+            "last_input_tokens": 1500,
+            "peak_input_tokens": 1500,
+            "context_window": 10000,
+            "headroom": 8500,
+            "calls": 1,
+        },
+    )
     app, _page, controller, host, _modes = await build_app(
-        tmp_path,
-        labels={"glm/glm-5.3": "glm / glm-5.3"},
-        selection="glm/glm-5.3",
-        commands=(("model", "switch the model"), ("new", "start a fresh session")),
-        tasks=(task,),
+        tmp_path, resources=(session, model, *commands, task, usage)
     )
     rid = controller.runtime_order[0]
-    view = controller.views[rid]
-    assert view.state.labels["glm/glm-5.3"] == "glm / glm-5.3"
-    assert view.state.selection == "glm/glm-5.3"
-    assert view.state.model_label() == "glm / glm-5.3"
-    assert ("model", "switch the model") in view.state.commands
-    assert view.state.tasks["t1"].command == "pytest -q"
-    assert controller.summary(rid).model == "glm / glm-5.3"
-    assert len(controller.summary(rid).tasks) == 1
-    assert ("new", "start a fresh session") in controller.command_catalog()
+    port = host.ports[0]
+    assert controller.model_label(rid) == "local / fast (echo-1)"
+    assert controller.summary(rid).model == "local / fast (echo-1)"
+    catalog = controller.command_catalog(rid)
+    assert ("model", "switch the model") in catalog
+    assert ("new", "start a fresh session") in catalog
+    assert ("export", "write the transcript to a Markdown file") in catalog
+
     controller.open_workbench(rid)
     app._tick()
-    assert "glm / glm-5.3" in app._status_text.value
-    assert "tasks 1" in app._status_text.value
+    assert "model local / fast (echo-1)" in app._status_text.value
+    assert "ctx 1500/10000" in app._status_text.value
+    assert "tok 1500/500" in app._status_text.value
     assert tmp_path.name in app._breadcrumb(app.tokens)
-    assert await controller.stop_task(rid, "t1") is True
-    assert host.ports[0].stopped == ["t1"]
-    # Inspector Tasks tab renders snapshot tasks and the stop action.
-    controller.set_inspector_tab(rid, "tasks")
+
+    # The aggregate inbox carries the running task; its stop action is an intent.
+    decision = controller.inbox_views("decision")
+    assert any(item.kind == _definition("Task").type for item in decision)
+    task_view = next(item for item in decision if item.kind == _definition("Task").type)
+    controller.trigger_action(
+        rid, task_view, task_view.view.data["actions"][0]
+    )
+    await anyio.sleep(0.01)
+    app._tick()
+    assert port.intents[-1].action == "stop"
+    assert port.intents[-1].kind == _definition("Task").type
+    assert port.intents[-1].name == "t1"
+
+    # The Inspector groups every declared inspector view by kind.
     app._tick()
     assert app._context_container.content is not None
     texts = walk_texts(app._context_container.content)
     assert any("pytest -q" in text for text in texts)
-    assert any("停止" in text for text in texts)
+    assert any("Task" in text for text in texts)
+    assert any("usage" in text for text in texts)
+    assert any("input" in text for text in texts)
+    assert not any("Changes" in text for text in texts)
 
 
 # -- streaming, tools, changes, export ----------------------------------------
 
 
 @pytest.mark.anyio
-async def test_streaming_reply_reasoning_tool_metadata_and_changes(tmp_path):
-    app, page, controller, _host, _modes = await build_app(tmp_path)
+async def test_streaming_reply_reasoning_inline_tool_and_change_views(tmp_path):
+    app, page, controller, host, _modes = await build_app(tmp_path)
     rid = controller.runtime_order[0]
+    port = host.ports[0]
     view = controller.views[rid]
     controller.open_workbench(rid)
     app._tick()
@@ -2115,71 +2387,72 @@ async def test_streaming_reply_reasoning_tool_metadata_and_changes(tmp_path):
     assert view.state.blocks[-1].text == "hello **world**"
     assert view.state.state == "ready"
 
-    view.turn_started()
-    view.show_tool({"call": "c1", "tool": "read_file", "args": '{"path": "README.md"}'})
-    tool = view.state.blocks[-1]
-    assert isinstance(tool, ToolBlock) and tool.state == "running"
-    tool_view = ToolView(
-        headline="README.md",
-        meta="96 lines",
-        detail="96 lines",
-        duration=0.2,
-        content=(UiCode("a\nb\nc", "text"), UiImage("/missing.png", "shot"), UiText("done")),
+    # Tool rows and file changes come from projected inline surface views.
+    call = _resource(
+        "ToolCall",
+        "call-1",
+        namespace="sess-1",
+        version=1,
+        spec={"session": "sess-1", "call": "c1", "tool": "read_file", "args": {}},
+        status={
+            "phase": "succeeded",
+            "headline": "README.md",
+            "meta": "96 lines",
+            "detail": "96 lines",
+            "body": (UiCode("a\nb\nc", "text"), UiImage("/missing.png", "shot"), UiText("done")),
+            "failed": False,
+            "duration": 0.2,
+            "syntax": "text",
+        },
     )
-    view.show_tool(
-        {"call": "c1", "tool": "read_file", "args": '{"path": "README.md"}', "result": "a\nb\nc"},
-        tool_view,
+    change = _resource(
+        "Change",
+        "change-1",
+        namespace="sess-1",
+        version=2,
+        spec={
+            "session": "sess-1",
+            "path": "a.py",
+            "verb": "edited",
+            "added": 1,
+            "removed": 1,
+            "patch": (UiDiff("--- a/a.py\n+++ b/a.py\n@@\n-x\n+y", path="a.py"),),
+            "order": 1,
+        },
+        status={"turn": "1"},
     )
+    port.push_resource("added", call)
+    port.push_resource("added", change)
     app._tick()
-    tool: Any = view.state.blocks[-1]
-    assert tool.state == "done"
-    assert tool.headline == "README.md"
-    assert "0.2s" in tool._meta.value
-    assert tool.has_detail
-    tool.toggle()
-    assert tool.expanded
-    assert tool._body_column.controls
+    workbench = app._workbench(rid)
+    transcript_texts = walk_texts(workbench._transcript)
+    assert any("README.md" in text for text in transcript_texts)
+    assert any("96 lines" in text for text in transcript_texts)
+    assert any("a.py" in text for text in transcript_texts)
+    assert any("edited" in text for text in transcript_texts)
+    # The unsupported image degrades to its fallback text through the renderer.
+    assert any("shot" in text for text in transcript_texts)
 
-    view.show_user_now("change it")
-    detail = {
-        "call": "c2",
-        "tool": "write_file",
-        "args": '{"path": "a.py"}',
-        "result": "edited a.py\n--- a/a.py\n+++ b/a.py\n@@\n-x\n+y",
-    }
-    view.show_tool({"call": "c2", "tool": "write_file", "args": '{"path": "a.py"}'})
-    view.show_tool(detail)
-    view.turn_finished()
-    app._tick()
-    assert len(view.state.changes) == 1
-    controller.set_inspector_tab(rid, "changes")
+    # The Change resource also projects an inspector view into the context bar.
     app._tick()
     inspector_texts = walk_texts(app._context_container.content)
     assert any("a.py" in text for text in inspector_texts)
-    assert any("Changes" in text for text in inspector_texts)
-    assert any("Tasks" in text for text in inspector_texts)
-    assert any("Files" in text for text in inspector_texts)
-    assert any("Usage" in text for text in inspector_texts)
-    # File changes show up in the Files tab as read-only touched paths.
-    controller.set_inspector_tab(rid, "files")
-    app._tick()
-    assert any("a.py" in text for text in walk_texts(app._context_container.content))
-    # Clicking the transcript change notice links back to the change inspector.
-    controller.set_inspector_tab(rid, "tasks")
-    controller.focus_change(rid, 0)
-    assert controller.inspector_tab(rid) == "changes"
-    assert view.state.selected_change == 0
+    assert any("Change" in text for text in inspector_texts)
+    assert any("added" in text for text in inspector_texts)
 
     out = tmp_path / "out.md"
+    view.show_user_now("change it")
+    app._tick()
     app._workbench(rid).export_transcript(str(out))
     app._tick()
     text = out.read_text(encoding="utf-8")
     assert "change it" in text
-    assert "write_file  a.py" in text
-    # Export feedback is a transient toast, not a transcript notice.
-    assert any("exported transcript" in text for text in walk_texts(page.dialogs[-1]))
-    assert "exported transcript" not in getattr(view.state.blocks[-1], "text", "")
-    assert page.updates > 0
+    toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
+    assert any(
+        "exported transcript" in message
+        for dialog in toasts
+        for message in walk_texts(dialog.content)
+    )
 
 
 @pytest.mark.anyio
@@ -2268,38 +2541,61 @@ async def test_streaming_front_events_do_not_dirty_app(tmp_path):
 
 @pytest.mark.anyio
 async def test_image_nodes_render_on_gui_with_fallback(tmp_path):
-    _app, _page, controller, _host, _modes = await build_app(tmp_path)
+    app, _page, controller, host, _modes = await build_app(tmp_path)
     rid = controller.runtime_order[0]
-    view = controller.views[rid]
-    view.turn_started()
-    tool_view = ToolView(
-        headline="screenshot",
-        content=(UiImage("/missing.png", "a screenshot"), UiText("done")),
+    controller.open_workbench(rid)
+    app._tick()
+    call = _resource(
+        "ToolCall",
+        "shot-1",
+        namespace="sess-1",
+        spec={"session": "sess-1", "call": "c1", "tool": "screenshot", "args": {}},
+        status={
+            "phase": "succeeded",
+            "headline": "screenshot",
+            "meta": "",
+            "detail": "",
+            "body": (UiImage("/missing.png", "a screenshot"), UiText("done")),
+            "failed": False,
+            "duration": None,
+            "syntax": "",
+        },
     )
-    view.show_tool({"call": "c1", "tool": "screenshot", "result": "shot"}, tool_view)
-    controller.flush()
-    block = view.state.blocks[-1]
-    assert isinstance(block, ToolBlock)
-    assert block.has_detail
-    block.toggle()
-    controls = block._body_column.controls
-    assert len(controls) == 2
-    view.turn_finished()
+    host.ports[0].push_resource("added", call)
+    app._tick()
+    workbench = app._workbench(rid)
+    transcript = walk_texts(workbench._transcript)
+    assert any("a screenshot" in text for text in transcript)
+    assert any("done" in text for text in transcript)
+    controls = walk_controls(workbench._transcript)
+    assert any(isinstance(control, ft.Image) for control in controls)
 
 
 # -- approvals / inbox --------------------------------------------------------
 
 
-def approval_view() -> PanelView:
-    return PanelView(
-        kind="bar",
-        title="approval",
-        question="run_command  pytest -q tests/test_parser.py",
-        actions=(
-            PanelAction("allow", "allow", "approve", tone="success"),
-            PanelAction("deny", "deny", "refuse", tone="error"),
-            PanelAction("always", "always", "always"),
-        ),
+def _approval_resource(
+    name: str = "a1",
+    *,
+    namespace: str = "sess-1",
+    decision: str = "pending",
+    version: int = 1,
+    question: str = "run_command  pytest -q tests/test_parser.py",
+) -> Resource:
+    return _resource(
+        "Approval",
+        name,
+        namespace=namespace,
+        version=version,
+        spec={
+            "session": "sess-1",
+            "call": "c1",
+            "tool": "run_command",
+            "preview": (UiText(question),),
+            "facts": {"cwd": "/w", "read_only": False},
+            "question": question,
+        },
+        status={"decision": decision},
     )
 
 
@@ -2332,7 +2628,6 @@ async def test_composer_toolbar_icons_are_wired_and_picker_adds_images(tmp_path)
     app._tick()
     assert app._dialog_kind is None
     assert app._right_open is False
-    assert controller.inspector_tab(rid) != "usage"
     toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
     assert any(
         "尚无调用记录" in text
@@ -2381,24 +2676,36 @@ async def test_composer_toolbar_icons_are_wired_and_picker_adds_images(tmp_path)
     assert "no such file" in app._image_error.value
     app._dismiss_dialog()
 
-    # The context tooltip reflects the latest recorded usage, and the ring
-    # shows the fraction of the model's context window it consumes.
-    view = controller.views[rid]
-    view.state.context_window = 10_000
-    view.show_usage({"input_tokens": 1500, "output_tokens": 500})
+    # Usage is projected from a SessionUsage resource: the ring consumes its
+    # status views and the tooltip lists the projected segment values.
+    usage = _resource(
+        "SessionUsage",
+        "usage",
+        namespace="sess-1",
+        status={
+            "session": "sess-1",
+            "input_tokens": 1500,
+            "output_tokens": 500,
+            "last_input_tokens": 1500,
+            "peak_input_tokens": 1500,
+            "context_window": 10000,
+            "headroom": 8500,
+            "calls": 1,
+        },
+    )
+    _host.ports[0].push_resource("added", usage)
     app._tick()
     tip = wb.usage_button.tooltip
     assert isinstance(tip, ft.Tooltip)
     assert "上下文用量 · 15%" in tip.message
-    assert "当前上下文 1,500 / 10,000" in tip.message
-    assert "最近输出 500" in tip.message
-    assert "累计输入 1,500 · 输出 500" in tip.message
+    assert "ctx 1500/10000" in tip.message
+    assert "tok 1500/500" in tip.message
     assert abs(float(wb._usage_ring.value or 0.0) - 0.15) < 0.001
     assert wb._usage_dot.bgcolor != ft.Colors.TRANSPARENT
 
 
 @pytest.mark.anyio
-async def test_approval_pending_locks_composer_shows_inbox_and_answers_port(tmp_path):
+async def test_approval_resource_locks_composer_shows_inbox_and_sends_intents(tmp_path):
     app, _page, controller, host, _modes = await build_app(tmp_path)
     rid = controller.runtime_order[0]
     port = host.ports[0]
@@ -2407,71 +2714,65 @@ async def test_approval_pending_locks_composer_shows_inbox_and_answers_port(tmp_
     app._tick()
     workbench = app._workbench(rid)
     assert workbench.editor.disabled is False
+    assert workbench._bar_box.visible is False
 
-    view.show_panel("approval", approval_view())
+    # A pending Approval projects its bar view: composer locks and the bar shows
+    # the projected question with key hints from the GUI keymap.
+    approval = _approval_resource()
+    port.push_resource("added", approval)
     app._tick()
-    notice = view.state.approval
-    assert notice is not None
-    assert notice.tool == "run_command"
-    assert view.state.state == "waiting"
     assert workbench.editor.disabled is True
     assert workbench._bar_box.visible is True
     bar_texts = walk_texts(workbench._bar_box)
     assert any("pytest -q tests/test_parser.py" in text for text in bar_texts)
+    assert any("allow (y)" in text for text in bar_texts)
+    assert any("deny (n)" in text for text in bar_texts)
+    assert any("always (a)" in text for text in bar_texts)
 
-    items = controller.inbox_items()
-    assert [item.kind for item in items] == ["approval"]
-    assert items[0].category == "decision" and items[0].status == "pending"
+    items = controller.inbox_views()
+    assert len(items) == 1
+    item = items[0]
+    assert item.kind == _definition("Approval").type
+    assert item.view.data["category"] == "decision"
     assert controller.inbox_counts() == {"decision": 1, "done": 0, "failed": 0}
-    # Inspector's fixed Needs Decision region shows the pending approval.
+
+    # The Inspector aggregates the Approval's inspector detail view.
     app._tick()
     inspector_texts = walk_texts(app._context_container.content)
-    assert any("需要决定 1" in text for text in inspector_texts)
     assert any("run_command" in text for text in inspector_texts)
+    assert any("Approval" in text for text in inspector_texts)
+    assert any("/w" in text for text in inspector_texts)
 
-    # A floating panel waits while the bar owns the floor.
-    view.show_panel("model", PanelView(kind="options", title="model", options=(PanelOption("a", "a"),)))
-    assert view.state.panel is None
-    assert any("waits: answer the bar first" in getattr(block, "text", "") for block in view.state.blocks)
-
-    # Inbox detail shows actions and routes "在会话中打开".
-    controller.open_inbox_detail(notice.id)
+    # Inbox detail renders the projected actions with their key hints.
+    controller.open_inbox_detail(controller.inbox_item_id(item))
     app._tick()
     inbox_texts = walk_texts(app._context_container.content)
-    assert any("允许" in text for text in inbox_texts)
-    assert any("拒绝" in text for text in inbox_texts)
-    assert any("始终" in text for text in inbox_texts)
+    assert any("allow (y)" in text for text in inbox_texts)
+    assert any("deny (n)" in text for text in inbox_texts)
+    assert any("always (a)" in text for text in inbox_texts)
     assert any("在会话中打开" in text for text in inbox_texts)
 
-    # Keyboard y submits the approval through the port and routes by runtime.
+    # Keyboard y submits the matching bar action as a ResourceIntent.
     controller.open_workbench(rid)
     app._tick()
     app._on_keyboard(key("y"))
     await anyio.sleep(0.01)
     app._tick()
-    assert port.answered == [(notice.id, "allow")]
-    assert notice.submitted == "allow"
-    assert controller.inbox_items()[0].status == "submitted"
-    assert workbench.editor.disabled is True
-    assert any("已提交" in text for text in walk_texts(workbench._bar_box))
+    sent = port.intents[-1]
+    assert sent.op == "action"
+    assert sent.kind == _definition("Approval").type
+    assert sent.action == "allow"
+    assert sent.namespace == "sess-1"
+    assert sent.name == "a1"
 
-    # Unrelated runtime events keep the submitted approval waiting; only the
-    # runtime's explicit resolution event unlocks the input.
-    port.emit(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "waiting"}))
-    await anyio.sleep(0.01)
+    # A decided Approval drops its pending bar/inbox views; the input unlocks.
+    decided = _approval_resource(decision="allowed", version=2)
+    port.push_resource("modified", decided)
     app._tick()
-    assert view.state.approval is not None
-    port.emit(
-        Event(
-            kind=APPROVAL_RESOLVED_EVENT,
-            detail={"tool": "run_command", "allowed": True},
-        )
-    )
-    await anyio.sleep(0.01)
-    app._tick()
-    assert view.state.approval is None
     assert workbench.editor.disabled is False
-    assert controller.inbox_items() == []
+    assert workbench._bar_box.visible is False
+    assert controller.inbox_views() == ()
+    assert controller.inbox_counts() == {"decision": 0, "done": 0, "failed": 0}
 
 
 @pytest.mark.anyio
@@ -2486,28 +2787,48 @@ async def test_launch_model_is_passed_to_host_without_slash_command(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_approval_deny_and_always_route_to_answer(tmp_path):
-    _app, _page, controller, host, _modes = await build_app(tmp_path)
+async def test_approval_actions_send_deny_and_always_intents(tmp_path):
+    approval = _approval_resource()
+    _app, _page, controller, host, _modes = await build_app(
+        tmp_path, resources=(approval,)
+    )
     rid = controller.runtime_order[0]
-    view = controller.views[rid]
     port = host.ports[0]
-    view.show_panel("approval", approval_view())
-    notice = view.state.approval
-    assert notice is not None
-    assert await controller.answer_approval(rid, "deny") is True
-    assert port.answered[-1] == (notice.id, "deny")
-    view.close_panel()
-    view.show_panel("approval", approval_view())
-    assert await controller.answer_approval(rid, "always") is True
-    assert port.answered[-1][1] == "always"
+    bar = controller.bar_views(rid)[0]
+    actions = {action["name"]: action for action in bar.view.data["actions"]}
+    controller.trigger_action(rid, bar, actions["deny"])
+    await anyio.sleep(0.01)
+    assert port.intents[-1].action == "deny"
+    controller.trigger_action(rid, bar, actions["always"])
+    await anyio.sleep(0.01)
+    assert port.intents[-1].action == "always"
+    # Refusals come back as readable errors and do not change the resource.
+    port.on_intent = lambda intent: IntentReply(
+        request_id=intent.request_id, ok=False, error="approval is already allowed"
+    )
+    reply = await controller.submit_action(
+        rid,
+        kind=_definition("Approval").type,
+        action="allow",
+        namespace="sess-1",
+        name="a1",
+    )
+    assert not reply.ok
+    assert "already allowed" in controller.toasts[-1]
+    assert controller.bar_views(rid)
 
 
 @pytest.mark.anyio
-async def test_model_settings_open_as_a_dialog_not_from_the_top_bar(tmp_path):
+async def test_model_overlay_opens_inline_menu_and_selects_through_form(tmp_path):
+    session = _session_resource(
+        "sess-1", title="chat", model="glm/glm-5.3", namespace="runtime-1"
+    )
+    glm = _model_resource(
+        "glm/glm-5.3", label="glm / glm-5.3", namespace="runtime-1"
+    )
+    other = _model_resource("other/fast", label="other / fast", namespace="runtime-1")
     app, page, controller, host, _modes = await build_app(
-        tmp_path,
-        labels={"glm/glm-5.3": "glm / glm-5.3"},
-        selection="glm/glm-5.3",
+        tmp_path, resources=(session, glm, other)
     )
     rid = controller.runtime_order[0]
     port = host.ports[0]
@@ -2519,104 +2840,85 @@ async def test_model_settings_open_as_a_dialog_not_from_the_top_bar(tmp_path):
     assert not hasattr(workbench, "model_button")
     assert "glm / glm-5.3" in workbench._model_selector_text.value
 
+    # The picker opens the Model overlay list as an inline menu, not a dialog.
     app.open_model_picker()
-    await anyio.sleep(0.01)
-    opened = port.panels[-1]
-    assert (opened.action, opened.name, opened.runtime, opened.value) == (
-        "open",
-        "model",
-        rid,
-        "glm/glm-5.3",
-    )
+    app._tick()
+    assert all(not isinstance(dialog, ft.AlertDialog) for dialog in page.dialogs)
+    assert workbench._overlay_menu_box.visible is True
+    composer_controls = cast(Any, workbench._composer.content).controls
+    assert workbench._overlay_menu_box in composer_controls
+    assert workbench.editor.visible is False
+    menu = cast(Any, workbench._overlay_menu_box.content)
+    menu_texts = walk_texts(menu)
+    assert any("models" in text for text in menu_texts)
+    assert any("glm / glm-5.3" in text for text in menu_texts)
+    assert any("other / fast" in text for text in menu_texts)
 
-    # Closing the only tab leaves no conversation; the picker waits.
+    # A row action with an input schema opens a generic form dialog.
+    rows = [
+        control
+        for control in walk_controls(menu)
+        if getattr(control, "on_click", None) is not None
+        and any("other / fast" in text for text in walk_texts(control))
+    ]
+    assert rows
+    rows[0].on_click(None)
+    app._tick()
+    assert app._dialog_kind == "overlay"
+    assert app._form_fields is not None and "session" in app._form_fields
+    assert view.state.overlay is not None
+    assert view.state.overlay.view.component == "form"
+    cast(Any, app._form_fields["session"]).value = "sess-1"
+    app._submit_form()
+    await anyio.sleep(0.01)
+    app._tick()
+    sent = port.intents[-1]
+    assert sent.op == "action"
+    assert sent.kind == _definition("Model").type
+    assert sent.action == "select"
+    assert sent.name == "other/fast"
+    assert sent.args == {"session": "sess-1"}
+    assert view.state.overlay is None
+
+    # The session resource drives the projected current model label.
+    updated = _session_resource(
+        "sess-1", title="chat", model="other/fast", namespace="runtime-1", version=2
+    )
+    port.push_resource("modified", updated)
+    app._tick()
+    assert "other / fast" in app._status_text.value
+    assert "other / fast" in workbench._model_selector_text.value
+
+    # The selector toggles the same inline overlay without any dialog.
+    cast(Any, workbench.model_selector).on_click(None)
+    app._tick()
+    assert workbench._overlay_menu_box.visible is True
+    cast(Any, workbench.model_selector).on_click(None)
+    app._tick()
+    assert workbench._overlay_menu_box.visible is False
+    assert view.state.overlay is None
+    assert all(isinstance(dialog, ft.SnackBar) for dialog in page.dialogs)
+
+    # Closing the only tab leaves no conversation; the picker reports a toast.
     controller.close_tab(rid)
     app._tick()
-    before = len(port.panels)
+    before = len(port.intents)
     app.open_model_picker()
-    await anyio.sleep(0.01)
-    assert len(port.panels) == before
+    app._tick()
+    assert len(port.intents) == before
+    toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
+    assert any(
+        "open a conversation before choosing its model" in text
+        for dialog in toasts
+        for text in walk_texts(dialog.content)
+    )
     controller.open_workbench(rid)
     app._tick()
 
-    view.show_panel(
-        "model",
-        PanelView(
-            kind="options",
-            title="model",
-            options=(
-                PanelOption("glm / glm-5.3", "glm/glm-5.3", current=True),
-                PanelOption("other / fast", "other/fast"),
-            ),
-        ),
-    )
-    app._tick()
-    # Ephemeral notices are SnackBar toasts; no modal dialog was opened.
-    assert all(isinstance(d, ft.SnackBar) for d in page.dialogs)
-    assert any(
-        isinstance(d, ft.SnackBar)
-        and any("open a conversation before choosing its model" in text for text in walk_texts(d.content))
-        for d in page.dialogs
-    )
-    assert workbench._model_menu_box.visible is True
-    # The select menu is rendered inside the composer card, not outside it.
-    composer_controls = cast(Any, workbench._composer.content).controls
-    assert workbench._model_menu_box in composer_controls
-    assert workbench.editor.visible is False
-    menu = cast(Any, workbench._model_menu_box.content)
-    option_rows = cast(Any, menu.controls[-1]).controls
-    assert len(option_rows) == 2
-    assert "选择模型" in walk_texts(menu)
-    cast(Any, option_rows[1]).on_click(None)
-    await anyio.sleep(0.01)
-    assert port.panels[-1].action == "submit"
-    assert port.panels[-1].value == "other/fast"
-    view.show_model("other/fast")
-    view.set_model_labels({"other/fast": "other / fast"})
-    app._tick()
-    assert workbench._model_menu_box.visible is False
-    assert workbench.editor.visible is True
-    assert "other / fast" in app._status_text.value
-    assert "other / fast" in workbench._model_selector_text.value
-
-    # The selector opens the inline menu without any dialog, and closes it.
-    cast(Any, workbench.model_selector).on_click(None)
-    await anyio.sleep(0.01)
-    assert all(isinstance(dialog, ft.SnackBar) for dialog in page.dialogs)
-    assert port.panels[-1].action == "open"
-    view.show_panel(
-        "model",
-        PanelView(
-            kind="options",
-            title="model",
-            options=(
-                PanelOption("glm / glm-5.3", "glm/glm-5.3", current=True),
-                PanelOption("other / fast", "other/fast", current=True),
-            ),
-        ),
-    )
-    app._tick()
-    assert workbench._model_menu_box.visible is True
-    cast(Any, workbench.model_selector).on_click(None)
-    app._tick()
-    assert workbench._model_menu_box.visible is False
-    assert view.state.panel is None
-
-    # Submit through the controller path for the remaining assertion below.
-    app._submit_panel(rid, "model", "other/fast")
-    await anyio.sleep(0.01)
-    assert port.panels[-1].action == "submit"
-    assert port.panels[-1].value == "other/fast"
-    view.show_model("other/fast")
-    view.set_model_labels({"other/fast": "other / fast"})
-    app._tick()
-    assert "other / fast" in app._status_text.value
-    assert "other / fast" in workbench._model_selector_text.value
-
-    # The more menu exposes model settings as an anchored dropdown menu.
-    menu = app._show_more()
-    assert menu is not None and menu.items
-    labels = [cast(Any, item.content).value for item in menu.items]
+    # The more menu still exposes the model settings entry.
+    more = app._show_more()
+    assert more is not None and more.items
+    labels = [cast(Any, item.content).value for item in more.items]
     assert "模型设置" in labels
 
 
@@ -2624,108 +2926,160 @@ async def test_model_settings_open_as_a_dialog_not_from_the_top_bar(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_options_form_info_and_bar_panels_submit_by_runtime(tmp_path):
-    app, page, controller, host, _modes = await build_app(tmp_path)
+async def test_generic_overlay_form_detail_viewref_and_runtime_intents(tmp_path):
+    session = _session_resource("sess-1", title="chat", namespace="runtime-1")
+    model = _model_resource("local/fast", namespace="runtime-1")
+    approval = _approval_resource()
+    app, page, controller, host, _modes = await build_app(
+        tmp_path, resources=(session, model, approval)
+    )
     rid = controller.runtime_order[0]
     port = host.ports[0]
     view = controller.views[rid]
     controller.open_workbench(rid)
     app._tick()
+    workbench = app._workbench(rid)
 
-    view.show_panel(
-        "model",
-        PanelView(
-            kind="options",
-            title="model",
-            options=(PanelOption("glm / glm-5.3", "glm/glm-5.3", current=True),),
-        ),
+    # Opening the Model overlay draws its list view inline as a composer menu.
+    controller.open_kind_surface(rid, "Model")
+    app._tick()
+    overlay = view.state.overlay
+    assert overlay is not None and overlay.view.component == "list"
+    assert workbench._overlay_menu_box.visible is True
+    assert page.dialogs == []
+
+    # A row action with an input schema opens a generic form dialog.
+    row = overlay.view.data["rows"][0]
+    controller.trigger_action(
+        rid,
+        overlay,
+        overlay.view.data["row_action"],
+        namespace=str(row["namespace"]),
+        name=str(row["name"]),
     )
     app._tick()
-    assert view.state.panel is not None
-    assert page.dialogs == []
-    workbench = app._workbench(rid)
-    assert workbench._model_menu_box.visible is True
-    app._submit_panel(rid, "model", "glm/glm-5.3")
+    assert app._dialog_kind == "overlay"
+    assert app._form_fields is not None and "session" in app._form_fields
+    assert view.state.overlay is not None
+    assert view.state.overlay.view.component == "form"
+    cast(Any, app._form_fields["session"]).value = "sess-1"
+    app._submit_form()
     await anyio.sleep(0.01)
-    submitted = port.panels[-1]
-    assert submitted.action == "submit"
-    assert submitted.name == "model"
-    assert submitted.value == "glm/glm-5.3"
-    assert submitted.runtime == rid
-    view.close_panel()
     app._tick()
-    assert view.state.panel is None
+    sent = port.intents[-1]
+    assert (sent.op, sent.action, sent.name) == ("action", "select", "local/fast")
+    assert sent.kind == _definition("Model").type
+    assert sent.args == {"session": "sess-1"}
+    assert view.state.overlay is None
+    assert app._dialog_kind is None
 
-    view.show_panel(
-        "model",
-        PanelView(
-            kind="form",
-            title="add model",
-            fields=(PanelField("name", "model name", value="new"),),
-            error="",
-        ),
+    # A rejected form re-renders in place with its error and draft values.
+    port.on_intent = lambda intent: IntentReply(
+        request_id=intent.request_id, ok=False, error="field session: required"
+    )
+    controller.open_kind_surface(rid, "Model")
+    app._tick()
+    overlay = view.state.overlay
+    assert overlay is not None
+    row = overlay.view.data["rows"][0]
+    controller.trigger_action(
+        rid,
+        overlay,
+        overlay.view.data["row_action"],
+        namespace=str(row["namespace"]),
+        name=str(row["name"]),
     )
     app._tick()
     assert app._form_fields is not None
-    field = next(iter(app._form_fields.values()))
-    assert field.on_submit is not None
-    cast(Any, field.on_submit)(None)
+    cast(Any, app._form_fields["session"]).value = "draft-session"
+    app._submit_form()
     await anyio.sleep(0.01)
-    assert port.panels[-1].value == {"name": "new"}
-    # A rejected form re-renders with the view's error intact.
-    view.show_panel(
-        "model",
-        PanelView(
-            kind="form",
-            title="add model",
-            fields=(PanelField("name", "model name", value="new"),),
-            error="bad name",
+    app._tick()
+    assert view.state.overlay is not None
+    assert view.state.overlay.view.component == "form"
+    assert "field session: required" in view.state.form_error
+    assert view.state.form_values["session"] == "draft-session"
+    assert app._dialog_open is True
+    assert any(
+        "field session: required" in text
+        for text in walk_texts(page.dialogs[-1].content)
+    )
+    assert app._form_fields is not None
+    assert app._form_fields["session"].value == "draft-session"
+
+    # A successful reply carrying a ViewRef opens the named view next.
+    port.on_intent = lambda intent: IntentReply(
+        request_id=intent.request_id,
+        ok=True,
+        notice="saved",
+        view=ViewRef(kind=_definition("Session").type, view="list"),
+    )
+    app._submit_form()
+    await anyio.sleep(0.01)
+    app._tick()
+    assert view.state.overlay is not None
+    assert view.state.overlay.view.kind == _definition("Session").type
+    assert view.state.overlay.view.component == "list"
+    assert workbench._overlay_menu_box.visible is True
+    assert any("sessions" in text for text in walk_texts(workbench._overlay_menu_box))
+    toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
+    assert any("saved" in text for dialog in toasts for text in walk_texts(dialog.content))
+
+    # Closing the inline overlay hides the menu.
+    controller.close_overlay(rid)
+    app._tick()
+    assert workbench._overlay_menu_box.visible is False
+
+    # A ViewRef to an inspector detail renders in a generic info dialog.
+    controller.open_view_ref(
+        rid,
+        ViewRef(
+            kind=_definition("Approval").type,
+            view="inspector",
+            namespace="sess-1",
+            name="a1",
         ),
     )
     app._tick()
-    assert view.state.panel is not None
-    assert view.state.panel[1].error == "bad name"
-    view.close_panel()
-    app._tick()
-
-    view.show_panel("help", PanelView(kind="info", title="help", body="readme"))
-    app._tick()
-    assert view.state.panel is not None
-    app.close_panel()
-    app._tick()
-    assert view.state.panel is None
-    assert not page.dialogs
-
-    view.show_panel(
-        "confirm",
-        PanelView(
-            kind="bar",
-            title="confirm",
-            question="proceed?",
-            actions=(PanelAction("yes", "yes"),),
-        ),
+    assert app._dialog_kind == "overlay"
+    assert any(
+        "run_command" in text for text in walk_texts(page.dialogs[-1].content)
     )
+    app._close_overlay_dialog()
     app._tick()
-    assert view.state.bar is not None
-    app._submit_panel(rid, "confirm", "yes")
-    await anyio.sleep(0.01)
-    assert port.panels[-1].name == "confirm"
-    assert port.panels[-1].value == "yes"
-    view.close_panel()
-    app._tick()
-    assert view.state.bar is None
+    assert view.state.overlay is None
+    assert app._dialog_open is False
 
-    # A second runtime routes its panels through its own port.
+    # A second runtime routes intents through its own port, never the first.
     second = await controller.create_runtime(new=True)
     rid2 = second.ref.runtime
+    port2 = host.ports[1]
     assert rid2 != rid
-    view2 = controller.views[rid2]
-    view2.show_panel("model", PanelView(kind="options", title="model", options=(PanelOption("x", "x"),)))
+    before = len(port.intents)
+    controller.open_kind_surface(rid2, "Model")
     app._tick()
-    app._submit_panel(rid2, "model", "x")
+    overlay2 = controller.views[rid2].state.overlay
+    assert overlay2 is not None
+    row2 = overlay2.view.data["rows"][0]
+    controller.trigger_action(
+        rid2,
+        overlay2,
+        overlay2.view.data["row_action"],
+        namespace=str(row2["namespace"]),
+        name=str(row2["name"]),
+    )
+    app._tick()
+    overlay2_state = controller.views[rid2].state.overlay
+    assert overlay2_state is not None
+    assert overlay2_state.view.component == "form"
+    fields2 = app._form_fields
+    assert fields2 is not None
+    cast(Any, fields2["session"]).value = "sess-2"
+    app._submit_form()
     await anyio.sleep(0.01)
-    assert host.ports[1].panels[-1].runtime == rid2
-    assert all(panel.runtime == rid for panel in host.ports[0].panels)
+    app._tick()
+    assert port2.intents[-1].action == "select"
+    assert len(port.intents) == before
 
 
 # -- projects, tabs ------------------------------------------------------------
@@ -2774,7 +3128,7 @@ async def test_project_dialog_and_session_tabs_manage_sessions_without_cockpit(t
     app, _page, controller, host, _modes = await build_app(root)
     rid = controller.runtime_order[0]
     assert controller.summary(rid).state == "idle"
-    assert controller.inbox_items() == []
+    assert controller.inbox_views() == ()
 
     app._open_add_project()
     assert app._add_project_field is not None
@@ -2877,9 +3231,22 @@ async def test_multi_runtime_tabs_preserve_drafts_and_detach_without_closing(tmp
 
 @pytest.mark.anyio
 async def test_command_palette_searches_navigates_and_activates(tmp_path):
+    commands = (
+        _resource(
+            "Command",
+            "model",
+            namespace="runtime-1",
+            spec={"name": "model", "summary": "switch the model", "source": "runtime"},
+        ),
+        _resource(
+            "Command",
+            "new",
+            namespace="runtime-1",
+            spec={"name": "new", "summary": "start a fresh session", "source": "runtime"},
+        ),
+    )
     app, page, controller, host, _modes = await build_app(
-        tmp_path,
-        commands=(("model", "switch the model"), ("new", "start a fresh session")),
+        tmp_path, resources=commands
     )
     rid = controller.runtime_order[0]
     port = host.ports[0]
@@ -2896,9 +3263,11 @@ async def test_command_palette_searches_navigates_and_activates(tmp_path):
     assert [item.label for item in filtered] == ["/model"]
     app._on_keyboard(key("enter"))
     await anyio.sleep(0.01)
+    app._tick()
     assert app.palette_open is False
-    assert port.panels[-1].action == "open"
-    assert port.panels[-1].name == "model"
+    palette_overlay = controller.views[rid].state.overlay
+    assert palette_overlay is not None
+    assert palette_overlay.view.kind == _definition("Model").type
 
     # Up/down navigation moves the selected row and Esc closes.
     app._on_keyboard(key("k", ctrl=True))
@@ -2976,52 +3345,76 @@ async def test_new_session_opens_a_new_tab_while_the_old_session_stays_open(tmp_
 
 
 @pytest.mark.anyio
-async def test_sessions_panel_rows_open_or_focus_conversation_tabs(tmp_path):
-    _app, _page, controller, host, _modes = await build_app(tmp_path)
+async def test_sessions_overlay_rows_and_kind_action_send_intents(tmp_path):
+    sessions = (
+        _session_resource("sess-1", title="first", namespace="runtime-1"),
+        _session_resource("sess-abc", title="older", namespace="runtime-1"),
+    )
+    _app, _page, controller, host, _modes = await build_app(
+        tmp_path, resources=sessions
+    )
     rid1 = controller.runtime_order[0]
+    port = host.ports[0]
     view = controller.views[rid1]
     controller.open_workbench(rid1)
-    view.show_panel(
-        "sessions",
-        PanelView(
-            kind="options",
-            title="sessions",
-            options=(PanelOption("(new session)", "new"), PanelOption("older", "sess-abc")),
-        ),
+    controller.open_kind_surface(rid1, "Session")
+    overlay = view.state.overlay
+    assert overlay is not None and overlay.view.component == "list"
+    data = overlay.view.data
+    assert [row["name"] for row in data["rows"]] == ["sess-1", "sess-abc"]
+
+    older = next(row for row in data["rows"] if row["name"] == "sess-abc")
+    controller.trigger_action(
+        rid1,
+        overlay,
+        data["row_action"],
+        namespace=str(older["namespace"]),
+        name=str(older["name"]),
     )
-    await controller.submit_panel(rid1, "sessions", "new")
     await anyio.sleep(0.01)
-    assert view.state.panel is None
-    assert len(controller.runtime_order) == 2
-    assert host.ports[0].panels == [], "the GUI picks the tab target instead of switching in place"
+    sent = port.intents[-1]
+    assert sent.op == "action"
+    assert sent.kind == _definition("Session").type
+    assert sent.action == "open"
+    assert sent.name == "sess-abc"
+    assert sent.namespace == "runtime-1"
 
-    controller.open_workbench(rid1)
-    await controller.submit_panel(rid1, "sessions", "sess-abc")
+    kind_action = next(
+        action for action in data["kind_actions"] if action["name"] == "new"
+    )
+    controller.trigger_action(rid1, overlay, kind_action, kind_level=True)
     await anyio.sleep(0.01)
-    assert len(controller.runtime_order) == 3
-    _request, is_new, resume = host.requests[-1]
-    assert (is_new, resume) == (False, "sess-abc")
-    resumed = controller.active_runtime
-    assert resumed is not None
-    assert resumed == controller.runtime_order[2]
-    assert controller.views[resumed].state.session == "sess-abc"
-
-    controller.open_workbench(rid1)
-    await controller.submit_panel(rid1, "sessions", "sess-abc")
-    await anyio.sleep(0.01)
-    assert len(controller.runtime_order) == 3, "an already-open session tab is focused"
-    assert controller.active_runtime == resumed
+    sent = port.intents[-1]
+    assert sent.action == "new"
+    assert sent.kind == _definition("Session").type
+    assert sent.name == ""
+    assert sent.namespace == ""
 
 
 @pytest.mark.anyio
 async def test_composer_submit_slash_completion_and_history(tmp_path):
-    app, page, controller, host, _modes = await build_app(
-        tmp_path,
-        commands=(
-            ("model", "switch the model"),
-            ("new", "start a fresh session"),
-            ("tools", "list the toolset the model may call"),
+    commands = (
+        _resource(
+            "Command",
+            "model",
+            namespace="runtime-1",
+            spec={"name": "model", "summary": "switch the model", "source": "runtime"},
         ),
+        _resource(
+            "Command",
+            "new",
+            namespace="runtime-1",
+            spec={"name": "new", "summary": "start a fresh session", "source": "runtime"},
+        ),
+        _resource(
+            "Command",
+            "tools",
+            namespace="runtime-1",
+            spec={"name": "tools", "summary": "list the toolset the model may call", "source": "plugin"},
+        ),
+    )
+    app, page, controller, host, _modes = await build_app(
+        tmp_path, resources=commands
     )
     rid = controller.runtime_order[0]
     port = host.ports[0]
@@ -3051,17 +3444,26 @@ async def test_composer_submit_slash_completion_and_history(tmp_path):
     wb._editor_changed()
     wb.submit()
     await anyio.sleep(0.01)
-    assert port.panels[-1].action == "open"
-    assert port.panels[-1].name == "model"
+    app._tick()
+    assert view.state.overlay is not None
+    assert view.state.overlay.view.kind == _definition("Model").type
+    assert wb._overlay_menu_box.visible is True
 
     # A fully typed command runs on the first Enter instead of accepting a
-    # completion that only adds a trailing space.
+    # completion that only adds a trailing space; it routes through the
+    # Command resource's invoke action, not a raw driver line.
     wb.editor.value = "/tools"
     wb._editor_changed()
     assert wb._completion and wb._completion[0][0] == "tools"
     wb.submit()
     await anyio.sleep(0.01)
-    assert port.sent[-1] == "/tools"
+    app._tick()
+    sent = port.intents[-1]
+    assert sent.op == "action"
+    assert sent.kind == _definition("Command").type
+    assert sent.action == "invoke"
+    assert sent.name == "tools"
+    assert sent.args == {"arguments": ""}
     assert wb.editor.value == ""
 
     # History navigation restores the draft with the GUI defaults.
@@ -3079,16 +3481,30 @@ async def test_composer_submit_slash_completion_and_history(tmp_path):
     assert port.cancel_count == 1
     view.turn_finished()
 
-    # Ctrl+U pops the same context usage tip as a toast without opening the sidebar.
-    view.state.context_window = 10_000
-    view.show_usage({"input_tokens": 1500, "output_tokens": 500})
+    # Ctrl+U pops the context usage tip projected from SessionUsage status
+    # views, without opening the right sidebar.
+    usage = _resource(
+        "SessionUsage",
+        "usage",
+        namespace="sess-1",
+        status={
+            "session": "sess-1",
+            "input_tokens": 1500,
+            "output_tokens": 500,
+            "last_input_tokens": 1500,
+            "peak_input_tokens": 1500,
+            "context_window": 10000,
+            "headroom": 8500,
+            "calls": 1,
+        },
+    )
+    port.push_resource("added", usage)
     app._tick()
     app._right_open = False
     app._on_keyboard(key("u", ctrl=True))
     app._tick()
     assert app._dialog_kind is None
     assert app._right_open is False
-    assert controller.inspector_tab(rid) != "usage"
     toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
     assert any(
         "上下文用量 · 15%" in text
@@ -3373,9 +3789,11 @@ async def test_legacy_session_schedule_and_shared_front_compat(coco_home):
     try:
         async with assembly(plan_of(FletUI), bus=EventBus()) as (ctx, asm):
             await asm.setup_all()
-            ui = ctx.select(Console)
+            from coco.agent.capabilities import ResourceFront
+
+            assert ctx.try_select(ResourceFront, "ui") is not None
+            ui = ctx.select(ResourceFront)
             assert isinstance(ui, FletUI)
-            assert ctx.select(Gate) is ui
             assert app.calls and app.calls[0][0] == "configure"
             await ui._on_event(Event(kind=EventKind.TURN_STARTED))
             assert app.calls[-1] == ("turn_started", {})
@@ -4128,9 +4546,16 @@ def test_workspace_model_keeps_session_and_file_tabs_separate():
     _ = second
 
 
-def test_tui_approval_button_still_renders_key_hint():
-    action = PanelAction("allow", "allow", "approve", tone="success")
-    assert action_label(action, {"approve": "y"}) == "allow (y)"
+def test_shared_action_button_hint_reads_the_front_keymap():
+    action = {
+        "name": "allow",
+        "label": "allow",
+        "key": "approve",
+        "tone": "success",
+    }
+    assert action_hint(action, {"approve": "y"}) == "allow (y)"
+    assert action_hint(action, {}) == "allow"
+    assert action_hint({"name": "allow", "label": "allow (y)", "key": "approve"}, {"approve": "y"}) == "allow (y)"
 
 
 def test_flet_ui_requires_an_active_session():
@@ -4315,3 +4740,703 @@ async def test_more_menu_language_toggle_rebuilds_and_keeps_runtime_state(tmp_pa
     restored_zh = app._editor_view(path)
     assert restored_zh._editor.labels["add_note_tooltip"] == "添加笔记 (Ctrl+Alt+N)"
     assert [item.note for item in restored_zh.annotations] == ["keep note"]
+
+
+
+# -- resource-driven generic rendering, aggregation and boundaries -------------
+
+
+@pytest.mark.anyio
+async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_path):
+    from coco.agent.front_kernel import FrontKernel
+    from coco.api.front import ResourceSnapshotFrame
+    from coco.api.resources import project
+    from coco.flet import resource_views
+    from coco.flet.render import GUI_CAPABILITIES
+
+    session = _session_resource(
+        "sess-1", title="chat", model="local/fast", namespace="runtime-1"
+    )
+    model = _model_resource(
+        "local/fast", label="local / fast (echo-1)", namespace="runtime-1"
+    )
+    approval = _approval_resource()
+    change = _resource(
+        "Change",
+        "change-1",
+        namespace="sess-1",
+        version=3,
+        spec={
+            "session": "sess-1",
+            "path": "one.py",
+            "verb": "edited",
+            "added": 1,
+            "removed": 1,
+            "patch": (UiDiff("--- a\n+++ b\n-x\n+y", path="one.py"),),
+            "order": 1,
+        },
+        status={"turn": "1"},
+    )
+    turn = _resource(
+        "Turn",
+        "turn-1",
+        namespace="sess-1",
+        version=4,
+        spec={},
+        status={
+            "session": "sess-1",
+            "state": "error",
+            "model": "local/fast",
+            "started_at": 1.0,
+            "retry": {"reason": "", "attempt": 0},
+            "rounds": 1,
+            "model_calls": 1,
+            "tool_calls": 0,
+            "error": {"category": "provider", "text": "boom"},
+            "closing": False,
+        },
+    )
+    task = _resource(
+        "Task",
+        "t1",
+        namespace="runtime-1",
+        version=5,
+        spec={"command": "sleep 1", "cwd": "/w", "session": "sess-1"},
+        status={
+            "state": "running",
+            "exit_code": None,
+            "started_at": 1.0,
+            "finished_at": None,
+            "log_tail": "starting",
+        },
+    )
+    notice_spec = {
+        "tone": "warning",
+        "text": "heads up",
+        "source": "demo",
+        "session": None,
+        "placement": "inline",
+        "dismissed": False,
+    }
+    notice = _resource(
+        "Notice",
+        "n1",
+        namespace="runtime-1",
+        version=6,
+        spec=notice_spec,
+        status=notice_spec,
+    )
+    status_spec = {
+        "id": "custom",
+        "label": "alpha",
+        "value": "on",
+        "tone": "accent",
+        "slot": "badge",
+        "order": 9,
+    }
+    item = _resource(
+        "StatusItem",
+        "custom",
+        namespace="runtime-1",
+        version=7,
+        spec=status_spec,
+        status=status_spec,
+    )
+    call = _resource(
+        "ToolCall",
+        "call-1",
+        namespace="sess-1",
+        version=8,
+        spec={"session": "sess-1", "call": "c1", "tool": "screenshot", "args": {}},
+        status={
+            "phase": "succeeded",
+            "headline": "screenshot",
+            "meta": "1 line",
+            "detail": "done",
+            "body": (UiImage("/missing.png", "a screenshot"), UiText("finished")),
+            "failed": False,
+            "duration": 0.2,
+            "syntax": "",
+        },
+    )
+    kernel = FrontKernel(GUI_CAPABILITIES)
+    kernel.configure("runtime-1", FrontSnapshot(definitions=_definitions()))
+    kernel.set_session("runtime-1", "sess-1")
+    kernel.apply_snapshot(
+        ResourceSnapshotFrame(
+            runtime="runtime-1",
+            resources=(
+                session,
+                model,
+                approval,
+                change,
+                turn,
+                task,
+                notice,
+                item,
+                call,
+            ),
+            resource_version=8,
+        )
+    )
+    tokens = theme.DARK
+    keys = {"approve": "y", "refuse": "n", "always": "a"}
+
+    models = kernel.views(runtime="runtime-1", surface="overlay", kind=_definition("Model").type)[0]
+    assert models.view.component == "list"
+    list_control = resource_views.render_list(
+        models.view, tokens=tokens, keys=keys, on_row=lambda row: None
+    )
+    assert any("models" in text for text in walk_texts(list_control))
+    assert any("local / fast (echo-1)" in text for text in walk_texts(list_control))
+
+    form = kernel.action_form(
+        "runtime-1",
+        _definition("Model").type,
+        "select",
+        namespace="runtime-1",
+        name="local/fast",
+    )
+    assert form is not None
+    form_control, fields = resource_views.render_form(
+        form.view,
+        tokens=tokens,
+        keys=keys,
+        values={"session": "draft"},
+        error="field session: bad",
+    )
+    assert "session" in fields and fields["session"].value == "draft"
+    assert any("field session: bad" in text for text in walk_texts(form_control))
+
+    approval_views = kernel.views(runtime="runtime-1", kind=_definition("Approval").type)
+    bar = next(k for k in approval_views if k.view.surface == "bar").view
+    clicked: list[Mapping[str, Any]] = []
+    bar_control = resource_views.render_bar(
+        bar, tokens=tokens, keys=keys, on_action=clicked.append
+    )
+    assert any("allow (y)" in text for text in walk_texts(bar_control))
+    allow_button = next(
+        control
+        for control in walk_controls(bar_control)
+        if getattr(control, "on_click", None) is not None
+        and any("allow (y)" in text for text in walk_texts(control))
+    )
+    allow_button.on_click(None)
+    assert clicked and clicked[0]["name"] == "allow"
+
+    detail_view = next(
+        k.view for k in approval_views if k.view.component == "detail"
+    )
+    detail_control = resource_views.render_detail(detail_view, tokens=tokens)
+    detail_texts = walk_texts(detail_control)
+    assert any("run_command" in text for text in detail_texts)
+    assert any("pytest -q tests/test_parser.py" in text for text in detail_texts)
+
+    change_view = kernel.views(runtime="runtime-1", surface="inspector", kind=_definition("Change").type)[0].view
+    assert change_view.component == "inspector"
+    inspector_control = resource_views.render_inspector(change_view, tokens=tokens)
+    inspector_texts = walk_texts(inspector_control)
+    assert any("one.py" in text for text in inspector_texts)
+    assert any("edited" in text for text in inspector_texts)
+    assert any("-x" in text for text in inspector_texts)
+
+    task_inspector = kernel.views(runtime="runtime-1", surface="inspector", kind=_definition("Task").type)[0].view
+    task_control = resource_views.render_inspector(task_inspector, tokens=tokens)
+    assert any("sleep 1" in text for text in walk_texts(task_control))
+
+    inline_view = next(
+        k.view
+        for k in kernel.views(runtime="runtime-1", surface="inline")
+        if k.view.kind == _definition("ToolCall").type
+    )
+    inline_control = resource_views.render_inline(inline_view, tokens=tokens)
+    inline_texts = walk_texts(inline_control)
+    assert any("screenshot" in text for text in inline_texts)
+    assert any("0.2s" in text for text in inline_texts)
+    assert any("a screenshot" in text for text in inline_texts)
+    assert any("finished" in text for text in inline_texts)
+
+    notice_inline = next(
+        k.view
+        for k in kernel.views(runtime="runtime-1", surface="inline")
+        if k.view.kind == _definition("Notice").type
+    )
+    assert any("heads up" in text for text in walk_texts(resource_views.render_inline(notice_inline, tokens=tokens)))
+
+    inbox_views = kernel.views(runtime="runtime-1", surface="inbox")
+    inbox_categories = {
+        (k.view.kind.rsplit("/", 1)[-1], k.view.data["category"]) for k in inbox_views
+    }
+    assert ("Approval", "decision") in inbox_categories
+    assert ("Task", "decision") in inbox_categories
+    assert ("Turn", "failed") in inbox_categories
+    assert ("Notice", "decision") in inbox_categories
+    for kernel_view in inbox_views:
+        summary = resource_views.render_inbox(
+            kernel_view.view,
+            tokens=tokens,
+            keys=keys,
+            on_action=lambda action: None,
+            on_open=lambda: None,
+        )
+        detail_control = resource_views.render_inbox(
+            kernel_view.view, tokens=tokens, keys=keys, detail=True
+        )
+        assert summary is not None and detail_control is not None
+
+    status_views = kernel.views(runtime="runtime-1", surface="status")
+    labels = {resource_views.status_text(k.view) for k in status_views}
+    assert any("model" in text for text in labels)
+    assert any(text == "state error" for text in labels)
+    assert any(text == "alpha on" for text in labels)
+    for kernel_view in status_views:
+        assert resource_views.status_control(kernel_view.view, tokens=tokens) is not None
+
+    toast_view = next(
+        k.view
+        for k in kernel.views(runtime="runtime-1", surface="toast")
+        if k.view.kind == _definition("Notice").type
+    )
+    toast_control = resource_views.render_view(toast_view, tokens=tokens)
+    assert any("heads up" in text for text in walk_texts(toast_control))
+
+    # Every component dispatches through the one generic render_view entry.
+    for component, sample in (
+        ("list", models.view),
+        ("form", form.view),
+        ("detail", detail_view),
+        ("bar", bar),
+        ("inline", inline_view),
+        ("status", status_views[0].view),
+        ("inspector", change_view),
+        ("inbox", inbox_views[0].view),
+    ):
+        assert sample.component == component
+        assert resource_views.render_view(sample, tokens=tokens, keys=keys) is not None
+
+
+def test_projection_is_consistent_across_fronts_and_degrades_nodes():
+    from coco.agent.tui_render import TUI_CAPABILITIES
+    from coco.api.front import ResourceSnapshotFrame
+    from coco.api.resources import ProjectionContext, project
+    from coco.flet.render import GUI_CAPABILITIES, TONE_COLORS, node_control
+    from coco.flet.resource_views import render_inline
+
+    call = _resource(
+        "ToolCall",
+        "call-1",
+        namespace="sess-1",
+        spec={"session": "sess-1", "call": "c1", "tool": "screenshot", "args": {}},
+        status={
+            "phase": "succeeded",
+            "headline": "screenshot",
+            "meta": "1 line",
+            "detail": "done",
+            "body": (
+                UiDiff("--- a\n+++ b\n-x\n+y", path="a.py"),
+                UiImage("/missing.png", "a screenshot"),
+            ),
+            "failed": False,
+            "duration": 0.25,
+            "syntax": "diff",
+        },
+    )
+    definition = _definition("ToolCall")
+    context = ProjectionContext(session="sess-1")
+    tui = project(definition, [call], TUI_CAPABILITIES, context)[0]
+    gui = project(definition, [call], GUI_CAPABILITIES, context)[0]
+    process = project(
+        definition,
+        [call],
+        UiCapabilities(front="process", nodes=frozenset({"text"})),
+        context,
+    )[0]
+    for view in (tui, gui, process):
+        assert view.surface == "inline"
+        assert view.data["headline"] == "screenshot"
+        assert view.data["meta"] == "1 line"
+        assert view.data["duration"] == 0.25
+        assert view.data["failed"] is False
+    # TUI keeps code/diff but degrades images; the process front degrades both.
+    assert isinstance(tui.data["body"][0], UiDiff)
+    assert isinstance(tui.data["body"][1], UiText)
+    assert tui.data["body"][1].text == "a screenshot"
+    assert isinstance(gui.data["body"][0], UiDiff)
+    assert isinstance(gui.data["body"][1], UiImage)
+    assert all(isinstance(node, UiText) for node in process.data["body"])
+    assert process.data["body"][1].text == "a screenshot"
+
+    gui_control = render_inline(gui, tokens=theme.DARK)
+    gui_texts = walk_texts(gui_control)
+    assert any("-x" in text for text in gui_texts)
+    assert any("a screenshot" in text for text in gui_texts)
+    assert any(isinstance(control, ft.Image) for control in walk_controls(gui_control))
+
+    # An unknown node falls back to plain text while preserving its tone.
+    class Unknown:
+        tone = "error"
+
+        def fallback(self) -> str:
+            return "plain fallback"
+
+    fallback = node_control(Unknown())
+    assert isinstance(fallback, ft.Text)
+    assert fallback.value == "plain fallback"
+    assert fallback.color == TONE_COLORS["error"]
+
+
+@pytest.mark.anyio
+async def test_action_key_hints_and_bar_keys_follow_the_gui_keymap(tmp_path):
+    chords = {**GUI_DEFAULTS, "approve": ("ctrl+y",)}
+    app, _page, controller, host, _modes = await build_app(tmp_path, chords=chords)
+    rid = controller.runtime_order[0]
+    port = host.ports[0]
+    controller.open_workbench(rid)
+    port.push_resource("added", _approval_resource())
+    app._tick()
+    workbench = app._workbench(rid)
+    texts = walk_texts(workbench._bar_box)
+    assert any("allow (ctrl+y)" in text for text in texts)
+    assert any("deny (n)" in text for text in texts)
+    assert any("always (a)" in text for text in texts)
+
+    app._on_keyboard(key("y", ctrl=True))
+    await anyio.sleep(0.01)
+    assert port.intents[-1].action == "allow"
+    assert port.intents[-1].kind == _definition("Approval").type
+
+
+@pytest.mark.anyio
+async def test_multi_runtime_inbox_inspector_status_aggregate_with_runtime_prefix(
+    tmp_path,
+):
+    app, _page, controller, host, _modes = await build_app(tmp_path)
+    rid1 = controller.runtime_order[0]
+    port1 = host.ports[0]
+    port1.push_resource(
+        "added",
+        _approval_resource(
+            "a1", namespace="s1", question="question one"
+        ),
+    )
+    port1.push_resource(
+        "added",
+        _resource(
+            "Change",
+            "change-1",
+            namespace="s1",
+            spec={
+                "session": "s1",
+                "path": "one.py",
+                "verb": "edited",
+                "added": 1,
+                "removed": 0,
+                "patch": (),
+                "order": 1,
+            },
+            status={"turn": "1"},
+        ),
+    )
+    alpha = {
+        "id": "alpha",
+        "label": "alpha",
+        "value": "1",
+        "tone": "accent",
+        "slot": "badge",
+        "order": 5,
+    }
+    port1.push_resource(
+        "added",
+        _resource(
+            "StatusItem",
+            "alpha",
+            namespace=rid1,
+            spec=alpha,
+            status=alpha,
+        ),
+    )
+
+    second = await controller.create_runtime(new=True)
+    rid2 = second.ref.runtime
+    port2 = host.ports[1]
+    assert rid2 != rid1
+    port2.push_resource(
+        "added",
+        _approval_resource(
+            "a2", namespace="s2", question="question two", version=2
+        ),
+    )
+    port2.push_resource(
+        "added",
+        _resource(
+            "Task",
+            "t2",
+            namespace=rid2,
+            version=2,
+            spec={"command": "sleep", "cwd": "/w", "session": "s2"},
+            status={
+                "state": "running",
+                "exit_code": None,
+                "started_at": 1.0,
+                "finished_at": None,
+                "log_tail": "",
+            },
+        ),
+    )
+    beta = {
+        "id": "beta",
+        "label": "beta",
+        "value": "2",
+        "tone": "muted",
+        "slot": "segment",
+        "order": 6,
+    }
+    port2.push_resource(
+        "added",
+        _resource(
+            "StatusItem",
+            "beta",
+            namespace=rid2,
+            version=3,
+            spec=beta,
+            status=beta,
+        ),
+    )
+    app._tick()
+
+    # Inbox aggregates every runtime's inbox views with runtime-prefixed ids.
+    items = controller.inbox_views("all")
+    identities = [controller.inbox_item_id(item) for item in items]
+    assert len(items) == 3
+    assert len(set(identities)) == 3
+    assert any(identity.startswith(f"{rid1}:") for identity in identities)
+    assert any(identity.startswith(f"{rid2}:") for identity in identities)
+    assert controller.inbox_counts()["decision"] == 3
+    app._toggle_inbox()
+    app._tick()
+    inbox_texts = walk_texts(app._context_container.content)
+    assert any("question one" in text for text in inbox_texts)
+    assert any("question two" in text for text in inbox_texts)
+    assert any("task sleep" in text for text in inbox_texts)
+    assert any(rid1 in text for text in inbox_texts)
+    assert any(rid2 in text for text in inbox_texts)
+
+    target = next(
+        item
+        for item in items
+        if item.runtime == rid2
+        and item.kind == _definition("Approval").type
+    )
+    controller.open_inbox_detail(controller.inbox_item_id(target))
+    app._tick()
+    detail_texts = walk_texts(app._context_container.content)
+    assert any("question two" in text for text in detail_texts)
+    assert not any("question one" in text for text in detail_texts)
+    controller.close_inbox()
+    app._tick()
+
+    # Inspector aggregates every runtime's inspector views, prefixed by runtime.
+    app._tick()
+    inspector_texts = walk_texts(app._context_container.content)
+    assert any("one.py" in text for text in inspector_texts)
+    assert any("sleep" in text for text in inspector_texts)
+    assert any(rid1 in text for text in inspector_texts)
+    assert any(rid2 in text for text in inspector_texts)
+
+    # Status bar aggregates every runtime's status views, runtime-prefixed.
+    app._tick()
+    status_line = app._status_text.value
+    assert "alpha 1" in status_line
+    assert "beta 2" in status_line
+    assert f"{rid1}: " in status_line
+    assert f"{rid2}: " in status_line
+
+    # Bar key actions route to the runtime that owns the view.
+    before = len(port1.intents)
+    assert controller.submit_bar_key(rid2, "approve") is True
+    await anyio.sleep(0.01)
+    assert port2.intents[-1].action == "allow"
+    assert port2.intents[-1].namespace == "s2"
+    assert len(port1.intents) == before
+
+
+@pytest.mark.anyio
+async def test_front_local_state_never_enters_resources_or_intents(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    source = root / "app.py"
+    source.write_text("x = 1\n", encoding="utf-8")
+    app, _page, controller, host, _modes = await build_app(root)
+    rid = controller.runtime_order[0]
+    port = host.ports[0]
+    controller.open_workbench(rid)
+    app._tick()
+    workbench = app._workbench(rid)
+
+    # Drafts, editor buffers, notes, theme/language and workspace layout are
+    # front-local: none of them reaches the resource channel or its store.
+    workbench.editor.value = "unsubmitted draft"
+    workbench._editor_changed()
+    app._open_file(str(source.resolve()))
+    app._tick()
+    editor = app._editor_view(str(source.resolve()))
+    editor._editor.value = "x = 2\n"
+    editor._changed()
+    app._tick()
+    app._toggle_theme()
+    app._tick()
+    app.toggle_language()
+    app._tick()
+    assert port.intents == []
+    assert controller.kernel.resources(rid) == ()
+    assert controller.inbox_views() == ()
+    snapshot = controller.workspace.snapshot()
+    assert snapshot["root"]["type"] in ("pane", "split")
+    expected_path = str(source.resolve())
+    assert expected_path.replace("\\", "\\\\") in repr(snapshot)
+    assert controller.views[rid].state.draft == "unsubmitted draft"
+    assert editor.buffer.dirty is True
+
+
+def test_flet_front_has_no_legacy_panel_or_tool_view_code():
+    import importlib.util
+
+    assert importlib.util.find_spec("coco.flet.panels") is None
+    assert importlib.util.find_spec("coco.flet.inspector") is None
+    source_dir = (
+        Path(__file__).resolve().parents[1]
+        / "packages"
+        / "coco-flet"
+        / "src"
+        / "coco"
+        / "flet"
+    )
+    forbidden = (
+        "PanelRequest",
+        "PanelView",
+        "PanelSpec",
+        "PanelHost",
+        "PanelFront",
+        "PanelOption",
+        "PanelField",
+        "PanelAction",
+        "UiSpec",
+        "ToolView",
+        "tool_view_nodes",
+        "panel_surfaces",
+        "Gate",
+        "Console",
+        "open_panel(",
+        "show_panel",
+        "close_panel",
+        "submit_panel(",
+        "answer_approval(",
+        "ToolBlock",
+        "ChangeCard",
+        "state.approval",
+        "state.changes",
+        "state.tasks",
+        "state.usage_log",
+    )
+    hits = [
+        (path.name, token)
+        for path in source_dir.glob("*.py")
+        for token in forbidden
+        if token in path.read_text(encoding="utf-8")
+    ]
+    assert hits == []
+
+@pytest.mark.anyio
+async def test_notice_toast_surface_renders_as_toast_and_inline_as_record(tmp_path):
+    app, page, controller, host, _modes = await build_app(tmp_path)
+    rid = controller.runtime_order[0]
+    port = host.ports[0]
+    controller.open_workbench(rid)
+    app._tick()
+    toast_spec = {
+        "tone": "warning",
+        "text": "toast heads up",
+        "source": "demo",
+        "session": None,
+        "placement": "toast",
+        "dismissed": False,
+    }
+    toast_notice = _resource(
+        "Notice",
+        "toast-1",
+        namespace=rid,
+        version=1,
+        spec=toast_spec,
+        status=toast_spec,
+    )
+    port.push_resource("added", toast_notice)
+    app._tick()
+    toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
+    assert any(
+        "toast heads up" in text for dialog in toasts for text in walk_texts(dialog.content)
+    )
+    workbench = app._workbench(rid)
+    assert not any(
+        "toast heads up" in text for text in walk_texts(workbench._transcript)
+    )
+    # The same revision does not repeat the toast on later ticks.
+    before = len([d for d in page.dialogs if isinstance(d, ft.SnackBar)])
+    app._tick()
+    assert len([d for d in page.dialogs if isinstance(d, ft.SnackBar)]) == before
+
+    inline_spec = {
+        "tone": "warning",
+        "text": "inline heads up",
+        "source": "demo",
+        "session": None,
+        "placement": "inline",
+        "dismissed": False,
+    }
+    inline_notice = _resource(
+        "Notice",
+        "inline-1",
+        namespace=rid,
+        version=2,
+        spec=inline_spec,
+        status=inline_spec,
+    )
+    port.push_resource("added", inline_notice)
+    app._tick()
+    assert any(
+        "inline heads up" in text
+        for text in walk_texts(app._workbench(rid)._transcript)
+    )
+    labels = app._workbench(rid)._transcript.controls
+    assert labels
+
+    # The Notice inbox action is declared by its definition and sends an intent.
+    controller.open_inbox_detail(
+        controller.inbox_item_id(
+            next(
+                item
+                for item in controller.inbox_views("all")
+                if item.view.name == "inline-1"
+            )
+        )
+    )
+    app._tick()
+    inbox_bar = controller.inbox_view(
+        controller.inbox_item_id(
+            next(
+                item
+                for item in controller.inbox_views("all")
+                if item.view.name == "inline-1"
+            )
+        )
+    )
+    assert inbox_bar is not None
+    dismiss = next(
+        action
+        for action in inbox_bar.view.data["actions"]
+        if action["name"] == "dismiss"
+    )
+    controller.trigger_action(rid, inbox_bar, dismiss)
+    await anyio.sleep(0.01)
+    assert port.intents[-1].action == "dismiss"
+    assert port.intents[-1].kind == _definition("Notice").type
+

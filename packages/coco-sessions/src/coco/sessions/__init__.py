@@ -44,7 +44,7 @@ import msgspec
 
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.errors import CocoError
+from coco.api.errors import CocoError, ContractViolation
 from coco.api.models import (
     ContentPart,
     Event,
@@ -55,6 +55,7 @@ from coco.api.models import (
 )
 from coco.api.plugin import Plugin, StoreSlot
 from coco.api.sessions import SessionInfo, Sessions
+from coco.sessions.resources import SessionController
 
 #: The id a chat entry (``coco agent`` / ``coco chat``) starts with before the
 #: store module names the session: a session that already carries a real id is
@@ -68,6 +69,9 @@ _PLACEHOLDER = "cli"
 #: coming back (``load`` and ``latest``). Both carry ``{"id": ...}``.
 SESSION_BEGUN = "sessions.begun"
 SESSION_LOADED = "sessions.loaded"
+#: Emitted after any mutation that changes the picker's projection (a landing,
+#: a reservation, a rename, a deletion); the resource controller refreshes on it.
+SESSIONS_CHANGED = "sessions.changed"
 
 #: Ids are opaque uuid4 hex: uniqueness is probabilistic in the 128-bit space,
 #: with the begin line's exclusive create as the deterministic backstop.
@@ -414,8 +418,9 @@ def _messages(
 
 class _Fold(NamedTuple):
     """One file folded: the conversation's messages, the stamp of the last
-    turn or compact line, the decodable line count, and optional project and
-    model metadata carried by the latest conversation line."""
+    turn or compact line, the decodable line count, optional project/model
+    metadata carried by the latest conversation line, and an optional title
+    override landed by a rename."""
 
     messages: list[Message]
     updated: str | None
@@ -423,6 +428,7 @@ class _Fold(NamedTuple):
     project: str = ""
     cwd: str = ""
     model: str = ""
+    title: str = ""
 
 
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
@@ -456,6 +462,7 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
     project = ""
     cwd = ""
     model = ""
+    title = ""
     # The asset directory is keyed by the file's stem, so a renamed transcript
     # looks for assets under its new name and degrades the images it cannot
     # find -- the "filename is the id" rule, applied to its sidecar directory.
@@ -469,6 +476,10 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
             )
         elif kind == "compact":
             messages = _messages(line.get("messages"), assets_dir, resolve_assets=resolve_assets)
+        elif kind == "title":
+            raw_title = line.get("title")
+            if isinstance(raw_title, str) and raw_title:
+                title = raw_title
         stamp = line.get("updated")
         if kind in ("turn", "compact") and isinstance(stamp, str) and stamp:
             updated = stamp
@@ -482,7 +493,7 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
                 cwd = raw_cwd
             if isinstance(raw_model, str):
                 model = raw_model
-    return _Fold(messages, updated, lines, project, cwd, model)
+    return _Fold(messages, updated, lines, project, cwd, model, title)
 
 
 def _append(path: Path, line: dict[str, Any]) -> None:
@@ -529,6 +540,7 @@ class SessionStore(Plugin):
     provides = ((Sessions, "sessions"),)
     config_spec = SessionsConfig
     stores = (StoreSlot("sessions", "data"),)
+    resource_files = ("resources/session.yaml",)
 
     def __init__(self) -> None:
         #: The store's directory once setup resolved it: the core's grant,
@@ -540,6 +552,8 @@ class SessionStore(Plugin):
         #: emit, so every caller of the store lands in the record.
         self._ctx: Context | None = None
         self._live_map: dict[str, _Live] = {}
+        #: The ``Session`` resource controller once setup registered it.
+        self._resources: SessionController | None = None
         #: Picker lines, memoized against each file's size and mtime. The
         #: listing runs on every landing (the retention pass) as well as in
         #: the picker, and a fold costs the file's bytes; the one file that
@@ -558,6 +572,18 @@ class SessionStore(Plugin):
         else:
             self._granted = ctx.store("sessions")
             _carry_over(self._granted)
+        owner = ctx.plugin or "sessions"
+        controller = SessionController(self, ctx, f"{owner}/Session")
+        ctx.register_resource_controller("Session", controller)
+        self._resources = controller
+
+        async def refresh_resources(event: Event) -> None:
+            del event
+            await controller.sync()
+
+        with contextlib.suppress(ContractViolation):
+            ctx.subscribe(refresh_resources, kinds=(SESSIONS_CHANGED,), name="session-resources")
+        controller.kick()
 
     @property
     def _dir(self) -> Path:
@@ -580,6 +606,7 @@ class SessionStore(Plugin):
         if session.id != _PLACEHOLDER:
             _segment(session.id)
             self._emit(SESSION_BEGUN, session.id)
+            self._notify_resources()
             return
         session.id = self._new_id()
         # The begin line is written exclusively ("xb"): two processes racing
@@ -606,6 +633,53 @@ class SessionStore(Plugin):
             break
         self._live_map[session.id] = _Live(messages=0, lines=1)
         self._emit(SESSION_BEGUN, session.id)
+        self._notify_resources()
+
+    def begin_new(self) -> str:
+        """Reserve a fresh session on disk and return its id.
+
+        The resource controller's ``new`` action names a new conversation
+        without owning the in-memory transcript the drive holds; the driver
+        observes the resulting ``sessions.new`` event and switches to this id.
+        """
+        session = Session(id=_PLACEHOLDER)
+        self.begin(session)
+        return session.id
+
+    def rename(self, session_id: str, title: str) -> None:
+        """Persist a title override for one stored session.
+
+        The title lands as its own append-only line, so older readers keep
+        folding the transcript and the listing shows the chosen name instead
+        of the first user message.
+        """
+        _segment(session_id)
+        cleaned = title.strip()
+        if not cleaned:
+            raise ValueError("session title must not be empty")
+        path = self._dir / f"{session_id}.jsonl"
+        if not path.is_file():
+            raise ValueError(f"no stored session {session_id!r}")
+        _append(path, {"kind": "title", "title": cleaned})
+        live = self._live_map.get(session_id)
+        if live is not None:
+            live.lines += 1
+        self._summaries.pop(session_id, None)
+        self._notify_resources()
+
+    def set_compacting(self, session_id: str, active: bool) -> None:
+        """Mark one session's projection as background-compacting."""
+        if self._resources is not None:
+            self._resources.set_compacting(session_id, active)
+
+    async def sync_resources(self) -> None:
+        """Refresh the ``Session`` resources from the store now."""
+        if self._resources is not None:
+            await self._resources.sync()
+
+    def _notify_resources(self) -> None:
+        if self._ctx is not None:
+            self._ctx.try_emit(Event(kind=SESSIONS_CHANGED, detail={}))
 
     def _emit(self, kind: str, session_id: str) -> None:
         """One lifecycle event, best-effort: a bus that refuses must never
@@ -671,6 +745,8 @@ class SessionStore(Plugin):
         live.messages = len(session.messages)
         live.lines += 1
         self._prune(exclude=session.id)
+        self._summaries.pop(session.id, None)
+        self._notify_resources()
 
     def fork(self, source: Session) -> Session:
         """Branch a conversation: a fresh stored session carrying its history.
@@ -722,6 +798,7 @@ class SessionStore(Plugin):
         shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
         self._live_map.pop(session_id, None)
         self._summaries.pop(session_id, None)
+        self._notify_resources()
 
     def list_sessions(self) -> tuple[SessionInfo, ...]:
         """Every stored session, newest first.
@@ -779,7 +856,7 @@ class SessionStore(Plugin):
         if fold.updated is not None:
             info = SessionInfo(
                 id=entry.stem,
-                title=_title(fold.messages),
+                title=fold.title or _title(fold.messages),
                 updated=fold.updated,
                 turns=sum(1 for m in fold.messages if m.role == "user"),
                 project=fold.project,

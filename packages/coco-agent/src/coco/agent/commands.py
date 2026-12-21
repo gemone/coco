@@ -33,6 +33,19 @@ _LISTING_SPEC = ModelSpec(id="(listing)")
 #: provider-defined, so no fixed vocabulary can name "unset" safely.
 _CLEAR = "-"
 
+#: The runtime's built-in slash commands the drive and front dispatch without a
+#: plugin command: projected as ``Command`` resources alongside plugin commands.
+RUNTIME_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("model", "switch the model, or pick one"),
+    ("profile", "switch the active profile (restarts the session)"),
+    ("changes", "review the files changed this turn"),
+    ("reload", "reload config and credentials"),
+    ("new", "start a fresh session"),
+    ("sessions", "list, switch or start saved sessions"),
+    ("compact", "fold old turns into a summary"),
+    ("quit", "leave the session"),
+)
+
 
 class ToolsCommand:
     """``/tools``: the toolset the model may call, one line per tool."""

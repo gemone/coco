@@ -1,0 +1,46 @@
+kind: Turn
+scope: session
+retention: ephemeral
+spec: {}
+status:
+  session: {type: text, default: ""}
+  state:
+    type: enum
+    values: [idle, thinking, streaming, retrying, tool_running, waiting_approval, done, error, stopped]
+    default: idle
+  model: {type: text, default: ""}
+  started_at: {type: timestamp, nullable: true, default: null}
+  retry:
+    type: section
+    fields:
+      reason: {type: text, default: ""}
+      attempt: {type: int, default: 0}
+  rounds: {type: int, default: 0}
+  model_calls: {type: int, default: 0}
+  tool_calls: {type: int, default: 0}
+  error:
+    type: section
+    fields:
+      category: {type: text, default: ""}
+      text: {type: text, default: ""}
+  closing: {type: bool, default: false}
+views:
+  status:
+    surface: status
+    component: status
+    label: state
+    value: "{status.state}"
+    tone: neutral
+    slot: segment
+    order: 3
+  inbox:
+    surface: inbox
+    component: inbox
+    when: {path: status.state, equals: error}
+    category: failed
+    title: turn failed
+    summary: "{status.error.category}"
+    detail: "{status.error.text}"
+    actions: []
+actions:
+  cancel: {label: cancel, tone: warning}

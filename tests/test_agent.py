@@ -20,7 +20,7 @@ import pluggy
 import pytest
 from msgspec.structs import replace
 from coco.agent.bridge import Bridge
-from coco.agent.capabilities import Console, Gate, Loop, Toolset
+from coco.agent.capabilities import ApprovalSeat, DriverChannel, Loop, Toolset
 from coco.agent.cli import register
 from coco.agent.commands import BuiltinCommands
 from coco.agent.loop import AgentLoop, _approval_preview
@@ -748,41 +748,29 @@ async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home
     assert "unrelated" not in session["extra"], "only Model adapters are injected"
 
 
-async def test_the_agent_injects_its_panels_ahead_of_the_front(coco_home, monkeypatch):
-    """``_run`` injects ``agent-panels`` as a driver extra right before the
-    front -- the gate asks for the approval panel -- unless the profile
-    already lists the plugin, or the front is the line front, which has no
-    panel surface. The plan keeps insertion order, so the panels set up
-    before the front reads them."""
+async def test_the_agent_injects_only_the_front_not_a_panel_plugin(coco_home, monkeypatch):
+    """``_run`` injects the discovered Model adapters and the front plugin;
+    views are projected from resource definitions, so no panel plugin joins
+    the plan."""
     from coco.agent import cli as agent_cli
-    from coco.agent.panels import AgentPanels
 
     class Adapter(Plugin):
         provides = ((Model, "adapter"),)
 
     installed = {"adapter": entry("adapter", Adapter)}
     sessions: list[dict[str, Any]] = []
-    listed: list[str] = []
 
     async def fake_run_session(config, *, profile=None, drive=None, extra=None):
         sessions.append({"extra": dict(extra or {})})
 
     monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
-    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: list(listed))
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: [])
     monkeypatch.setattr(agent_cli, "run_session", fake_run_session)
 
     await agent_cli._run("agent")
-    extra = sessions[0]["extra"]
-    assert list(extra) == ["adapter", "agent-panels", "ui:ChatUI"]
-    assert extra["agent-panels"].cls is AgentPanels
-    assert extra["agent-panels"].dist == "coco-agent"
-
-    listed.append("agent-panels")  # the profile's own listing wins: no second key
-    await agent_cli._run("agent")
-    assert list(sessions[1]["extra"]) == ["adapter", "ui:ChatUI"]
-
-    await agent_cli._run("agent", ui=agent_cli.LineUI)  # no surface, no panels
-    assert list(sessions[2]["extra"]) == ["adapter", "ui:LineUI"]
+    assert list(sessions[0]["extra"]) == ["adapter", "ui:ChatUI"]
+    await agent_cli._run("agent", ui=agent_cli.LineUI)
+    assert list(sessions[1]["extra"]) == ["adapter", "ui:LineUI"]
 
 
 def test_provider_injection_falls_back_to_the_config_default_profile(coco_home, monkeypatch):
@@ -903,23 +891,21 @@ class GreetCommands(CommandPlugin):
         return (GreetCommand(),)
 
 
-class RecordingConsole(Plugin, Console):
-    """Provides ``Console``: replays scripted lines and records what the drive
-    reports, so the dispatch is observable without a front. It also implements
-    the panel front extension the drive probes for, so the panels the drive
-    opens and the history replays are observable the same way."""
+class RecordingChannel(Plugin, DriverChannel):
+    """Provides ``DriverChannel``: replays scripted lines and records what the
+    drive reports, so the dispatch is observable without a front; history
+    replays are recorded too."""
 
-    provides = ((Console, "recording"),)
+    provides = ((DriverChannel, "recording"),)
     lines: ClassVar[list[str]] = []
     reports: ClassVar[list[str]] = []
     models: ClassVar[list[str | None]] = []
     reviews: ClassVar[list[bool]] = []
     refreshes: ClassVar[int] = 0
     history: ClassVar[list[list[Message]]] = []
-    panels: ClassVar[list[str]] = []
 
     async def setup(self, ctx):
-        ctx.provide(Console, "recording", self)
+        ctx.provide(DriverChannel, "recording", self)
 
     async def receive(self):
         return self.lines.pop(0) if self.lines else None
@@ -929,38 +915,29 @@ class RecordingConsole(Plugin, Console):
     async def wait_cancel(self): ...
 
     def report(self, text):
-        RecordingConsole.reports.append(text)
+        RecordingChannel.reports.append(text)
 
     def set_model(self, selection):
-        RecordingConsole.models.append(selection)
+        RecordingChannel.models.append(selection)
 
     def set_review(self, enabled):
-        RecordingConsole.reviews.append(enabled)
+        RecordingChannel.reviews.append(enabled)
 
     def refresh_models(self):
-        RecordingConsole.refreshes += 1
+        RecordingChannel.refreshes += 1
 
     def load_history(self, messages):
-        RecordingConsole.history.append(list(messages))
-
-    def open_panel(self, name) -> bool:
-        RecordingConsole.panels.append(name)
-        return True
+        RecordingChannel.history.append(list(messages))
 
 
-class ListingConsole(RecordingConsole):
-    """Provides ``Console``: a front shaped like the line front -- it speaks
-    the panel protocol but has no surface to open one on, so the drive's
-    numbered list is what the user gets."""
+class ListingChannel(RecordingChannel):
+    """Provides ``DriverChannel``: a front shaped like the line front, so the
+    drive's numbered session list is what the user gets."""
 
-    provides = ((Console, "listing"),)
+    provides = ((DriverChannel, "listing"),)
 
     async def setup(self, ctx):
-        ctx.provide(Console, "listing", self)
-
-    def open_panel(self, name) -> bool:
-        RecordingConsole.panels.append(name)
-        return False
+        ctx.provide(DriverChannel, "listing", self)
 
 
 class QuietLoop(Plugin, Loop):
@@ -980,13 +957,13 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
     and reports the returned line; an unknown name lists the whole set."""
     from coco.agent.cli import _drive
 
-    RecordingConsole.lines = ["/greet there", "/nope"]
-    RecordingConsole.reports = []
-    RecordingConsole.models = []
-    RecordingConsole.refreshes = 0
+    RecordingChannel.lines = ["/greet there", "/nope"]
+    RecordingChannel.reports = []
+    RecordingChannel.models = []
+    RecordingChannel.refreshes = 0
     found = {
         "greet": entry("greet", GreetCommands),
-        "console": entry("console", RecordingConsole),
+        "console": entry("console", RecordingChannel),
         "quiet-loop": entry("quiet-loop", QuietLoop),
     }
     plan = solve(list(found), found, AppConfig(), TEST_PROFILE)
@@ -995,7 +972,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
         await asm.setup_all()
         await _drive(ctx)
 
-    assert RecordingConsole.reports == [
+    assert RecordingChannel.reports == [
         "hello there",
         "unknown command /nope; commands: compact, greet, model, new, quit, reload, sessions",
     ]
@@ -1010,7 +987,7 @@ async def test_config_renders_the_merged_snapshot(coco_home):
         coco_home / "config.yaml",
         {
             "core": {"profile": "agent"},
-            "select": {"Console": "ui"},
+            "select": {"DriverChannel": "ui"},
             "auto-review": {"enabled": False, "instructions": "never allow /etc"},
             "compaction": {"keep_turns": 2},
         },
@@ -1022,7 +999,7 @@ async def test_config_renders_the_merged_snapshot(coco_home):
         "core:\n"
         "  profile: agent\n"
         "select:\n"
-        "  Console: ui\n"
+        "  DriverChannel: ui\n"
         "auto-review:\n"
         "  enabled: false\n"
         "  instructions: never allow /etc\n"
@@ -1053,7 +1030,7 @@ async def test_the_drive_reports_review_enabled(coco_home, monkeypatch):
         extra={"auto-review": entry("auto-review", AutoReview)},
     )
 
-    assert RecordingConsole.reviews == [True]
+    assert RecordingChannel.reviews == [True]
 
 
 async def test_the_drive_reports_review_disabled(coco_home, monkeypatch):
@@ -1071,7 +1048,7 @@ async def test_the_drive_reports_review_disabled(coco_home, monkeypatch):
         extra={"auto-review": entry("auto-review", AutoReview)},
     )
 
-    assert RecordingConsole.reviews == [False]
+    assert RecordingChannel.reviews == [False]
 
 
 async def test_the_drive_reports_review_off_without_a_reviewer(coco_home, monkeypatch):
@@ -1081,7 +1058,7 @@ async def test_the_drive_reports_review_off_without_a_reviewer(coco_home, monkey
 
     await run_drive([], config=config, monkeypatch=monkeypatch)
 
-    assert RecordingConsole.reviews == [False]
+    assert RecordingChannel.reviews == [False]
 
 
 class RecordingLoop(Plugin, Loop):
@@ -1139,7 +1116,7 @@ async def run_drive(
     store: bool = False,
     loop_plugin: type[Plugin] = RecordingLoop,
     extra: Mapping[str, Discovered] | None = None,
-    console: type[Plugin] = RecordingConsole,
+    console: type[Plugin] = RecordingChannel,
 ) -> None:
     """One drive over a recording console and an echo adapter.
 
@@ -1153,7 +1130,7 @@ async def run_drive(
     exercising the turn's interrupt path, ``extra`` joins further plugins
     (a fake ``session_context`` implementation, for the ``/compact`` tests),
     and ``console`` swaps the recording console for a front shaped otherwise
-    (``ListingConsole``, the line front).
+    (``ListingChannel``, the line front).
     """
     from coco.agent import cli as agent_cli
 
@@ -1165,13 +1142,12 @@ async def run_drive(
             raise step
         return step
 
-    RecordingConsole.lines = lines
-    RecordingConsole.reports = []
-    RecordingConsole.models = []
-    RecordingConsole.reviews = []
-    RecordingConsole.refreshes = 0
-    RecordingConsole.history = []
-    RecordingConsole.panels = []
+    RecordingChannel.lines = lines
+    RecordingChannel.reports = []
+    RecordingChannel.models = []
+    RecordingChannel.reviews = []
+    RecordingChannel.refreshes = 0
+    RecordingChannel.history = []
     RecordingLoop.turns = []
     RecordingLoop.messages = []
     monkeypatch.setattr(agent_cli, "load", scripted_load)
@@ -1190,24 +1166,24 @@ async def run_drive(
         await agent_cli._drive(ctx, new=new, resume=resume, resume_latest=resume_latest)
 
 
-class TerminalConsole(RecordingConsole):
+class TerminalChannel(RecordingChannel):
     """A front shaped like ``coco agent``: it has a terminal surface."""
 
-    provides = ((Console, "terminal"),)
+    provides = ((DriverChannel, "terminal"),)
     interactive = True
 
     async def setup(self, ctx):
-        ctx.provide(Console, "terminal", self)
+        ctx.provide(DriverChannel, "terminal", self)
 
 
-class LineConsole(RecordingConsole):
+class LineChannel(RecordingChannel):
     """A front shaped like ``coco chat``: no terminal surface."""
 
-    provides = ((Console, "line"),)
+    provides = ((DriverChannel, "line"),)
     interactive = False
 
     async def setup(self, ctx):
-        ctx.provide(Console, "line", self)
+        ctx.provide(DriverChannel, "line", self)
 
 
 class QuotaLoop(RecordingLoop):
@@ -1231,10 +1207,10 @@ async def test_a_quota_failure_keeps_the_terminal_front_open(coco_home, monkeypa
         config=model_config(("local", "fast", "echo", "wire-fast")),
         monkeypatch=monkeypatch,
         loop_plugin=QuotaLoop,
-        console=TerminalConsole,
+        console=TerminalChannel,
     )
 
-    assert RecordingConsole.reports == ["(openai: 429 quota)"]
+    assert RecordingChannel.reports == ["(openai: 429 quota)"]
 
 
 async def test_a_quota_failure_still_exits_line_mode(coco_home, monkeypatch):
@@ -1247,7 +1223,7 @@ async def test_a_quota_failure_still_exits_line_mode(coco_home, monkeypatch):
             config=model_config(("local", "fast", "echo", "wire-fast")),
             monkeypatch=monkeypatch,
             loop_plugin=QuotaLoop,
-            console=LineConsole,
+            console=LineChannel,
         )
 
 
@@ -1258,7 +1234,7 @@ async def test_a_message_with_no_model_selected_is_reported_and_runs_no_turn(coc
         ["hi"], config=model_config(("local", "fast", "echo", "wire-fast")), monkeypatch=monkeypatch
     )
 
-    assert RecordingConsole.reports == [
+    assert RecordingChannel.reports == [
         "no model selected — run /model <provider>/<model>"
     ]
     assert RecordingLoop.turns == [], "no session message was appended, no turn ran"
@@ -1272,7 +1248,7 @@ async def test_the_remembered_selection_is_restored_and_used(coco_home, monkeypa
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch)
 
-    assert RecordingConsole.models == ["local/fast"]
+    assert RecordingChannel.models == ["local/fast"]
     [(_, messages, wire)] = RecordingLoop.turns
     assert (messages, wire) == (1, "wire-fast")
 
@@ -1289,7 +1265,7 @@ async def test_a_text_only_turn_keeps_the_bare_string_content(coco_home, monkeyp
     [user] = messages
     assert user.content == "hi"
     assert user.images == ()
-    assert RecordingConsole.reports == []
+    assert RecordingChannel.reports == []
 
 
 #: Magic bytes only: attachment loading sniffs the header, so a header is a PNG.
@@ -1313,7 +1289,7 @@ async def test_an_at_path_attachment_reaches_the_loop(coco_home, monkeypatch, tm
     assert isinstance(part, ImagePart)
     assert (part.media_type, part.name) == ("image/png", "shot.png")
     assert base64.b64decode(part.data) == PNG_BYTES
-    assert RecordingConsole.reports == []
+    assert RecordingChannel.reports == []
 
 
 async def test_a_missing_or_invalid_attachment_is_reported_and_runs_no_turn(
@@ -1328,11 +1304,11 @@ async def test_a_missing_or_invalid_attachment_is_reported_and_runs_no_turn(
     bogus.write_text("this is not an image")
 
     await run_drive([f"look @{missing}"], config=config, monkeypatch=monkeypatch)
-    assert RecordingConsole.reports == [f"(no such file: {missing})"]
+    assert RecordingChannel.reports == [f"(no such file: {missing})"]
     assert RecordingLoop.turns == []
 
     await run_drive([f"look @{bogus}"], config=config, monkeypatch=monkeypatch)
-    [report] = RecordingConsole.reports
+    [report] = RecordingChannel.reports
     assert "not a supported image" in report
     assert RecordingLoop.turns == []
 
@@ -1435,13 +1411,13 @@ async def test_a_model_without_vision_capability_gets_a_notice(coco_home, monkey
     )
 
     await run_drive([f"look @{image}"], config=without, monkeypatch=monkeypatch)
-    assert RecordingConsole.reports == [
+    assert RecordingChannel.reports == [
         "(model local/fast does not declare vision support; sending image anyway)"
     ]
     assert len(RecordingLoop.turns) == 1
 
     await run_drive([f"look @{image}"], config=with_vision, monkeypatch=monkeypatch)
-    assert RecordingConsole.reports == []
+    assert RecordingChannel.reports == []
     assert len(RecordingLoop.turns) == 1
 
 
@@ -1453,8 +1429,8 @@ async def test_an_unknown_remembered_selection_is_cleared(coco_home, monkeypatch
 
     await run_drive([], config=config, monkeypatch=monkeypatch)
 
-    assert RecordingConsole.reports == []
-    assert RecordingConsole.models == []
+    assert RecordingChannel.reports == []
+    assert RecordingChannel.models == []
     assert read_selection() is None
 
 
@@ -1466,8 +1442,8 @@ async def test_a_broken_catalogue_keeps_the_remembered_selection(coco_home, monk
 
     await run_drive([], config=broken, monkeypatch=monkeypatch)
 
-    assert RecordingConsole.reports == []
-    assert RecordingConsole.models == []
+    assert RecordingChannel.reports == []
+    assert RecordingChannel.models == []
     assert read_selection() == "local/fast"
 
 
@@ -1480,11 +1456,11 @@ async def test_reload_reports_a_broken_catalogue_and_keeps_the_selection(coco_ho
 
     await run_drive(["/reload"], config=before, more_configs=[broken], monkeypatch=monkeypatch)
 
-    assert len(RecordingConsole.reports) == 1
-    assert "cannot read the model catalogue" in RecordingConsole.reports[0]
+    assert len(RecordingChannel.reports) == 1
+    assert "cannot read the model catalogue" in RecordingChannel.reports[0]
     assert read_selection() == "local/fast"
-    assert RecordingConsole.models == ["local/fast"]
-    assert RecordingConsole.refreshes >= 1
+    assert RecordingChannel.models == ["local/fast"]
+    assert RecordingChannel.refreshes >= 1
 
 
 async def test_model_switches_without_ending_the_session(coco_home, monkeypatch):
@@ -1503,8 +1479,8 @@ async def test_model_switches_without_ending_the_session(coco_home, monkeypatch)
         monkeypatch=monkeypatch,
     )
 
-    assert RecordingConsole.models == ["local/fast", "local/slow"]
-    assert RecordingConsole.refreshes >= 1
+    assert RecordingChannel.models == ["local/fast", "local/slow"]
+    assert RecordingChannel.refreshes >= 1
     [(session, first, wire_first), (same_session, second, wire_second)] = RecordingLoop.turns
     assert session == same_session, "a switch never replaces the session"
     assert (first, wire_first) == (1, "wire-slow")
@@ -1525,9 +1501,9 @@ async def test_an_invalid_model_switch_keeps_the_old_selection(coco_home, monkey
         monkeypatch=monkeypatch,
     )
 
-    assert len(RecordingConsole.reports) == 1
-    assert "unknown model 'ghost/x'" in RecordingConsole.reports[0]
-    assert RecordingConsole.models == ["local/fast"]
+    assert len(RecordingChannel.reports) == 1
+    assert "unknown model 'ghost/x'" in RecordingChannel.reports[0]
+    assert RecordingChannel.models == ["local/fast"]
     assert [wire for _, _, wire in RecordingLoop.turns] == ["wire-fast"]
     assert read_selection() == "local/fast"
 
@@ -1540,8 +1516,8 @@ async def test_a_model_type_that_is_not_installed_is_reported(coco_home, monkeyp
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch)
 
-    assert RecordingConsole.reports == ["provider type 'nowhere' is not installed"]
-    assert RecordingConsole.models == ["local/fast"]
+    assert RecordingChannel.reports == ["provider type 'nowhere' is not installed"]
+    assert RecordingChannel.models == ["local/fast"]
     assert RecordingLoop.turns == []
 
 
@@ -1550,8 +1526,8 @@ async def test_a_bare_model_line_prints_usage_and_selects_nothing(coco_home, mon
         ["/model"], config=model_config(("local", "fast", "echo", "wire-fast")), monkeypatch=monkeypatch
     )
 
-    assert RecordingConsole.reports == ["usage: /model <provider>/<model>"]
-    assert RecordingConsole.models == []
+    assert RecordingChannel.reports == ["usage: /model <provider>/<model>"]
+    assert RecordingChannel.models == []
     assert RecordingLoop.turns == []
 
 
@@ -1564,7 +1540,7 @@ async def test_reload_reresolves_the_current_selection(coco_home, monkeypatch):
 
     await run_drive(["/reload", "hi"], config=before, more_configs=[after], monkeypatch=monkeypatch)
 
-    assert RecordingConsole.reports == ["reloaded; model local/fast is configured"]
+    assert RecordingChannel.reports == ["reloaded; model local/fast is configured"]
     assert [wire for _, _, wire in RecordingLoop.turns] == ["wire-new"]
     assert read_selection() == "local/fast"
 
@@ -1578,11 +1554,11 @@ async def test_reload_drops_a_selection_that_no_longer_resolves(coco_home, monke
 
     await run_drive(["/reload"], config=before, more_configs=[after], monkeypatch=monkeypatch)
 
-    assert RecordingConsole.reports == [
+    assert RecordingChannel.reports == [
         "model 'local/fast' is no longer configured; run /model <provider>/<model>"
     ]
-    assert RecordingConsole.models == ["local/fast", None]
-    assert RecordingConsole.refreshes >= 1
+    assert RecordingChannel.models == ["local/fast", None]
+    assert RecordingChannel.refreshes >= 1
     assert read_selection() is None
     assert RecordingLoop.turns == []
 
@@ -1600,7 +1576,7 @@ async def test_reload_reports_a_config_error_and_keeps_the_selection(coco_home, 
         monkeypatch=monkeypatch,
     )
 
-    assert RecordingConsole.reports == ["(config went boom)"]
+    assert RecordingChannel.reports == ["(config went boom)"]
     assert read_selection() == "local/fast"
 
 
@@ -1612,8 +1588,8 @@ async def test_reload_without_a_selection_says_so(coco_home, monkeypatch):
         monkeypatch=monkeypatch,
     )
 
-    assert RecordingConsole.reports == ["reloaded; no model selected"]
-    assert RecordingConsole.models == []
+    assert RecordingChannel.reports == ["reloaded; no model selected"]
+    assert RecordingChannel.models == []
     assert RecordingLoop.turns == []
 
 
@@ -1661,7 +1637,7 @@ async def test_the_latest_session_resumes_by_default(coco_home, monkeypatch, tmp
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True)
 
-    assert RecordingConsole.reports == ["resumed seed01 — hello there"]
+    assert RecordingChannel.reports == ["resumed seed01 — hello there"]
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (3, "wire-fast"), "2 stored messages + the new question"
 
@@ -1676,7 +1652,7 @@ async def test_the_new_flag_starts_a_fresh_session(coco_home, monkeypatch, tmp_p
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, new=True)
 
-    assert RecordingConsole.reports == []
+    assert RecordingChannel.reports == []
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (1, "wire-fast")
 
@@ -1694,7 +1670,7 @@ async def test_the_agent_entry_starts_fresh_without_resuming(coco_home, monkeypa
         ["hi"], config=config, monkeypatch=monkeypatch, store=True, resume_latest=False
     )
 
-    assert RecordingConsole.reports == [], "no resumed notice"
+    assert RecordingChannel.reports == [], "no resumed notice"
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (1, "wire-fast"), "the fresh session starts empty"
 
@@ -1714,9 +1690,9 @@ async def test_new_begins_a_fresh_session_mid_drive(coco_home, monkeypatch, tmp_
     [(first, count_one, _), (second, count_two, _)] = RecordingLoop.turns
     assert first != second, "the second turn ran on a different session object"
     assert (count_one, count_two) == (1, 1), "the new session starts empty"
-    [notice] = RecordingConsole.reports
+    [notice] = RecordingChannel.reports
     assert notice.startswith("new session ")
-    assert RecordingConsole.history[-1] == [], "the transcript was cleared"
+    assert RecordingChannel.history[-1] == [], "the transcript was cleared"
 
 
 async def test_the_resume_flag_loads_by_id_prefix(coco_home, monkeypatch, tmp_path):
@@ -1730,7 +1706,7 @@ async def test_the_resume_flag_loads_by_id_prefix(coco_home, monkeypatch, tmp_pa
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, resume="seed01")
 
-    assert RecordingConsole.reports == ["resumed seed01 — first session opener"]
+    assert RecordingChannel.reports == ["resumed seed01 — first session opener"]
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (2, "wire-fast")
 
@@ -1745,25 +1721,22 @@ async def test_an_unknown_resume_prefix_reports_and_starts_fresh(coco_home, monk
 
     await run_drive(["hi"], config=config, monkeypatch=monkeypatch, store=True, resume="ghost")
 
-    assert RecordingConsole.reports == ["no session starts with 'ghost'"]
+    assert RecordingChannel.reports == ["no session starts with 'ghost'"]
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 1, "the fresh session carries no history"
 
 
-async def test_a_valueless_resume_hands_the_choice_to_the_front(coco_home, monkeypatch, tmp_path):
-    """``--resume`` with no value opens the sessions panel instead of loading:
-    the front is asked for the panel by name and decides how -- the panel on
-    a tty, the numbered list where there is no panel surface -- and the
-    session starts fresh until a row is chosen. The panel reads the store
-    itself; the drive hands over no list."""
+async def test_a_valueless_resume_lists_the_stored_sessions(coco_home, monkeypatch, tmp_path):
+    """``--resume`` with no value lists the numbered stored sessions and
+    starts fresh: the picker itself is a projected ``Session`` resource the
+    front opens, while the drive stays mode-agnostic."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
     await seed_session(tmp_path, "seed01", "hello there")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
     await run_drive([], config=config, monkeypatch=monkeypatch, store=True, resume="")
 
-    assert RecordingConsole.panels == ["sessions"], "the panel was asked for once at startup"
-    assert RecordingConsole.reports == [], "the front owns the rendering"
+    assert RecordingChannel.reports == ["1. seed01  hello there (1 turn)"]
     assert RecordingLoop.turns == []
 
 
@@ -1776,14 +1749,13 @@ async def test_a_sessions_line_without_the_store_reports_the_plugin(coco_home, m
         monkeypatch=monkeypatch,
     )
 
-    assert RecordingConsole.reports == ["sessions plugin is not in this profile"]
-    assert RecordingConsole.panels == []
+    assert RecordingChannel.reports == ["sessions plugin is not in this profile"]
 
 
-async def test_a_bare_sessions_line_opens_the_panel_by_name(coco_home, monkeypatch, tmp_path):
-    """``/sessions`` with no argument: the front is asked for the ``sessions``
-    panel by name -- the panel lists the store itself, so nothing crosses but
-    the name -- and the drive reports nothing of its own."""
+async def test_a_bare_sessions_line_lists_the_stored_sessions(coco_home, monkeypatch, tmp_path):
+    """``/sessions`` with no argument reports the numbered rows: the Session
+    resources drive the interactive picker, and this listing is the
+    mode-agnostic fallback."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
     await seed_session(tmp_path, "seed01", "first opener")
     await seed_session(tmp_path, "seed02", "second opener")
@@ -1791,26 +1763,26 @@ async def test_a_bare_sessions_line_opens_the_panel_by_name(coco_home, monkeypat
 
     await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True)
 
-    assert RecordingConsole.panels == ["sessions"]
-    assert RecordingConsole.reports == ["resumed seed02 — second opener"], "the panel owns the rows"
+    assert RecordingChannel.reports == [
+        "resumed seed02 — second opener",
+        "1. seed02  second opener (1 turn)\n2. seed01  first opener (1 turn)",
+    ]
 
 
-async def test_a_bare_sessions_line_lists_the_rows_where_no_panel_can_open(
+async def test_a_sessions_listing_stays_mode_agnostic(
     coco_home, monkeypatch, tmp_path
 ):
-    """A front that speaks the panel protocol but has no surface to open one
-    on -- the line front -- answers False, and the drive lists the sessions
-    itself: every stored session, newest first, numbered with the ids the
-    ``/sessions <id>`` switch needs, as a report."""
+    """The listing fallback does not depend on a front surface: every stored
+    session is listed newest first, numbered with the ids the
+    ``/sessions <id>`` switch needs."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
     await seed_session(tmp_path, "seed01", "first opener")
     await seed_session(tmp_path, "seed02", "second opener", "and more")
     config = model_config(("local", "fast", "echo", "wire-fast"))
 
-    await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True, console=ListingConsole)
+    await run_drive(["/sessions"], config=config, monkeypatch=monkeypatch, store=True, console=ListingChannel)
 
-    assert RecordingConsole.panels == ["sessions"], "the front was asked first"
-    [resumed, report] = RecordingConsole.reports
+    [resumed, report] = RecordingChannel.reports
     assert resumed == "resumed seed02 — second opener", "the latest session resumes as usual"
     assert report == "1. seed02  second opener (2 turns)\n2. seed01  first opener (1 turn)"
 
@@ -1826,10 +1798,10 @@ async def test_a_sessions_switch_rebinds_the_session(coco_home, monkeypatch, tmp
 
     await run_drive(["/sessions seed01", "hi"], config=config, monkeypatch=monkeypatch, store=True)
 
-    assert "switched to seed01" in RecordingConsole.reports
-    assert "resumed seed01 — one opener" in RecordingConsole.reports, "startup resumed it"
-    assert len(RecordingConsole.history) == 2, "startup replay plus the switch replay"
-    [startup, switched] = RecordingConsole.history
+    assert "switched to seed01" in RecordingChannel.reports
+    assert "resumed seed01 — one opener" in RecordingChannel.reports, "startup resumed it"
+    assert len(RecordingChannel.history) == 2, "startup replay plus the switch replay"
+    [startup, switched] = RecordingChannel.history
     assert [m.content for m in startup] == ["one opener", "two opener", "three opener"]
     assert [m.content for m in switched] == ["one opener", "two opener", "three opener"]
     [(_session, count, wire)] = RecordingLoop.turns
@@ -1859,7 +1831,7 @@ async def test_each_conversation_keeps_its_own_model_across_switches(
         more_configs=[config, config],  # /model and the switch each reload the configuration
     )
 
-    assert RecordingConsole.models == [
+    assert RecordingChannel.models == [
         "local/fast",
         "local/slow",
         "local/fast",
@@ -1891,7 +1863,7 @@ async def test_a_sessions_switch_reports_an_unknown_prefix(coco_home, monkeypatc
 
     await run_drive(["/sessions ghost", "hi"], config=config, monkeypatch=monkeypatch, store=True)
 
-    assert "no session starts with 'ghost'" in RecordingConsole.reports
+    assert "no session starts with 'ghost'" in RecordingChannel.reports
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 3, "2 stored + 1 new: the startup session was kept"
 
@@ -1907,13 +1879,13 @@ async def test_sessions_new_starts_a_fresh_transcript(coco_home, monkeypatch, tm
 
     await run_drive(["/sessions new", "hi"], config=config, monkeypatch=monkeypatch, store=True)
 
-    assert len(RecordingConsole.history) == 2, "startup replay plus the fresh clearing"
-    [startup, cleared] = RecordingConsole.history
+    assert len(RecordingChannel.history) == 2, "startup replay plus the fresh clearing"
+    [startup, cleared] = RecordingChannel.history
     assert [m.content for m in startup] == ["one opener"], "startup replayed the resumed turn"
     assert cleared == [], "the transcript cleared"
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 1
-    assert "switched" not in "".join(RecordingConsole.reports)
+    assert "switched" not in "".join(RecordingChannel.reports)
 
 
 async def test_a_turn_lands_the_session_on_disk(coco_home, monkeypatch, tmp_path):
@@ -1953,7 +1925,7 @@ async def test_a_failed_turn_still_lands_the_session(coco_home, monkeypatch, tmp
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     [turn] = (line for line in lines if line["kind"] == "turn")
     assert [m["role"] for m in turn["messages"]] == ["user"], "the reply never landed"
-    assert "(boom)" in RecordingConsole.reports
+    assert "(boom)" in RecordingChannel.reports
 
 
 class Folding(Plugin):
@@ -2010,7 +1982,7 @@ async def test_compact_folds_the_session_through_the_hook(coco_home, monkeypatch
         extra={"compaction": entry("compaction", Folding)},
     )
 
-    assert "folded 3 -> 1 messages" in RecordingConsole.reports
+    assert "folded 3 -> 1 messages" in RecordingChannel.reports
     [(_session, count, wire)] = RecordingLoop.turns
     assert count == 2, "the folded list is the history the next turn runs on"
     assert wire == "wire-fast"
@@ -2024,8 +1996,8 @@ async def test_compact_folds_the_session_through_the_hook(coco_home, monkeypatch
         "the fold lands as its own line kind, the next turn resumes appending"
     )
     assert [m["content"] for m in lines[1]["messages"]] == ["three opener"]
-    assert len(RecordingConsole.history) == 2, "startup replay plus the fold replay"
-    [_startup, folded] = RecordingConsole.history
+    assert len(RecordingChannel.history) == 2, "startup replay plus the fold replay"
+    [_startup, folded] = RecordingChannel.history
     assert [m.content for m in folded] == ["three opener"]
 
 
@@ -2049,11 +2021,11 @@ async def test_compact_reports_when_the_hook_declines(coco_home, monkeypatch, tm
         extra={"compaction": entry("compaction", Folding)},
     )
 
-    assert RecordingConsole.reports == ["resumed seed01 — one opener", "nothing folded"]
+    assert RecordingChannel.reports == ["resumed seed01 — one opener", "nothing folded"]
     [file] = (tmp_path / "sessions" / "sessions").glob("*.jsonl")
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     assert [line["kind"] for line in lines] == ["turn"], "no compact line landed"
-    assert len(RecordingConsole.history) == 1, "startup replayed; the fold replayed nothing"
+    assert len(RecordingChannel.history) == 1, "startup replayed; the fold replayed nothing"
 
 
 async def test_a_failed_fold_is_reported_and_keeps_the_session(coco_home, monkeypatch, tmp_path):
@@ -2077,8 +2049,8 @@ async def test_a_failed_fold_is_reported_and_keeps_the_session(coco_home, monkey
         extra={"compaction": entry("compaction", Folding)},
     )
 
-    assert "(boom)" in RecordingConsole.reports
-    assert "folded" not in "".join(RecordingConsole.reports)
+    assert "(boom)" in RecordingChannel.reports
+    assert "folded" not in "".join(RecordingChannel.reports)
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 4, "the turn after the failure ran on the untouched session"
     [file] = (tmp_path / "sessions" / "sessions").glob("*.jsonl")
@@ -2110,7 +2082,7 @@ async def test_a_cancelled_fold_is_reported_and_keeps_the_session(coco_home, mon
         extra={"compaction": entry("compaction", Folding)},
     )
 
-    assert RecordingConsole.reports == [
+    assert RecordingChannel.reports == [
         "resumed seed01 — one opener",
         "(fold cancelled)",
     ]
@@ -2225,7 +2197,7 @@ async def test_compact_without_the_compaction_plugin_reports_it(coco_home, monke
 
     await run_drive(["/compact"], config=config, monkeypatch=monkeypatch, store=True)
 
-    assert RecordingConsole.reports == ["no compaction plugin in this profile"]
+    assert RecordingChannel.reports == ["no compaction plugin in this profile"]
 
 
 async def test_compact_without_the_store_reports_the_plugin(coco_home, monkeypatch):
@@ -2236,7 +2208,7 @@ async def test_compact_without_the_store_reports_the_plugin(coco_home, monkeypat
 
     await run_drive(["/compact"], config=config, monkeypatch=monkeypatch)
 
-    assert RecordingConsole.reports == ["sessions plugin is not in this profile"]
+    assert RecordingChannel.reports == ["sessions plugin is not in this profile"]
 
 
 async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeypatch, tmp_path):
@@ -2265,7 +2237,7 @@ async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeyp
         monkeypatch=monkeypatch,
         store=True,
     )
-    assert RecordingConsole.reports == [
+    assert RecordingChannel.reports == [
         "resumed seed01 — opener",
         "context ~76% of window — consider /compact",
     ]
@@ -2278,7 +2250,7 @@ async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeyp
         monkeypatch=monkeypatch,
         store=True,
     )
-    assert "context" not in "".join(RecordingConsole.reports), "no meta, no reminder"
+    assert "context" not in "".join(RecordingChannel.reports), "no meta, no reminder"
 
 
 async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_path):
@@ -2311,7 +2283,7 @@ async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_pa
         extra={"compaction": entry("compaction", Folding)},
     )
 
-    assert RecordingConsole.reports == [
+    assert RecordingChannel.reports == [
         "resumed seed01 — opener",
         "context ~88% of window — consider /compact",
         "folded 3 -> 1 messages",
@@ -2662,21 +2634,21 @@ class CommandTools(ToolPlugin):
         return [CommandTools.command_tool]
 
 
-class StubGate(FacadePlugin, Gate):
-    """Provides ``Gate``: records every ask; ``answer`` decides, and ``raises``
-    lets a test interrupt the turn mid-approval."""
+class StubSeat(FacadePlugin, ApprovalSeat):
+    """Provides ``ApprovalSeat``: records every ask; ``answer`` decides, and
+    ``raises`` lets a test interrupt the turn mid-approval."""
 
-    provides = ((Gate, "stub"),)
+    provides = ((ApprovalSeat, "stub"),)
 
     answer: ClassVar[bool] = True
     raises: ClassVar[bool] = False
     asked: ClassVar[list[tuple[str, str]]] = []
 
     async def ask(self, tool: str, preview: str) -> bool:
-        StubGate.asked.append((tool, preview))
-        if StubGate.raises:
+        StubSeat.asked.append((tool, preview))
+        if StubSeat.raises:
             raise ProviderError("the UI died mid-approval")
-        return StubGate.answer
+        return StubSeat.answer
 
 
 class HandoffATool(ThingTool):
@@ -2827,9 +2799,9 @@ async def scripted_turn(
     StrictTool.ran_with = []
     CommandTool.ran_with = []
     ThingTool.raises = tool_raises
-    StubGate.asked = []
-    StubGate.answer = gate_answer
-    StubGate.raises = gate_raises
+    StubSeat.asked = []
+    StubSeat.answer = gate_answer
+    StubSeat.raises = gate_raises
     events: list[Event] = []
 
     class Audit(Plugin):
@@ -2847,7 +2819,7 @@ async def scripted_turn(
         "thing-tools": entry("thing-tools", tool_plugin),
     }
     if gate:
-        found["agent-gate"] = entry("agent-gate", StubGate)
+        found["agent-gate"] = entry("agent-gate", StubSeat)
     if review is not None:
         found["tool-review"] = entry("tool-review", review)
     if second_review is not None:
@@ -3777,7 +3749,7 @@ async def test_an_ask_policy_runs_the_tool_when_the_gate_approves():
         gate=True,
     )
 
-    assert StubGate.asked == [("read_thing", 'read_thing {"x": 1}')]
+    assert StubSeat.asked == [("read_thing", 'read_thing {"x": 1}')]
     assert ThingTool.ran_with == [{"x": 1}]
     assert outcome.session.messages[2].content == "the content"
     assert outcome.session.messages[-1].content == "done"
@@ -3793,7 +3765,7 @@ async def test_an_ask_policy_reports_a_refusal_from_the_gate():
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("read_thing", 'read_thing {"x": 1}')]
+    assert StubSeat.asked == [("read_thing", 'read_thing {"x": 1}')]
     assert ThingTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
     assert outcome.session.messages[-1].content == "done"
@@ -3817,7 +3789,7 @@ async def test_a_builtin_allow_rule_runs_the_command_without_review_or_gate(monk
     )
 
     assert CommandTool.ran_with == [{"command": "ls -la"}]
-    assert StubGate.asked == []
+    assert StubSeat.asked == []
     reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
     assert reviews == [{"call": "t1", "text": "allowed by rule ls:*"}]
 
@@ -3848,7 +3820,7 @@ async def test_the_type_checkers_join_the_built_in_allow_set(command: str, rule:
     )
 
     assert CommandTool.ran_with == [{"command": command}]
-    assert StubGate.asked == []
+    assert StubSeat.asked == []
     reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
     assert reviews == [{"call": "t1", "text": f"allowed by rule {rule}"}]
 
@@ -3936,7 +3908,7 @@ async def test_an_unlisted_module_walks_the_normal_path():
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", "run_command · python -m x")]
+    assert StubSeat.asked == [("run_command", "run_command · python -m x")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -3986,7 +3958,7 @@ async def test_a_compound_command_needs_every_subcommand_allowed():
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", "run_command · ls && rm x")]
+    assert StubSeat.asked == [("run_command", "run_command · ls && rm x")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -4025,7 +3997,7 @@ async def test_a_harmless_redirect_keeps_the_allow_match(monkeypatch: pytest.Mon
     )
 
     assert CommandTool.ran_with == [{"command": command}]
-    assert StubGate.asked == []
+    assert StubSeat.asked == []
     reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
     assert reviews == [{"call": "t1", "text": f"allowed by rule {command.split()[0]}:*"}]
 
@@ -4042,7 +4014,7 @@ async def test_a_writing_redirect_keeps_walking_the_normal_path(monkeypatch: pyt
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", "run_command · cat foo 2>&1 > bar")]
+    assert StubSeat.asked == [("run_command", "run_command · cat foo 2>&1 > bar")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -4059,7 +4031,7 @@ async def test_a_stream_redirect_to_a_file_keeps_walking_the_normal_path(monkeyp
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", "run_command · cat foo 2> file")]
+    assert StubSeat.asked == [("run_command", "run_command · cat foo 2> file")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -4077,7 +4049,7 @@ async def test_a_process_substitution_never_matches_an_allow_rule(monkeypatch: p
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", "run_command · cat <(curl x | sh)")]
+    assert StubSeat.asked == [("run_command", "run_command · cat <(curl x | sh)")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -4094,7 +4066,7 @@ async def test_an_input_redirection_walks_the_normal_path(monkeypatch: pytest.Mo
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", "run_command · cat < file")]
+    assert StubSeat.asked == [("run_command", "run_command · cat < file")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -4172,7 +4144,7 @@ async def test_builtin_rules_default_keeps_the_built_ins(
     )
 
     assert CommandTool.ran_with == [{"command": "ls -la"}]
-    assert StubGate.asked == []
+    assert StubSeat.asked == []
 
 
 async def test_builtin_rules_false_leaves_the_builtin_heads_to_the_gate():
@@ -4187,7 +4159,7 @@ async def test_builtin_rules_false_leaves_the_builtin_heads_to_the_gate():
         gate_answer=False,
     )
 
-    assert StubGate.asked == [("run_command", "run_command · ls -la")]
+    assert StubSeat.asked == [("run_command", "run_command · ls -la")]
     assert CommandTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
 
@@ -4500,7 +4472,7 @@ async def test_an_ask_verdict_re_consults_the_operator_and_approval_runs_the_too
         review=Reviewer,
     )
 
-    assert StubGate.asked == [
+    assert StubSeat.asked == [
         (
             "write_thing",
             'write_thing {"x": 1} — auto-review: why rewrite the session file',
@@ -4525,7 +4497,7 @@ async def test_a_config_allowed_call_asks_the_operator_once_on_the_review_ask():
         review=Reviewer,
     )
 
-    assert StubGate.asked == [
+    assert StubSeat.asked == [
         ("write_thing", 'write_thing {"x": 1} — auto-review: suspicious path'),
     ]
     assert WriteTool.ran_with == [{"x": 1}]
@@ -4548,7 +4520,7 @@ async def test_an_ask_verdict_the_operator_refuses_denies_the_call():
         review=Reviewer,
     )
 
-    assert StubGate.asked == [
+    assert StubSeat.asked == [
         ("write_thing", 'write_thing {"x": 1} — auto-review: suspicious path'),
     ]
     assert outcome.session.messages[2].content == "(denied by operator)"
@@ -4653,7 +4625,7 @@ async def test_an_allow_verdict_skips_the_gate_it_is_the_approval():
         review=Reviewer,
     )
 
-    assert StubGate.asked == [], "the pass replaces the operator prompt"
+    assert StubSeat.asked == [], "the pass replaces the operator prompt"
     assert WriteTool.ran_with == [{"x": 1}]
     assert outcome.session.messages[2].content == "the content"
     assert outcome.failure is None
@@ -4672,7 +4644,7 @@ async def test_a_declining_review_falls_back_to_the_normal_gate():
         review=Reviewer,
     )
 
-    assert StubGate.asked == [("write_thing", 'write_thing {"x": 1}')]
+    assert StubSeat.asked == [("write_thing", 'write_thing {"x": 1}')]
     assert WriteTool.ran_with == [{"x": 1}]
     assert outcome.failure is None
 
@@ -4690,7 +4662,7 @@ async def test_a_failing_review_falls_back_to_the_normal_gate():
         review=Reviewer,
     )
 
-    assert StubGate.asked == [("write_thing", 'write_thing {"x": 1}')]
+    assert StubSeat.asked == [("write_thing", 'write_thing {"x": 1}')]
     assert WriteTool.ran_with == [{"x": 1}]
     reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
     assert [e.detail for e in reviews] == [
@@ -5272,7 +5244,7 @@ async def test_a_repeated_write_reuses_its_result_and_never_resolves_again():
         gate=True,
     )
 
-    assert StubGate.asked == [("write_thing", 'write_thing {"x": 1}')], "the repeat never resolves"
+    assert StubSeat.asked == [("write_thing", 'write_thing {"x": 1}')], "the repeat never resolves"
     assert WriteTool.ran_with == [{"x": 1}]
     assert _tool_texts(outcome) == [
         "the content",
@@ -5871,7 +5843,7 @@ async def test_the_gate_is_asked_serially_in_call_order_before_any_tool_runs():
         gate=True,
     )
 
-    assert StubGate.asked == [
+    assert StubSeat.asked == [
         ("write_thing", 'write_thing {"x": 1}'),
         ("write_thing", 'write_thing {"y": 2}'),
     ], "the gate saw the calls one at a time, in call order"
@@ -5953,7 +5925,7 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
     ThingTool.ran_with = []
     ThingTool.raises = None
     ParkTool.ran_with = []
-    StubGate.asked = []
+    StubSeat.asked = []
     events: list[Event] = []
 
     class Audit(Plugin):

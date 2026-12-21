@@ -1,0 +1,38 @@
+kind: UsageRecord
+scope: session
+retention: ephemeral
+spec:
+  session: {type: text, default: ""}
+  call: {type: int, default: 0}
+  model: {type: text, default: ""}
+  input_tokens: {type: int, default: 0}
+  output_tokens: {type: int, default: 0}
+  ts: {type: timestamp, nullable: true, default: null}
+status: {}
+views:
+  list:
+    surface: overlay
+    component: list
+    title: usage
+    columns:
+      - {label: call, bind: "{spec.call}", format: plain}
+      - {label: model, bind: "{spec.model}", format: plain}
+      - {label: input, bind: "{spec.input_tokens}", format: tokens}
+      - {label: output, bind: "{spec.output_tokens}", format: tokens}
+      - {label: time, bind: "{spec.ts}", format: timestamp}
+    search: false
+    empty: no usage records
+  detail:
+    surface: inspector
+    component: detail
+    title: usage record
+    sections:
+      - title: call
+        fields:
+          - {label: session, bind: "{spec.session}", format: plain}
+          - {label: call, bind: "{spec.call}", format: plain}
+          - {label: model, bind: "{spec.model}", format: plain}
+          - {label: input, bind: "{spec.input_tokens}", format: tokens}
+          - {label: output, bind: "{spec.output_tokens}", format: tokens}
+          - {label: time, bind: "{spec.ts}", format: timestamp}
+actions: {}

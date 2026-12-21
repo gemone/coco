@@ -172,10 +172,13 @@ result there carries no `background:` note.
 
 ## Rail views
 
-The toolset also ships the front's rail views: `views.py` holds a `ToolView`
-for each built-in and web tool, contributed through the `tool_view` extension
-point (`coco.api.ui`), and they are display-only -- the result text stays
-what the model read, what the ledger keeps and what an export carries. Each
+The toolset also ships the front's rail views: `views.py` holds a neutral
+`ToolDisplay` for each built-in and web tool, contributed through the
+`ToolDisplaySpec.tool_view` extension point, and they are display-only -- the
+result text stays what the model read, what the ledger keeps and what an
+export carries. The agent loop projects each display into the `ToolCall`
+resource's status (`headline`, `meta`, `detail`, `body` nodes, `syntax`,
+`failed`, `duration`). Each
 view reads its row off the call's arguments and result: `read_file` shows the
 path decorated with the read mode (`/{glob}`, ` ~pattern`, `:offset[-end]`)
 and answers a repeat read with the digest as the status, a full read's digest

@@ -17,26 +17,38 @@ the parameters it uses -- pluggy hands each one its declared arguments -- so a
 zero-argument implementation against a hookspec that also names the session
 and the resolved model keeps working unchanged.
 
-The display contracts are data, not widgets. `UiRole`, `UiTone`, the content
+The display vocabulary is data, not widgets. `UiRole`, `UiTone`, the content
 nodes `UiText` / `UiCode` / `UiDiff` / `UiImage` and `UiCapabilities` define
 front-neutral UI metadata; fronts negotiate nodes against their capabilities
-and degrade unsupported nodes to plain fallbacks. `ToolView` describes one tool
-call for a front's rail (with optional structured `content`) and
-`UiSpec.tool_view` contributes such views -- first non-`None` wins, `None`
-declines, no implementations leaves the front its generic rail. `PanelView`, the `Panel` protocol and `PanelSpec.panels` do the
-same for front panels: a panel carries a `name`, `open` renders the first
-view -- `options`, `form`, `bar` or `info` -- and `submit` answers a
-selection or a form through the host facade (`send` posts a driver line,
-`answer` adjudicates a pending approval), returning a report, a re-render,
-or nothing; the front reads the registry per request, so setup order is
-free, and two panels under one name resolve to the first delivered.
-`UiPlugin` and `PanelPlugin` are bases whose `setup` declares the spec,
-then registers their implementations. Views and panels are display-only: the
-host renders, `None` declines, and a display failure fails open -- the
-result text stays what the model reads and the ledger keeps. The front-side
-protocols `Gate`, `Console` and `PanelFront` live here too, so terminal, GUI
-and line fronts implement the same contract; `Console.interactive`
-distinguishes live sessions from line mode.
+and degrade unsupported nodes to plain fallbacks (`adapt_nodes`,
+`node_fallback`, `node_kind`). The module holds only this shared vocabulary and
+capability negotiation -- the retired presentation contracts (`ToolView`,
+`UiSpec`, `PanelView`, `PanelSpec`, `PanelHost`, `PanelFront`, `Gate`,
+`Console` and the old panel request) no longer exist here.
+
+Functional surfaces are declared as resources. `coco.api.resources` defines
+the resource contract: `ResourceDefinition` (plugin owner, local kind, scope
+and retention, normalized `SchemaSpec` / `FieldSpec`, `ViewSpec`,
+`ActionSpec`, immutable paths, concurrency, distribution version and
+`schema_hash`), `Resource`, `ResourceIntent`, `ViewRef`, `IntentReply`,
+`ResourceEvent`, `ResourceController`, `ReconcileApi`, `ResourceWatch`,
+`ResourceApi`, the deterministic projection `project(definition, resources,
+capabilities, context)` with `ProjectionContext` / `ProjectedView`, and the
+resource errors (`ResourceNotFound`, `ResourceConflict`,
+`ResourceValidationError`, `ActionRejected`, `MigrationError`). Resource
+definitions are YAML files shipped in a plugin package; the core loads and
+validates them at discovery/planning time, stamps instances with
+`schema_version` / `schema_hash`, and serves them through the resource
+runtime.
+
+Views are data and rendering stays a frontend primitive. A front receives the
+runtime's resource definitions, lists and watches resources, projects views
+through `project()`, and sends `ResourceIntent` values back; display is never
+authoritative -- the stored resource and the original result text remain the
+truth. Business resources are defined by their owning plugins with Python
+controllers; the core runtime only provides storage, validation, watch,
+reconcile, action dispatch and migration scheduling, and carries no functional
+panel, tool view or UI rendering code.
 
 `Model` is one wire interface: `complete(messages, *, spec, tools=None,
 on_delta=None)` returns one authoritative `Message`. `on_delta` opts into
@@ -140,6 +152,34 @@ undeclared name is a `ContractViolation` (the core stores nothing a plugin did
 not register). A plugin relocates a granted slot only through a path field it
 declares in its own section.
 
+## Declaring resources
+
+A plugin that exposes state as resources declares its YAML definition files
+and optional migration directory on the class, then registers one controller
+per declared kind during setup:
+
+```python
+class MyPlugin(Plugin):
+    resource_files = ("resources/*.yaml",)   # relative to the plugin package
+    migration_dir = "migrations"             # default "migrations"; None or "" disables
+
+    async def setup(self, ctx: Context) -> None:
+        ctx.register_resource_controller("Bookmark", BookmarkController(self))
+```
+
+Definitions are validated at discovery/planning time: unknown keys, illegal
+scope/retention pairs, unknown binding fields, bad actions or immutable paths,
+malformed migration directories, bad YAML migrations and duplicate fully
+qualified types fail the plan with a `ContractViolation`. The plugin version
+is taken from the entry point's distribution metadata (`dist.version`). The
+core registers built-in `core/Notice` and `core/StatusItem` definitions and
+controllers; everything else belongs to its plugin. At runtime `ctx.resources`
+(and `ResourceApi`) exposes definitions, list-watch, `apply`,
+`request_resource_reconcile`, session activation/leaving and namespace purge;
+controllers write status through `ReconcileApi` and may apply intents for
+other resources. `EventKind` adds `RESOURCE_ADDED`, `RESOURCE_MODIFIED` and
+`RESOURCE_DELETED` for bus-ledger consumers.
+
 Third-party plugins declare a dependency on this distribution:
 
 ```toml
@@ -154,12 +194,24 @@ project root, optional pre-merged `AppConfig`, plugin sources, extra plugins,
 external profile files and runtime id).  The core resolves profile-driven
 assemblies and host-supplied sources through the same validation and lifecycle.
 
-`coco.api.front` defines `RuntimeRef`, `FrontEvent`, `ApprovalRequest`,
-`PanelRequest`, `FrontSnapshot`, `RuntimePort` and `RuntimeHost`: a front may
-attach one runtime (TUI) or several (desktop cockpit), and each runtime keeps
-its own approval, panel, model and task state.  `Console`, `Gate` and
-`PanelFront` remain the per-runtime adapter protocols.  `coco.api.tasks` defines
-`TaskInfo`, `BackgroundTasks` and the namespaced task event kinds used by the
-Tasks pane and attention inbox; `SessionInfo` and `Session` carry optional
-`project`, `cwd` and `model` metadata for multi-project hosts and per-conversation
-model selection while old records default to empty values.
+`coco.api.front` defines the public boundary between fronts and runtimes:
+`RuntimeRef`, `FrontEvent`, `ApprovalRequest`, `FrontSnapshot` (carrying the
+runtime's resource `definitions`), `RuntimePort`, `RuntimeHost`, `FrontPort`,
+and the resource-channel frames `DefinitionFrame`, `ResourceSnapshotFrame`,
+`ResourceEventFrame`, `IntentFrame`, `IntentReplyFrame` and `ViewRefFrame`. A
+front may attach one runtime (TUI) or several (the Flet workbench); each
+runtime keeps its own resource list-watch channel, approval, model and task
+state. `RuntimePort` exposes the resource channel through `resources`,
+`resource_definitions()`, `list_resources()`, `watch_resources()` and
+`apply_resource_intent()`. The old runtime-side adapters (`Console`, `Gate`,
+`PanelFront`, `PanelRequest`) are removed; interactive fronts are resource
+consumers and provide the `ResourceFront` marker capability declared by the
+`coco-agent` application, while line mode and headless assemblies use the
+internal `ApprovalSeat` / `DriverChannel` seams there.
+
+`coco.api.tasks` defines `TaskInfo`, `BackgroundTasks` and the namespaced task
+event kinds; the `Task` resource projects background jobs and the front inbox
+aggregates resources that declare an `inbox` surface view. `SessionInfo` and
+`Session` carry optional `project`, `cwd` and `model` metadata for
+multi-project hosts and per-conversation model selection while old records
+default to empty values.

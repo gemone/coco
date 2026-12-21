@@ -1,138 +1,223 @@
-"""The shared front kernel: event mapping and panel routing without a toolkit."""
+"""Shared front host: event mapping, resource action routing, intent server."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
-import anyio
 import pytest
-from coco.agent.bridge import Bridge, Intent
-from coco.agent.front import FrontHost, event_actions
-from coco.agent.panels import APPROVAL, ApprovalPanel
-from coco.api import PanelPlugin, PanelView, ToolView, UiPlugin
+from coco.agent.bridge import Bridge
+from coco.agent.chatui import LineUI
+from coco.agent.capabilities import ResourceFront
+from coco.agent.front import (
+    FrontHost,
+    _labels,
+    event_actions,
+    session_list,
+)
 from coco.api.context import Context
-from coco.api.hooks import hookimpl
+from coco.api.errors import CocoError
 from coco.api.models import Event, EventKind
-from conftest import RecordingFront
+from coco.api.resources import IntentReply, ResourceIntent, ViewRef
+from coco.api.sessions import SessionInfo
 
 pytestmark = pytest.mark.anyio
 
 
-def test_event_actions_map_the_drive_events_to_view_calls():
-    resolved: list[tuple[str, str]] = []
+class Host(FrontHost):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_events: list[Event] = []
 
-    def resolve(detail):
-        resolved.append(("resolved", detail.get("tool", "")))
-        return ToolView(headline="row")
-
-    started = event_actions(
-        Event(kind=EventKind.TOOL_STARTED, detail={"tool": "t", "args": "{}"}), resolve
-    )
-    assert [name for name, _ in started] == ["show_tool", "tool_started"]
-    assert started[0][1][1] == ToolView(headline="row")
-    assert resolved == [("resolved", "t")]
-
-    finished = event_actions(
-        Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "t", "result": "ok"}), resolve
-    )
-    assert [name for name, _ in finished] == ["show_tool", "tool_finished"]
-
-    assert [name for name, _ in event_actions(Event(kind=EventKind.TURN_STARTED), resolve)] == [
-        "turn_started"
-    ]
-    assert [name for name, _ in event_actions(Event(kind=EventKind.TURN_FINISHED), resolve)] == [
-        "turn_finished"
-    ]
-
-
-class TinyFront(FrontHost):
     async def _start(self, ctx: Context) -> None:
-        pass
+        self._ctx = ctx
 
     async def _on_event(self, event: Event) -> None:
-        pass
+        self.seen_events.append(event)
 
-    def _post_to_app(self, method, *args) -> None:
-        self._app.call_from_thread(method, *args)
-
-
-def fake_front(panel) -> tuple[TinyFront, RecordingFront, Context]:
-    relay = SimpleNamespace(panels=lambda: [(panel,)])
-    ctx = cast(Context, SimpleNamespace(hook=relay))
-    ui = TinyFront()
-    ui._ctx = ctx
-    app = RecordingFront()
-    ui._app = app
-    ui._ready.set()
-    return ui, app, ctx
+    def _post_to_app(self, method: Any, *args: object) -> None:
+        method(*args)
 
 
-async def test_front_host_routes_a_panel_open_and_submit_without_textual():
-    class Stub:
-        name = "stub"
+class App:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
 
-        def open(self, ctx, payload=None):
-            return PanelView(kind="bar", title="stub", question=payload or "")
+    def __getattr__(self, name: str) -> Any:
+        def call(*args: object) -> None:
+            self.calls.append((name, args))
 
-        async def submit(self, ctx, value, host):
-            host.send(f"/chosen {value}")
-            return
+        return call
 
-    ui, app, ctx = fake_front(Stub())
+
+class FakeBridge:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.cancelled = 0
+
+    def send(self, line: str) -> None:
+        self.sent.append(line)
+
+    def cancel(self) -> None:
+        self.cancelled += 1
+
+    def closed(self) -> bool:
+        return False
+
+
+def test_event_actions_map_conversation_events_to_generic_calls():
+    def detail(event: Event) -> list[tuple[str, tuple[Any, ...]]]:
+        return event_actions(event)
+
+    assert detail(Event(kind=EventKind.TURN_STARTED)) == [("turn_started", ())]
+    assert detail(
+        Event(kind=EventKind.ASSISTANT_REASONING, detail={"text": "thinking"})
+    ) == [("show_reasoning", ("thinking",))]
+    assert detail(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "hi"})) == [
+        ("show_delta", ("hi",))
+    ]
+    finished = detail(
+        Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "done"})
+    )
+    assert finished[0] == ("finish_assistant", ("done",))
+    assert finished[1][0] == "show_usage"
+    assert detail(Event(kind=EventKind.REVIEW, detail={"text": "look"})) == [
+        ("show_review", ("look",))
+    ]
+    tool = Event(kind=EventKind.TOOL_STARTED, detail={"tool": "read_file", "args": "{}"})
+    calls = detail(tool)
+    assert calls[0][0] == "show_tool"
+    assert calls[1] == ("tool_started", ("read_file",))
+    assert detail(Event(kind=EventKind.TOOL_FINISHED, detail={"tool": "read_file"})) == [
+        ("show_tool", ({"tool": "read_file"},)),
+        ("tool_finished", ()),
+    ]
+    assert detail(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "done"})) == [
+        ("turn_finished", ())
+    ]
+
+
+def test_session_list_and_labels(coco_home):
+    infos = (
+        SessionInfo(id="a1", title="first", updated="2024-01-01 09:00:00", turns=1),
+        SessionInfo(id="b2", title="second", updated="2024-01-02 09:00:00", turns=3),
+    )
+    assert session_list(infos) == "1. a1  first (1 turn)\n2. b2  second (3 turns)"
+    assert session_list(()) == "no saved sessions"
+    assert _labels() == {}
+
+
+async def test_resource_action_events_become_driver_lines_and_cancels():
+    host = Host()
+    bridge = FakeBridge()
+    host._bridge = cast(Bridge, bridge)
+    cases = [
+        ("sessions.open", {"id": "s1"}, "/sessions s1"),
+        ("sessions.new", {"id": "s2"}, "/sessions s2"),
+        ("agent.model.selected", {"selection": "p/m", "session": "s"}, "/model p/m"),
+        ("agent.profile.selected", {"profile": "code"}, "/profile code"),
+        ("agent.command.invoke", {"name": "model", "arguments": "p/m"}, "/model p/m"),
+    ]
+    for kind, detail, expected in cases:
+        await host._on_action_event(Event(kind=kind, detail=detail))
+        assert bridge.sent[-1] == expected
+    await host._on_action_event(
+        Event(kind="agent.turn.cancel", detail={"session": "s1", "turn": "turn-1"})
+    )
+    assert bridge.cancelled == 1
+    # Renames/deletes have no driver line: the store already applied them.
+    before = len(bridge.sent)
+    await host._on_action_event(Event(kind="sessions.renamed", detail={"id": "s1"}))
+    await host._on_action_event(Event(kind="sessions.deleted", detail={"id": "s1"}))
+    assert len(bridge.sent) == before
+
+
+async def test_to_app_queues_until_ready_then_flushes():
+    host = Host()
+    app = App()
+    host._app = app
+    host._post_to_app = lambda method, *args: method(*args)
+    host._to_app(app.record, "first")
+    assert app.calls == []
+    host._on_app_ready()
+    assert app.calls == [("record", ("first",))]
+    host._to_app(app.record, "second")
+    assert app.calls[-1] == ("record", ("second",))
+
+
+async def test_serve_routes_resource_intents_and_replies():
+    host = Host()
     bridge = Bridge()
     await bridge.start()
-    # Open resolves on the loop thread and crosses straight to the app.
-    assert ui.open_panel("stub") is True
-    assert app.log[-1][0] == "show_panel"
-    assert app.log[-1][1][0] == "stub"
+    app = App()
+    replied: list[IntentReply] = []
 
-    await ui._handle(Intent("submit", "stub", "one"), ctx, bridge, app)
-    assert app.log[-1] == ("close_panel", ())
-    assert list(bridge._pending) == [("line", "/chosen one")]
+    class FakeCtx:
+        async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+            if intent.action == "bad":
+                return IntentReply(request_id=intent.request_id, ok=False, error="field title: required")
+            view = ViewRef(kind=intent.kind, view="form", name=intent.name)
+            return IntentReply(request_id=intent.request_id, ok=True, view=view)
+
+    def show_reply(request_id: str, reply: IntentReply, intent: ResourceIntent) -> None:
+        replied.append(reply)
+
+    app.show_intent_reply = show_reply  # type: ignore[attr-defined]
+    bridge.resource_intent(
+        ResourceIntent(op="action", kind="p/K", action="ok", request_id="r1")
+    )
+    bridge.resource_intent(
+        ResourceIntent(op="action", kind="p/K", action="bad", request_id="r2")
+    )
+    bridge.close()
+    await host._serve(cast(Context, FakeCtx()), bridge, app)
+    assert [reply.ok for reply in replied] == [True, False]
+    assert replied[0].view is not None and replied[0].view.view == "form"
+    assert "title" in replied[1].error
 
 
-async def test_front_host_gate_asks_the_approval_panel_and_refuses_when_missing():
-    panel = ApprovalPanel()
-    ui, app, ctx = fake_front(panel)
+async def test_serve_reports_a_failing_intent_and_continues():
+    host = Host()
     bridge = Bridge()
     await bridge.start()
-    ui._bridge = bridge
-    bridge.ask_ui = ui._ask_ui
-    answers: list[bool] = []
+    host._bridge = bridge
+    reports: list[str] = []
+    host.report = reports.append  # type: ignore[method-assign]
 
-    async def asker() -> None:
-        answers.append(await ui.ask("run_command", "run?"))
+    class FakeCtx:
+        async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+            raise CocoError("boom")
 
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(ui._serve, ctx, bridge, app)
-        tg.start_soon(asker)
-        await anyio.wait_all_tasks_blocked()
-        assert app.log[-1][0] == "show_panel"
-        assert app.log[-1][1][0] == APPROVAL
-        bridge.intent(Intent("submit", APPROVAL, "allow"))
-        while not answers:
-            await anyio.sleep(0.01)
-        bridge.close()
-    assert answers == [True]
-
-    # A profile without the approval panel refuses at once and reports why.
-    relay = SimpleNamespace(panels=list)
-    bare_ctx = cast(Context, SimpleNamespace(hook=relay))
-    bare = TinyFront()
-    bare._ctx = bare_ctx
-    bare._app = app
-    bare._ready.set()
-    bare_bridge = Bridge()
-    await bare_bridge.start()
-    bare._bridge = bare_bridge
-    bare_bridge.ask_ui = bare._ask_ui
-    assert await bare.ask("t", "q?") is False
-    assert app.log[-1][0] == "show_notice"
+    bridge.resource_intent(ResourceIntent(op="action", kind="p/K", action="x"))
+    bridge.close()
+    await host._serve(cast(Context, FakeCtx()), bridge, App())
+    assert reports and "boom" in reports[0]
 
 
-async def test_front_host_marks_line_mode_non_interactive():
-    from coco.agent.chatui import AgentUI, LineUI
+async def test_line_ui_streams_the_reply_and_keeps_stdout_clean(capsys):
+    ui = LineUI()
+    ui.set_model("local/fast")
+    await ui._render(Event(kind=EventKind.TURN_STARTED))
+    await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "hi"}))
+    await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": "hi"}))
+    await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "hi"}))
+    captured = capsys.readouterr()
+    assert captured.out == "hi\n"
+    assert "model -> local/fast" in captured.err
 
-    assert AgentUI.interactive is True
-    assert LineUI.interactive is False
+
+def test_front_host_no_longer_exposes_panel_server():
+    assert not hasattr(FrontHost, "open_panel")
+    assert not hasattr(FrontHost, "_open_panel")
+    assert not hasattr(FrontHost, "_panel")
+
+
+def test_front_host_provides_only_the_resource_front_marker():
+    """The shared front no longer owns approval/console capabilities: those
+    moved to the Approval resource and the internal driver channel."""
+    assert FrontHost.provides == ((ResourceFront, "ui"),)
+    assert not hasattr(FrontHost, "ask")
+    assert not hasattr(FrontHost, "_ask_ui")
+    assert not hasattr(FrontHost, "_always_session")
+    assert not hasattr(FrontHost, "_tool_view_of")
+    assert SimpleNamespace  # keep helper import used for style

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import uuid
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any
 
@@ -39,6 +40,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message
 from coco.api.provider import FacadePlugin, Model, ModelSpec, complete_with_policy
+from coco.api.resources import ResourceIntent
 
 #: The monitor's role. It judges, it does not work: no tools are offered, and
 #: the answer is a two-word protocol so the wrapper never has to parse prose.
@@ -164,6 +166,74 @@ def _verdict(answer: str) -> str | None:
     return _clip(text, _DIRECTION_CHARS)
 
 
+_STATUS_ID = "monitor"
+
+
+async def _publish_status(ctx: Context, enabled: bool) -> None:
+    """Contribute the monitor's state as a generic status item."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "id": _STATUS_ID,
+        "label": "monitor",
+        "value": "on" if enabled else "off",
+        "tone": "accent" if enabled else "muted",
+        "slot": "badge",
+        "order": 13,
+    }
+    try:
+        reply = await apply(
+            ResourceIntent(
+                op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
+            )
+        )
+        if reply.ok:
+            return
+        api = getattr(ctx, "resources", None)
+        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
+        if current is not None and dict(current.spec) != spec:
+            await apply(
+                ResourceIntent(
+                    op="patch",
+                    kind="core/StatusItem",
+                    name=_STATUS_ID,
+                    spec=spec,
+                    resource_version=current.metadata.resource_version,
+                )
+            )
+    except Exception:
+        return
+
+
+async def _publish_notice(
+    ctx: Context, *, tone: str, text: str, placement: str = "inline"
+) -> None:
+    """Publish one generic notice through the resource API, best effort."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "tone": tone,
+        "text": text,
+        "source": "monitor",
+        "session": None,
+        "placement": placement,
+        "dismissed": False,
+    }
+    try:
+        await apply(
+            ResourceIntent(
+                op="create",
+                kind="core/Notice",
+                name=f"monitor-{uuid.uuid4().hex[:12]}",
+                spec=spec,
+            )
+        )
+    except Exception:
+        return
+
+
 class MonitorConfig(Section, frozen=True):
     """The ``monitor`` section: the supervising call's route and budget.
 
@@ -213,6 +283,7 @@ class MonitorModel(FacadePlugin):
         await super().setup(ctx)
         self._ctx = ctx
         self._cfg = ctx.config(MonitorConfig)
+        await _publish_status(ctx, self._cfg.enabled)
 
     def _inner(self) -> Model:
         assert self._ctx is not None
@@ -238,6 +309,11 @@ class MonitorModel(FacadePlugin):
             return
         with contextlib.suppress(Exception):
             self._ctx.emit(Event(kind=kind, detail=detail))
+
+    async def _notice(self, *, tone: str, text: str) -> None:
+        """Report a monitor outcome as a generic notice, best effort."""
+        if self._ctx is not None:
+            await _publish_notice(self._ctx, tone=tone, text=text)
 
     async def complete(
         self,
@@ -279,6 +355,7 @@ class MonitorModel(FacadePlugin):
                 EventKind.GUARD,
                 {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
             )
+            await self._notice(tone="warning", text="monitor review failed")
             return reply
         if direction is None:
             self._emit(
@@ -290,6 +367,9 @@ class MonitorModel(FacadePlugin):
             self._emit(
                 EventKind.GUARD,
                 {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
+            )
+            await self._notice(
+                tone="warning", text="monitor discarded an invalid direction"
             )
             return reply
         self._emit(
@@ -305,6 +385,7 @@ class MonitorModel(FacadePlugin):
             EventKind.CORRECTION,
             {"text": direction, "reason": "monitor_direction"},
         )
+        await self._notice(tone="info", text=f"monitor direction: {direction}")
         try:
             return await complete_with_policy(
                 self._inner(),

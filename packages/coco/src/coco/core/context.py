@@ -28,6 +28,7 @@ from coco.api.errors import CapabilityNotFound, ContractViolation
 from coco.api.hooks import PLUGGY_PROJECT
 from coco.api.models import Event
 from coco.api.plugin import StoreSlot
+from coco.api.resources import IntentReply, Resource, ResourceDefinition, ResourceEvent, ResourceIntent, ResourceWatch
 from coco.core import paths, registry, sections
 from coco.core.config import plugin_tables
 from coco.core.constants import SHUTDOWN_TIMEOUT
@@ -47,11 +48,14 @@ class RealContext(Context):
         config: AppConfig,
         bus: Any = None,
         task_group: anyio.abc.TaskGroup | None = None,
+        resource_store: Any = None,
     ) -> None:
         self._tg = task_group
         self._plan = plan
         self._app_config = config
         self._bus = bus
+        self._resource_store = resource_store
+        self._resource_runtime: Any = None
 
         self._pm = pluggy.PluginManager(PLUGGY_PROJECT)
         self.hook = self._pm.hook
@@ -324,6 +328,78 @@ class RealContext(Context):
         self._subs[owner].append(sub)
         return sub
 
+    # --- resource layer -----------------------------------------------------
+
+    def _resources(self) -> Any:
+        if self._resource_runtime is None:
+            from coco.core.resources.runtime import ResourceRuntime
+
+            self._resource_runtime = ResourceRuntime(
+                resources=self._plan.resources,
+                state_home=lambda: self.state_home(),
+                store=self._resource_store,
+                emit=self.try_emit,
+                runtime_id=self._plan.runtime_id,
+                task_group=self._tg,
+            )
+        return self._resource_runtime
+
+    @property
+    def resources(self) -> Any:
+        """The core resource interface: definitions, list/watch, intents."""
+        return self._resources()
+
+    def register_resource_controller(self, kind: str, controller: Any) -> None:
+        """Register the controller for one declared kind, charged to this plugin."""
+        owner = self._owner_required()
+        self._resources().register_controller(owner, kind, controller)
+
+    def resource_definitions(self) -> tuple[ResourceDefinition, ...]:
+        return self._resources().definitions()
+
+    def resource_definition(self, kind: str) -> ResourceDefinition | None:
+        return self._resources().definition(kind)
+
+    def list_resources(
+        self,
+        kind: str | None = None,
+        namespace: str = "",
+        since: int | None = None,
+    ) -> tuple[tuple[Resource, ...], int]:
+        return self._resources().list(kind, namespace, since)
+
+    def request_resource_reconcile(
+        self, kind: str, namespace: str = "", name: str = ""
+    ) -> None:
+        self._resources().request_reconcile(kind, namespace, name)
+
+    def watch_resources(
+        self,
+        handler: Callable[[ResourceEvent], None],
+        *,
+        since: int = 0,
+        kind: str | None = None,
+        namespace: str = "",
+    ) -> ResourceWatch:
+        owner = self._current
+        return self._resources().watch(
+            handler, since=since, kind=kind, namespace=namespace, owner=owner
+        )
+
+    async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+        return await self._resources().apply(intent)
+
+    async def set_resource_session(self, namespace: str | None) -> None:
+        await self._resources().set_session(namespace)
+
+    async def purge_resource_namespace(self, namespace: str) -> None:
+        await self._resources().purge_namespace(namespace)
+
+    async def shutdown_resources(self) -> None:
+        """Close the resource runtime: cancel workers, watches and the store."""
+        if self._resource_runtime is not None:
+            await self._resource_runtime.shutdown()
+
     # --- runtime ------------------------------------------------------------
 
     def select(self, cap: type[T], name: str | None = None) -> T:
@@ -409,6 +485,8 @@ class RealContext(Context):
         self._app_config = app
         self._configs = converted
         self._secrets = None
+        if self._resource_runtime is not None:
+            self._resource_runtime.reload_sync()
 
     def apply_plan(self, plan: Plan, config: AppConfig) -> None:
         """Replace the plan/config snapshot after the runtime swapped plugins.
@@ -435,6 +513,8 @@ class RealContext(Context):
         self._declared = declared
         self._stores = stores
         self._secrets = None
+        if self._resource_runtime is not None:
+            self._resource_runtime.apply_plan(plan.resources)
 
     def reorder_hooks(self, order: Sequence[str]) -> list[str]:
         """Re-register hook objects in plan order; returns cleanup problems.
@@ -512,6 +592,12 @@ class RealContext(Context):
 
         for sub in self._subs.pop(key, []):
             sub.cancel()
+
+        if self._resource_runtime is not None:
+            try:
+                problems.extend(await self._resource_runtime.dispose_owner(key))
+            except Exception as exc:
+                problems.append(f"{key}: resource disposal failed: {exc!r}")
 
         for obj in reversed(self._hooks.pop(key, [])):
             try:

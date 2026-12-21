@@ -7,23 +7,14 @@ of metadata branching: bodies come from :mod:`coco.flet.render`.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import flet as ft
-from coco.agent.present import FileChange, char_count, duration_text, file_change
+from coco.agent.present import char_count
 from coco.api.models import ImagePart
-from coco.api.ui import ToolView, node_fallback
 from coco.flet import icons
-from coco.flet.render import (
-    TONE_COLORS,
-    code_block,
-    diff_block,
-    markdown,
-    tone_color,
-    tool_body_controls,
-)
+from coco.flet.render import TONE_COLORS, markdown, tone_color
 
 _MONO = "monospace"
 _LIVE_TAIL = 12_000
@@ -237,7 +228,6 @@ class NoticeBlock:
         on_click: Callable[[], None] | None = None,
     ) -> None:
         self.text = text
-        self.change: FileChange | None = None
         color = tone_color(tone) if tone in TONE_COLORS else TONE_COLORS["warning"]
         self.control = _block_row(
             glyph,
@@ -246,237 +236,6 @@ class NoticeBlock:
             width,
             on_click=on_click,
         )
-
-
-def change_notice_block(change: FileChange, *, on_click: Callable[[], None], width: int = 880) -> NoticeBlock:
-    block = NoticeBlock(
-        f"{change.verb} {change.path} (+{change.added} -{change.removed}) — /changes",
-        glyph=icons.symbol("edit"),
-        tone="accent",
-        width=width,
-        on_click=on_click,
-    )
-    block.change = change
-    return block
-
-
-class ToolBlock:
-    """One tool call in the rail, walking running -> done/failed in place."""
-
-    def __init__(
-        self,
-        tool: str,
-        arguments: str = "",
-        *,
-        call: str | None = None,
-        result: str | None = None,
-        view: ToolView | None = None,
-        code_theme: str = "auto",
-        width: int = 880,
-        on_toggle: Callable[[ToolBlock], None] | None = None,
-    ) -> None:
-        self.tool = tool
-        self.call_id = call
-        self.arguments = arguments
-        self.result = result or ""
-        self.view = view
-        self.expanded = False
-        self.selected = False
-        self.state = "running"
-        self.headline = ""
-        self._code_theme = code_theme
-        self._width = width
-        self._on_toggle = on_toggle
-        self._settle(result, view)
-
-        self._gutter = ft.Text(icons.symbol("tool_running"), font_family=_MONO, size=14, color=TONE_COLORS["accent"])
-        self._name = ft.Text(tool, font_family=_MONO, size=13, weight=ft.FontWeight.W_600)
-        self._headline = ft.Text(
-            self.headline,
-            font_family=_MONO,
-            size=12.5,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-            expand=True,
-            overflow=ft.TextOverflow.ELLIPSIS,
-        )
-        self._meta = ft.Text("", font_family=_MONO, size=11.5, color=ft.Colors.ON_SURFACE_VARIANT)
-        self._detail = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
-        self._body_column = ft.Column(controls=[], spacing=6, visible=False)
-        row = ft.Container(
-            content=ft.Row(
-                controls=[self._gutter, self._name, self._headline, self._meta],
-                spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.BASELINE,
-            ),
-            on_click=lambda _e: self._click(),
-        )
-        self.control = _block_row(
-            "",
-            TONE_COLORS["muted"],
-            ft.Column([row, self._detail, self._body_column], spacing=4),
-            width,
-        )
-        self._paint()
-
-    def _settle(self, result: str | None, view: ToolView | None) -> None:
-        self.result = result or ""
-        self.view = view
-        if result is None:
-            self.state = "running"
-        elif view is not None:
-            self.state = "failed" if view.failed else "done"
-        else:
-            self.state = _tool_state(result)
-        if view is not None:
-            self.headline = view.headline or self.headline
-        else:
-            self.headline = self.headline or _args_summary(self.arguments)
-
-    def _click(self) -> None:
-        if not self.has_detail:
-            return
-        self.toggle()
-
-    def toggle(self) -> None:
-        if not self.has_detail:
-            return
-        self.expanded = not self.expanded
-        self._paint()
-        if self._on_toggle is not None:
-            self._on_toggle(self)
-
-    def update_running(self) -> None:
-        self._settle(None, None)
-        self.expanded = False
-        self._paint()
-
-    def update_finished(self, result: str, view: ToolView | None = None) -> None:
-        self._settle(result, view)
-        self._paint()
-
-    def repaint(self) -> None:
-        self._paint()
-
-    @property
-    def label(self) -> str:
-        return self.tool
-
-    @property
-    def fold_text(self) -> str:
-        if self.view is not None and self.view.content:
-            return "\n".join(node_fallback(node) for node in self.view.content)
-        if self.view is not None and self.view.body is not None:
-            return self.view.body
-        return self.result
-
-    @property
-    def has_detail(self) -> bool:
-        return self.state != "running" and len(self.fold_text.splitlines()) > 1
-
-    @property
-    def syntax(self) -> str:
-        if self.view is not None and self.view.syntax:
-            return self.view.syntax
-        if self.tool in ("write_file", "edit_file"):
-            return "diff"
-        if self.tool == "run_command":
-            return "text"
-        return ""
-
-    def _meta_text(self) -> str:
-        if self.view is not None:
-            parts = [part for part in (self.view.meta, duration_text(self.view.duration)) if part]
-            meta = " · ".join(parts)
-            if not self.has_detail and self.view.detail:
-                meta = " · ".join(part for part in (meta, self.view.detail) if part)
-            return meta
-        if self.result:
-            lines = self.result.splitlines()
-            if not self.has_detail:
-                return lines[0]
-            return ""
-        return ""
-
-    def _paint(self) -> None:
-        colors = {"running": TONE_COLORS["accent"], "done": TONE_COLORS["success"], "failed": TONE_COLORS["error"]}
-        glyphs = {
-            "running": icons.symbol("tool_running"),
-            "done": icons.symbol("tool_done"),
-            "failed": icons.symbol("tool_failed"),
-        }
-        self._gutter.value = glyphs.get(self.state, icons.symbol("tool_running"))
-        self._gutter.color = colors.get(self.state, TONE_COLORS["accent"])
-        self._name.color = tones = TONE_COLORS["error"] if self.state == "failed" else TONE_COLORS["neutral"]
-        del tones
-        self._headline.value = self.headline
-        meta = self._meta_text()
-        self._meta.value = meta
-        self._meta.visible = bool(meta)
-        self._meta.color = TONE_COLORS["error"] if self.state == "failed" else TONE_COLORS["muted"]
-        if self.has_detail:
-            summary = self.view.detail if self.view is not None else ""
-            count = f"{len(self.fold_text.splitlines())} lines"
-            self._detail.value = f"{icons.symbol('detail_prefix')} {summary or count}"
-            self._detail.visible = True
-        else:
-            self._detail.visible = False
-        if self.expanded and self.has_detail:
-            self._body_column.controls = self._body_controls()
-            self._body_column.visible = True
-        else:
-            self._body_column.visible = False
-
-    def _body_controls(self) -> list[ft.Control]:
-        if self.view is not None:
-            nodes = tool_body_controls(self.view, code_theme=self._code_theme)
-            if nodes is not None:
-                return nodes
-        text = self.fold_text
-        if self.tool == "run_command":
-            command = _command_text(self.arguments)
-            if command:
-                text = f"$ {command}\n{text}"
-        lexer = self.syntax
-        if lexer == "diff":
-            return [diff_block(text)]
-        return [code_block(text, lexer or "text", code_theme=self._code_theme)]
-
-    def export_text(self) -> str:
-        head = f"{self.tool}  {self.headline}".rstrip()
-        if not self.result:
-            return head
-        body = "\n".join(f"    {line}" for line in self.result.splitlines())
-        return f"{head}\n{body}"
-
-
-def _tool_state(result: str) -> str:
-    if result.startswith(("(error:", "(unknown tool:", "(invalid arguments:", "(denied")):
-        return "failed"
-    return "done"
-
-
-def _args_summary(arguments: str) -> str:
-    if not arguments:
-        return ""
-    text = " ".join(arguments.split())
-    try:
-        parsed = json.loads(arguments)
-    except ValueError:
-        return text[:60]
-    if not isinstance(parsed, dict) or not parsed:
-        return "" if isinstance(parsed, dict) else text[:60]
-    return " ".join(str(next(iter(parsed.values()))).split())[:60]
-
-
-def _command_text(arguments: str) -> str:
-    try:
-        parsed = json.loads(arguments)
-    except ValueError:
-        return ""
-    if not isinstance(parsed, dict):
-        return ""
-    command = parsed.get("command")
-    return command if isinstance(command, str) else ""
 
 
 class ThinkingRow:
@@ -507,9 +266,6 @@ __all__ = [
     "NoticeBlock",
     "ReasoningBlock",
     "ThinkingRow",
-    "ToolBlock",
     "UserBlock",
-    "change_notice_block",
-    "file_change",
     "live_tail",
 ]

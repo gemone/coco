@@ -6,25 +6,25 @@ The core's ``coco`` command stays mechanism-only (ls / explain / doctor / run
 ``agent`` opens the terminal front; ``chat`` runs the print front.
 """
 
+import contextlib
+import inspect
 import os
 import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import anyio
 import msgspec
 import typer
 from coco.agent import attachments, catalogue, state
-from coco.agent.capabilities import Console, Loop
+from coco.agent.capabilities import DriverChannel, Loop, ResourceFront
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
-from coco.agent.panels import PROFILE as PROFILE_PANEL
-from coco.agent.panels import AgentPanels
 from coco.agent.chatui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
 from coco.agent.front import FrontHost
-from coco.api import PanelFront, ReviewGuard, Sessions
+from coco.api import ReviewGuard, Sessions
 from coco.api.config import AppConfig
 from coco.api.errors import (
     AUTH,
@@ -281,11 +281,7 @@ async def _run(
     the launcher re-execs the process with that profile. Every installed
     ``Model`` adapter the profile does not already list joins the assembly as
     a driver-injected extra, so ``/model`` can reach any of them in place.
-    The agent's panels are injected the same way -- before the front, whose
-    gate asks for the approval panel and whose drive asks for the sessions
-    panel -- unless the profile lists the plugin or the front is the line
-    front, which has no panel surface. ``ui`` is
-    injected the same way too: ``run_session`` instantiates its plugins
+    ``ui`` is injected the same way too: ``run_session`` instantiates its plugins
     itself, and the front joins the plan under this caller's key and
     distribution name. ``new`` and ``resume`` ride the drive as keyword
     arguments: the CLI flag is the session choice, the drive is where it acts.
@@ -304,10 +300,6 @@ async def _run(
         except (SelectionError, CatalogueError) as exc:
             raise CocoError(str(exc)) from exc
     plugins = _provider_plugins(config, profile)
-    if getattr(ui, "interactive", True):
-        panels = _panels_plugin(config, profile)
-        if panels is not None:
-            plugins[panels.key] = panels
     key = f"ui:{ui.__name__}"
     plugins[key] = Discovered(key=key, cls=ui, dist="coco-agent")
     await run_session(
@@ -365,25 +357,6 @@ def _provider_plugins(
     }
 
 
-def _panels_plugin(
-    config: AppConfig,
-    profile: str | None,
-    *,
-    profile_files: Mapping[str, Any] | None = None,
-) -> Discovered | None:
-    """The ``agent-panels`` plugin, unless ``profile`` already lists it:
-    joining the same key twice fails the plan's duplicate-name check."""
-    profile_name = profile or config.core.profile
-    listed = (
-        registry.plugin_names(profile_name)
-        if profile_files is None
-        else registry.plugin_names(profile_name, profile_files)
-    )
-    if "agent-panels" in listed:
-        return None
-    return Discovered(key="agent-panels", cls=AgentPanels, dist="coco-agent")
-
-
 def _bind_session_scope(session: Session, ctx: RealContext) -> None:
     """Attach the assembly's root/project to a session that has no scope yet."""
     if not session.cwd:
@@ -403,27 +376,21 @@ def _context_config(ctx: RealContext) -> AppConfig:
     return load() if root is None else load(root)
 
 
+def _announce_history(console: DriverChannel, session: Session) -> None:
+    loader = getattr(console, "load_history", None)
+    if callable(loader):
+        loader(session.messages)
+
+
 def _open_session(
     store: Sessions | None,
-    console: Console,
-    front: PanelFront | None,
+    console: DriverChannel,
     *,
     new: bool,
     resume: str | None,
     resume_latest: bool = True,
 ) -> Session:
-    """The session the drive starts on, and the store's say in it.
-
-    ``--new`` starts fresh; ``--resume <prefix>`` loads by prefix; ``--resume``
-    with no value hands the choice to the front -- the sessions panel on a
-    tty, the numbered list otherwise -- and starts fresh either way. With
-    ``resume_latest`` the default resumes the latest saved session; without it
-    (``coco agent``) the default is a fresh session, and only an explicit
-    ``--resume`` reaches the store. The default starts fresh when the store is
-    empty. Without the sessions plugin every step above is skipped: fresh
-    session, silent no-persistence fallback. Whatever was loaded is announced,
-    so the user knows which conversation they are in.
-    """
+    """The session the drive starts on, and the store's say in it."""
     session: Session | None = None
     resumed = False
     if store is not None and not new:
@@ -437,17 +404,14 @@ def _open_session(
                 console.report(str(exc))
             else:
                 resumed = True
-        elif front is None or not front.open_panel("sessions"):
+        else:
             console.report(session_list(store.list_sessions()))
     if session is None:
         session = Session(id="cli")
     if store is not None:
         store.begin(session)
         if resumed:
-            # The transcript replays so the conversation reads as one
-            # continuing session, not a fresh screen with an old id.
-            if front is not None:
-                front.load_history(session.messages)
+            _announce_history(console, session)
             if notice := _resume_notice(store, session):
                 console.report(notice)
     return session
@@ -455,23 +419,15 @@ def _open_session(
 
 def _fresh_session(
     store: Sessions | None,
-    console: Console,
-    front: PanelFront | None,
+    console: DriverChannel,
     *,
     model: str = "",
 ) -> Session:
-    """A new conversation, mid-drive: a fresh session, a fresh id from the
-    store when one is attached, and a cleared transcript.
-
-    The old session needs no saving: every turn landed on disk as it finished.
-    A store assigns the id through ``begin``, so the new conversation is
-    reserved on disk at once, like the launch path's ``--new``.
-    """
+    """A new conversation, mid-drive: a fresh session and cleared transcript."""
     session = Session(id="cli", model=model)
     if store is not None:
         store.begin(session)
-    if front is not None:
-        front.load_history(session.messages)
+    _announce_history(console, session)
     console.report(f"new session {session.id}" if store is not None else "new session")
     return session
 
@@ -484,7 +440,7 @@ def _resume_notice(store: Sessions, session: Session) -> str:
 
 
 def _context_reminder(
-    console: Console, choice: ModelChoice | None, session: Session, reminded: bool
+    console: DriverChannel, choice: ModelChoice | None, session: Session, reminded: bool
 ) -> bool:
     """The context-window reminder: one report per crossing of 70%.
 
@@ -524,12 +480,11 @@ async def _drive(
     The session persists across model switches: ``/model`` resolves a new
     ``provider/model`` against the freshly reloaded configuration and the next
     turn calls that adapter with its spec. The front learns the active
-    selection through ``Console.set_model``; remembering it is ``state``'s job.
+    selection through ``DriverChannel.set_model``; remembering it is ``state``'s job.
     When the ``sessions`` plugin is in the assembly, the drive also selects the
     ``Sessions`` store: the session begins on it, ``/sessions`` lists, opens
-    the sessions panel -- a contributed panel the front opens by name, or the
-    numbered list where no front has a panel surface -- or switches in place,
-    ``/new`` begins a fresh conversation --
+    the projected sessions overlay (or the numbered list in line mode) or
+    switches in place, ``/new`` begins a fresh conversation --
     a new id on the store and a cleared transcript, the old one already on
     disk -- ``/compact`` folds the conversation
     through the ``session_context`` hook -- one await under the same cancel
@@ -537,14 +492,15 @@ async def _drive(
     -- and every turn -- interrupted ones included, the persist sits in the
     turn's ``finally`` -- lands on disk as it finishes. The drive also probes
     the ``ReviewGuard`` capability and tells the front whether review is in
-    effect: a front with a status row shows it, a console without one ignores
+    effect: a front with a status row shows it, a channel without one ignores
     it. After each turn, and once at startup, the drive estimates the
     conversation against the selection's ``context_window`` metadata and
     reports once per crossing, so long chats know when to run ``/compact``.
     An assembly without the plugin runs the same loop with a fresh session and
     nothing persisted.
     """
-    console = ctx.select(Console)
+    channel = ctx.try_select(DriverChannel)
+    console = channel if channel is not None else cast(DriverChannel, ctx.select(ResourceFront))
     loop = ctx.select(Loop)
     # ``--ephemeral``: the conversation lives in this process only. Passing no
     # store is exactly the assembly-without-sessions path the drive already
@@ -557,17 +513,14 @@ async def _drive(
         # alone. The assembly constructs the plugin bare, so the drive carries
         # the CLI flag the last step.
         console.final_only = True
-    front = console if store is not None and isinstance(console, PanelFront) else None
-    # The profile picker needs a panel surface but no session store: switching
-    # profiles restarts the run, it does not touch the conversation.
-    panel_front = console if isinstance(console, PanelFront) else None
     caller = getattr(ctx.hook, "commands", None)
     commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
 
     session = _open_session(
-        store, console, front, new=new, resume=resume, resume_latest=resume_latest
+        store, console, new=new, resume=resume, resume_latest=resume_latest
     )
     _bind_session_scope(session, ctx)
+    await ctx.set_resource_session(session.id)
     selection: str | None = None
     choice: ModelChoice | None = None
     #: Whether the run's selection came from ``--model``. That flag never owns
@@ -607,6 +560,7 @@ async def _drive(
     if selection is not None:
         session.model = selection
         console.set_model(selection)
+    _set_usage_context(loop, session.id, choice)
     reminded = _context_reminder(console, choice, session, False)
     while True:
         line = await console.receive()
@@ -626,8 +580,10 @@ async def _drive(
                 # The store reserved the old conversation and every turn
                 # landed as it finished; swapping the session is the whole
                 # switch. The reminder state restarts with the transcript.
-                session = _fresh_session(store, console, front, model=selection or "")
+                session = _fresh_session(store, console, model=selection or "")
                 _bind_session_scope(session, ctx)
+                await ctx.set_resource_session(session.id)
+                _set_usage_context(loop, session.id, choice)
                 reminded = False
                 continue
             if name == "model":
@@ -654,11 +610,10 @@ async def _drive(
                         console.report(f"cannot save the session: {exc}")
                 console.refresh_models()
                 console.set_model(args)
+                _set_usage_context(loop, session.id, choice)
                 continue
             if name == "profile":
                 if not args:
-                    if panel_front is not None and panel_front.open_panel(PROFILE_PANEL):
-                        continue
                     found = ", ".join(sorted(registry.profile_files())) or "(none)"
                     console.report(f"profiles: {found}")
                     continue
@@ -688,13 +643,14 @@ async def _drive(
                     )
                     continue
                 if not args:
-                    if front is None or not front.open_panel("sessions"):
-                        console.report(session_list(store.list_sessions()))
+                    console.report(session_list(store.list_sessions()))
                     continue
                 if args == "new":
-                    # The picker's first row; same fresh conversation as /new.
-                    session = _fresh_session(store, console, front, model=selection or "")
+                    # Same fresh conversation as /new.
+                    session = _fresh_session(store, console, model=selection or "")
                     _bind_session_scope(session, ctx)
+                    await ctx.set_resource_session(session.id)
+                    _set_usage_context(loop, session.id, choice)
                     reminded = False
                     continue
                 try:
@@ -703,6 +659,7 @@ async def _drive(
                     console.report(str(exc))
                     continue
                 _bind_session_scope(session, ctx)
+                await ctx.set_resource_session(session.id)
                 if session.model:
                     try:
                         switched = catalogue.resolve(
@@ -725,8 +682,8 @@ async def _drive(
                         console.set_model(selection)
                 if not session.model:
                     session.model = selection or ""
-                if front is not None:
-                    front.load_history(session.messages)
+                _set_usage_context(loop, session.id, choice)
+                _announce_history(console, session)
                 # A different conversation has a different size: the crossing
                 # state belongs to the transcript it was computed from.
                 reminded = False
@@ -809,8 +766,7 @@ async def _drive(
                     # the in-memory session stays folded either way.
                     console.report(f"cannot save the session: {exc}")
                     continue
-                if front is not None:
-                    front.load_history(session.messages)
+                _announce_history(console, session)
                 console.report(f"folded {before} -> {len(folded)} messages")
                 # The fold moved the conversation: the reminder re-arms here,
                 # before the next turn, from the folded list itself.
@@ -841,6 +797,7 @@ async def _drive(
                         _remember(console, None)
                     console.refresh_models()
                     console.set_model(None)
+                    _set_usage_context(loop, session.id, None)
                     continue
                 except CocoError as exc:
                     console.report(f"({exc})")
@@ -853,10 +810,12 @@ async def _drive(
                 if refreshed is None:
                     console.report("reloaded; no model selected")
                     console.refresh_models()
+                    _set_usage_context(loop, session.id, None)
                     continue
                 choice = refreshed
                 console.refresh_models()
                 console.set_model(selection)
+                _set_usage_context(loop, session.id, choice)
                 console.report(f"reloaded; model {selection} is configured")
                 continue
             command = commands.get(name)
@@ -905,7 +864,7 @@ async def _drive(
         async with anyio.create_task_group() as tg:
             tg.start_soon(_watch_cancel, console, tg.cancel_scope)
             try:
-                await loop.run_turn(ctx, session, model=adapter, spec=choice.spec)
+                await _run_loop_turn(loop, ctx, session, adapter, choice)
             except ProviderError as exc:
                 console.report(f"({exc})")
                 # Line mode surfaces quota, billing and auth failures to the
@@ -930,7 +889,53 @@ async def _drive(
         reminded = _context_reminder(console, choice, session, reminded)
 
 
-def _remember(console: Console, selection: str | None) -> None:
+def _choice_context_window(choice: ModelChoice | None) -> int:
+    """The configured context window for a selection, 0 when undeclared."""
+    if choice is None:
+        return 0
+    raw = choice.meta.get("context_window")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return 0
+
+
+def _set_usage_context(
+    loop: Loop, session_id: str, choice: ModelChoice | None
+) -> None:
+    """Tell the loop's usage projection the active model's context window."""
+    setter = getattr(loop, "set_usage_context", None)
+    if callable(setter):
+        with contextlib.suppress(Exception):
+            setter(session_id, _choice_context_window(choice))
+
+
+async def _run_loop_turn(
+    loop: Loop,
+    ctx: RealContext,
+    session: Session,
+    adapter: Model,
+    choice: ModelChoice,
+) -> None:
+    """Run one turn, passing the context window when the loop understands it."""
+    window = _choice_context_window(choice)
+    run_turn = loop.run_turn
+    try:
+        parameters = inspect.signature(run_turn).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "context_window" in parameters:
+        await cast(Any, run_turn)(
+            ctx,
+            session,
+            model=adapter,
+            spec=choice.spec,
+            context_window=window,
+        )
+    else:
+        await run_turn(ctx, session, model=adapter, spec=choice.spec)
+
+
+def _remember(console: DriverChannel, selection: str | None) -> None:
     """Persist the active selection; a file that cannot be written is a report,
     never a failed switch."""
     try:
@@ -939,7 +944,7 @@ def _remember(console: Console, selection: str | None) -> None:
         console.report(f"cannot remember selection: {exc}")
 
 
-async def _watch_cancel(console: Console, scope: anyio.CancelScope) -> None:
+async def _watch_cancel(console: DriverChannel, scope: anyio.CancelScope) -> None:
     """The per-turn watcher: the console's wake is the drive's only way to stop
     a turn mid-flight; the loop's repair pass then balances the ledger."""
     await console.wait_cancel()

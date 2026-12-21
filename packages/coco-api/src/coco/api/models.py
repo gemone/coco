@@ -283,6 +283,9 @@ class EventKind(StrEnum):
     RETRY = "retry"
     ROLLBACK = "rollback"
     GUARD = "guard"
+    RESOURCE_ADDED = "resource.added"
+    RESOURCE_MODIFIED = "resource.modified"
+    RESOURCE_DELETED = "resource.deleted"
     HISTORY_REGISTERED = "history.registered"
 
 

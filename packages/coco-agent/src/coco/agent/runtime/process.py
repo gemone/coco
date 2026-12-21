@@ -12,7 +12,9 @@ import contextlib
 import subprocess
 import sys
 import threading
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -27,11 +29,19 @@ from coco.api.front import (
     ApprovalDecision,
     FrontEvent,
     FrontSnapshot,
-    PanelRequest,
     RuntimeRef,
     RuntimeState,
 )
-from coco.api.models import EventKind
+from coco.api.models import Event, EventKind
+from coco.api.resources import (
+    IntentReply,
+    Resource,
+    ResourceApi,
+    ResourceDefinition,
+    ResourceEvent,
+    ResourceIntent,
+    ResourceWatch,
+)
 from coco.agent.runtime.front import RuntimeView
 
 
@@ -71,6 +81,12 @@ class ProcessRuntimePort:
         self._closed = threading.Event()
         self._subscribers: list[Callable[[FrontEvent], None]] = []
         self._lock = threading.Lock()
+        self._definitions: tuple[ResourceDefinition, ...] = ()
+        self._resources: dict[tuple[str, str, str], Resource] = {}
+        self._resource_version = 0
+        self._resource_events: list[ResourceEvent] = []
+        self._resource_handlers: list[Callable[[ResourceEvent], None]] = []
+        self._intent_waiters: dict[str, _RemoteCall] = {}
 
     @property
     def ref(self) -> RuntimeRef:
@@ -83,6 +99,67 @@ class ProcessRuntimePort:
     @property
     def snapshot(self) -> FrontSnapshot | None:
         return self._snapshot
+
+    @property
+    def resources(self) -> ResourceApi | None:
+        return _ProcessResources(self)
+
+    async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+        api = self.resources
+        if api is None:
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error="this runtime exposes no resource channel",
+            )
+        return await api.apply(intent)
+
+    def resource_definitions(self) -> tuple[ResourceDefinition, ...]:
+        return self._definitions
+
+    def definitions(self) -> tuple[ResourceDefinition, ...]:
+        return self._definitions
+
+    def list_resources(
+        self, kind: str | None = None, namespace: str = "", since: int | None = None
+    ) -> tuple[tuple[Resource, ...], int]:
+        rows = [
+            resource
+            for resource in self._resources.values()
+            if (kind is None or resource.kind == kind)
+            and (not namespace or resource.metadata.namespace == namespace)
+            and (
+                since is None
+                or resource.metadata.resource_version > since
+            )
+        ]
+        rows.sort(key=lambda item: (item.kind, item.metadata.namespace, item.metadata.name))
+        return tuple(rows), self._resource_version
+
+    def _begin_intent_call(self, intent: ResourceIntent) -> _RemoteCall:
+        request_id = intent.request_id or uuid.uuid4().hex
+        if not intent.request_id:
+            intent = ResourceIntent(
+                op=intent.op,
+                kind=intent.kind,
+                namespace=intent.namespace,
+                name=intent.name,
+                spec=intent.spec,
+                action=intent.action,
+                args=intent.args,
+                resource_version=intent.resource_version,
+                request_id=request_id,
+            )
+        call = _RemoteCall(request_id=request_id)
+        with self._lock:
+            self._intent_waiters[request_id] = call
+        self._host._send_frame(
+            "resource_intent",
+            runtime=self._ref.runtime,
+            request_id=request_id,
+            intent=wire.encode_intent(intent),
+        )
+        return call
 
     async def start(self) -> FrontSnapshot:
         self._host._ensure()
@@ -125,13 +202,6 @@ class ProcessRuntimePort:
             decision=decision,
         )
 
-    async def panel(self, request: PanelRequest) -> None:
-        self._host._send_frame(
-            "panel",
-            runtime=self._ref.runtime,
-            request=wire.encode_panel_request(request),
-        )
-
     async def stop_task(self, task_id: str) -> None:
         self._host._send_frame(
             "stop_task", runtime=self._ref.runtime, task_id=task_id
@@ -170,6 +240,8 @@ class ProcessRuntimePort:
             self._snapshot = snapshot
             if isinstance(snapshot, FrontSnapshot) and snapshot.ref is not None:
                 self._ref = snapshot.ref
+            if isinstance(snapshot, FrontSnapshot) and snapshot.definitions:
+                self._definitions = tuple(snapshot.definitions)
             self._state = "idle"
             self._started.set()
         target = getattr(self._view, method, None) if self._view is not None else None
@@ -188,6 +260,40 @@ class ProcessRuntimePort:
         for handler in handlers:
             with contextlib.suppress(Exception):
                 handler(update)
+
+    def _apply_resource_event(self, event: ResourceEvent) -> None:
+        resource = event.resource
+        key = (resource.kind, resource.metadata.namespace, resource.metadata.name)
+        if event.op == "deleted":
+            self._resources.pop(key, None)
+        else:
+            self._resources[key] = resource
+        self._resource_version = max(self._resource_version, event.resource_version)
+        self._resource_events.append(event)
+        with self._lock:
+            handlers = list(self._resource_handlers)
+            subscribers = list(self._subscribers)
+        for handler in handlers:
+            with contextlib.suppress(Exception):
+                handler(event)
+        detail = {
+            "kind": resource.kind,
+            "namespace": resource.metadata.namespace,
+            "name": resource.metadata.name,
+            "resource_version": event.resource_version,
+        }
+        update = FrontEvent(
+            runtime=self._ref.runtime,
+            event=Event(kind=f"resource.{event.op}", detail=detail),
+            resource=event,
+        )
+        for handler in subscribers:
+            with contextlib.suppress(Exception):
+                handler(update)
+        callback = getattr(self._view, "on_resource_event", None)
+        if callable(callback):
+            with contextlib.suppress(Exception):
+                callback(event)
 
     def _fail(self, text: str) -> None:
         self._error = text
@@ -285,6 +391,46 @@ class ProcessRuntimeHost:
             if port is not None:
                 port._closed_frame()
             return
+        if kind == "definitions" and port is not None:
+            port._definitions = tuple(
+                wire.decode_definition(item) for item in frame.get("definitions", ())
+            )
+            port._resource_version = max(
+                port._resource_version, int(frame.get("resource_version", 0))
+            )
+            return
+        if kind == "resource_snapshot" and port is not None:
+            port._resources = {}
+            for raw in frame.get("resources", ()):
+                resource = wire.decode_resource(raw)
+                port._resources[
+                    (resource.kind, resource.metadata.namespace, resource.metadata.name)
+                ] = resource
+            port._resource_version = max(
+                port._resource_version, int(frame.get("resource_version", 0))
+            )
+            return
+        if kind == "resource_event" and port is not None:
+            try:
+                event = wire.decode_resource_event(frame.get("event"))
+            except Exception:
+                return
+            port._apply_resource_event(event)
+            return
+        if kind == "intent_reply":
+            request_id = str(frame.get("request_id", ""))
+            port = self._ports.get(str(rid)) if rid is not None else None
+            waiters = port._intent_waiters if port is not None else {}
+            call = waiters.pop(request_id, None)
+            if call is not None:
+                try:
+                    call.reply = wire.decode_intent_reply(frame.get("reply"))
+                except Exception as exc:
+                    call.reply = IntentReply(
+                        request_id=request_id, ok=False, error=f"bad reply: {exc}"
+                    )
+                call.done.set()
+            return
 
     def _send_frame(self, kind: str, **fields: Any) -> None:
         self._ensure()
@@ -367,3 +513,122 @@ class ProcessRuntimeHost:
 
 
 __all__ = ["ProcessRuntimeHost", "ProcessRuntimePort"]
+
+
+@dataclass(slots=True)
+class _RemoteCall:
+    request_id: str
+    done: threading.Event = field(default_factory=threading.Event)
+    reply: IntentReply | None = None
+
+
+class _ProcessWatch:
+    def __init__(self, port: ProcessRuntimePort) -> None:
+        self._port = port
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+class _ProcessResources(ResourceApi):
+    def __init__(self, port: ProcessRuntimePort) -> None:
+        self._port = port
+
+    def definitions(self) -> tuple[ResourceDefinition, ...]:
+        return self._port.definitions()
+
+    def definition(self, kind: str) -> ResourceDefinition | None:
+        for item in self._port.definitions():
+            if item.type == kind:
+                return item
+        return None
+
+    def get(self, kind: str, namespace: str, name: str) -> Resource | None:
+        return self._port._resources.get((kind, namespace, name))
+
+    def list(
+        self, kind: str | None = None, namespace: str = "", since: int | None = None
+    ) -> tuple[tuple[Resource, ...], int]:
+        return self._port.list_resources(kind, namespace, since)
+
+    def watch(
+        self,
+        handler: Callable[[ResourceEvent], None],
+        *,
+        since: int = 0,
+        kind: str | None = None,
+        namespace: str = "",
+    ) -> ResourceWatch:
+        watch = _ProcessWatch(self._port)
+
+        def deliver(event: ResourceEvent) -> None:
+            if watch.cancelled:
+                return
+            resource = event.resource
+            if kind is not None and resource.kind != kind:
+                return
+            if namespace and resource.metadata.namespace != namespace:
+                return
+            handler(event)
+
+        for event in list(self._port._resource_events):
+            if event.resource_version > since:
+                deliver(event)
+        self._port._resource_handlers.append(deliver)
+        original_cancel = watch.cancel
+
+        def cancel() -> None:
+            original_cancel()
+            with contextlib.suppress(ValueError):
+                self._port._resource_handlers.remove(deliver)
+
+        watch.cancel = cancel
+        return watch
+
+    async def apply(self, intent: ResourceIntent) -> IntentReply:
+        port = self._port
+        call = port._begin_intent_call(intent)
+        await anyio.to_thread.run_sync(call.done.wait, 30.0)
+        if call.reply is None:
+            return IntentReply(
+                request_id=call.request_id,
+                ok=False,
+                error="the runtime did not answer the resource intent",
+            )
+        return call.reply
+
+    def request_reconcile(
+        self, kind: str, namespace: str = "", name: str = ""
+    ) -> None:
+        self._port._host._send_frame(
+            "resource_reconcile",
+            runtime=self._port.ref.runtime,
+            resource_kind=kind,
+            namespace=namespace,
+            name=name,
+        )
+
+    async def activate_session(self, namespace: str) -> None:
+        self._port._host._send_frame(
+            "resource_session",
+            runtime=self._port.ref.runtime,
+            action="activate",
+            namespace=namespace,
+        )
+
+    async def leave_session(self, namespace: str) -> None:
+        self._port._host._send_frame(
+            "resource_session",
+            runtime=self._port.ref.runtime,
+            action="leave",
+            namespace=namespace,
+        )
+
+    async def purge_namespace(self, namespace: str) -> None:
+        self._port._host._send_frame(
+            "resource_session",
+            runtime=self._port.ref.runtime,
+            action="purge",
+            namespace=namespace,
+        )

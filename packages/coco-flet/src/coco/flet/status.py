@@ -1,72 +1,105 @@
-"""Status-bar segment composition shared by the desktop front."""
+"""Status-bar composition over projected ``status`` surface views.
+
+Values come from resource definitions and projections; the front only orders
+them by the local ``status.yaml`` layout and folds in its own workspace chrome
+(project, task/decision counts and the key hint).
+"""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from typing import Any
 
-from coco.agent.present import char_count
+from coco.agent.front_kernel import KernelView
 from coco.flet.i18n import t
+from coco.flet.resource_views import status_control, status_text
 
 
-@dataclass(frozen=True, slots=True)
-class StatusSnapshot:
-    left: str
-    right: str
+def view_label(view: Any) -> str:
+    label = str(view.data.get("label", "") or "")
+    if label:
+        return label
+    kind = str(getattr(view, "kind", "") or "")
+    return kind.rsplit("/", 1)[-1]
 
 
-def state_text(state: str, tool: str, elapsed: str) -> str:
-    """The state segment's text: ready, running with elapsed, waiting for
-    approval; thinking shows in the transcript row and leaves this blank."""
-    if state == "ready":
-        return "ready"
-    if state == "running":
-        return f"▸ running {tool}  {elapsed}".rstrip()
-    if state == "waiting":
-        return "⚠ waiting for approval"
-    return ""
-
-
-def segments(
+def ordered_status_views(
+    views: Sequence[KernelView],
+    left: Sequence[str] = (),
+    right: Sequence[str] = (),
     *,
-    model: str,
-    review: bool,
-    usage: Sequence[tuple[int, int]],
-    state: str,
-    tool: str,
-    elapsed: str,
-) -> dict[str, str]:
-    total = sum(i + o for i, o in usage)
-    return {
-        "model": model,
-        "review": "🛡 auto-review" if review else "",
-        "ctx": f"ctx {char_count(usage[-1][0])}" if usage else "",
-        "tok": f"tok {char_count(total)}" if total else "",
-        "state": state_text(state, tool, elapsed),
-    }
-
-
-def compose(
-    left: Sequence[str],
-    right: Sequence[str],
-    *,
-    model: str,
-    review: bool,
-    usage: Sequence[tuple[int, int]],
-    state: str,
-    tool: str,
-    elapsed: str,
     narrow: bool = False,
-) -> StatusSnapshot:
-    values = segments(
-        model=model, review=review, usage=usage, state=state, tool=tool, elapsed=elapsed
+) -> tuple[KernelView, ...]:
+    """Order projected status views by the local layout, keeping extras."""
+    by_label: dict[str, KernelView] = {}
+    for item in views:
+        by_label.setdefault(view_label(item.view), item)
+    # Narrow bars keep the left identity segments and the primary trailing
+    # state segment; the remaining right-side/extra segments hide.
+    order = (
+        [*left, *(right[-1:] if right else ())]
+        if narrow
+        else [*left, *right]
     )
-    left_parts = [values[name] for name in left if values.get(name)]
-    right_names = list(right)
-    if narrow:
-        right_names = [name for name in right_names if name == "state"]
-    right_parts = [values[name] for name in right_names if values.get(name)]
-    return StatusSnapshot(left="  ".join(left_parts), right="  ".join(right_parts))
+    chosen: list[KernelView] = []
+    seen: set[str] = set()
+    for label in order:
+        item = by_label.get(label)
+        if item is not None and label not in seen:
+            seen.add(label)
+            chosen.append(item)
+    if not narrow:
+        extras = [
+            item
+            for item in views
+            if view_label(item.view) not in seen
+        ]
+        extras.sort(
+            key=lambda item: (
+                _order(item.view),
+                str(item.view.kind),
+                str(item.view.name),
+            )
+        )
+        chosen.extend(extras)
+    return tuple(chosen)
+
+
+def _order(view: Any) -> int:
+    value = view.data.get("order", 0)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def status_line(
+    views: Sequence[KernelView],
+    left: Sequence[str] = (),
+    right: Sequence[str] = (),
+    *,
+    narrow: bool = False,
+) -> str:
+    return "  ".join(
+        status_text(item.view)
+        for item in ordered_status_views(views, left, right, narrow=narrow)
+        if status_text(item.view)
+    )
+
+
+def status_controls(
+    views: Sequence[KernelView],
+    tokens: Any,
+    left: Sequence[str] = (),
+    right: Sequence[str] = (),
+    *,
+    narrow: bool = False,
+) -> list[Any]:
+    return [
+        status_control(item.view, tokens=tokens)
+        for item in ordered_status_views(views, left, right, narrow=narrow)
+        if status_text(item.view)
+    ]
 
 
 def workbench_text(
@@ -78,7 +111,7 @@ def workbench_text(
     pending: int = 0,
     hint: str = "Ctrl+K command",
 ) -> str:
-    """The workbench status bar line built from shared status segments."""
+    """The workbench status bar line with local workspace chrome."""
     parts = [part for part in (left, right) if part]
     if project:
         parts.append(project)
@@ -92,9 +125,9 @@ def workbench_text(
 
 
 __all__ = [
-    "StatusSnapshot",
-    "compose",
-    "segments",
-    "state_text",
+    "ordered_status_views",
+    "status_controls",
+    "status_line",
+    "view_label",
     "workbench_text",
 ]

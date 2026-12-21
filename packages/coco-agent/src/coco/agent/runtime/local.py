@@ -16,28 +16,34 @@ from functools import partial
 from typing import Any
 
 import anyio
-from coco.agent.bridge import Bridge, Intent
+from coco.agent.bridge import Bridge
 from coco.agent import catalogue as model_catalogue
 from coco.agent.runtime.front import RuntimeFrontHost, RuntimeView
-from coco.agent.cli import _drive, _panels_plugin, _provider_plugins
+from coco.agent.cli import _drive, _provider_plugins
 from coco.api.assembly import AssemblyRequest
 from coco.api.errors import CocoError
 from coco.api.front import (
     ApprovalDecision,
     FrontEvent,
     FrontSnapshot,
-    PanelRequest,
-    RuntimePort,
     RuntimeRef,
     RuntimeState,
 )
 from coco.api.models import EventKind
+from coco.api.resources import (
+    IntentReply,
+    Resource,
+    ResourceDefinition,
+    ResourceEvent,
+    ResourceIntent,
+    ResourceWatch,
+)
 from coco.api.assembly import PluginSource
 from coco.core.config import load
 from coco.runtime.app import run_session
 
 
-class LocalRuntimePort(RuntimePort):
+class LocalRuntimePort:
     """Front-facing control handle for one in-process runtime."""
 
     def __init__(
@@ -75,6 +81,11 @@ class LocalRuntimePort(RuntimePort):
     def snapshot(self) -> FrontSnapshot | None:
         return self._snapshot
 
+    @property
+    def resources(self) -> Any:
+        plugin = self._plugin
+        return None if plugin is None else plugin.resource_api
+
     def bind(
         self,
         *,
@@ -111,15 +122,47 @@ class LocalRuntimePort(RuntimePort):
         else:
             self._bridge.answer(decision == "allow")
 
-    async def panel(self, request: PanelRequest) -> None:
-        self._bridge.intent(
-            Intent(action=request.action, name=request.name, value=request.value)
-        )
-
     async def stop_task(self, task_id: str) -> None:
         plugin = self._plugin
         if plugin is not None:
             plugin.stop_task(task_id)
+
+    def resource_definitions(self) -> tuple[ResourceDefinition, ...]:
+        plugin = self._plugin
+        return () if plugin is None else plugin.definitions()
+
+    def list_resources(
+        self, kind: str | None = None, namespace: str = "", since: int | None = None
+    ) -> tuple[tuple[Resource, ...], int]:
+        plugin = self._plugin
+        if plugin is None:
+            return (), 0
+        return plugin.list_resources(kind, namespace, since)
+
+    def watch_resources(
+        self,
+        handler: Callable[[ResourceEvent], None],
+        *,
+        since: int = 0,
+        kind: str | None = None,
+        namespace: str = "",
+    ) -> ResourceWatch | None:
+        plugin = self._plugin
+        if plugin is None:
+            return None
+        return plugin.watch_resources(
+            handler, since=since, kind=kind, namespace=namespace
+        )
+
+    async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+        resources = self.resources
+        if resources is None:
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error="this runtime exposes no resource channel",
+            )
+        return await resources.apply(intent)
 
     async def close(self) -> None:
         with contextlib.suppress(Exception):
@@ -269,9 +312,6 @@ class LocalRuntimeHost:
                 if key not in listed
             }
         )
-        panels = _panels_plugin(config, profile, profile_files=request.profile_files)
-        if panels is not None and panels.key not in extra:
-            extra[panels.key] = panels
         extra["ui:runtime"] = PluginSource(
             key="ui:runtime",
             cls=RuntimeFrontHost,

@@ -3,9 +3,10 @@
 A :class:`FletRuntimeView` is created by the front controller for one runtime.
 The runtime host calls its semantic methods from the runtime's own thread; every
 call is marshalled through a :class:`Dispatcher` onto the Flet UI loop, where
-:class:`RuntimeViewState` owns the transcript blocks, composer draft, changes,
-usage and panel state for that runtime.  Keeping one state object per runtime
-means switching sessions never rebuilds the drive.
+:class:`RuntimeViewState` owns the transcript blocks, composer draft and local
+overlay state for that runtime.  Functional surfaces (approvals, tools,
+changes, tasks, usage, status) are projected from resources by the controller;
+this module only keeps conversation blocks and front-local state.
 """
 
 from __future__ import annotations
@@ -16,26 +17,21 @@ import contextlib
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from coco.agent.present import FileChange, char_count, file_change
+from coco.agent.front_kernel import KernelView
+from coco.agent.present import char_count
 from coco.api.front import FrontSnapshot, RuntimeRef
 from coco.api.models import Message
-from coco.api.tasks import TaskInfo
-from coco.api.ui import PanelView
 from coco.flet import icons
 from coco.flet.blocks import (
     AgentBlock,
     NoticeBlock,
     ReasoningBlock,
     ThinkingRow,
-    ToolBlock,
     UserBlock,
-    change_notice_block,
 )
-from coco.flet.inspector import ChangeCard
 
 logger = logging.getLogger("coco.flet")
 
@@ -126,35 +122,6 @@ class Dispatcher:
             self._queue.clear()
 
 
-@dataclass
-class ApprovalNotice:
-    """One pending or submitted approval shown in the inbox and workbench."""
-
-    id: str
-    runtime: str
-    view: PanelView
-    tool: str = ""
-    session: str | None = None
-    created_at: float = field(default_factory=time.time)
-    submitted: str | None = None
-
-    @property
-    def preview(self) -> str:
-        return self.view.question
-
-    @property
-    def pending(self) -> bool:
-        return self.submitted is None
-
-
-def _approval_tool(question: str) -> str:
-    """The leading tool name in an approval preview, when it names one."""
-    head = question.strip().split(None, 1)
-    if not head:
-        return "tool"
-    return head[0].strip(":")[:64]
-
-
 class RuntimeViewState:
     """All display state owned by one runtime's front view."""
 
@@ -173,19 +140,13 @@ class RuntimeViewState:
         self.on_focus_change = on_focus_change
         self.on_show_more = on_show_more
 
-        self.labels: dict[str, str] = {}
-        self.selection: str | None = None
-        self.context_window: int | None = None
-        self.review = False
-        self.commands: list[tuple[str, str]] = []
+        #: Local ``status.yaml`` layout and runtime chrome.
         self.status_left: tuple[str, ...] = ("model", "review")
         self.status_right: tuple[str, ...] = ("ctx", "tok", "state")
-        self.tasks: dict[str, TaskInfo] = {}
         self.session: str | None = ref.session
         self.title = ""
         self.error: str | None = None
         self.connected = False
-        self.pending_open_panel: str | None = None
         self.closed = False
 
         self.blocks: list[Any] = []
@@ -196,9 +157,6 @@ class RuntimeViewState:
         self.reasoning: ReasoningBlock | None = None
         self.pending_reasoning = ""
         self.thinking: ThinkingRow | None = None
-        self.usage_log: list[tuple[int, int]] = []
-        self.changes: list[ChangeCard] = []
-        self.selected_change = 0
         self.state = "ready"
         self.tool = ""
         self.turn_started: float | None = None
@@ -211,25 +169,20 @@ class RuntimeViewState:
         self.history_draft = ""
         self.attached_preview = ""
 
-        self.bar: tuple[str, PanelView] | None = None
-        self.panel: tuple[str, PanelView] | None = None
-        self.approval: ApprovalNotice | None = None
-        self.pending_questions: list[str] = []
+        #: Local overlay state: open projected view, search text and selected
+        #: row. Form drafts and the last rejected-form error stay local too.
+        self.overlay: KernelView | None = None
+        self.overlay_search = ""
+        self.overlay_selected = 0
+        self.form_values: dict[str, str] = {}
+        self.form_error = ""
 
     # -- snapshot / status helpers -----------------------------------------
-
-    def model_label(self) -> str:
-        if self.selection is None:
-            return "no model selected"
-        return self.labels.get(self.selection, self.selection)
 
     def elapsed(self) -> str:
         started = self.turn_started
         seconds = 0 if started is None else int(time.monotonic() - started)
         return f"{seconds // 60}:{seconds % 60:02d}"
-
-    def usage_total(self) -> int:
-        return sum(i + o for i, o in self.usage_log)
 
     def elapsed_seconds(self) -> float:
         started = self.turn_started
@@ -242,27 +195,14 @@ class RuntimeViewState:
             self.ref = snapshot.ref
             if snapshot.ref.session:
                 self.session = snapshot.ref.session
-        self.labels = dict(snapshot.labels)
-        if snapshot.selection is not None or not self.connected:
-            self.selection = snapshot.selection
-        window = snapshot.context_window
-        self.context_window = (
-            window
-            if isinstance(window, int) and not isinstance(window, bool) and window > 0
-            else None
-        )
-        self.commands = list(snapshot.commands)
         self.status_left = tuple(snapshot.status_left)
         self.status_right = tuple(snapshot.status_right)
-        self.tasks = {task.id: task for task in snapshot.tasks}
         self.connected = True
         if snapshot.error:
             self.error = snapshot.error
             self.blocks.append(NoticeBlock(snapshot.error, width=self.width))
         if snapshot.notice:
             self.blocks.append(NoticeBlock(snapshot.notice, width=self.width))
-        if snapshot.open_panel is not None:
-            self.pending_open_panel = snapshot.open_panel
 
     # -- transcript ---------------------------------------------------------
 
@@ -356,75 +296,6 @@ class RuntimeViewState:
         block.finalize(text)
         self.append(block)
 
-    def show_usage(self, detail: Mapping[str, object]) -> None:
-        try:
-            pair = (int(str(detail["input_tokens"])), int(str(detail["output_tokens"])))
-        except (KeyError, ValueError):
-            return
-        self.usage_log.append(pair)
-
-    def show_tool(self, detail: Mapping[str, str], view: Any = None) -> None:
-        tool = detail.get("tool", "")
-        call = detail.get("call")
-        if "result" not in detail:
-            block = ToolBlock(
-                tool,
-                detail.get("args", ""),
-                call=call,
-                view=view,
-                code_theme=self.code_theme,
-                width=self.width,
-                on_toggle=self.remember_detail,
-            )
-            self.append(block)
-            return
-        block = self._running_tool(call, tool)
-        if block is None:
-            block = ToolBlock(
-                tool,
-                detail.get("args", ""),
-                call=call,
-                result=detail["result"],
-                view=view,
-                code_theme=self.code_theme,
-                width=self.width,
-                on_toggle=self.remember_detail,
-            )
-            self.append(block)
-            self.remember_detail(block)
-            self.record_change(detail)
-            return
-        block.update_finished(detail["result"], view)
-        self.remember_detail(block)
-        self.record_change(detail)
-
-    def _running_tool(self, call: str | None, tool: str) -> ToolBlock | None:
-        for block in reversed(self.blocks):
-            if not isinstance(block, ToolBlock):
-                continue
-            if call is not None:
-                if block.call_id == call:
-                    return block
-            elif block.tool == tool and block.state == "running":
-                return block
-        return None
-
-    def record_change(self, detail: Mapping[str, str]) -> None:
-        change = file_change(detail)
-        if change is None:
-            return
-        index = len(self.changes)
-        self.changes.append(ChangeCard(change))
-        focus = self.on_focus_change
-        block = change_notice_block(
-            change,
-            on_click=(lambda: focus(index)) if focus is not None else (lambda: None),
-            width=self.width,
-        )
-        self.append(block)
-        if not self.selected_change:
-            self.selected_change = index
-
     def thinking_show(self) -> None:
         if self.thinking is None:
             self.thinking = ThinkingRow(width=self.width)
@@ -438,7 +309,7 @@ class RuntimeViewState:
 
     def paint_thinking(self) -> None:
         if self.thinking is not None:
-            self.thinking.update(self.elapsed(), self.usage_total())
+            self.thinking.update(self.elapsed(), 0)
 
     def flush(self) -> bool:
         """Apply buffered streaming chunks; returns whether anything moved."""
@@ -465,9 +336,6 @@ class RuntimeViewState:
         self.blocks = []
         self.details = []
         self.detail_index = -1
-        self.usage_log = []
-        self.changes = []
-        self.selected_change = 0
         self.live = None
         self.pending_live = ""
         self.reasoning = None
@@ -483,14 +351,8 @@ class RuntimeViewState:
                 self.remember_detail(block)
             if message.role == "user":
                 self.add_user(message.text, images=message.images)
-            elif message.role == "assistant":
-                if message.text:
-                    self.show_assistant(message.text)
-            elif message.role == "tool":
-                detail: dict[str, str] = {"result": message.text}
-                if message.tool_call_id is not None:
-                    detail["call"] = message.tool_call_id
-                self.show_tool(detail)
+            elif message.role == "assistant" and message.text:
+                self.show_assistant(message.text)
 
     def transcript_markdown(self) -> str:
         parts: list[str] = []
@@ -505,8 +367,6 @@ class RuntimeViewState:
                     parts.append(block.text)
             elif isinstance(block, ReasoningBlock):
                 parts.append(block.result)
-            elif isinstance(block, ToolBlock):
-                parts.append(block.export_text())
             elif isinstance(block, NoticeBlock):
                 parts.append(block.text)
         return "\n\n".join(part for part in parts if part.strip()) + "\n"
@@ -595,9 +455,6 @@ class FletRuntimeView:
             self.state.live is not None,
             self.state.reasoning is not None,
             self.state.thinking is not None,
-            self.state.approval is not None,
-            self.state.bar is not None,
-            self.state.panel is not None,
         )
         fn(*args)
         after = (
@@ -605,9 +462,6 @@ class FletRuntimeView:
             self.state.live is not None,
             self.state.reasoning is not None,
             self.state.thinking is not None,
-            self.state.approval is not None,
-            self.state.bar is not None,
-            self.state.panel is not None,
         )
         # Incremental reasoning/live text chunks mutate already-mounted blocks;
         # RuntimeViewState.flush() repaints those controls directly and the
@@ -623,12 +477,6 @@ class FletRuntimeView:
 
     def configure(self, snapshot: FrontSnapshot) -> None:
         self._post(self._configure, snapshot)
-
-    def show_panel(self, name: str, view: object) -> None:
-        self._post(self._show_panel, name, view)
-
-    def close_panel(self) -> None:
-        self._post(self._close_panel)
 
     def show_notice(self, text: str) -> None:
         self._post(self._show_notice, text)
@@ -646,13 +494,13 @@ class FletRuntimeView:
         self._post(self._finish_assistant, reply)
 
     def show_usage(self, detail: Mapping[str, object]) -> None:
-        self._post(self._show_usage, detail)
+        del detail
 
     def show_review(self, text: str) -> None:
         self._post(self._show_review, text)
 
     def show_tool(self, detail: Mapping[str, str], view: object = None) -> None:
-        self._post(self._show_tool, detail, view)
+        del detail, view
 
     def tool_started(self, tool: str) -> None:
         self._post(self._tool_started, tool)
@@ -667,13 +515,13 @@ class FletRuntimeView:
         self._post(self._turn_finished)
 
     def show_model(self, selection: str | None) -> None:
-        self._post(self._show_model, selection)
+        del selection
 
     def set_review(self, enabled: bool) -> None:
-        self._post(self._set_review, enabled)
+        del enabled
 
     def set_model_labels(self, labels: Mapping[str, str]) -> None:
-        self._post(self._set_model_labels, labels)
+        del labels
 
     def load_history(self, messages: Sequence[Message]) -> None:
         self._post(self._load_history, list(messages))
@@ -688,46 +536,6 @@ class FletRuntimeView:
 
     def _configure(self, snapshot: FrontSnapshot) -> None:
         self.state.apply_snapshot(snapshot)
-
-    def _show_panel(self, name: str, view: object) -> None:
-        if not isinstance(view, PanelView):
-            self.state.add_notice(f"(unsupported panel view for {name!r})")
-            return
-        if view.kind == "bar":
-            self.state.panel = None
-            self.state.bar = (name, view)
-            if name == "approval":
-                notice = ApprovalNotice(
-                    id=f"{self.ref.runtime}:approval:{int(time.time() * 1000)}",
-                    runtime=self.ref.runtime,
-                    view=view,
-                    tool=_approval_tool(view.question),
-                    session=self.state.session,
-                )
-                self.state.approval = notice
-                self.state.state = "waiting"
-                self.state.thinking_hide()
-                self.state.pending_questions.append(view.question)
-            return
-        if self.state.bar is not None:
-            self.state.add_notice(f"(panel {name!r} waits: answer the bar first)")
-            return
-        self.state.panel = (name, view)
-        if view.kind == "info":
-            self.state.bar = None
-
-    def _close_panel(self) -> None:
-        bar, self.state.bar = self.state.bar, None
-        self.state.panel = None
-        if bar is not None and bar[0] == "approval":
-            self.state.approval = None
-            self.state.state = "thinking" if self.state.turn_active else "ready"
-            if self.state.turn_active:
-                self.state.thinking_show()
-        if self.state.turn_active:
-            self.state.state = "thinking"
-        elif self.state.state == "waiting":
-            self.state.state = "ready"
 
     def _show_notice(self, text: str) -> None:
         self.state.add_notice(text)
@@ -745,14 +553,8 @@ class FletRuntimeView:
     def _finish_assistant(self, reply: str) -> None:
         self.state.finish_assistant(reply)
 
-    def _show_usage(self, detail: Mapping[str, object]) -> None:
-        self.state.show_usage(detail)
-
     def _show_review(self, text: str) -> None:
         self.state.add_review(text)
-
-    def _show_tool(self, detail: Mapping[str, str], view: Any = None) -> None:
-        self.state.show_tool(detail, view)
 
     def _tool_started(self, tool: str) -> None:
         self.state.state = "running"
@@ -765,8 +567,6 @@ class FletRuntimeView:
 
     def _turn_started(self) -> None:
         self.state.finish_assistant("")
-        self.state.changes = []
-        self.state.selected_change = 0
         self.state.turn_started = time.monotonic()
         self.state.turn_active = True
         self.state.frame = 0
@@ -778,18 +578,6 @@ class FletRuntimeView:
         self.state.turn_active = False
         self.state.state = "ready"
         self.state.thinking_hide()
-        if self.state.approval is not None and self.state.approval.submitted is not None:
-            self.state.approval = None
-            self.state.bar = None
-
-    def _show_model(self, selection: str | None) -> None:
-        self.state.selection = selection
-
-    def _set_review(self, enabled: bool) -> None:
-        self.state.review = enabled
-
-    def _set_model_labels(self, labels: Mapping[str, str]) -> None:
-        self.state.labels = dict(labels)
 
     def _load_history(self, messages: Sequence[Message]) -> None:
         self.state.load_history(messages)
@@ -827,7 +615,6 @@ class FletRuntimeView:
 
 
 __all__ = [
-    "ApprovalNotice",
     "Dispatcher",
     "FletRuntimeView",
     "RuntimeViewState",

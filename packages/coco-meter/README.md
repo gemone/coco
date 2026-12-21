@@ -41,6 +41,19 @@ faithfully. Exact turn-scoped counts are the loop's `TurnSnapshot` and the
 `GUARD`/`ASSISTANT_FINISHED` events. Token counts are exact; turning them into
 money needs the deployment's own price table.
 
+## Read-only access for resource projection
+
+`MeterModel.usage_summary()` returns a frozen `UsageSummary` whose fields
+mirror the `SessionUsage` status projection (`calls`, `input_tokens`,
+`output_tokens`, `last_input_tokens`, `peak_input_tokens`, `model`,
+`context_window`, `headroom_tokens`). `MeterModel.usage_calls()` returns a
+frozen tuple of `UsageCall` entries (`call`, `model`, `input_tokens`,
+`output_tokens`, `ts`) in call order, one per measured call, for `UsageRecord`
+projection; calls without reported usage advance the call index but add no
+entry. Both accessors are read-only and leave the tool report, cumulative
+counts and headroom semantics unchanged. Session identities stay with the
+loop, which owns the session-scoped resources.
+
 ## Configuration
 
 ```yaml

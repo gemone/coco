@@ -18,29 +18,25 @@ import contextlib
 import threading
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import anyio
 lazy import trio
 
+from coco.api.resources import IntentReply, ResourceIntent
+
 #: A dead or silent UI resolves an approval this many seconds after the ask.
 ASK_TIMEOUT = 300.0
 
 
-@dataclass(frozen=True, slots=True)
-class Intent:
-    """One panel request from the front's thread: open a panel by name, or
-    submit a value to one. Frozen and plain, it crosses the thread boundary
-    the way a view does."""
+@dataclass(slots=True)
+class ResourceCall:
+    """One cross-thread resource intent awaiting its reply on the loop side."""
 
-    #: ``"open"`` asks for the panel's first view; ``"submit"`` answers it.
-    action: Literal["open", "submit"]
-    #: The panel's address -- the name a plugin contributed it under.
-    name: str
-    #: The submitted value; for an open, the payload the opener hands the
-    #: panel -- the active selection the model menu marks -- or ``None``.
-    value: object = None
+    intent: ResourceIntent
+    done: threading.Event = field(default_factory=threading.Event)
+    reply: IntentReply | None = None
 
 
 class Bridge:
@@ -48,11 +44,10 @@ class Bridge:
     intents, close.
 
     The TUI thread produces queue items; the trio side waits for the kind it
-    wants and pops only that kind -- a waiting approval never eats the
-    drive's next line, and vice versa. Panel intents are the front's panel
-    server's to pop: ``receive`` never hands one to the drive. A panel's
-    ``submit`` receives the bridge as its host -- ``send`` and ``answer``
-    are the facade -- so a panel never holds more of the front than that.
+    wants and pops only that kind -- a waiting resource intent never eats the
+    drive's next line, and vice versa. ``receive`` never hands resource
+    intents to the drive; the front's resource server pops those through
+    ``next_request``.
     """
 
     def __init__(self) -> None:
@@ -74,8 +69,7 @@ class Bridge:
     # -- TUI thread side ----------------------------------------------------
 
     def send(self, line: str) -> None:
-        """Queue one input line for the drive -- the same call a panel's
-        host makes, so the bridge stands in for one."""
+        """Queue one input line for the drive."""
         self._push("line", line)
 
     def answer(self, ok: bool) -> None:
@@ -95,9 +89,15 @@ class Bridge:
         """Cancel the in-flight turn; harmless when none runs."""
         self._push("cancel", None)
 
-    def intent(self, intent: Intent) -> None:
-        """Queue one panel request for the front's panel server."""
-        self._push("intent", intent)
+    def resource_intent(self, intent: ResourceIntent) -> None:
+        """Queue one resource intent for the front's resource server."""
+        self._push("resource", intent)
+
+    def call_resource(self, intent: ResourceIntent) -> ResourceCall:
+        """Queue one intent whose reply a caller on another thread awaits."""
+        call = ResourceCall(intent=intent)
+        self._push("resource_call", call)
+        return call
 
     def close(self) -> None:
         """End the session: parked receives drain, then return ``None``."""
@@ -185,15 +185,24 @@ class Bridge:
         await self._wait_until(lambda: self._peek("cancel"))
         self._pop("cancel")
 
-    async def next_intent(self) -> Intent | None:
-        """The next queued panel intent, or ``None`` once closed and drained.
+    def _peek_any(self, kinds: tuple[str, ...]) -> bool:
+        with self._lock:
+            return any(k in kinds for k, _ in self._pending)
 
-        Like ``receive``: intents queued before the close still come out, so
-        a submission the user made as the front left is not lost to the
-        order of the two.
+    async def next_request(self) -> ResourceIntent | ResourceCall | None:
+        """The next queued front request: a resource intent or a reply call.
+
+        Requests queued before close still come out, so a submission the user
+        made as the front left is not lost to the order of the two.
         """
-        await self._wait_until(lambda: self.closed() or self._peek("intent"))
-        return self._pop("intent")
+        kinds = ("resource", "resource_call")
+        await self._wait_until(lambda: self.closed() or self._peek_any(kinds))
+        with self._lock:
+            for index, (kind, value) in enumerate(self._pending):
+                if kind in kinds:
+                    del self._pending[index]
+                    return value
+        return None
 
     async def ask(self, question: str) -> bool:
         """One approval: post the question, await the TUI's answer.

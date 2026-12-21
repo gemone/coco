@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -56,6 +57,7 @@ from coco.api.hooks import HistorySpec, hookimpl
 from coco.api.models import Event, Message, Provenance, Session
 from coco.api.plugin import Plugin
 from coco.api.provider import Model, ModelSpec, complete_with_policy
+from coco.api.resources import ResourceIntent
 from coco.api.text import digest
 from coco.auto_learning import memory, records
 from coco.auto_learning.records import USER_CHARS, Record
@@ -242,6 +244,74 @@ class _MemoryCommand:
         )
 
 
+_STATUS_ID = "auto-learning"
+
+
+async def _publish_status(ctx: Context, enabled: bool) -> None:
+    """Contribute the learner's state as a generic status item."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "id": _STATUS_ID,
+        "label": "auto-learning",
+        "value": "on" if enabled else "off",
+        "tone": "accent" if enabled else "muted",
+        "slot": "badge",
+        "order": 12,
+    }
+    try:
+        reply = await apply(
+            ResourceIntent(
+                op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
+            )
+        )
+        if reply.ok:
+            return
+        api = getattr(ctx, "resources", None)
+        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
+        if current is not None and dict(current.spec) != spec:
+            await apply(
+                ResourceIntent(
+                    op="patch",
+                    kind="core/StatusItem",
+                    name=_STATUS_ID,
+                    spec=spec,
+                    resource_version=current.metadata.resource_version,
+                )
+            )
+    except Exception:
+        return
+
+
+async def _publish_notice(
+    ctx: Context, *, tone: str, text: str, placement: str = "inline"
+) -> None:
+    """Publish one generic notice through the resource API, best effort."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "tone": tone,
+        "text": text,
+        "source": "auto-learning",
+        "session": None,
+        "placement": placement,
+        "dismissed": False,
+    }
+    try:
+        await apply(
+            ResourceIntent(
+                op="create",
+                kind="core/Notice",
+                name=f"auto-learning-{uuid.uuid4().hex[:12]}",
+                spec=spec,
+            )
+        )
+    except Exception:
+        return
+
+
 class AutoLearning(Plugin):
     """The ``auto-learning`` plugin: capture, initialize, register.
 
@@ -288,6 +358,7 @@ class AutoLearning(Plugin):
         self._memory = store.memory()
         self._store = store
         self._lock = anyio.Lock()
+        await _publish_status(ctx, True)
         ctx.task(self._initialize())
 
     async def _initialize(self) -> None:
@@ -397,6 +468,13 @@ class AutoLearning(Plugin):
             return await self._run_once(force=force)
         except Exception as exc:  # a learner must never stop the agent
             self._failed(stage, exc)
+            if self._ctx is not None:
+                text = clip(redact(str(exc)), 500)
+                await _publish_notice(
+                    self._ctx,
+                    tone="error",
+                    text=f"auto-learning {stage} failed: {text}",
+                )
             return {"records": 0, "notes": 0, "problem": str(exc)}
 
     def _failed(self, stage: str, exc: Exception) -> None:
@@ -500,6 +578,11 @@ class AutoLearning(Plugin):
         state["last_summary"] = time.time()
         self._store.save_state(state)
         self._emit(SUMMARIZED, {"records": len(pending), "notes": added})
+        await _publish_notice(
+            self._ctx,
+            tone="info",
+            text=f"auto-learning distilled {added} notes from {len(pending)} records",
+        )
         return added
 
     def _spec(self, cfg: SummarizeConfig) -> ModelSpec:
