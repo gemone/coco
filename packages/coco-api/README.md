@@ -17,8 +17,9 @@ the parameters it uses -- pluggy hands each one its declared arguments -- so a
 zero-argument implementation against a hookspec that also names the session
 and the resolved model keeps working unchanged.
 
-The display vocabulary is data, not widgets. `UiRole`, `UiTone`, the content
-nodes `UiText` / `UiCode` / `UiDiff` / `UiImage` and `UiCapabilities` define
+The display vocabulary is data, not widgets. `UiRole`, `UiTone`, `NodeFormat`,
+the content nodes `UiText` / `UiCode` / `UiDiff` / `UiImage` and
+`UiCapabilities` define
 front-neutral UI metadata; fronts negotiate nodes against their capabilities
 and degrade unsupported nodes to plain fallbacks (`adapt_nodes`,
 `node_fallback`, `node_kind`). The module holds only this shared vocabulary and
