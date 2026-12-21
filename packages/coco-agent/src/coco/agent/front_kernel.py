@@ -1,11 +1,10 @@
-"""The shared, toolkit-neutral front kernel over resource definitions.
+"""The shared, toolkit-neutral UI state kernel over resource definitions.
 
-A front (TUI, GUI, or an off-process consumer) receives a runtime's resource
-definitions, a list snapshot and a watch stream of committed deltas. This
-module keeps the front-independent half: per-runtime resource state, the
-projection context derived from resources, deterministic view projection with
-capability negotiation, runtime-prefixed identity and cross-runtime aggregation
-by surface, ViewRef lookup and action-to-intent construction.
+A UI receives a runtime's field-only resource definitions, list snapshots and
+watch deltas. This module keeps per-runtime resource state, the projection
+context derived from resources, UI-side view projection through the front's
+own :class:`PresentationManifest`, runtime-prefixed aggregation and
+action-to-intent construction.
 """
 
 from __future__ import annotations
@@ -14,36 +13,34 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from coco.agent.presentation import (
+    MISSING,
+    PresentationManifest,
+    ProjectedView,
+    ProjectionContext,
+    action_presentation,
+    project,
+)
+from coco.agent.tui_presentation import TUI_MANIFEST
 from coco.api.front import (
     DefinitionFrame,
     FrontSnapshot,
     IntentReplyFrame,
     ResourceEventFrame,
     ResourceSnapshotFrame,
-    ViewRefFrame,
 )
 from coco.api.resources import (
-    MISSING,
     IntentReply,
-    ProjectedView,
-    ProjectionContext,
     Resource,
     ResourceDefinition,
     ResourceEvent,
     ResourceIntent,
-    ViewRef,
-    project,
 )
-from coco.api.ui import UiCapabilities, UiTone
 
 
 @dataclass(frozen=True, slots=True)
 class KernelView:
-    """One projected view tagged with the runtime that produced it.
-
-    The identity is the runtime-prefixed key a multi-runtime front uses to
-    address a view, a row or an action without colliding across runtimes.
-    """
+    """One projected view tagged with the runtime that produced it."""
 
     runtime: str
     view: ProjectedView
@@ -101,10 +98,10 @@ class _RuntimeState:
 
 
 class FrontKernel:
-    """Front-independent resource projection and routing state."""
+    """UI-side resource state, manifest projection and routing."""
 
-    def __init__(self, capabilities: UiCapabilities) -> None:
-        self.capabilities = capabilities
+    def __init__(self, manifest: PresentationManifest | None = None) -> None:
+        self.manifest = manifest or TUI_MANIFEST
         self._runtimes: dict[str, _RuntimeState] = {}
 
     # -- registration and frames --------------------------------------------
@@ -205,12 +202,7 @@ class FrontKernel:
     # -- projection contexts -------------------------------------------------
 
     def context(self, runtime: str) -> ProjectionContext:
-        """The projection context read from runtime resources.
-
-        The current session is the runtime's attached session; the current
-        model comes from that session's ``Session.status.model``; the current
-        profile comes from the ``Profile`` resource whose status marks it.
-        """
+        """The projection context read from runtime resources."""
         state = self._state(runtime)
         session = state.session
         model = ""
@@ -256,7 +248,7 @@ class FrontKernel:
                 if resource.kind == definition.type
                 and (namespace is None or resource.metadata.namespace == namespace)
             ]
-            for view in project(definition, selected, self.capabilities, context):
+            for view in project(self.manifest, definition, selected, context):
                 if surface is not None and view.surface != surface:
                     continue
                 views.append(view)
@@ -270,32 +262,23 @@ class FrontKernel:
         kind: str | None = None,
         namespace: str | None = None,
     ) -> tuple[KernelView, ...]:
-        runtimes = (
-            (runtime,)
-            if runtime is not None
-            else self.runtime_ids()
-        )
-        out: list[KernelView] = [
+        runtimes = (runtime,) if runtime is not None else self.runtime_ids()
+        return tuple(
             KernelView(runtime=runtime_id, view=view)
             for runtime_id in runtimes
             for view in self.project_runtime(
                 runtime_id, surface=surface, kind=kind, namespace=namespace
             )
-        ]
-        return tuple(out)
+        )
 
-    def aggregate(self, surface: str, *, runtime: str | None = None) -> tuple[KernelView, ...]:
+    def aggregate(
+        self, surface: str, *, runtime: str | None = None
+    ) -> tuple[KernelView, ...]:
         """All views declaring one surface, across runtimes, runtime-prefixed."""
         return self.views(runtime=runtime, surface=surface)
 
     def items(self, surface: str) -> tuple[AggregatedItem, ...]:
-        """Harvest rows or per-resource views of one surface across runtimes.
-
-        Collection views contribute their rows; per-resource views contribute
-        one item per projected resource. Each item carries its runtime-prefixed
-        identity, so inbox, inspector and status-bar aggregation never needs a
-        dedicated kind.
-        """
+        """Harvest rows or per-resource views of one surface across runtimes."""
         found: list[AggregatedItem] = []
         for kernel_view in self.aggregate(surface):
             view = kernel_view.view
@@ -324,7 +307,15 @@ class FrontKernel:
                         payload=dict(view.data),
                     )
                 )
-        found.sort(key=lambda item: (item.runtime, item.kind, item.view, item.namespace, item.name))
+        found.sort(
+            key=lambda item: (
+                item.runtime,
+                item.kind,
+                item.view,
+                item.namespace,
+                item.name,
+            )
+        )
         return tuple(found)
 
     def find_view(
@@ -346,12 +337,6 @@ class FrontKernel:
             return kernel_view
         return None
 
-    def resolve_view_ref(self, frame: ViewRefFrame) -> KernelView | None:
-        ref = frame.view
-        return self.find_view(
-            frame.runtime, ref.kind, ref.view, ref.namespace, ref.name
-        )
-
     # -- actions -------------------------------------------------------------
 
     def action_spec(
@@ -360,17 +345,7 @@ class FrontKernel:
         definition = self.definition(runtime, kind)
         if definition is None:
             return None
-        found = definition.action(action)
-        if found is None:
-            return None
-        return {
-            "name": found.name,
-            "label": found.label or found.name,
-            "tone": found.tone,
-            "key": found.key,
-            "kind_level": found.kind_level,
-            "input": found.input,
-        }
+        return action_presentation(self.manifest, definition, action)
 
     def action_form(
         self,
@@ -381,17 +356,15 @@ class FrontKernel:
         namespace: str,
         name: str,
     ) -> KernelView | None:
-        """Project an action's input schema as a generic ``form`` view.
-
-        The form fields come from the definition's closed field vocabulary:
-        name, type, required and secret mask, with no function-specific
-        widget anywhere in the front.
-        """
+        """Build a generic form view from an action's input schema."""
         definition = self.definition(runtime, kind)
         if definition is None:
             return None
         found = definition.action(action)
         if found is None:
+            return None
+        presentation = action_presentation(self.manifest, definition, action)
+        if presentation is None:
             return None
         fields_out: list[dict[str, Any]] = []
         for item in found.input:
@@ -408,6 +381,7 @@ class FrontKernel:
             if item.values:
                 descriptor["options"] = tuple(item.values)
             fields_out.append(descriptor)
+        label = str(presentation.get("label") or found.name)
         data: dict[str, Any] = {
             "kind": kind,
             "view": f"action-{action}",
@@ -415,14 +389,7 @@ class FrontKernel:
             "name": name,
             "fields": tuple(fields_out),
             "body": "",
-            "submit_action": {
-                "name": found.name,
-                "label": found.label or found.name,
-                "tone": found.tone,
-                "key": found.key,
-                "kind_level": found.kind_level,
-                "input": tuple(item.name for item in found.input),
-            },
+            "submit_action": presentation,
         }
         view = ProjectedView(
             kind=kind,
@@ -431,7 +398,7 @@ class FrontKernel:
             component="form",
             namespace=namespace,
             name=name,
-            title=found.label or found.name,
+            title=label,
             data=data,
             context=self.context(runtime),
         )
@@ -449,7 +416,7 @@ class FrontKernel:
         resource_version: int | None = None,
         request_id: str = "",
     ) -> ResourceIntent:
-        """Build the intent a front sends back for one view action."""
+        """Build the intent a UI sends back for one action."""
         return ResourceIntent(
             op="action",
             kind=kind,
@@ -492,37 +459,13 @@ class FrontKernel:
 
 
 def action_hint(action: Mapping[str, Any], keys: Mapping[str, str]) -> str:
-    """The action button's label with its configured chord hint, if any.
-
-    ``action`` is the mapping a projected view carries (``label``, ``key``).
-    ``keys`` maps keymap action names to chords; an empty key or an absent
-    binding leaves the label bare, and a label already carrying a hint is not
-    decorated twice.
-    """
+    """The action button's label with its configured chord hint, if any."""
     label = str(action.get("label") or action.get("name") or "")
     key = str(action.get("key") or "")
     if not key or "(" in label:
         return label
     chord = keys.get(key, "")
     return f"{label} ({chord})" if chord else label
-
-
-def node_fallback_text(node: Any) -> str:
-    """Plain-text fallback of a UI node, preserving tone when known."""
-    fallback = getattr(node, "fallback", None)
-    if callable(fallback):
-        try:
-            return str(fallback())
-        except Exception:
-            pass
-    return str(node)
-
-
-def tone_of(node: Any) -> UiTone:
-    tone = getattr(node, "tone", "neutral")
-    if tone in ("neutral", "accent", "success", "warning", "error", "muted"):
-        return tone
-    return "neutral"
 
 
 __all__ = [
@@ -533,9 +476,5 @@ __all__ = [
     "KernelView",
     "ResourceEventFrame",
     "ResourceSnapshotFrame",
-    "ViewRef",
-    "ViewRefFrame",
     "action_hint",
-    "node_fallback_text",
-    "tone_of",
 ]

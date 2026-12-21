@@ -15,7 +15,6 @@ from typing import Any
 
 from coco.agent import keymap, state, statusbar
 from coco.api.errors import CocoError
-from coco.api.ui import UiCapabilities
 from coco.core.paths import gui_file
 from coco.core.yaml import read_yaml
 
@@ -82,7 +81,6 @@ def resolve_keys(
 __all__ = [
     "ACTION_NAMES",
     "STATUS_SEGMENTS",
-    "UiCapabilities",
     "gui_config_path",
     "key_overrides",
     "read_gui_file",

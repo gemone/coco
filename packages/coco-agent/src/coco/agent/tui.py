@@ -19,9 +19,9 @@ from typing import Any, ClassVar
 
 from coco.agent import keymap, statusbar
 from coco.agent.bridge import Bridge
-from coco.agent.front_kernel import FrontKernel, KernelView, action_hint
+from coco.agent.front_kernel import FrontKernel, KernelView
+from coco.agent.presentation import MISSING, result_message
 from coco.agent.tui_render import (
-    TUI_CAPABILITIES,
     list_rows,
     render_status,
     render_view,
@@ -29,20 +29,17 @@ from coco.agent.tui_render import (
 )
 from coco.api.front import (
     DefinitionFrame,
-    ResourceEventFrame,
     ResourceSnapshotFrame,
-    ViewRefFrame,
 )
 from coco.api.models import ImagePart, Message
 from coco.api.resources import (
-    MISSING,
     IntentReply,
     Resource,
     ResourceDefinition,
     ResourceEvent,
     ResourceIntent,
-    ViewRef,
 )
+from rich.markdown import Markdown
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import BindingType
@@ -63,12 +60,23 @@ class ChatApp(App[None]):
     """The terminal application: transcript, prompt editor and resource surfaces."""
 
     CSS = """
-    #root { height: 100%; }
-    #transcript { height: 1fr; }
-    #surfaces { height: auto; }
-    #prompt-row { height: auto; }
-    #prompt-editor { height: auto; min-height: 1; max-height: 8; }
-    #status { height: 1; }
+    #root { height: 100%; background: $surface; }
+    #transcript-scroll { height: 1fr; padding: 0 2; }
+    #transcript { height: auto; }
+    #surfaces { height: auto; padding: 0 2; }
+    #prompt-row { height: auto; margin: 1 2 0 2; border: round $panel; padding: 0 1; }
+    #prompt-row:focus-within { border: round $primary; }
+    #prompt-prefix { width: 2; height: 1; color: $accent; }
+    #prompt-editor {
+        width: 1fr;
+        height: auto;
+        min-height: 1;
+        max-height: 8;
+        border: none;
+        padding: 0;
+        background: transparent;
+    }
+    #status { height: 1; padding: 0 2; color: $text-muted; }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = []
@@ -87,16 +95,13 @@ class ChatApp(App[None]):
         definitions: Sequence[ResourceDefinition] = (),
         resources: Sequence[Resource] = (),
         resource_version: int = 0,
-        capabilities: Any = None,
         runtime: str = "local",
     ) -> None:
         super().__init__()
         self._bridge = bridge
         self._runtime = runtime
         if action_keys is None:
-            action_keys = {
-                entry.action: entry.keys[0] for entry in keymap.DEFAULTS if entry.keys
-            }
+            action_keys = {entry.action: entry.keys[0] for entry in keymap.DEFAULTS if entry.keys}
         self._action_keys: dict[str, str] = dict(action_keys)
         self._notice = notice
         self.commands: list[tuple[str, str]] = [*_FRONT_COMMANDS, *commands]
@@ -109,12 +114,8 @@ class ChatApp(App[None]):
         self._on_ready = on_ready
         self._status_left = tuple(status[0]) if status else statusbar.DEFAULTS[0]
         self._status_right = tuple(status[1]) if status else statusbar.DEFAULTS[1]
-        self._kernel = FrontKernel(capabilities or TUI_CAPABILITIES)
-        self._kernel.apply_definitions(
-            DefinitionFrame(
-                runtime=self._runtime, definitions=tuple(definitions)
-            )
-        )
+        self._kernel = FrontKernel()
+        self._kernel.apply_definitions(DefinitionFrame(runtime=self._runtime, definitions=tuple(definitions)))
         self._kernel.apply_snapshot(
             ResourceSnapshotFrame(
                 runtime=self._runtime,
@@ -132,11 +133,16 @@ class ChatApp(App[None]):
         self._form_target: tuple[str, str] | None = None
         self._form_action = ""
         self._overlay_row: tuple[str, str] | None = None
-        self._inspector_open = True
+        self._inspector_open = False
         self._mounted = False
         self._transcript_blocks: list[Any] = []
         self._live_text = ""
-        self._live_block: Text | None = None
+        self._live_block: Any = None
+        self._reasoning_entry: dict[str, Any] | None = None
+        self._reasoning_entries: list[dict[str, Any]] = []
+        self._reasoning_expanded = False
+        self._inline_views: dict[str, KernelView] = {}
+        self._inline_blocks: dict[str, Any] = {}
 
     @classmethod
     def configured(cls, bindings: Sequence[BindingType]) -> type[ChatApp]:
@@ -176,6 +182,7 @@ class ChatApp(App[None]):
             yield VerticalScroll(Static("", id="transcript"), id="transcript-scroll")
             yield Static("", id="surfaces")
             with Horizontal(id="prompt-row"):
+                yield Static(chr(0x276F), id="prompt-prefix")
                 yield TextArea(id="prompt-editor")
             yield Static("", id="status")
 
@@ -193,11 +200,7 @@ class ChatApp(App[None]):
             return
         transcript = self.query_one("#transcript", Static)
         self._transcript_blocks.append(renderable)
-        transcript.update(
-            renderable
-            if len(self._transcript_blocks) == 1
-            else _join(self._transcript_blocks)
-        )
+        transcript.update(renderable if len(self._transcript_blocks) == 1 else _join(self._transcript_blocks))
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
         with contextlib.suppress(Exception):
             scroll.scroll_end(animate=False)
@@ -210,18 +213,14 @@ class ChatApp(App[None]):
 
     def on_resource_event(self, event: ResourceEvent) -> None:
         """Apply one committed delta on the app thread and repaint."""
-        self._kernel.apply_resource_event(
-            self._runtime, event
-        )
+        self._kernel.apply_resource_event(self._runtime, event)
         self.refresh_surfaces()
 
-    def show_intent_reply(
-        self, request_id: str, reply: IntentReply, intent: ResourceIntent
-    ) -> None:
+    def show_intent_reply(self, request_id: str, reply: IntentReply, intent: ResourceIntent) -> None:
         """Handle one intent reply on the app thread.
 
         A refusal re-renders the form in place with the error and the draft
-        values; a ViewRef opens the next view; a notice becomes a toast line.
+        values; a structured domain result is presented by the UI here.
         """
         del request_id, intent
         if not reply.ok:
@@ -231,10 +230,11 @@ class ChatApp(App[None]):
             return
         self._form_error = ""
         self._form_values = {}
-        if reply.notice:
-            self._append(Text(reply.notice, style="cyan"))
-        if reply.view is not None:
-            self.open_view_ref(reply.view)
+        message = result_message(reply.result)
+        if message:
+            self._append(Text(message, style="cyan"))
+        if self._overlay is not None and self._overlay.view.component == "form":
+            self.close_surface()
         self.refresh_surfaces()
 
     def close_surface(self) -> None:
@@ -242,24 +242,105 @@ class ChatApp(App[None]):
         self._form_error = ""
         self._render_overlay()
 
+    def action_close_commands(self) -> None:
+        """Escape closes the open command overlay or form."""
+        if self._overlay is not None:
+            self.close_surface()
+
+    def action_open_detail(self) -> None:
+        """ctrl+o toggles the inspector detail surfaces."""
+        self._inspector_open = not self._inspector_open
+        self.refresh_surfaces()
+
+    def action_toggle_detail(self) -> None:
+        """ctrl+t expands or collapses every thinking block in the transcript."""
+        self._reasoning_expanded = not self._reasoning_expanded
+        for entry in self._reasoning_entries:
+            old = entry.get("block")
+            if old is None:
+                continue
+            replacement = self._reasoning_renderable(str(entry.get("text", "")))
+            entry["block"] = replacement
+            self._replace_block(old, replacement)
+
     # -- generic surface rendering ------------------------------------------
 
+    def _sync_inline_views(self) -> bool:
+        """Flow ``inline`` resource rows into the transcript in arrival order.
+
+        Tool calls, changes and notices are events in the conversation, not
+        pinned bottom panels: a new resource appends one transcript block,
+        status updates replace that block in place, and deletion (or a failed
+        ``when`` condition) removes it.
+        """
+        current_items = self._kernel.views(runtime=self._runtime, surface="inline")
+        current: dict[str, KernelView] = {}
+        for item in current_items:
+            view = item.view
+            key = f"{item.runtime}|{view.kind}|{view.namespace}|{view.name}|{view.view}"
+            current[key] = item
+        changed = False
+        for key in list(self._inline_blocks):
+            if key in current:
+                continue
+            block = self._inline_blocks.pop(key)
+            self._inline_views.pop(key, None)
+            for index in range(len(self._transcript_blocks) - 1, -1, -1):
+                if self._transcript_blocks[index] is block:
+                    del self._transcript_blocks[index]
+                    break
+            changed = True
+        for key, item in current.items():
+            previous = self._inline_views.get(key)
+            if previous is not None and previous.view == item.view:
+                continue
+            renderable = render_view(item.view, keys=self._action_keys)
+            self._inline_views[key] = item
+            if previous is None:
+                self._inline_blocks[key] = renderable
+                self._transcript_blocks.append(renderable)
+            else:
+                old = self._inline_blocks.get(key)
+                self._inline_blocks[key] = renderable
+                for index in range(len(self._transcript_blocks) - 1, -1, -1):
+                    if self._transcript_blocks[index] is old:
+                        self._transcript_blocks[index] = renderable
+                        break
+            changed = True
+        return changed
+
     def refresh_surfaces(self) -> None:
-        """Repaint every generic surface from the kernel's current projections."""
+        """Repaint the generic surfaces from the kernel's current projections.
+
+        Inline events (tools, changes, notices) live in the transcript flow;
+        the surfaces carry only docked actions, toasts and the inbox. The
+        inspector is a detail pane toggled with ``ctrl+o``, never permanent.
+        """
         if not self._mounted:
             return
+        transcript_changed = self._sync_inline_views()
         surfaces = self.query_one("#surfaces", Static)
         blocks: list[Any] = []
         keys = self._action_keys
+        shown = ("bar", "toast", "inbox")
+        if self._inspector_open:
+            shown = ("bar", "inspector", "toast", "inbox")
         blocks.extend(
             render_view(item.view, keys=keys)
-            for surface in ("bar", "inline", "inspector", "toast", "inbox")
+            for surface in shown
             for item in self._kernel.views(runtime=self._runtime, surface=surface)
         )
         if self._overlay is not None:
             blocks.append(self._render_overlay_widget())
-        surfaces.update(_join(blocks) if blocks else Text(""))
+        separated: list[Any] = []
+        for block in blocks:
+            if separated:
+                separated.append(Text(""))
+            separated.append(block)
+        surfaces.update(_join(separated) if separated else Text(""))
         self._paint_status()
+        if transcript_changed:
+            self._repaint_transcript()
 
     def _status_views(self) -> tuple[KernelView, ...]:
         """Project status views, one per label, current model/profile first.
@@ -363,21 +444,6 @@ class ChatApp(App[None]):
         self._render_overlay()
         return chosen
 
-    def open_view_ref(self, ref: ViewRef) -> KernelView | None:
-        """Mount the view a ViewRef names."""
-        found = self._kernel.resolve_view_ref(
-            ViewRefFrame(runtime=self._runtime, view=ref)
-        )
-        if found is None:
-            self.show_notice(f"(no view {ref.kind}/{ref.view})")
-            return None
-        self._overlay = found
-        self._overlay_filter = ""
-        self._overlay_selected = 0
-        self._form_error = ""
-        self._render_overlay()
-        return found
-
     # -- local overlay interaction ------------------------------------------
 
     def set_overlay_filter(self, text: str) -> None:
@@ -440,9 +506,7 @@ class ChatApp(App[None]):
                 namespace=namespace,
                 name=name,
             )
-        form = self._kernel.action_form(
-            self._runtime, kind, action, namespace=namespace, name=name
-        )
+        form = self._kernel.action_form(self._runtime, kind, action, namespace=namespace, name=name)
         if form is None:
             return False
         self._overlay = form
@@ -457,9 +521,7 @@ class ChatApp(App[None]):
         """Open or submit a kind-level action from the current overlay kind."""
         if self._overlay is None:
             return False
-        return self.open_action_form(
-            kind=self._overlay.kind, action=action, namespace="", name=""
-        )
+        return self.open_action_form(kind=self._overlay.kind, action=action, namespace="", name="")
 
     def submit_action(
         self,
@@ -504,44 +566,70 @@ class ChatApp(App[None]):
 
     def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
         suffix = f" [{len(images)} image]" if images else ""
-        self._append(
-            Text(chr(0x276F) + " " + text + suffix, style=tone_style("accent", "cyan"))
-        )
+        self._append(Text(chr(0x276F) + " " + text + suffix, style=tone_style("accent", "cyan")))
 
     def show_assistant(self, text: str) -> None:
-        self._append(Text(text, style=tone_style("neutral")))
+        self._append(Markdown(text) if text else Text(""))
+
+    def _reasoning_renderable(self, text: str) -> Text:
+        style = tone_style("muted", "dim") + " italic"
+        if self._reasoning_expanded:
+            return Text(text, style=style)
+        return Text(f"thinking · {len(text)} chars", style=style)
 
     def show_reasoning(self, text: str) -> None:
-        self._append(Text(text, style=tone_style("muted", "dim") + " italic"))
+        """Append one reasoning fragment to the live (collapsed) block."""
+        if self._reasoning_entry is None:
+            self._reasoning_entry = {"text": "", "block": None}
+            self._reasoning_entries.append(self._reasoning_entry)
+        entry = self._reasoning_entry
+        entry["text"] = str(entry["text"]) + text
+        replacement = self._reasoning_renderable(str(entry["text"]))
+        old = entry.get("block")
+        entry["block"] = replacement
+        if old is None:
+            self._transcript_blocks.append(replacement)
+            self._repaint_transcript()
+            return
+        self._replace_block(old, replacement)
 
     def show_delta(self, text: str) -> None:
         """Append one streamed body fragment to the live reply block."""
+        # Body text closes the live thinking block; reasoning that resumes
+        # after it starts a fresh block.
+        self._reasoning_entry = None
         self._live_text += text
         if self._live_block is None:
-            self._live_block = Text(self._live_text)
+            self._live_block = Markdown(self._live_text)
             self._transcript_blocks.append(self._live_block)
-        else:
-            self._live_block = Text(self._live_text)
-            # Replace the live block in place so growth stays one block.
-            for index in range(len(self._transcript_blocks) - 1, -1, -1):
-                if isinstance(self._transcript_blocks[index], Text):
-                    self._transcript_blocks[index] = self._live_block
-                    break
+            self._repaint_transcript()
+            return
+        replacement = Markdown(self._live_text)
+        self._replace_block(self._live_block, replacement)
+        self._live_block = replacement
+
+    def _replace_block(self, old: Any, new: Any) -> None:
+        for index in range(len(self._transcript_blocks) - 1, -1, -1):
+            if self._transcript_blocks[index] is old:
+                self._transcript_blocks[index] = new
+                break
         self._repaint_transcript()
 
     def _repaint_transcript(self) -> None:
         if not self._mounted:
             return
         transcript = self.query_one("#transcript", Static)
-        transcript.update(
-            _join(self._transcript_blocks) if self._transcript_blocks else Text("")
-        )
+        transcript.update(_join(self._transcript_blocks) if self._transcript_blocks else Text(""))
+        scroll = self.query_one("#transcript-scroll", VerticalScroll)
+        with contextlib.suppress(Exception):
+            scroll.scroll_end(animate=False)
 
     def finish_assistant(self, reply: str) -> None:
+        self._reasoning_entry = None
         if self._live_block is not None:
             if reply:
                 self._live_text = reply
-                self._live_block = Text(reply)
+                self._live_block = Markdown(reply)
                 self._transcript_blocks[-1] = self._live_block
                 self._repaint_transcript()
             else:
@@ -551,7 +639,7 @@ class ChatApp(App[None]):
             self._live_text = ""
             return
         if reply:
-            self._append(Text(reply))
+            self._append(Markdown(reply))
 
     def show_usage(self, detail: Mapping[str, object]) -> None:
         """Usage is displayed from projected resources; event detail is ignored."""
@@ -572,6 +660,7 @@ class ChatApp(App[None]):
     def turn_started(self) -> None:
         self._live_text = ""
         self._live_block = None
+        self._reasoning_entry = None
         self._paint_status()
 
     def turn_finished(self) -> None:
@@ -622,7 +711,9 @@ class ChatApp(App[None]):
             name, arguments = name.strip(), arguments.strip()
             if name in ("model", "sessions", "profile", "commands") and not arguments:
                 self.open_kind_surface(
-                    {"model": "Model", "sessions": "Session", "profile": "Profile", "commands": "Command"}[name]
+                    {"model": "Model", "sessions": "Session", "profile": "Profile", "commands": "Command"}[
+                        name
+                    ]
                 )
                 return
             if self.submit_command_resource(name, arguments):
@@ -669,9 +760,7 @@ class ChatApp(App[None]):
         ring = self._ring()
         if self._cursor < len(ring):
             self._cursor += 1
-            editor.text = (
-                ring[self._cursor] if self._cursor < len(ring) else self._draft
-            )
+            editor.text = ring[self._cursor] if self._cursor < len(ring) else self._draft
 
     def action_cancel_turn(self) -> None:
         now = time.monotonic()
@@ -745,7 +834,6 @@ class ChatApp(App[None]):
             self.exit()
 
 
-
 def _status_label(item: KernelView) -> str:
     label = str(item.data.get("label", "") or "")
     return label or item.kind.rsplit("/", 1)[-1]
@@ -754,21 +842,13 @@ def _status_label(item: KernelView) -> str:
 def _status_order(item: KernelView) -> int:
     try:
         return int(item.data.get("order", 0) or 0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0
 
 
 def _kind_matches(kind: str, hint: str) -> bool:
     local = kind.rsplit("/", 1)[-1].lower()
     return local == hint.lower()
-
-
-def _action_inputs(kernel: FrontKernel, runtime: str, kind: str, action: str) -> tuple[Any, ...]:
-    definition = kernel.definition(runtime, kind)
-    if definition is None:
-        return ()
-    found = definition.action(action)
-    return () if found is None else found.input
 
 
 def _join(renderables: Sequence[Any]) -> Any:

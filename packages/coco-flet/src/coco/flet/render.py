@@ -1,4 +1,4 @@
-"""The GUI metadata adapter: UiNode / UiTone / UiRole to Flet controls."""
+"""The GUI renderer helpers: body formatting, code/diff blocks and tones."""
 
 from __future__ import annotations
 
@@ -7,23 +7,8 @@ import contextlib
 from typing import Any
 
 import flet as ft
-from coco.agent.front_kernel import action_hint, node_fallback_text, tone_of
+from coco.agent.front_kernel import action_hint
 from coco.flet import icons, widgets
-from coco.api.ui import (
-    UiCapabilities,
-    UiCode,
-    UiDiff,
-    UiImage,
-    UiText,
-)
-
-#: What the desktop front can render.
-GUI_CAPABILITIES = UiCapabilities(
-    front="gui",
-    nodes=frozenset({"text", "markdown", "code", "diff", "image"}),
-    mouse=True,
-    modal=True,
-)
 
 TONE_COLORS: dict[str, Any] = {
     "neutral": ft.Colors.ON_SURFACE,
@@ -86,9 +71,7 @@ def style_markdown(
     control.code_style_sheet = _codeblock_style_sheet(resolved)
 
 
-def markdown_code_theme(
-    name: str = "auto", tokens: Any | None = None
-) -> Any:
+def markdown_code_theme(name: str = "auto", tokens: Any | None = None) -> Any:
     """Resolve ``auto`` from the active palette, or look up a built-in name."""
     resolved = _active_tokens(tokens)
     normalized = (name or "auto").strip().lower()
@@ -97,11 +80,7 @@ def markdown_code_theme(
     try:
         return getattr(ft.MarkdownCodeTheme, name.upper().replace("-", "_"))
     except AttributeError:
-        return (
-            ft.MarkdownCodeTheme.ATOM_ONE_DARK
-            if resolved.mode == "dark"
-            else ft.MarkdownCodeTheme.GITHUB
-        )
+        return ft.MarkdownCodeTheme.ATOM_ONE_DARK if resolved.mode == "dark" else ft.MarkdownCodeTheme.GITHUB
 
 
 def _code_theme(name: str, tokens: Any | None = None) -> Any:
@@ -150,12 +129,8 @@ def _custom_markdown_code_theme(tokens: Any) -> ft.MarkdownCustomCodeTheme:
         addition=ft.TextStyle(color=tokens.ok),
         deletion=ft.TextStyle(color=tokens.error),
         emphasis=ft.TextStyle(italic=True, color=tokens.text_primary),
-        strong=ft.TextStyle(
-            weight=ft.FontWeight.W_600, color=tokens.text_primary
-        ),
-        link=ft.TextStyle(
-            color=tokens.accent, decoration=ft.TextDecoration.UNDERLINE
-        ),
+        strong=ft.TextStyle(weight=ft.FontWeight.W_600, color=tokens.text_primary),
+        link=ft.TextStyle(color=tokens.accent, decoration=ft.TextDecoration.UNDERLINE),
         quote=ft.TextStyle(color=tokens.text_tertiary),
         section=ft.TextStyle(color=tokens.accent, weight=ft.FontWeight.W_600),
     )
@@ -164,9 +139,7 @@ def _custom_markdown_code_theme(tokens: Any) -> ft.MarkdownCustomCodeTheme:
 def _markdown_style_sheet(tokens: Any) -> ft.MarkdownStyleSheet:
     body = ft.TextStyle(size=13.5, height=1.55, color=tokens.text_primary)
     return ft.MarkdownStyleSheet(
-        a_text_style=ft.TextStyle(
-            color=tokens.accent, decoration=ft.TextDecoration.UNDERLINE
-        ),
+        a_text_style=ft.TextStyle(color=tokens.accent, decoration=ft.TextDecoration.UNDERLINE),
         p_text_style=body,
         p_padding=ft.Padding.only(bottom=4),
         code_text_style=ft.TextStyle(
@@ -196,29 +169,19 @@ def _markdown_style_sheet(tokens: Any) -> ft.MarkdownStyleSheet:
             color=tokens.text_primary,
         ),
         h3_padding=ft.Padding.only(top=4, bottom=3),
-        h4_text_style=ft.TextStyle(
-            size=14, weight=ft.FontWeight.W_600, color=tokens.text_primary
-        ),
+        h4_text_style=ft.TextStyle(size=14, weight=ft.FontWeight.W_600, color=tokens.text_primary),
         h4_padding=ft.Padding.only(top=3, bottom=2),
-        h5_text_style=ft.TextStyle(
-            size=13.5, weight=ft.FontWeight.W_600, color=tokens.text_primary
-        ),
+        h5_text_style=ft.TextStyle(size=13.5, weight=ft.FontWeight.W_600, color=tokens.text_primary),
         h5_padding=ft.Padding.only(top=2, bottom=2),
-        h6_text_style=ft.TextStyle(
-            size=13.5, weight=ft.FontWeight.W_600, color=tokens.text_secondary
-        ),
+        h6_text_style=ft.TextStyle(size=13.5, weight=ft.FontWeight.W_600, color=tokens.text_secondary),
         h6_padding=ft.Padding.only(top=2, bottom=2),
         em_text_style=ft.TextStyle(italic=True, color=tokens.text_primary),
-        strong_text_style=ft.TextStyle(
-            weight=ft.FontWeight.W_600, color=tokens.text_primary
-        ),
+        strong_text_style=ft.TextStyle(weight=ft.FontWeight.W_600, color=tokens.text_primary),
         del_text_style=ft.TextStyle(
             decoration=ft.TextDecoration.LINE_THROUGH,
             color=tokens.text_tertiary,
         ),
-        blockquote_text_style=ft.TextStyle(
-            size=13.5, height=1.5, color=tokens.text_secondary
-        ),
+        blockquote_text_style=ft.TextStyle(size=13.5, height=1.5, color=tokens.text_secondary),
         blockquote_padding=ft.Padding.only(left=12, right=8, top=4, bottom=4),
         blockquote_decoration=ft.BoxDecoration(
             bgcolor=tokens.bg_subtle,
@@ -231,9 +194,7 @@ def _markdown_style_sheet(tokens: Any) -> ft.MarkdownStyleSheet:
         block_spacing=8,
         img_text_style=body,
         checkbox_text_style=body,
-        table_head_text_style=ft.TextStyle(
-            size=13, weight=ft.FontWeight.W_600, color=tokens.text_primary
-        ),
+        table_head_text_style=ft.TextStyle(size=13, weight=ft.FontWeight.W_600, color=tokens.text_primary),
         table_body_text_style=ft.TextStyle(size=13, color=tokens.text_primary),
         table_cells_padding=ft.Padding.symmetric(horizontal=8, vertical=5),
         table_padding=ft.Padding.only(bottom=6),
@@ -375,35 +336,38 @@ def image_block(path: str, alt: str = "", mime: str = "") -> ft.Control:
             )
         )
     if alt:
-        controls.append(
-            ft.Text(alt, size=11.5, color=ft.Colors.ON_SURFACE_VARIANT, selectable=True)
-        )
+        controls.append(ft.Text(alt, size=11.5, color=ft.Colors.ON_SURFACE_VARIANT, selectable=True))
     return ft.Container(
         content=ft.Column(controls=controls, spacing=4),
         padding=4,
     )
 
 
-def node_control(node: Any, *, code_theme: str = "auto") -> ft.Control:
-    """One metadata node as a Flet control; unknown nodes degrade to plain text."""
-    if isinstance(node, UiCode):
-        return code_block(node.text, node.language, code_theme=code_theme)
-    if isinstance(node, UiDiff):
-        return diff_block(node.patch, node.path)
-    if isinstance(node, UiImage):
-        return image_block(node.path, node.alt, node.mime)
-    if isinstance(node, UiText):
-        if node.format == "markdown":
-            return markdown(node.text, code_theme=code_theme)
-        return ft.Text(
-            node.text,
-            selectable=True,
-            color=tone_color(node.tone),
-        )
+def body_control(
+    value: Any,
+    fmt: str = "plain",
+    *,
+    syntax: str = "",
+    code_theme: str = "auto",
+    tokens: Any | None = None,
+    path: str = "",
+) -> ft.Control:
+    """Render body text in its closed format with a separate syntax hint."""
+    text = "" if value is None else str(value)
+    language = syntax.strip()
+    if fmt == "markdown":
+        return markdown(text, code_theme=code_theme, tokens=tokens)
+    if fmt == "diff" or language == "diff":
+        return diff_block(text, path)
+    if fmt == "code":
+        return code_block(text, language or "text", code_theme=code_theme)
+    if fmt and fmt != "plain":
+        # Compatibility for a direct language name in a caller's format.
+        return code_block(text, fmt, code_theme=code_theme)
     return ft.Text(
-        node_fallback_text(node),
+        text,
         selectable=True,
-        color=tone_color(tone_of(node)),
+        color=_active_tokens(tokens).text_primary,
     )
 
 
@@ -431,15 +395,14 @@ def action_button(
 
 
 __all__ = [
-    "GUI_CAPABILITIES",
     "TONE_COLORS",
     "action_button",
+    "body_control",
     "code_block",
     "diff_block",
     "image_block",
     "markdown",
     "markdown_code_theme",
-    "node_control",
     "set_theme_tokens",
     "style_markdown",
     "tone_color",
