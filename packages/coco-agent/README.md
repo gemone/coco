@@ -83,7 +83,7 @@ the core never imports.
   call's result names the cap and the count, the rest a short marker, and the
   next model call carries one line asking for a re-plan. Dropped calls and
   repeats still land as tool messages with a started/finished pair, so the
-  ledger stays balanced and the rail complete. Before a tool-less reply
+  ledger stays balanced and the tool trace complete. Before a tool-less reply
   commits, the loop consults the final-answer gate
   (`coco.api.hooks.FinishSpec.review_finish`): a non-empty correction keeps
   the reply out of the ledger, sends the text as a call-time-only prompt, and
@@ -121,85 +121,82 @@ the core never imports.
   key can retry; line mode still exits with the failure for scripts.
   The loop always passes `on_delta`, so a third-party `Model` implementation's
   `complete` must accept the keyword.
-- `FrontHost` (`coco.agent.front`) is the shared front kernel: startup snapshot, command catalogue, tool-view relay, panel registry/server, approval seat and `always` memory, event-to-view dispatch and `Bridge` handoff. It provides `Gate`, `Console` and `PanelFront` on behalf of whichever front is attached; `coco.agent.uiconfig` loads the shared `status.yaml` and `keymap.yaml` root/`fronts.<id>` overrides.
-- `ChatUI` provides `Gate` and `Console`. On a tty the front is a Textual app
-  on its own thread, laid out as the Rail design in `docs/tui-design.md`:
-  gutter-aligned blocks, the framed editor, and a two-line status block under
-  it. The left slot names the active model as `provider / model (wire id)`
-  (`no model selected` when none is), the right slot the turn state; the
-  second line carries a fold hint only while one applies. The front is a
-  pure host: composition, rendering and the keymap are its own, the rail
-  lines and the panels come from the `coco.api.ui` extension points
-  (`UiSpec.tool_view` shapes the rail, `PanelSpec.panels` the panels), and
-  the host renders the contributed views. Each tool call is one rail line
-  that settles in place, drawn from a `ToolView` contributed through the
-  tool-view extension point; `coco-tools` ships a view for every built-in
-  and web tool, and a call no view claims keeps the generic rail. An unfolded
-  body renders as a code block: `run_command` names its `$ command` above the
-  output, and `write_file`/`edit_file` patches highlight as diffs. Each
-  finished write/edit raises a `✎ created|edited path (+a -r)` notice and opens
-  a right-hand change rail: the turn's patches stack there as cards with
-  highlighted diffs, `ctrl+g` or `/changes` toggles the rail, and a click on a
-  card folds or unfolds its patch (a click on the notice reveals the rail). The tools
-  plugin also reports the round's changed files back to the model through
-  `turn_notes`, as a call-time note that never reaches the ledger. thinking blocks land folded (`thinking · N chars`), opened by click or
-  `ctrl+t`; `ctrl+t` also folds the latest tool result, and approvals appear as a bar
-  above the prompt with clickable allow/deny buttons (the `y`/`n` keys
-  answer them too). ctrl+c cancels the
-  in-flight turn and arms the exit -- a second press within two seconds quits.
-  The `quit` action ships unbound; a one-key exit is opt-in through
-  `keymap.yaml`. alt+enter joins shift+enter and ctrl+j as a
-  newline chord, and every chord can be remapped in `keymap.yaml` beside
-  `state.yaml`: an action maps to one key or a list, replacing its defaults;
-  unknown actions and bad values are reported at startup and ignored.
-  Reasoning streams as dim plain text and
-  auto-folds to a `thinking · N chars` summary once the body starts or the call
-  finishes; agent replies
-  stream as live Markdown and finalize from the authoritative reply. Everywhere
-  else it is line mode: stdin lines, no prompt surface, approvals refused; each
-  body delta is written as it arrives, the line closes when the model call
-  finishes, and reasoning stays off stdout. The driver injects it through
-  `run_session`'s `extra` parameter, which registers it under the driver's own
-  key and distribution name.
-- `agent-panels` contributes the front's panels through the panel extension
-  point (`coco.api.ui.PanelSpec`): the approval panel -- the gate's
-  question as a bar view with allow and deny actions, whose `submit` answers
-  the pending ask through the bridge -- the sessions panel, whose `open`
-  lists the store as a picker view and whose `submit` sends the chosen row's
-  `/sessions <id>` line through the bridge -- and the model menu, whose `open`
-  reads the catalogue and whose add rows answer a form view. `coco agent`
-  injects it ahead of the front unless the profile lists it; the front reads
-  the registry per request, so setup order is free, and a profile without the
-  panel has its approvals refused with a notice instead of parking the gate.
-  The front's own panel requests cross the bridge as intents, and a panel
-  server on the loop's thread runs each panel's `open` and `submit` there --
-  the add form's configuration write included. The drive's own request -- a
-  bare `/sessions` -- opens the panel by name on the loop's thread with no
-  bridge hop, since the panel reads the store there; a front with no panel
-  surface (line mode) answers so, and the drive lists the sessions itself.
+- `FrontHost` (`coco.agent.front`) is the shared front kernel: startup snapshot,
+  command catalogue, event-to-view dispatch, resource intent server and
+  `Bridge` handoff. It provides the `ResourceFront` marker on behalf of
+  whichever front is attached; `coco.agent.uiconfig` loads the shared
+  `status.yaml` and `keymap.yaml` root/`fronts.<id>` overrides.
+- `ChatUI` is the resource front: on a tty it runs a Textual app on its own
+  thread. `ChatApp.compose` lays out a `VerticalScroll` transcript (`Static`
+  blocks), the `#surfaces` static area for projected `bar` / `inline` /
+  `inspector` / `toast` / `inbox` views and the current `overlay` view, a
+  `TextArea` prompt editor, and a single-line `#status` bar (as described in
+  `docs/tui-design.md`). The app consumes the runtime's resource definitions,
+  list snapshots and watch deltas through the shared `FrontKernel`: definitions
+  drive capability-aware node degradation and the generic
+  `list`/`form`/`detail`/`bar`/`inline`/`status`/`inspector`/`inbox` renderers,
+  and every action becomes a `ResourceIntent` whose `IntentReply` re-renders a
+  rejected form in place, shows a notice line, or opens the next `ViewRef`.
+  Tool calls, turns, approvals, changes and usage come from their
+  session-scoped resources: `coco-tools` contributes neutral `ToolDisplay` data
+  that the agent projects into `ToolCall.status` as headline, meta, detail,
+  body nodes, syntax, failure and duration, and the TUI renders the body nodes
+  generically; the TUI ignores `TOOL_STARTED` / `TOOL_FINISHED` for transcript
+  rendering (line mode prints them to stderr).
+  The status bar consumes only `status` surface projections, ordered by the
+  `status.yaml` layout with extra `core/StatusItem` segments/badges appended by
+  `order`; it has no local review/state/model fallbacks and `status` views are
+  not repeated in `#surfaces`. Conversation blocks stay on the bus event
+  channel: user input is appended as `❯ text`, reasoning streams as dim italic
+  plain-text blocks, body deltas grow one live plain-text block that
+  `ASSISTANT_FINISHED` replaces with the authoritative reply (no Markdown
+  rendering or folding), review lines append in warning color, and notices
+  append as notice lines. ctrl+c cancels the
+  in-flight turn and arms exit; a second press within 1.5 seconds quits. `quit`
+  ships unbound; action chords (`approve`/`refuse`/`always`, history,
+  `prompt_newline`, etc.) are remapped through `keymap.yaml` root/`fronts.tui`
+  overrides, and unknown actions or bad values are reported at startup and
+  ignored. Everywhere else it is line mode: stdin lines, no prompt surface,
+  approvals refused; each body delta is written as it arrives, the line closes
+  when the model call finishes, and reasoning stays off stdout. The driver
+  injects it through `run_session`'s `extra` parameter, which registers it
+  under the driver's own key and distribution name.
+- Runtime controllers project sessions, models, providers, profiles and
+  commands as resources; overlay list views open from them, and kind-level
+  actions carry their `kind_level` and `input` metadata. The TUI renders these
+  overlays generically in its surface area (lists/Tables and generated forms);
+  an action with inputs opens a form view from the action input schema and
+  submits it as a resource intent. The core validates and routes each intent;
+  the reply reports the validation error back into the form or opens the view
+  the action names. Resource action events (`sessions.open`, `sessions.new`,
+  `agent.model.selected`, `agent.profile.selected`, `agent.command.invoke`,
+  `agent.turn.cancel`) are translated by the shared front into the driver's
+  existing input/cancel channel, so the drive stays mode-agnostic. Approvals
+  are `Approval` resources: pending ones project a `bar` view whose
+  `approve`/`refuse`/`always` actions (`y`/`n`/`a` by default) become intents;
+  line mode provides a refusing internal approval seat.
 - Selection is explicit. `coco agent` and `coco chat` inject every installed `Model` adapter
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing
-  configured the menu is the first surface of a chat session.
-- A bare `/model` asks the front's panel server for the model menu, handing
-  over the active selection -- a floating panel over the editor, contributed
-  by `agent-panels` and read from the catalogue each time it opens. Rows are
-  every configured model as `provider / model (wire id)`, the active one
-  marked `← current`, then one `add model · <provider>` row per provider,
-  then `add provider…`. Choosing a model sends `/model provider/model`
-  through the host; the menu closes and the session continues.
-- The add form is the same panel's form view, rendered by the front as one
-  modal. For an existing provider it asks the model name, wire id and
-  optional `key=value,...` request parameters; for a new provider it also
-  asks the provider name, `type`, base URL (optional) and secret name
-  (optional). `type` must name a discovered adapter. Saving rewrites the
-  configuration layer that defines the provider whole -- the user file for a
-  new provider, the project file when the provider lives there -- keeps the
-  sections it does not own, writes no credential value, sends
-  `/model provider/model` for the drive to reload on, and reports
-  `selected provider/model`; a rejected form comes back with the reason.
-  Values go to `credentials.yaml` through `coco secret set <name>`; the form
-  records only the name.
+  configured a bare `/model` opens the projected model list overlay.
+- A bare `/model` opens the projected model list overlay (the TUI renders the
+  `Model` overlay view; line mode reports the usage line): rows are every
+  configured model as `provider / model (wire id)` with the active one marked,
+  then one `add model · <provider>` row per provider and `add provider…`.
+  Choosing a model submits its `select` action, whose controller emits the
+  selection event; the front translates it to `/model provider/model` for the
+  drive to reload.
+- The add-model and add-provider actions open a form view rendered generically
+  in the TUI surface area (line mode has no form). For an existing provider it
+  asks the model name, wire id and optional `key=value,...` request parameters;
+  for a new provider it also asks the provider name, `type`, base URL (optional)
+  and secret name (optional). `type` must name a discovered adapter. Saving
+  rewrites the configuration layer that defines the provider whole -- the user
+  file for a new provider, the project file when the provider lives there --
+  keeps the sections it does not own, writes no credential value, emits the
+  selection event, and reports the result as a notice; a rejected form comes
+  back with the reason and keeps the draft. Values go to `credentials.yaml`
+  through `coco secret set <name>`; the form records only the name.
 - A model entry in `config.yaml` carries `id`, the optional endpoint overrides
   `url`, `secret`, `headers`, `timeout` and `extra_body`, the request table
   `params`, free-form `meta`, and optional `failure_tiers`. A set override
@@ -215,9 +212,10 @@ the core never imports.
   `COCO_STATE_HOME` overrides it, and an explicit `COCO_CONFIG_HOME` keeps it
   beside the configuration), remembers the last `provider/model` in
   `chat.model`. Startup restores it when the catalogue still resolves it; a
-  selection that no longer exists is cleared and the menu opens; an
-  unparseable catalogue is reported and the entry is kept. Line mode has no
-  menu: a bare `/model` there prints the usage line, and selection uses
+  selection that no longer exists is cleared (a bare `/model` opens the
+  overlay in the TUI, or reports the usage line in line mode); an unparseable
+  catalogue is reported and the entry is kept. Line mode has no overlay: a bare
+  `/model` there prints the usage line, and selection uses
   `/model <provider>/<model>`.
 - Input rings are the `history` plugin's (`PromptHistory`, from
   `coco.api.history`): the front consumes `current`/`append` and re-reads on
@@ -236,14 +234,14 @@ the core never imports.
   default; the terminal entry starts fresh unless `--resume` names one
   (`--new` forces fresh for both), `--resume <id-prefix>` loads one by unique id
   prefix, and `/sessions` is the hot switch: with no argument the terminal
-  front opens the sessions panel above the editor -- `(new session)` first,
-  then `MM-dd HH:mm  title (n turns)`, newest first -- line mode, which has
-  no panel surface, prints the numbered list; `/sessions <prefix>` loads,
-  replays the transcript and
-  reports `switched to <id>`; `/new` starts a fresh conversation mid-chat --
-  a new id on the store, the transcript cleared, the old one already on disk
-  -- and `/sessions new` is the picker's row for the same thing. A
-  resume is announced as `resumed <id> — <title>`. The store reads a
+  front opens the projected `Session` overlay list (searchable; columns for
+  title, updated time, turns and project; row action `open`; kind-level
+  `new` action), while line mode prints the numbered list; `/sessions <prefix>`
+  loads, replays the transcript and reports `switched to <id>`; `/new` starts a
+  fresh conversation mid-chat -- a new id on the store, the transcript cleared,
+  the old one already on disk -- and `/sessions new` reaches the driver through
+  the `Command` resource or the input line to do the same. A resume is
+  announced as `resumed <id> — <title>`. The store reads a
   top-level `sessions` section:
 
   ```yaml
@@ -285,23 +283,26 @@ the core never imports.
   character count against the selection's `meta.context_window` and reports
   once per crossing -- `context ~N% of window — consider /compact`; no
   metadata, no reminder.
-- Slash commands: the front intercepts a bare `/model` itself, the drive
-  dispatches `/model <provider>/<model>`, `/reload`, `/sessions`, `/compact`,
-  `/quit`, and every plugin command contributed through the `commands`
-  extension point (`coco.api.commands`, base `CommandPlugin`). The bundled
-  `agent-commands` plugin supplies `/tools`; a third-party plugin adds
-  commands the same way. In the TUI a bare `/word` opens a completion panel
-  above the editor: rows read `/name  summary`, the list filters by prefix,
-  up/down move the highlight, tab or enter accepts the highlighted name into
-  the editor (a second enter submits), escape closes. Line mode has no panel;
-  `/model` with no argument prints the usage line. `/reload` re-reads
-  configuration and the
-  credential cache without re-solving the assembly; a selection that still
-  resolves survives, one that does not is cleared with a report. Model
-  selection is per conversation: a session stores its own `provider/model`,
-  switching sessions restores that conversation's selection, and a new
-  conversation inherits the current one. The remembered selection in
-  `state.yaml` is the default for conversations that do not carry a model.
+- Slash commands: the TUI handles `/quit` locally and opens kind overlays for
+  bare `/model`, `/sessions`, `/profile` and `/commands`; a slash line that
+  matches a `Command` resource row submits its `invoke(arguments=...)` action
+  (runtime commands emit `agent.command.invoke`, which the front host turns
+  into the corresponding driver line, while plugin commands run and return a
+  notice); any other slash line is sent through the bridge to the driver. The
+  drive dispatches `/model <provider>/<model>`, `/reload`, `/new`,
+  `/sessions ...`, `/compact`, `/profile ...`, `/quit` and every plugin
+  command contributed through the `commands` extension point
+  (`coco.api.commands`, base `CommandPlugin`). The bundled `agent-commands`
+  plugin supplies `/tools`; a third-party plugin adds commands the same way.
+  Line mode has no overlays: `/model` with no argument prints the usage line,
+  `/sessions` prints the numbered list, and `/profile` reports the available
+  profiles. `/reload` re-reads configuration and the credential cache without
+  re-solving the assembly; a selection that still resolves survives, one that
+  does not is cleared with a report. Model selection is per conversation: a
+  session stores its own `provider/model`, switching sessions restores that
+  conversation's selection, and a new conversation inherits the current one.
+  The remembered selection in `state.yaml` is the default for conversations
+  that do not carry a model.
 - `plan-loop` provides no capability: it is a turn scenario over the loop's
   own valves. With `[plan-loop] enabled: true` every human turn starts in
   planning (or in execution when `plan: false`) and one turn runs a fixed

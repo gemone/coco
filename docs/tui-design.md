@@ -1,206 +1,157 @@
-Title: coco agent TUI 设计（Rail）
+Title: coco agent TUI 设计（资源消费前端）
 Author(s): gemo
-Last updated: 2026-12-06
+Last updated: 2026-12-21
 Status: 已实现
 
-本文描述 TUI 的目标形态。实现以本文为参照，代码是最终权威。
+本文描述终端前端 `coco agent` 的实现形态。终端前端是资源层的消费者：对话块来自总线事件，功能表面来自资源定义与投影视图，前端只持有本地交互状态并回发意图。代码是最终权威；资源规格见 `docs/resources-design.md`。
 
 ## 定位
 
-开发者在终端里交给编码 agent 一项任务，视线只在三种时刻回到界面：「它在干什么」「它刚才做了什么」「现在需要我决定什么」。界面的全部设计服务于这三种扫读。
+开发者在终端里交给编码 agent 一项任务，视线只在三种时刻回到界面：「它在干什么」「它刚才做了什么」「现在需要我决定什么」。
+
+界面由 `coco.agent.tui` 的 Textual 应用 `ChatApp` 承载，并接入共享的 `FrontHost` / `FrontKernel`。它不注册资源定义或控制器，不装运功能专属面板或工具视图代码；审批、模型、会话、profile、命令、任务、改动、用量与状态段都由声明式定义、list-watch 数据与 `project()` 投影驱动。
 
 ## 判据
 
-1. **左栏是身份。** 每条消息、每个工具事件都挂在最左侧的栏位上，用字形表达角色。界面可辨识性来自栏位语言，不来自装饰。
-2. **色彩只花在状态上。** 正文一律用终端默认前景色；颜色只出现在运行中、成功、失败、待审批、提示这几种状态上。终端主题由用户决定，界面不与之争。
-3. **一屏一个结构。** 会话记录只增不改视觉语法：用户块、agent 块、工具事件，三种块反复出现，不做变体。
-4. **失败自己解释。** 错误行说明什么工具、因为什么失败；不道歉、不含糊。
+1. **资源是数据，渲染是前端原语。** TUI 只认识 surface 与 component 词汇，不认识业务面板名或工具名。
+2. **显示层永不权威。** 模型读到、账本保存、导出携带的始终是原路径的结果文本；`ToolCall`、`Change` 等资源只是显示投影。
+3. **语义先于颜色。** 色调 `neutral` / `accent` / `success` / `warning` / `error` / `muted` 与角色 `prompt` / `agent` / `thinking` / `tool` / `notice` / `error` / `change` / `review` / `status` / `approval` 先表达含义，颜色只是宿主映射。
+4. **前端本地状态留在前端。** 搜索过滤、选中行、表单草稿、浮层开关、输入历史与未提交文本不进入资源存储。
 
 ## 布局
 
-参照 kimi code 的整体版式：内容留白与编辑框内区对齐，状态带沉底且不带底色。
+`ChatApp.compose` 自上而下：
 
-```
-  ❯ 为什么测试挂了？
-
-    ● read_file  README.md
-      │ 96 lines
-
-╭────────────────────────────────────────────────────────────────╮
-│ ❯ message                                                      │
-╰────────────────────────────────────────────────────────────────╯
-  glm / glm-5.3 (glm-4.5)                          ctx 45.2k  ready
-  ctrl+t expand
-```
-
-自上而下：
-
-| 区域 | 内容 |
+| 区域 | 实现 |
 |:---|:---|
-| 对话区 | 占满头部，左右各留两列与编辑框内文对齐；块列表见「块语言」；新会话从空记录开始 |
-| 编辑框 | 全宽；圆角边框包住 `❯` 与多行编辑器（边框内再留一列，文字正好落在留白列上），聚焦时边框换强调色；随内容行数增高，超过上限后编辑器内部滚动 |
-| 附件提示 | 编辑框上方一行暗色文本 `images: 名称 · 大小`；输入里没有可解析图片时不存在 |
-| 状态带 | 编辑框下方两行：第一行为段式状态栏，段名 `model` / `review` / `ctx` / `tok` / `state`；左右两侧的段与顺序由 `<config>/status.yaml` 指定（缺省左 `model`+`review`、右 `ctx`+`tok`+`state`）；未知段名启动时以 stderr 报告并忽略，文件缺失或损坏时用默认布局；`ctx` 段显示最后一次已提交调用的 input tokens（`ctx 45.2k`），provider 未上报时不显示；`tok` 段显示整段会话累计 tokens（`tok 6.3k`），尚无记账时不显示；`state` 段在 thinking 时为空——thinking 状态行显示在对话区末尾（`⠋ thinking` + 右对齐耗时与会话 token 计数，如 `0:12 · 6.3k tok`；思考过程与等待正文期间显示，正文开始输出即收起，回合结束消失；窄屏省略右侧）。第二行只在有可折叠内容时出现 `ctrl+t expand · 名称`（展开后变为 `ctrl+t collapse · 名称`；名称是选中折叠块的工具名或 `thinking`），没有可提示内容时第二行不存在——已经完整显示在铁轨行上的单行工具结果不算可折叠内容。无底色 |
+| 对话区 | `VerticalScroll` 内的 `Static` 块列表，随流式回复就地更新，追加后滚到底部 |
+| 表面区 | `#surfaces` 静态区，按当前投影渲染 `bar` / `inline` / `inspector` / `toast` / `inbox` 视图与当前 `overlay` 视图；`status` 视图只在状态带渲染，不在表面区重复出现 |
+| 编辑框 | `TextArea`（`#prompt-editor`），随行数增高，超过 8 行内部滚动 |
+| 状态带 | 单行 `Static`（`#status`），按 `status.yaml` 布局汇总状态段值 |
 
-菜单、会话面板与补全面板是输入框上方的浮动层（`overlay: screen`），不参与布局：打开或关闭它们不会改变对话区尺寸，也不会触发对话文本重排；它们同样左右留两列。添加模型表单为浮层；审批不是浮层，是编辑框上方的常驻区（详见「审批」）。工具行与这些面的来源见「视图与面板」。块与块之间、记录区与编辑框之间各空一行。界面不常驻键位行。
+浮层（`overlay`）保存在前端状态的 `_overlay` 中，和搜索文本、选中行、表单草稿一起渲染到表面区；它们不改变对话区内容。
 
-## 块语言
+## 资源消费与通用渲染
 
-| 块 | 渲染 | 说明 |
+### 启动与数据通道
+
+`ChatUI._start_tui` 从核心取得 `ctx.resource_definitions()` 与 `ctx.list_resources()`，把定义与快照交给 `ChatApp`；`ChatApp` 用 `FrontKernel(TUI_CAPABILITIES)` 接收 `DefinitionFrame` 与 `ResourceSnapshotFrame`，并经 `ctx.watch_resources(handler, since=version)` 订阅增量。`on_resource_event` 在应用线程调用 `kernel.apply_resource_event` 后重绘表面。
+
+`FrontKernel.context(runtime)` 从 `Session.status.model` 与 `Profile.status.current` 推导 `ProjectionContext`；`kernel.views(...)` 调用契约层的确定性 `project()` 产出带 runtime 身份的 `KernelView`，供 TUI 渲染、`ViewRef` 查找与跨 runtime 聚合。
+
+### 落点
+
+| surface | TUI 呈现 |
+|:---|:---|
+| `bar` | 停靠栏：问题、正文与动作按钮，按钮标注带键位提示 |
+| `overlay` | 列表 / 表单浮层：模型、会话、profile、命令选择与动作输入表单 |
+| `inline` | 通用记录行：工具调用与文件改动 |
+| `toast` | 瞬态通知行 |
+| `status` | 状态段：`model`、`ctx`、`tok`、`state` 等 |
+| `inspector` | 查看信息区：任务、用量、审批与状态的详情字段 / 节点 |
+| `inbox` | 待处理项：审批、运行 / 失败任务、错误态回合与通知 |
+
+### 组件渲染器
+
+`coco.agent.tui_render` 为闭集组件各提供一个通用渲染器，`render_view(view, keys=..., search=...)` 按 `component` 分派：
+
+| 组件 | 渲染行为 |
+|:---|:---|
+| `list` | Rich `Table`：标题、列、行值；`row.current` 标 `●`；本地 `search` 过滤任一列文本；无匹配时显示标题与 `empty` |
+| `form` | 标题、正文、输入字段（必填提示、默认值、密钥掩码）、`submit_action` 的键位提示与校验错误行 |
+| `detail` | 标题与分节字段，字段按封闭格式格式化并按 tone 着色 |
+| `bar` | 问题、正文与动作按钮；动作提示由 `action_hint` 结合键位表生成 |
+| `inline` | 角色与语调、标题、元信息（含格式化时长）、细节、失败态与节点正文 |
+| `status` | `label` 与格式化后的 `value`，按 tone 着色 |
+| `inspector` | 标题、字段、表格与节点正文 |
+| `inbox` | 类别、标题、摘要、细节与动作按钮 |
+
+### 能力协商与节点降级
+
+`TUI_CAPABILITIES` 声明前端 `tui`、支持节点 `text`、`markdown`、`code`、`diff`，`mouse=False`、`modal=True`。投影在 `format: nodes` 或节点列表上经 `adapt_nodes` 协商：
+
+- `UiText`：`plain` 或 `markdown` 文本，按 tone 着色；
+- `UiCode`：Rich `Syntax` 语法高亮块；`UiDiff`：diff 语法高亮块；
+- `UiImage`：退化为 `alt` 纯文本回退；
+- 不支持或未知的值按 `fallback()` / `node_fallback` 降级为纯文本，并保留可用 tone。
+
+投影值按封闭格式渲染：`plain`、`timestamp`、`duration`、`bytes`、`tokens` 等；`duration` 按秒输出 `0.2s` 或 `m:ss`，`tokens` 按 `1.0k` 缩写。视图绑定是 `{spec.path}` / `{status.path}` 路径插值与单路径 `when` 条件，没有模板表达式或求值器。
+
+## 交互与意图
+
+- **动作意图**：行激活、按钮、动作表单提交与 `ViewRef` 回执都经 `FrontKernel.intent_for` / `intent_for_view` 构造 `ResourceIntent(op="action")`，经 `Bridge.resource_intent` 送入核心的统一意图通道；`submit_action`、`submit_action_args` 与 `submit_turn_cancel` 走同一条路。
+- **动作表单**：有输入 schema 的动作先打开 `FrontKernel.action_form` 投影的通用 `form`；无输入则直接提交动作。取消回合在存在活动 `Turn` 资源时提交 `Turn.cancel` 动作，否则回退到输入通道取消。
+- **回执处理**：`show_intent_reply` 收到 `IntentReply`；失败时把错误留在表单并重渲染，保留草稿；成功时清理表单，`notice` 以通知行呈现，`ViewRef` 经 `resolve_view_ref` 挂载对应视图。
+- **名单与翻页**：浮层 `list` 的搜索文本、选中行与过滤由 TUI 本地状态保存；`open_kind_surface` 按 kind 提示打开首个 `overlay` 视图，`open_view_ref` 按引用打开视图。
+- **审批**：`Approval` 资源在 `status.decision = pending` 时投影出 `bar` 视图；`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 查找挂起 bar 视图里同 `key` 的动作并提交意图。
+
+## 对话块与流式输出
+
+对话内容继续走总线事件通道：
+
+- 用户块在提交时以 `❯ 文本` 追加，带图时显示 `[N image]`；对话区显示的是本轮输入文本，模型看到的是附件解析后的消息。
+- `ASSISTANT_DELTA` 把分片追加到当前实时块，`finish_assistant` 用 `ASSISTANT_FINISHED` 的权威回复定稿或移除空块；`TURN_STARTED` / `TURN_FINISHED` 更新回合状态。
+- `ASSISTANT_REASONING` 以暗色文本块显示；`REVIEW` 以警告色追加；`show_notice` 追加通知行。
+- 行模式（`coco chat`）不开启 Textual：正文分片直接写 stdout（`--final-only` 只在 `TURN_FINISHED` 写权威回复），工具轨迹、审查与通知写 stderr；行模式提供总是拒绝的 `ApprovalSeat`，没有提示表面时审批被拒绝并作为工具结果返回。
+
+工具行、改动行与用量 / 状态段不经事件直接渲染：loop 投影控制器把 `ToolCall.status`、`Change.spec`、`SessionUsage.status` 与 `Turn.status` 写入资源，TUI 从投影视图渲染；`TOOL_STARTED` / `TOOL_FINISHED` 仍发事件，仅触发通知与重绘。详细工具标题、元信息、折叠体与 `body` 节点由工具呈现提供者经 `ToolDisplay` 交给投影控制器，无呈现提供者的工具使用通用行。状态段只在状态带渲染，`#surfaces` 不再重复渲染 `status` 视图。
+
+## 斜杠命令
+
+| 归属 | 命令 | 路径 |
 |:---|:---|:---|
-| 用户 | `❯ 正文`，`❯` 用强调色，正文默认色；带图时正文下逐行 `  ▸ 名称 · 大小`，暗色 | 每回合以它开头，前空一行 |
-| agent 回复 | 正文缩进两列，无字形，Markdown 渲染 | 无字形即是 agent 的声音；代码块按终端默认高亮；流式期间实时渲染 Markdown，完成时定稿 |
-| 思考块 | 暗色纯文本，流式时以 `thinking` 为标题 | 不按 Markdown 渲染；正文第一片到达或本次调用结束时折叠为 `thinking · N chars · 耗时`（如 `thinking · 1.2k chars · 0:12`），`ctrl+t` 展开/收回；行模式只输出正文，不显示思考 |
-| 思考状态 | `  ⠋ thinking` + 右对齐耗时与会话 token 计数 | 就地刷新，不入记录；行挂在记录区末尾，始终是最后一行；思考过程与等待正文期间显示，正文开始输出即收起；回合结束后消失 |
-| 工具运行 | `  ▸ 名称  标题` | 并发批次中每个调用一行；有工具视图时标题由视图从参数草拟 |
-| 工具完成 | `  ● 名称  标题` + 右对齐元信息 | 与运行行就地替换。有工具视图（`UiSpec.tool_view` 扩展点，见「视图与面板」）时标题、元信息、失败与折叠体由视图给出，宿主把耗时格式化后接在元信息后（`exit 0 · 4.2s`；格式 `4.2s`，一分钟以上 `1:02`，0.05s 以下不显示）；折叠体只有一行时没有细节行可落，该行同样接在元信息后（`1 hits · src/a.py:1:x`），视图已给出状态时原始结果行不再重复；无视图时标题为参数摘要，单行结果整条落在右侧元信息上（`created n.txt (3 lines, 13 bytes)`、`exit 0`），多行结果折叠到细节行 |
-| 工具失败 | `  ✕ 名称  标题` + 失败原因 | 视图标记失败——run_command 的视图把非零退出码读作失败，exit 1 从此落 ✕ 轨（有意的行为变更，原先它是 ●）；无视图时结果以错误前缀开头才算失败，原因取结果首行 |
-| 工具细节 | 缩进四列 `│ 摘要`（`12 lines`） | 只在折叠文本超过一行时出现（视图给出折叠体，否则为原始结果；摘要行由视图给出，缺省为行数）；默认折叠，摘要行暗色。`alt+up`/`alt+down` 在已完成的折叠块（工具结果与思考块）间移动选择，到头即停；`ctrl+t` 展开/收回选中的折叠块，再按收回。单行结果已在铁轨行上，不折叠、不出现提示 |
-| 通知 | `  ⚠ 正文`，警告色 | 如「no model selected — choose one from the menu」 |
-| 错误 | `  ✕ 正文`，错误色 | 如 provider 错误，一行说清 |
+| 前端本地 | `/quit` | 直接关闭桥与应用 |
+| 前端浮层 | 裸 `/model`、`/sessions`、`/profile`、`/commands` | 按 kind 打开 `Model`、`Session`、`Profile`、`Command` 资源的 `overlay` 列表视图，选中行动作经意图提交 |
+| `Command` 资源 | 参数化或插件命令 | 在 `Command` overlay 视图中按名匹配并提交 `invoke(arguments=...)` 动作；控制器发出 `agent.command.invoke` 事件，前端宿主转成 `/<name> <arguments>` 发给驱动 |
+| 驱动内置 | `/reload`、`/new`、`/sessions <id>`、`/compact`、`/profile <name>` 等 | 未命中前端或资源命令时把整行经桥发给驱动 |
 
-流式渲染：实时块只把分片追加进待绘缓冲，0.12s 的 tick 统一重绘（正文重渲染 Markdown，思考块重绘暗色文本）；实时重绘只渲染尾部窗口（12k 字符，窗口外文本以一行省略号标示），单次绘制成本不随回复变长；每次模型调用结束时用权威文本整段渲染定稿。
+`RUNTIME_COMMANDS`（`model`、`profile`、`changes`、`reload`、`new`、`sessions`、`compact`、`quit`）与插件命令由目录投影控制器发布为 `Command` 资源；`ChatApp.commands` 另外列出前端声明条目供命令目录使用。`/export` 等前端或驱动命令走既有文本通道。
 
-工具参数摘要：铁轨行的标题由工具视图给出（见「视图与面板」）；无视图时取第一个必填参数的值，超过 60 字符的部分以 `…` 截断；没有参数时只显示工具名。`TOOL_STARTED` 的 `args` 保留 2000 字符，前端把 JSON 解析回调用以草拟运行行；台账不存工具名，回放保持通用轨道，导出与台账携带的始终是原始结果文本。
+## 状态带
 
-## 命令
+状态带默认布局来自 `statusbar.DEFAULTS`（左 `model`、`review`，右 `ctx`、`tok`、`state`）；`<config>/status.yaml` 的 `left` / `right` 列表可覆盖，未知段名启动时报告并忽略，文件缺失或损坏回退默认布局。布局只决定槽位的段名与顺序，不产生值。
 
-斜杠命令按归属分三处：
+状态值全部来自 `status` surface 投影，前端不保留任何本地兜底值：
 
-| 归属 | 命令 | 说明 |
-|:---|:---|:---|
-| 前端 | 裸 `/model` | 终端前端拦截，按名打开或关闭 `agent-panels` 贡献的模型面板，整行不发往驱动 |
-| 前端 | `/export [路径]` | 把屏幕上显示的会话记录写成 Markdown（正文取 Markdown 源文本，工具结果整段导出，折叠的思考块按折叠态导出）；省略路径时在工作目录生成 `coco-transcript-<时间戳>.md`，完成后以通知报告绝对路径，写入失败以通知说明原因 |
-| 驱动 | `/model <provider>/<model>`、`/reload`、`/new`、`/sessions`、`/compact`、`/quit` | 切换模型（裸 `/model` 在终端前端打开模型菜单、行模式打印用法）、重读配置与凭据缓存、开新会话并清空记录区（报告 `new session <id>`）、会话热切换（无参时终端前端按名打开 `sessions` 面板、行模式打印编号列表）、把旧回合折叠成摘要（经 `session_context` 扩展点，无插件时报告）、结束会话 |
-| 插件 | `/tools`、`/config`、`/effort` 与第三方命令 | 经 `coco.api.commands` 扩展点汇聚；驱动派发，前端列出 |
+- `_status_views` 先按 `(kind, label)` 对投影分组；同组多个资源（例如每个 `Model` 都声明 `model` 段）按 `ProjectionContext` 中的当前模型 / profile 选取对应资源，没有匹配时取组末项。
+- `_ordered_status` 先按 `status.yaml` 的 `left` / `right` 标签顺序取匹配视图；布局之外的额外 status 视图（如 `core/StatusItem` 徽标与段值）按 `(order, kind, name)` 追加。
+- `_paint_status` 对每个选定视图调用 `render_status` 逐段拼接到 `#status`；没有视图的槽位不显示，不使用本地 `review` / `state` / `model` 拼装值，`#surfaces` 也不重复渲染 status 视图。
+- `Turn` 提供 `state`、`SessionUsage` 提供 `ctx` / `tok`、`Model` 提供 `model`；扩展插件贡献的 `core/StatusItem` 以 `label`、`value`、`tone`、`slot`、`order` 参与同一投影与排序。
 
-插件命令实现 `Command` 协议：`name`（裸名）、`summary`（补全列表的一行摘要）、`run(ctx, arguments)` 返回一行文本由前端呈现，返回 `None` 表示静默。内置命令插件 `agent-commands` 提供 `/tools`、`/config` 与 `/effort`，与会话共用同一扩展点，第三方插件按同一条路径加入。`/effort [provider/model] [level|-]` 查看或设置模型条目的 `params.reasoning_effort`：等级由 provider 定义、原样透传（不做固定枚举），`-` 清除；写入拥有该 provider 的配置层，`/reload` 生效。
+默认布局中的 `review` 是槽位名，`auto-review` 插件发布的 `core/StatusItem` label 为 `auto-review`，二者名称不同：`review` 槽位只在存在同名 status 视图时显示；`auto-review` 条目作为额外 status 视图按 `order`（默认 10）追加到布局段之后，与 Flet 状态带规则一致。
 
-`/sessions` 在会话内切换保存的对话：无参时终端前端按名打开 `sessions` 面板（浮层）——首行 `(new session)`，其后每个会话一行 `MM-dd HH:mm  标题 (n turns)`，按更新时间倒序；行模式打印编号列表。`/sessions <id前缀>` 载入该会话（前缀须唯一命中，零匹配或多匹配报告原因），重放记录并报告 `switched to <id>`；`/new` 与面板首行的 `/sessions new` 是同一件事：开新会话、清空记录区、在存储上预留新 id，报告 `new session <id>`。面板内 `up`/`down` 移动高亮，`enter` 选中即向驱动发 `/sessions <id>`（首行发 `/sessions new`），`escape` 关闭且不改变当前会话。装配里没有 `sessions` 插件时 `/sessions` 报告一行说明。
+## 键盘与配置
 
-输入以 `/` 开头的裸词时，编辑框上方出现补全面板：每行 `/名称  摘要`，按前缀实时过滤；`up`/`down` 移动高亮，`enter`/`tab` 接受为 `/名称 ` 并关闭面板，`escape` 关闭，空格结束裸词状态。接受只填编辑框，再次 `enter` 才提交给驱动。补全面板与模型菜单互斥。补全只在 TUI 前端存在，行模式没有候选面板。
-
-## 视图与面板
-
-工具行与面板都经 `coco.api.ui` 的两个扩展点进入前端：`UiSpec.tool_view` 贡献工具行的视图，`PanelSpec.panels` 贡献面板。契约是数据（frozen dataclass，纯字符串与数字，跨线程安全），宿主渲染：工具行视图给出标题、状态、失败与折叠体；面板视图（`PanelView`）的 `kind` 决定面——`options` 浮层、`form` 模态表单、`bar` 停靠栏、`info` 只读面板——视图携带行、字段、问题与按钮，宿主不知道任何面板语义。视图仅是显示层，模型读到、台账保存、导出携带的始终是原始结果文本。
-
-`agent-panels` 装运审批栏、会话选择器与模型菜单（含添加表单），cli 把它注入在前端（`ui:`）之前——profile 显式列出该插件则不注入，行模式前端没有面板面、同样不注入。面板的 `open` / `submit` 跑在事件循环线程：前端线程的每次打开与提交作为 bridge intent 过桥，ChatUI 以 `ctx.task` 开的面板服务器按名现查注册表（每次 intent 现读，setup 顺序无关），调用面板并送回视图、关闭或通知；驱动侧的请求（裸 `/sessions`）直接在循环线程开面板、不经桥。`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 落到挂起 bar 视图标注的动作键上；底线规则泛化到所有面板：任何挂起面板（bar、options、form）都持有底线，编辑器不可聚焦、不能提交；面板互斥、相互让位，bar 到来时收起浮动面板与表单。
-
-## 菜单与添加
-
-裸 `/model` 在编辑框上方打开浮层面板，不重排对话；`escape` 关闭且不改变选择。
-
-| 行 | 标签 | 行为 |
-|:---|:---|:---|
-| 模型 | `provider / 模型名 (线格式 id)`；当前项追加 `  ← current` | 向驱动发 `/model provider/model`，关闭菜单 |
-| 添加模型 | `add model · <provider>` | 打开该 provider 的添加表单 |
-| 添加 provider | `add provider…` | 打开新建 provider 的表单 |
-
-添加表单是模态浮层。已有 provider 时依次问模型名、线格式 id、可选 `key=value,...` 请求参数；新建 provider 时先问 provider 名、type、base url（可空，空表示适配器默认）、secret 名（可空），再问模型名、线格式 id、请求参数。`type` 只接受已发现的适配器名。
-
-保存整份重写拥有该 provider 的配置层（用户配置，或项目 `.coco/config.yaml`；新 provider 写入用户配置），表单不认识的节及其内容保留；请求参数写入模型条目的 `params`，表单不写 `meta`。表单不写凭据值，`secret` 只是 `credentials.yaml` 里的条目名，值用 `coco secret set <名字>` 写入。保存后刷新目录并在原会话选中新模型，不重启。校验失败时表单留在屏幕上显示原因，配置文件不动。
-
-## 选择与状态
-
-选择 id 是 `provider/model`。状态带左侧显示当前模型的 `provider / 模型名 (线格式 id)`；没有选择时显示 `no model selected`，目录不再认识的选择按原文显示。
-
-`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖；`COCO_CONFIG_HOME` 显式设置时与之同目录），`chat.model` 保存上次选择。配置目录里的旧 `state.yaml` 在首次读取时自动搬迁。启动时它仍能解析就恢复并直接进入对话；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态，修好后 `/reload` 可恢复。`/model` 与 `/reload` 都在原会话内生效，记录与装配延续。
-
-输入历史由 history 插件管理（每个会话一个输入环，随会话切换；agent 只消费 `PromptHistory` 能力）；`ctrl+p`/`ctrl+n` 行为不变；无 history 插件或 `--ephemeral` 时环只在进程内。
-
-## 审批
-
-审批不是浮层，是编辑框上方的一栏：提问一行，按钮行在其下左对齐（描边按钮，tone 色边框与标注、无底色），挂起时出现、回答后收起；出现时把编辑框往下推（对话区高度收缩，块不重排）。这一栏是 `agent-panels` 贡献的 `approval` 面板的 bar 视图（见「视图与面板」）：`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 落到视图标注的动作键上。按钮标注键位，`allow (y)` / `deny (n)` / `always (a)`，鼠标单击与按键等价；`always` 批准本次调用，并在本次运行余下时间里对该工具不再询问。
-
-```text
-╭────────────────────────────────────────────────────────────────────╮
-│ run_command  pytest -q tests/test_core.py                          │
-│ [allow (y)] [deny (n)] [always (a)]                                │
-╰────────────────────────────────────────────────────────────────────╯
-```
-
-正文显示工具名与参数：短调用带有可读的单值参数时说值本身（`run_command · rm -rf build/`），否则保持一行 `名称 {json}`；较长的调用把参数展开——带 `old_string` / `new_string` 的编辑调用渲染为统一 diff，其余为缩进 JSON——超过上限时头尾保留、中间标注省略量。屏幕高度不足时正文在栏内滚动（滚轮），按钮行可见；编辑框不被推离屏幕。事实行由工具只读属性与运行目录组成。审批挂起期间编辑器不可聚焦、不能提交——零散的 `y` 落在审批上，不会落进草稿；上下文行右端为 `⚠ waiting for approval`。
-
-## 查看与记账
-
-`ctrl+o` 与 `ctrl+u` 的两个浮层复用同一查看器：标题为来源与规模（`thinking · 12.4k chars` / `usage · 4 calls`），正文滚动，`esc` 关闭，上下键滚动。`ctrl+o` 打开选中折叠块（工具结果或思考块）的全量文本；未选中折叠块时回落到当前流式回复的完整缓冲（含流式窗口隐去的头部）。`ctrl+u` 打开 token 记账：每次已提交调用的 input/output tokens 与整段会话合计；无记录时无动作。色彩规则不变。
-
-## 图片输入
-
-输入行可以附带本地图片：`@path` 是显式声明，含 `/` 或 Windows `\` 的裸路径、盘符与 UNC 形式在解析为图片文件时同样附带；文本原样保留，模型同时看到路径与图片。Windows 路径解析接受盘符、UNC、反斜杠与引号包裹的路径。类型按魔数识别（PNG / JPEG / GIF / WebP），单图上限 5 MiB，每条输入最多 8 张、合计 20 MiB。斜杠命令不解析附件。
-
-`alt+v` 从剪贴板取图：图片按内容哈希命名落盘，路径以 `@<path>` 插入光标处。Windows 用 `powershell -STA` 的 WinForms 把剪贴板图片按 PNG 写到 stdout，保存到 `%LOCALAPPDATA%\coco-paste`（回退系统临时目录；0700 为 best-effort，隔离依赖用户 profile ACL）；POSIX 按 `wl-paste`（Wayland）、`xclip`（X11）、`pngpaste`（macOS）顺序探测。剪贴板读取在 reader thread 中排空管道并受 deadline 约束（不用 `select` 读管道），超过 5 MiB 即终止；工具缺失、超限、超时或读取失败都以通知说明。
-
-解析成功时编辑框上方出现附件提示，提交后用户块在正文下逐行列出图片名与大小。解析失败（`@` 指向缺失或非图片文件、超出上限）以通知呈现，编辑框内容保持不变、不发送。
-
-## 键盘
+键位来自共享 `keymap.yaml`：根级映射为所有前端共享，`fronts.tui` 覆盖终端前端；未知动作或非法值在启动时报告并忽略，文件缺失使用默认表。
 
 | 键 | 行为 |
 |:---|:---|
-| `enter` | 提交输入；补全面板打开时接受高亮命令填入编辑框；裸 `/model` 的 enter 直接开关模型菜单，不经补全接受；会话面板打开时选中高亮行（发 `/sessions <id>` 或 `/sessions new`）。行尾奇数个反斜杠时反斜杠转义本次换行：去掉一个反斜杠插入换行而非提交（`\\` 仍按字面提交） |
-| `shift+enter` | 插入换行，编辑框随行数增高，超过上限后内部滚动（终端支持 kitty 键盘协议且不经 tmux 时可用；tmux 内无法区分，按 `enter` 提交） |
-| `ctrl+j` | 插入换行；tmux 与所有传统终端下都可用（LF 键本身可区分） |
-| `alt+enter` | 插入换行；不需要 kitty 协议，在把 `ctrl+j` 并成 `enter` 的终端里仍可区分 |
-| `tab` | 接受补全；补全面板关闭时无动作，只吞掉焦点切换 |
-| `up` / `down` | 补全面板或会话面板打开时移动高亮；面板关闭时无动作 |
-| `escape` | 补全面板打开时关闭面板；否则交给当前模态（菜单、表单、会话面板） |
-| `y` / `n` / `a` | 审批栏挂起时允许 / 拒绝 / 本次运行始终允许该工具；未挂起时无动作——编辑器聚焦时它们是正文 |
-| `ctrl+t` | 展开/收回选中的折叠块（工具结果或思考；`alt+up`/`alt+down` 移动选择，默认最近一个） |
-| `ctrl+o` | 在可滚动的浮层里打开选中折叠块（工具结果或思考）的全量文本；未选中折叠块时查看当前流式回复的完整缓冲（含被尾部窗口隐去的头部） |
-| `ctrl+u` | 打开 token 记账浮层：每次已提交调用的 input/output tokens 与整段会话合计；无记录时无动作 |
-| `alt+up` / `alt+down` | 在已完成的折叠块（工具结果与思考块）之间移动选择，到头即停；选中的块由状态带提示行点名 |
-| `ctrl+c` | 取消进行中的回合，并在状态行提示 `ctrl+c again to quit`；2 秒内再按一次退出，超时后重新计为第一次 |
-| `ctrl+p` / `ctrl+n` | 输入历史 |
-| `alt+v` | 从剪贴板取图，路径以 `@<path>` 插入光标处 |
+| `enter` | 提交输入；浮层打开时先由浮层交互处理 |
+| `shift+enter` / `ctrl+j` / `alt+enter` | 在编辑框插入换行 |
+| `ctrl+c` | 取消进行中的回合；1.5 秒内再按一次退出（键位动作 `cancel_turn`） |
+| `y` / `n` / `a` | 审批栏挂起时提交 `allow` / `deny` / `always` 动作 |
+| `ctrl+p` / `ctrl+n` | 输入历史上一条 / 下一条 |
+| 键位动作 `quit` | 默认不绑键；可在 `keymap.yaml` 绑定 |
 
-### 键位配置
+动作按钮上的键位提示由 `action_hint(action, keys)` 依据视图动作的 `key` 与当前键位表生成；同一动作在 TUI 与 GUI 的键位可以不同。共享 `keymap.yaml` 的动作词汇也包含 GUI 工作区动作（如 `detail_up`、`toggle_detail`、`paste_image`、`split_toggle` 等），终端前端只处理方法表内对应的动作方法。
 
-键位可在 `<config>/keymap.yaml` 覆盖：按动作名替换默认键，文件不存在即默认值；重映射会移除该动作的旧键。值是一个键名或键名列表：
+## 视觉与降级
 
-```yaml
-submit_prompt: f2
-prompt_newline: [alt+enter, f3]
-paste_image: alt+v
-```
+色调经 Rich 样式映射：`accent` → cyan、`success` → green、`warning` → yellow、`error` → red、`muted` → dim；`neutral` 使用终端默认前景。颜色只用于状态与角色，正文默认前景；终端不支持颜色时文本与角色词仍承载语义。
 
-可用动作：`swallow_tab`、`command_down`、`command_up`、`close_commands`、`submit_prompt`、`prompt_newline`、`cancel_turn`、`approve`、`refuse`、`always`、`quit`、`history_prev`、`history_next`、`detail_up`、`detail_down`、`toggle_detail`、`open_detail`、`open_usage`、`paste_image`。`quit` 默认不绑键：键盘退出是双击 `ctrl+c`；要一键退出就给它绑键。未知动作或非法值在启动时以 stderr 报告并忽略该条，其余键位照常生效。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
+降级路径与能力协商一致：终端不渲染图片节点（`UiImage` 退化为 `alt` 文本），未知节点退化为纯文本回退；`NO_COLOR` 下 Rich 输出无色；行模式无表面与颜色依赖。
 
-状态栏布局可在 `<config>/status.yaml` 覆盖：`left` / `right` 各为一个段名列表（段名 `model`、`review`、`ctx`、`tok`、`state`），缺省左侧 `model`、`review`，右侧 `ctx`、`tok`、`state`；未知段名以 stderr 报告并忽略，文件缺失或损坏用默认布局。文件在配置目录，随 `COCO_CONFIG_HOME` 搬迁。
+## 前端边界
 
-## 令牌
-
-颜色（语义角色，经 Textual 主题令牌解析，跟随明暗主题）：
-
-| 角色 | 用途 |
+| 内容 | 归属 |
 |:---|:---|
-| accent | `❯`、聚焦边框 |
-| ok | `●` |
-| warn | `⚠`、待审批 |
-| error | `✕`、错误正文 |
-| muted | 时间、折叠注记、键位行、`│` 细节行、菜单高亮底、思考正文 |
-
-字形（全部单宽）：`❯` `▸` `●` `✕` `⚠` `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` `│` `╌`。
-
-间距：栏位两字符；正文缩进两列；细节缩进四列；正文宽度上限约 100 列，超出自动换行。
-
-## 降级
-
-- `NO_COLOR` 或不支持颜色的终端：字形与缩进独立承载语义，颜色全部退化为默认色。
-- 宽度不足 60 列：右对齐元信息（耗时、退出码、状态）隐藏，其余不变。
-
-## 与实现的接口
-
-- 事件 detail 需带调用标识：`TOOL_STARTED` / `TOOL_FINISHED` 增加 `call`（`ToolCall.id`），并行批次中同名工具靠它就地配对。
-- `TOOL_FINISHED` 的 detail 带 `duration`：执行的墙钟秒数、字符串（拒绝路径没有），宿主格式化后接在铁轨行元信息后（`exit 0 · 4.2s`）；`TOOL_STARTED` 的 `args` 保留 2000 字符，前端把 JSON 解析回调用以草拟标题。
-- 会话记录改用块级控件列表（可滚动容器 + 每块一个可原地更新的静态控件），逐块更新替代整段追加；`ctrl+t` 依赖块自身保存完整结果文本。
-- 状态更新走既有 Console 通道：回合状态由事件驱动，`/model` 切换结果由驱动侧经 `Console.set_model` 上报后刷新状态带；`/reload` 的结果以一行通知呈现。
-
-## 元数据适配与共享内核
-
-工具行与面板由前端无关的 UI 元数据驱动：`coco.api.ui` 定义 `UiRole`、`UiTone`、内容节点 `UiNode`（`UiText` / `UiCode` / `UiDiff` / `UiImage`）与 `UiCapabilities`；`ToolView.content` 承载富内容，缺省时由 `body` / `syntax` 合成节点。TUI 的 `coco.agent.tui_render` 把节点、色调与身份映射为 Rich / Textual 呈现：代码与 diff 使用 `Syntax`，图片退化为 `alt` 文本，未知节点按回退文本显示。
-
-共享前端内核 `coco.agent.front.FrontHost` 承载启动快照、命令目录、工具视图转发、面板注册与服务循环、审批挂起与 `always` 记忆、事件分发、`Bridge` 接线与 `Console` / `Gate` 实现；TUI、行模式与 Flet GUI 共用这些行为。`keymap.yaml` 支持根级共享映射与 `fronts.tui` 覆盖，`status.yaml` 由前端共用加载。面板动作标签改为语义标签，快捷键提示由宿主按 `PanelAction.key` 与键位表生成。
+| 资源定义、控制器、投影、存储、watch、调谐、迁移 | 核心与插件 |
+| 对话块、流式正文、思考与审查事件 | 总线事件通道；前端只做块渲染 |
+| 工具行、改动行、审批栏、选择器、状态段、收件箱与 Inspector 内容 | 资源投影视图；动作与表单回执走意图 |
+| 搜索文本、选中行、浮层开关、表单草稿、输入历史、未提交文本 | TUI 本地状态 |
+| `keymap.yaml`、`status.yaml` | 前端配置；只提供布局与键位覆盖 |
+| 对话账本、转录导出数据 | 会话存储与后端通道；前端只消费事件与原始文本 |
 
 ## 明确不做
 
-鼠标交互；右侧常驻面板；主题自定义入口。
+TUI 不注册资源定义或控制器；不按功能名硬编码面板、工具视图或审批规则；不实现鼠标交互、右侧常驻面板或模板求值器；不把本地草稿与布局写入资源存储。

@@ -1,12 +1,12 @@
 Title: coco 最小核心
 Author(s): gemo
-Last updated: 2026-12-06
+Last updated: 2026-12-21
 Status: 已实现
 
 本文描述**当前代码**。
 
-配置分层与声明式配置、存储授权、入口点发现、Profile 解析、能力求解、Context 所有权、事件总线全部就位；runtime 的装配序列与生命周期也在。
-核心不含任何内容：没有 Agent Loop，没有 provider，没有工具，没有 UI。`coco run` 装配后托管事件循环；`coco ls / explain / doctor` 只做发现与求解，不执行任何 `setup`（发现阶段会 import 插件模块）。
+配置分层与声明式配置、存储授权、入口点发现、Profile 解析、能力求解、Context 所有权、事件总线、资源层（定义加载与静态校验、存储、watch、调谐、动作分发、迁移调度）全部就位；runtime 的装配序列与生命周期也在。
+核心不含任何业务内容：没有 Agent Loop，没有 provider，没有工具，没有 UI 渲染。核心承载资源机制与契约；资源 kind 由插件定义并实现控制器；TUI 与 Flet 是资源消费者。`coco run` 装配后托管事件循环；`coco ls / explain / doctor` 只做发现与求解，不执行任何 `setup`（发现阶段会 import 插件模块）。
 
 权威始终是代码，本文是它的影子。
 
@@ -69,11 +69,11 @@ flowchart TD
 
 | 层 | 内容 | 可以 import |
 |:---|:---|:---|
-| `coco.api` | 契约面：数据模型、`Plugin`、`Context` 协议、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、系统提示词扩展点（`SystemSpec`）、一次性指导扩展点（`TurnNotesSpec`）、UI 显示契约（`ToolView` / `PanelView`，扩展点 `UiSpec.tool_view` / `PanelSpec.panels`）、hookspec 标记、错误类型 | 无 coco 层 |
-| `coco.core` | 机制：配置、发现、Profile 注册表、求解、Context、事件总线、静态规划 | `coco.api` |
+| `coco.api` | 契约面：数据模型、`Plugin`（含 `resource_files` / `migration_dir` 声明）、`Context` 协议（含资源接口）、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、系统提示词扩展点（`SystemSpec`）、一次性指导扩展点（`TurnNotesSpec`）、资源契约（`ResourceDefinition` / `Resource` / `ResourceIntent` / `ViewRef` / `IntentReply` / `ResourceEvent` / `ResourceController` / `ReconcileApi` / `ResourceWatch` / `ResourceApi`、`project`）、前端端口与资源通道帧（`coco.api.front`）、共享呈现节点词表（`UiRole` / `UiTone` / `UiNode` / `UiCapabilities`，仅节点与能力协商）、hookspec 标记、错误类型 | 无 coco 层 |
+| `coco.core` | 机制：配置、发现、Profile 注册表、求解、静态规划、Context、事件总线、资源定义加载与校验、资源存储、迁移执行、资源运行时 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主、事件日志宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
-| `coco.agent` | 应用层：agent 循环（工具回合）、ChatUI（TUI / 行模式）、`coco agent` / `coco chat` 入口 | 全部 |
+| `coco.agent` | 应用层：agent 循环（工具回合）、共享前端消费内核、TUI / 行模式、`coco agent` / `coco chat` 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
 
@@ -90,18 +90,20 @@ flowchart TD
 packages/
   coco-api/                 # 发行版 coco-api
     src/coco/api/
-      models.py             # Message / TextPart / ImagePart / ToolCall / Session / Event / Provenance
-      plugin.py             # Plugin 基类（provides / config_spec / stores / requires / wants）
-      context.py            # Context 协议
+      models.py             # Message / TextPart / ImagePart / ToolCall / Session / Event / Provenance / EventKind（含 RESOURCE_ADDED/MODIFIED/DELETED）
+      plugin.py             # Plugin 基类（provides / config_spec / stores / requires / wants / resource_files / migration_dir）
+      context.py            # Context 协议（能力、钩子、资源接口：resources / register_resource_controller / list / watch / apply / request_resource_reconcile / set_resource_session / purge_resource_namespace）
+      resources.py          # 资源契约：定义、schema、资源实例、意图、回执、事件、控制器、ReconcileApi、ResourceApi、投影 project 与能力降级
+      front.py              # 前端端口与资源通道：RuntimeRef / FrontEvent / FrontSnapshot / DefinitionFrame / ResourceSnapshotFrame / ResourceEventFrame / IntentFrame / IntentReplyFrame / ViewRefFrame / RuntimePort / RuntimeHost
       config.py             # 配置模型（msgspec，frozen；Section 基类与 core 节）
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
       hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约，SystemSpec 声明系统提示词契约，TurnSpec 声明回合守卫契约（TurnSnapshot → TurnVerdict | None），TurnNotesSpec 声明一次性指导契约（turn_notes → 文本 | None，循环在每次模型调用前以会话、spec 与上一轮已执行调用咨询，文本随该次调用发出、不落账本），ToolReviewSpec 声明工具审查契约，FinishSpec 声明最终答案验收契约（review_finish(session, spec, reply, model, closing) → 纠正文本 | None，循环在提交无工具回复前以 closing=False 咨询、在收尾回合以 closing=True 咨询；打回时该回复不落账本，收尾打回则落 marker 且无修复轮；pluggy 只传实现声明的参数，未声明 closing 的实现照常受咨询、其纠正同样拒绝收尾；声明 closing 时不能带默认值（pluggy 不投递带默认值的参数，`closing: bool = False` 永远看到 False）；失败 fail-open；model 是当回合的适配器，审查器可以用它发起自己的模型调用），CommandSpec 声明 run_command 的命令策略契约（command → serve/deny/None），WriteSpec 声明写入后观察契约（after_write → note | None，写工具在写入后调用，不可否决）
-      errors.py             # 错误类型（含 BusOverflow / BusClosed）
+      errors.py             # 错误类型（含 BusOverflow / BusClosed、ResourceNotFound / ResourceConflict / ResourceValidationError / ActionRejected / MigrationError）
       provider.py           # Model 协议、ModelSpec、FacadePlugin 基类
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
       history.py            # PromptHistory 协议（输入环契约：current / append）
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin；ToolsSpec.tools(session, spec) 贡献本回合工具，background_jobs 报告仍在运行的后台任务数；ToolGuidanceSpec.tool_guidance(session, spec) 向系统提示词贡献工具使用说明）
-      ui.py                 # UI 元数据与显示契约（UiRole/UiTone/UiNode/UiCapabilities、ToolView/PanelView、UiSpec/PanelSpec、Gate/Console/PanelFront）
+      ui.py                 # 共享呈现词表与能力原语：UiRole / UiTone / UiText / UiCode / UiDiff / UiImage / UiNode / UiCapabilities / adapt_nodes / node_fallback / node_kind
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
@@ -112,8 +114,14 @@ packages/
         constants.py        # 可调常量（容量、预算、宽限）集中地
         discovery.py        # 入口点发现
         registry.py         # Profile 注册表
-        resolve.py          # 能力求解、拓扑排序、选择校验
-        context.py          # 能力表、钩子注册、所有权账本
+        resolve.py          # 能力求解、拓扑排序、选择校验；末尾加载并静态校验资源定义与迁移（Plan.resources）
+        context.py          # 能力表、钩子注册、所有权账本、资源运行时宿主与资源接口转发
+        resources/          # 资源层机制（核心不承载业务 kind）
+          definitions.py    # 发现与规划期加载 YAML 定义、规范化、静态校验、核心内置 Notice/StatusItem、迁移目录校验
+          store.py          # 统一存储接口：MemoryStore / SQLiteStore（WAL、事务、版本表、迁移审计表）
+          migrations.py     # YAML 声明式操作与隔离 SQL SQLite 迁移执行、up/down 文件选择
+          runtime.py        # ResourceRuntime：定义/控制器账本、缓存、watch、调谐与退避、动作调度、会话作用域、升级/降级迁移、隔离与 dispose/shutdown
+          __init__.py       # re-export 资源层符号
         bus/                # 事件总线，按职责拆开
           bus.py            # EventBus 门面：只决定何时在四个协作对象间移动
           queue.py          # 唯一的优先级出队实现，入口与邮箱共用
@@ -123,7 +131,7 @@ packages/
           liveness.py       # 忙/闲信号、处理器计数、轮预算、毒化标记
           host.py           # actor 所在 task group，跨线程唤醒
           __init__.py       # re-export EventBus
-        plan.py             # 发现 + 求解，无副作用
+        plan.py             # 发现 + 求解，无副作用（Plan 携带 resources 定义与迁移声明）
         yaml.py             # 一处 YAML 读写
         paths.py            # 一处目录解析（XDG / 平台目录；state/data home 走 env > config > 默认）
       runtime/              # 生命周期，核心之外（驱动注入接缝：extra 由调用方带 key）
@@ -133,28 +141,28 @@ packages/
         default.yaml        # plugins: []，空装配
   coco-agent/               # 发行版 coco-agent：应用层，全部以扩展接入
     src/coco/agent/
-      capabilities.py       # Loop / Toolset / Gate / Console——应用自己的能力
-      loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）
+      capabilities.py       # Loop / Toolset / ResourceFront + 内部 DriverChannel / ApprovalSeat——应用自己的能力
+      loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）；注册资源控制器并投影 Turn/Approval/ToolCall/Change/SessionUsage/UsageRecord/Model/Provider/Profile/Command
+      resources/            # 资源定义 YAML（turn/approval/tool_call/change/session_usage/usage_record/model/provider/profile/command）与投影控制器（AgentProjection / CatalogProjection）
       plan.py               # plan-loop：结构化 YAML 计划、工作日志与 JSON 复核报告、固定 PLAN→EXECUTE→REVIEW 状态机（不实现 Loop）
-      bridge.py             # trio 宿主与 TUI/GUI 线程的交接（行、取消、审批答复、面板 intent、关闭）
-      front.py              # 共享前端内核：启动快照、命令目录、工具视图、面板服务、审批、事件分发、Console/Gate
+      bridge.py             # trio 宿主与 TUI/GUI 线程的交接（行、取消、审批答复、资源意图与 ResourceCall、关闭）
+      front.py              # 共享前端宿主 FrontHost：只提供 ResourceFront、启动快照、命令目录、资源意图服务器、事件分发与资源动作事件转接
+      front_kernel.py       # 共享前端消费内核 FrontKernel：按 runtime 的定义帧/list-watch、ProjectionContext 推导、project 投影、ViewRef 解析、跨 runtime surface 聚合、动作表单与意图构造
       present.py            # 共享纯函数：字符数/耗时格式化、文件改动解析、动作标签与快捷键提示
-      tui_render.py         # TUI 的 UI 元数据适配层（UiNode/UiTone → Rich/Textual）
+      tui_render.py         # TUI 通用资源渲染器：surface/component → Rich/Textual、TUI_CAPABILITIES、封闭格式与节点降级
       uiconfig.py           # 共享 UI 配置：status.yaml、keymap.yaml 根级与 fronts 覆盖、gui.yaml 读取
-      runtime/              # 本地/进程运行时宿主、RuntimeFrontHost、daemon 与 stdio wire 协议
-      front.py              # 共享前端内核：启动快照、命令目录、工具视图、面板服务、审批、事件分发、Console/Gate
-      panels.py             # agent-panels：审批面板、会话面板与模型菜单（ApprovalPanel / SessionsPanel / ModelPanel，PanelSpec.panels 贡献者；cli 注入，前端按名现查）
+      runtime/              # 本地/进程运行时宿主、RuntimeFrontHost、daemon 与 stdio wire 协议（含定义帧、资源快照/事件帧、意图与 ViewRef 编解码）
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
-      chatui.py             # ChatUI / AgentUI / LineUI：Gate/Console 插件与行模式；tui.py 以 PEP 810 lazy import 延迟到首个 TUI 会话
-      tui.py                # 纯宿主 TUI（ChatApp + 通用面板面 + Rail 布局，面板语义在贡献者；见 docs/tui-design.md）；工具展开为代码块（run_command 带 $ 命令行，write/edit 以 diff 着色）
-      cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/sessions、/compact、审查徽标、超限提醒；按会话记录与恢复模型选择
-      commands.py           # agent-commands：内置命令插件（/tools、/config）
+      chatui.py             # ChatUI / AgentUI / LineUI：ResourceFront 插件、行模式 ApprovalSeat 与驱动通道；tui.py 以 PEP 810 lazy import 延迟到首个 TUI 会话
+      tui.py                # 资源消费 TUI（ChatApp + FrontKernel + 通用 surface 渲染；见 docs/tui-design.md）
+      cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/sessions、/compact、审查徽标、超限提醒；按会话记录与恢复模型选择，切换会话时 set_resource_session
+      commands.py           # agent-commands：内置命令插件（/tools、/config）与 RUNTIME_COMMANDS 目录
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, web-fetch, agent-loop, sessions, compaction, instruction, skill, browser, auto-learning, clock, context, auto-review, agent-commands, trace, work-guard, plan-loop]
       profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent 与 code profile 里（测试与开发）
-  coco-flet/                # 发行版：Flet 桌面 GUI 前端（插件 flet-ui、命令 coco gui）
-    src/coco/flet/          # cli / front / app / theme / shell / workspace / editor / code_editor / lsp / workbench / inbox / palette / view / controller / projects / keys / config / session / render / blocks / panels / composer / inspector / status / icons / components / dialogs / widgets
+  coco-flet/                # 发行版：Flet 桌面 GUI 前端（插件 flet-ui、命令 coco gui），资源消费者
+    src/coco/flet/          # cli / front / app / theme / shell / workspace / editor / code_editor / lsp / workbench / inbox / palette / view / controller / projects / keys / config / session / render / resource_views / status / blocks / composer / icons / components / dialogs / widgets / i18n / syntax
   coco-flet-editor/         # Flutter 扩展 coco_editor（自研代码编辑器控件，随 flet build 编译进客户端）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）
@@ -165,14 +173,14 @@ packages/
     # id 是线格式模型 id，params 作为请求参数透传，meta 是自由元数据、永不
     # 发给 API。选择 id 是 provider/model，由 chat 驱动选定；每次调用传一份
     # ModelSpec，适配器不读配置。
-  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）与 web 工具（web.py 装运：web_fetch：GET → 首行页面 `<title>`（有的话），trafilatura 主内容 Markdown，render=true 走可选 playwright 渲染（`coco-tools[render]` extra）；web_search：Brave key 或无键 DuckDuckGo Lite→Bing 回退，插件入口键 web-fetch）；views.py 逐工具提供铁轨行视图（ToolView，仅显示层），builtin.py 与 web.py 在各自 setup 里注册 UiSpec 与自己的视图实现；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list；进程在独立进程组启动，超时、`task stop` 与 teardown 共用 kill helper（POSIX `start_new_session`+`killpg`，Windows `CREATE_NEW_PROCESS_GROUP`+`taskkill /F /T /PID` 回退 `proc.kill()`），Windows 不探测后台幸存进程
-  coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）
+  coco-tools/               # 发行版：内置编码工具集（read_file / write_file / edit_file / run_command / task / glob / grep）与 web 工具（web.py 装运：web_fetch：GET → 首行页面 `<title>`（有的话），trafilatura 主内容 Markdown，render=true 走可选 playwright 渲染（`coco-tools[render]` extra）；web_search：Brave key 或无键 DuckDuckGo Lite→Bing 回退，插件入口键 web-fetch）；views.py 逐工具提供中性呈现数据 ToolDisplay，builtin.py 与 web.py 注册内部 ToolDisplaySpec.tool_view 并把呈现数据经投影控制器写入 ToolCall.status；resources/task.yaml 声明 Task 与后台任务控制器；run_command 带 timeout（默认 60s，前台上限默认 180s，可经 `tools.timeout_cap` 调整）与 background（返回 task id、忽略 timeout），task 负责 status / logs / stop / list；进程在独立进程组启动，超时、`task stop` 与 teardown 共用 kill helper（POSIX `start_new_session`+`killpg`，Windows `CREATE_NEW_PROCESS_GROUP`+`taskkill /F /T /PID` 回退 `proc.kill()`），Windows 不探测后台幸存进程
+  coco-sessions/            # 发行版：JSONL 回合日志会话存储（插件 sessions，能力 Sessions 来自 coco.api）；resources/session.yaml + SessionController 投影 Session 资源
   coco-history/             # 发行版：输入历史（插件 history，能力 PromptHistory 来自 coco.api；每个会话一个输入环，随 sessions 的生命周期事件切换）
   coco-compaction/          # 发行版：会话上下文压缩（插件 compaction，实现 SessionSpec.session_context）
   coco-context/             # 发行版：系统提示词的基础片段（插件 context，实现 SystemSpec.system_context：基础指令 + 配置的 instructions 追加文本）
   coco-clock/               # 发行版：每回合注入当前本地时间（插件 clock，实现 SystemSpec.system_context）
   coco-instruction/         # 发行版：指导文件（插件 instruction，实现 SystemSpec.system_context：全局与项目的 AGENTS.md / CLAUDE.md、instruction 目录的 *.md；TurnNotesSpec.turn_notes：触发后的一次性指导）
-  coco-skill/               # 发行版：技能（插件 skill，实现 SystemSpec.system_context：技能目录与 /skill 排队的正文；ToolsSpec.tools(session, spec)：按需加载正文的 skill 工具；CommandsSpec.commands：/skills 与 /skill）
+  coco-skill/               # 发行版：技能（插件 skill，实现 SystemSpec.system_context：技能目录与 /skill 排队的正文；ToolsSpec.tools(session, spec)：按需加载正文的 skill 工具；CommandsSpec.commands：/skills 与 /skill）；resources/skill.yaml + 控制器投影 Skill 资源并提供 load / check 动作
   coco-browser/             # 发行版：浏览器验证（插件 browser，ToolsSpec.tools(session, spec)：browser 工具 open/eval/console/close，Playwright 按 `browser.executable` > `COCO_BROWSER` > 平台候选（Linux PATH 的 `google-chrome-stable`/`google-chrome`/`chromium`/`chromium-browser`、macOS `/Applications` 下的 Chrome/Chromium、Windows PATH 的 `chrome.exe`/`msedge.exe` 与 Program Files/LocalAppData；Windows 存在即算可执行）> Playwright 内置浏览器解析，或经 connect_over_cdp 接现有端点；ToolGuidanceSpec.tool_guidance(session, spec)：先验证再汇报）
   coco-auto-learning/       # 发行版：项目记忆（插件 auto-learning，实现 HistorySpec.history_messages：把本项目捕获并蒸馏的 .agents/coco/memory.md 注册进会话；CommandsSpec.commands：/learn 与 /memory；捕获当前会话的用户消息，可选模型蒸馏成四节笔记）
   coco-trace/               # 发行版：把事件总线的完整执行流落成 JSONL 轨迹（逐行显式 LF；插件 trace，与 session 账本分离）
@@ -185,6 +193,8 @@ packages/
 
 真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
 多角色协作不另起循环：`coco-monitor` 把自己做成一个 `Model` 适配器，驱动的 provider 配置用 `type: monitor` 选中它，它把调用原样转给内层适配器（`monitor.inner`），只在回复不带工具调用且自述「未完成」时才介入——用独立角色提示、任务与最近工具结果的压缩视图做一次不带工具的判定，回答 `ACCEPT`（原样释放回复）或 `CONTINUE: <下一步>`（以人工消息回传给 agent 并再调一次内层，agent 若返回工具调用则回合自然继续）。审查可路由到另一个模型（`monitor.model`）或另一个端点（`monitor.url`/`monitor.secret_name`）；失败一律 fail-open，连续审查次数受 `monitor.max_retries` 限制、主 agent 每次有进展即重置。裁决以 `guard` 事件（`action="monitor"`）与 `correction` 事件（`reason="monitor_direction"`）留痕。`coco-meter` 同样是一个 `Model` 适配器（插件 `meter`，provider 配置用 `type: meter` 选中），把调用原样转给 `meter.inner` 指定的内层适配器，返回后累计 `Message.usage` 的 `input_tokens` / `output_tokens`，并按模型 id 分开记录最近一次与峰值的 input（没有 usage 的调用不改变这两项与当前模型）。同名只读工具 `meter` 报告累计值、运行时间与 `meter.windows`（模型 id → 上下文窗口）给出的余量，余量按同一模型的峰值计算，未配置的模型报未知。计数范围是门面看见的调用——循环主调用、纠正与收尾、工具审查、`/compact`、最终答案验收门（经当前适配器时）；门面自己的额外调用走它自己的 inner（monitor 的审查调用走 monitor 的 inner），meter 作为 monitor 的 inner 时能数到那一跳，meter 包住 monitor 时数不到，嵌套时把 meter 放在最内层数得最多；插件自选适配器的调用（`auto-learning` 的蒸馏、验收门自己的模型）永远数不到。`inner` 指向 meter 自身在 setup 时拒绝，两个门面互指的环在首次调用时拒绝。计数是进程累计而非按回合：`Model.complete` 不带会话与回合身份，回合级精确值由 `TurnSnapshot` 提供。
+
+扩展插件经资源 API 发布状态：`coco-auto-review`、`coco-work-guard`、`coco-auto-learning`、`coco-monitor` 与 `coco-instruction` 创建 `core/StatusItem`；其中具备异步发布能力的 `coco-auto-review`（deny/ask）、`coco-auto-learning`（初始化失败/蒸馏完成）与 `coco-monitor`（方向/失败）另行发布 `core/Notice`，`coco-work-guard` 与 `coco-instruction` 的同步钩子只发布 `StatusItem`。`coco-trace` 订阅并记录 `resource.added/modified/deleted` 总线事件；trace、记忆正文与转录仍写各自领域存储。
 
 ## 事件总线的内循环
 
@@ -213,7 +223,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 **交付永不内联。** 处理器里的那次 `emit` 只追加到全局队列，不重新进入派发。新事件排在当前事件之后，于是栈深恒定，无论级联多深。
 
-核心的事件词汇在 `EventKind` 里：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR` / `CORRECTION` / `RETRY` / `ROLLBACK` / `GUARD`，由 agent 循环发出；`Event.kind` 本身是普通字符串，插件事件是生产者自己的、按入口点名命名空间的字符串（如 `sessions.begun`、`history.appended`），核心枚举里没有它们。`detail` 载荷约定见 `EventKind` docstring：`TURN_STARTED` 带 `{"session", "model"}`，回合开始时的会话 id 与模型 id；`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次已提交模型调用的权威回复，已提交回复另带 `{"model"}` 与（provider 报告计量时）`{"input_tokens", "output_tokens"}`，失败、标记或回滚关闭的 finish 只带 `{"reply"}`；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`（provider 提供了 HTTP 状态码时另带 `{"status"}`），一次中止回合的 provider 错误全文（如 429 原文），fail-open 的插件失败（如 `finish_gate`）也落这里而回合继续；`CORRECTION` 带 `{"text", "reason"}`，一条不落账本、只随下一次调用发出的纠正提示（`reason` 如 `truncated_empty`、`round_limit`、`finish_gate`）；`RETRY` 带 `{"reason", "attempt"}`，一次即将替换掉不落账本回复的纠正调用；`ROLLBACK` 带 `{"reason"}`，一条被丢弃的分叉尝试；`GUARD` 带 `{"action", "reason", "rounds", "model_calls", "tool_calls", "elapsed_seconds", "no_progress_streak", "max_repeat", "input_tokens", "output_tokens"}`，一次回合守卫裁决——`action` 是 `nudge` 或 `stop`，`reason` 是触发规则，计数与计量均为数字，`input_tokens` / `output_tokens` 是截至该快照每次模型调用（含被丢弃的尝试）报告计量的累计；收尾回合在最后一次快照之后，不计入快照，其计量随该次提交的 `ASSISTANT_FINISHED`；`category` 是适配器按状态码归一化的原因（`rate_limited`/`auth`/`server`/`provider`），core 按契约匹配、不解析文本。
+核心的事件词汇在 `EventKind` 里：`TURN_STARTED` / `ASSISTANT_REASONING` / `ASSISTANT_DELTA` / `ASSISTANT_FINISHED` / `TOOL_STARTED` / `TOOL_FINISHED` / `REVIEW` / `TURN_FINISHED` / `ERROR` / `CORRECTION` / `RETRY` / `ROLLBACK` / `GUARD` / `RESOURCE_ADDED` / `RESOURCE_MODIFIED` / `RESOURCE_DELETED`，由 agent 循环与资源运行时发出；`Event.kind` 本身是普通字符串，插件事件是生产者自己的、按入口点名命名空间的字符串（如 `sessions.begun`、`history.appended`），核心枚举里没有它们。`detail` 载荷约定见 `EventKind` docstring：`TURN_STARTED` 带 `{"session", "model"}`，回合开始时的会话 id 与模型 id；`ASSISTANT_REASONING` 带 `{"text"}`，一段思考；`ASSISTANT_DELTA` 带 `{"text"}`，一段正文；`ASSISTANT_FINISHED` 带 `{"reply"}`，一次已提交模型调用的权威回复，已提交回复另带 `{"model"}` 与（provider 报告计量时）`{"input_tokens", "output_tokens"}`，失败、标记或回滚关闭的 finish 只带 `{"reply"}`；`TURN_FINISHED` 带 `{"reply"}`，本回合的最终回复，失败时另带 `{"error"}` 类别（如 `quota`）；`REVIEW` 带 `{"call", "text"}`，一次审查报告——审查器不可用、allowed、`ask` 升级与操作者拒绝都落这里；`ERROR` 带 `{"category", "text"}`（provider 提供了 HTTP 状态码时另带 `{"status"}`），一次中止回合的 provider 错误全文（如 429 原文），fail-open 的插件失败（如 `finish_gate`）也落这里而回合继续；`CORRECTION` 带 `{"text", "reason"}`，一条不落账本、只随下一次调用发出的纠正提示（`reason` 如 `truncated_empty`、`round_limit`、`finish_gate`）；`RETRY` 带 `{"reason", "attempt"}`，一次即将替换掉不落账本回复的纠正调用；`ROLLBACK` 带 `{"reason"}`，一条被丢弃的分叉尝试；`GUARD` 带 `{"action", "reason", "rounds", "model_calls", "tool_calls", "elapsed_seconds", "no_progress_streak", "max_repeat", "input_tokens", "output_tokens"}`，一次回合守卫裁决——`action` 是 `nudge` 或 `stop`，`reason` 是触发规则，计数与计量均为数字，`input_tokens` / `output_tokens` 是截至该快照每次模型调用（含被丢弃的尝试）报告计量的累计；收尾回合在最后一次快照之后，不计入快照，其计量随该次提交的 `ASSISTANT_FINISHED`；`category` 是适配器按状态码归一化的原因（`rate_limited`/`auth`/`server`/`provider`），core 按契约匹配、不解析文本；`RESOURCE_ADDED` / `RESOURCE_MODIFIED` / `RESOURCE_DELETED` 带 `{"kind", "namespace", "name", "resource_version"}`，由资源运行时在提交后发出，不携带资源全文。
 
 ## 优先级
 
@@ -252,6 +262,57 @@ emit(e)  →  [入口优先级堆]  →  派发
 三条使用纪律是响亮的：处理器内调 `drain()` 会被拒绝（它等的是自己）；同一个 `EventBus` 只进一次，二次进入拒绝；错误收手（`on_error`）自己抛异常会被包容——总线要活得比自己的错误报告者长。
 
 派发循环没有停止标志：取消宿主它的任务组即停止。
+
+## 资源层
+
+资源层把插件面可见状态收束为声明式资源：核心只承载资源机制与契约，具体 kind 由所属插件以 YAML 声明定义、以 Python 实现控制器；TUI 与 Flet 是资源消费者，只消费定义、list-watch 数据与投影视图并回发意图。完整规格、字段表与验收见 `docs/resources-design.md`。
+
+### 契约面 `coco.api.resources`
+
+- `ResourceDefinition` 声明所有者插件键、本地 kind、`scope`（`session` / `assembly` / `user`）、`retention`（`ephemeral` / `session` / `durable`）、`SchemaSpec`（spec / status 的规范化 `FieldSpec` 元组）、`ViewSpec`、`ActionSpec`、不可变字段路径、调谐并发度、发行版版本与 `schema_hash`；全称类型是 `<plugin-key>/<Kind>`。
+- `Resource`（`kind`、`ObjectMeta`、`spec`、`status`）与 `ObjectMeta`（`uid`、`resource_version`、`generation`、`labels`、`annotations`、`created_at`、`schema_version`、`schema_hash`、`namespace`、`name`）。
+- `ResourceIntent` 是唯一写路径：`create` / `update` / `patch` / `delete` / `action`；`ViewRef`、`IntentReply`、`ResourceEvent` 承载视图引用、回执与已提交变更。
+- `ResourceController`（`reconcile`、`on_action`、`on_deleted`，可选 `migrate`）与 `ReconcileApi`（`resource`、`status`、`apply`）；`ResourceApi` 暴露 `definitions`、`definition`、`get`、`list`、`watch`、`apply`、`request_reconcile`、`activate_session`、`leave_session`、`purge_namespace`；`ResourceWatch` 提供 `cancel()`。
+- 确定性投影 `project(definition, resources, capabilities, context) -> tuple[ProjectedView, ...]` 与 `ProjectionContext(session, model, profile)`；`UiCapabilities` 协商节点，`adapt_nodes` 把不支持的节点降级为带 tone 的纯文本。视图绑定限于 `{spec.path}` / `{status.path}` 路径插值、封闭格式与单字段 `when` 条件。
+- 错误类型：`ResourceNotFound`、`ResourceConflict`、`ResourceValidationError`、`ActionRejected`、`MigrationError`；坏声明与控制器注册错误用 `ContractViolation`。
+- 总线事件词汇：`RESOURCE_ADDED`（`resource.added`）/ `RESOURCE_MODIFIED`（`resource.modified`）/ `RESOURCE_DELETED`（`resource.deleted`），detail 为 `{kind, namespace, name, resource_version}`，不携带资源全文。
+
+### 核心资源运行时
+
+- **规划期加载与静态校验**：`resolve.solve` 末尾对各插件调用 `load_plugin_resources`，读取 `Plugin.resource_files` 与 `migration_dir` 的 YAML，规范化定义、注入入口点分发版本、计算 schema 哈希，并校验未知键、字段定义、作用域/保留组合、视图绑定、动作、不可变路径、迁移目录与 YAML 迁移；重复全称类型（含与核心内置 kind 冲突）在规划期失败。结果作为 `Plan.resources` 传入运行时。
+- **账本与所有权**：`ResourceRuntime` 先注册内置 `core/Notice`、`core/StatusItem` 及其控制器，再注册计划定义；插件 setup 期间经 `ctx.register_resource_controller(kind, controller)` 注册控制器，定义与控制器一一对应、重复控制器被拒，注册记在插件键下。`dispose_owner` 取消该 key 的 watch、排队与在途调谐，撤销控制器与定义、移除迁移声明，清除内存实例并广播 ephemeral 删除；持久行保留。`reload_sync` 为活动资源排重调谐，`apply_plan` 在 profile 切换时增删 owner 定义与缓存，`shutdown_resources` 停止运行时并关闭存储。
+- **存储**：`_BaseStore` 统一 `MemoryStore` 与 `SQLiteStore`；有状态主目录时数据库位于 `<state home>/resources/resources.db`，WAL 与 `busy_timeout`。`ephemeral` 只留内存缓存，`session` / `durable` 写 SQLite 并同步缓存；`resource_version` 由 `versions` 表全局单调递增，实例带 `schema_version` 与 `schema_hash` 打戳。写入在单事务内校验、比较版本、分配版本、写行、提交，随后通知 watchers、入队调谐、发总线事件；spec 相同重复写幂等成功且不广播。
+- **watch 与跨进程**：`list` 返回按身份排序的快照与当前版本；`watch` 重放 `since` 之后的历史事件并持续送已提交增量。进程外提交由 `PRAGMA data_version` 检测（读路径与 `RESOURCE_POLL_INTERVAL` 轮询），重新 list 后 diff 出 added / modified / deleted 事件；SQLite 写入以事务内版本比较拒绝跨进程冲突并回 `ResourceConflict`。
+- **调谐与动作**：按资源键建 worker，排队去重，运行中再触发标 `rerun` 结束后补跑一次；按定义 `concurrency` 建 kind 信号量；失败以 `RESOURCE_BACKOFF_BASE` / `RESOURCE_BACKOFF_CAP` 指数退避、成功后清零，并记 `ERROR {category: "resource"}`。`request_reconcile` 为已缓存资源排一次调谐，不推进 generation / resourceVersion、不发事件。动作先静态校验 kind、动作名、控制器与输入 schema（静态参数与表单输入合并），再按资源键或 kind 键加锁执行 `on_action`；结果字符串为 `notice`、`ViewRef` 为 `view`、`None` 为空，失败为 `ok=False` 错误回执。删除通知 `on_deleted`，不调谐已删除资源。
+- **会话作用域**：`set_session` / `activate_session` 加载活动会话的 `session` 保留行并重调谐，离开时卸载会话内存实例并取消 worker；`purge_namespace` 删除该 namespace 的 session 保留行与 ephemeral 内存实例并广播删除。
+- **升级与迁移**：启动加载持久行时按实例 `schema_version` 与当前定义 `version` 判定。非降级行先按当前 schema 校验，通过即保留重打戳，失败按旧版本分组（PEP 440 升序）执行 up 迁移；显式降级（实例版本高于定义版本）进入 down 组（按实例版本降序），对区间 `(定义, 实例]` 的版本目录按 PEP 440 降序、配对的 `<stem>.down.yaml` / `.down.sql` 逆序执行，有 down 待跑时不以前置校验为条件，仅区间无待跑文件时按当前 schema 校验重打戳。每组在同一工作集混合执行 YAML 与 SQL，全组结束按当前 schema 终验一次，通过则单次事务写回打戳并记录已应用文件校验和（`migrations` 表含 `direction` 维度）；失败或缺少配对 down 时整组回滚、原行保持并 quarantine，记 `ERROR {category: "resource"}`。已应用文件校验和变化时报错并跳过。隔离行可交控制器 `migrate` 处理。SQL 迁移在隔离内存 SQLite 库的 `resources` 表上执行，authorizer 屏蔽核心库与其他对象。
+
+### 资源目录 kinds
+
+完整字段、动作与视图见 `docs/resources-design.md` 的资源目录表。各 kind 的归属与投影：
+
+| 所有者 / 来源 | kinds | 作用域 / 保留 | 控制器与领域权威 |
+|:---|:---|:---|:---|
+| `coco-agent`（agent-loop） | `Turn`、`Approval`、`ToolCall`、`Change`、`SessionUsage`、`UsageRecord` | `session` / `ephemeral` | 投影控制器读 loop 内存快照写 status；工具呈现提供者经 `ToolDisplay` 填充 `ToolCall.status`；账本、转写与流式事件仍由会话存储与总线承载 |
+| `coco-agent`（目录投影） | `Model`、`Provider`、`Profile`、`Command` | `assembly` / `ephemeral` | `CatalogProjection` 从配置层、`state.yaml`、profile 文件与命令目录投影；动作写配置层或发出驱动事件 |
+| `coco-sessions` | `Session` | `assembly` / `ephemeral` | `SessionController` 从会话存储投影并服务 `open` / `new` / `rename` / `delete` |
+| `coco-tools` | `Task` | `assembly` / `ephemeral` | 后台任务控制器镜像运行状态并提供 `stop` |
+| `coco-skill` | `Skill` | `assembly` / `ephemeral` | `_SkillController` 投影技能目录并提供 `load` / `check` |
+| 核心内置（所有者 `core`） | `Notice`、`StatusItem` | `assembly` / `ephemeral` | `NoticeController` / `StatusItemController`；插件与扩展经资源 API 发布通知与状态带条目 |
+
+### 前端作为消费方
+
+- `coco.agent.front.FrontHost` 只提供 `ResourceFront`，`setup` 调 `ctx.provide(ResourceFront, "ui", self)` 并读取 `ctx.resource_definitions()`；它提供资源意图服务器 `_serve`（子类以 `ctx.task` 启动，`ctx.apply_resource_intent` 的回执以 `show_intent_reply` 回送拒绝、通知或 `ViewRef`）。`coco.agent.front_kernel.FrontKernel` 是 TUI、行模式与 Flet 共用的消费内核：按 runtime 保存定义帧、list 快照、watch 增量，推导 `ProjectionContext`，经 `project` 产出 `KernelView`，按 surface 聚合 `items`（runtime 前缀身份），解析 `ViewRef`，把动作输入 schema 投影为通用表单并构造 `ResourceIntent`。
+- TUI 的 `tui_render.py` 与 Flet 的 `resource_views.py` 各自把闭集的 surface / component 映射为宿主控件：`list`、`form`、`detail`、`bar`、`inline`、`status`、`inspector`、`inbox`。TUI 支持节点 `text / markdown / code / diff`，Flet 增加 `image`；不支持的节点经能力协商降级为纯文本回退。
+- TUI（`coco.agent.tui`）与 Flet（`coco.flet.controller` / `app` / `workbench` / `inbox` / `status`）按 `status` surface 渲染状态带、`bar` 渲染审批栏、`inline` 渲染工具与改动行、`overlay` 渲染选择/表单、`toast` 渲染瞬态通知、`inspector` 渲染侧栏信息、`inbox` 聚合待处理项；跨 runtime 的收件箱、Inspector 与状态条由声明对应 surface 视图的资源聚合，不设专用聚合 kind。
+- 前端本地状态不进入资源存储：草稿、输入历史、搜索过滤、选中行、表单草稿、编辑器缓冲区与标签、工作区布局、笔记、项目注册表、键位与状态带布局留在前端或宿主状态。
+- 进程外前端经 `RuntimePort` 与 `coco.api.front` 帧接入：`DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame`、`ViewRefFrame`、`FrontSnapshot.definitions`；进程运行时 wire 编解码同一组数据。
+
+### 旧呈现契约已退场
+
+- `coco.api.ui` 只保留共享呈现节点词表与能力原语（`UiRole`、`UiTone`、`UiText` / `UiCode` / `UiDiff` / `UiImage`、`UiNode`、`UiCapabilities`、`adapt_nodes`、`node_fallback`、`node_kind`）；`ToolView`、`UiSpec`、`PanelView` / `PanelSpec`、`PanelHost`、`PanelFront`、`Gate`、`Console` 与旧面板请求已移除。
+- `coco-tools` 的逐工具呈现改为中性 `ToolDisplay` 数据与内部 `ToolDisplaySpec.tool_view` hook，由 agent 投影控制器写入 `ToolCall.status`；`agent-panels` 模块已移除，模型、会话、profile、命令选择器由 `Model` / `Session` / `Profile` / `Command` 资源的视图驱动。
+- `coco-agent` 内部以 `DriverChannel`（输入、取消、报告、状态）与 `ApprovalSeat`（行模式与无头装配的审批接缝）连接驱动：`DriverChannel` 由驱动按需 `try_select`，缺失时回退到 `ResourceFront`；`ChatUI` 在行模式提供 `ApprovalSeat` 与 `ResourceFront`。交互前端只提供 `ResourceFront`（`FrontHost` 的 `provides` 仅 `((ResourceFront, "ui"),)`），审批走 `Approval` 资源的 status 与动作。
 
 ## 配置分层
 
@@ -341,7 +402,7 @@ Profile 文件用 `plugins` 键列出插件名，其余每个顶层键都是一�
 
 ## chat 驱动
 
-`coco agent`（TUI）与 `coco chat`（print）共用同一驱动，各自加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配，`agent` 注入要求终端的子类、`chat` 注入只走行模式的子类。profile 本身是装配，切换它必须重解插件图：裸 `/profile` 打开 profile 选择面板（`agent-panels` 贡献的 ProfilePanel），选中行或 `/profile <name>` 把 `core.profile` 写回用户配置，进程以该 profile 重启并恢复当前会话（`os.execvp` 失败时回退到 `subprocess.run` 运行重启命令并保留其退出码）；命令行里的旧 `--profile` 被替换，其他旗标保留。行模式把 stdout 留给回复正文：`model -> ...`、通知、工具轨迹与审查报告全部写 stderr，因此 `coco chat > out` 只有回答。`chat` 与 `agent` 的 `--model <provider>/<model>` 在装配前解析，仅本次生效、不写 `state.yaml`；同一选择也可由 `COCO_MODEL` 环境变量给出，`--model` 优先——配合三个 home 环境变量，并行的 `agent` / `chat` 进程可以各用各的模型、配置与状态，互不干扰。`chat --ephemeral` 让驱动不选 `Sessions`，会话只存在于进程内，不读也不写存储（与 `--resume` 互斥）。
+`coco agent`（TUI）与 `coco chat`（print）共用同一驱动，各自加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配，`agent` 注入要求终端的子类、`chat` 注入只走行模式的子类。profile 本身是装配，切换它必须重解插件图：裸 `/profile` 由终端前端按名打开 `Profile` 资源的 overlay 视图，选中行经 `select` 动作成为 `ResourceIntent`，控制器发出 `agent.profile.selected` 事件由前端宿主转成 `/profile <name>` 发给驱动；`/profile <name>` 把 `core.profile` 写回用户配置，进程以该 profile 重启并恢复当前会话（`os.execvp` 失败时回退到 `subprocess.run` 运行重启命令并保留其退出码）；命令行里的旧 `--profile` 被替换，其他旗标保留。行模式把 stdout 留给回复正文：`model -> ...`、通知、工具轨迹与审查报告全部写 stderr，因此 `coco chat > out` 只有回答。`chat` 与 `agent` 的 `--model <provider>/<model>` 在装配前解析，仅本次生效、不写 `state.yaml`；同一选择也可由 `COCO_MODEL` 环境变量给出，`--model` 优先——配合三个 home 环境变量，并行的 `agent` / `chat` 进程可以各用各的模型、配置与状态，互不干扰。`chat --ephemeral` 让驱动不选 `Sessions`，会话只存在于进程内，不读也不写存储（与 `--resume` 互斥）。
 
 输入行里的图片附件由聊天前端经 `coco.agent.attachments` 解析：`@path` 显式声明，含路径分隔符的裸 token 在解析为支持的图片文件时附带，文本原样保留；类型按魔数识别（PNG/JPEG/GIF/WebP），单图 5 MiB、每条最多 8 张且合计 20 MiB，斜杠命令不解析。Windows 路径解析接受盘符、UNC、反斜杠与引号；剪贴板取图在 Windows 用 `powershell -STA` 的 WinForms 把图片以 PNG 写到 stdout，POSIX 依次探测 `wl-paste`、`xclip`、`pngpaste`；读取经 reader thread 与 deadline 排空管道（不用 `select` 读 pipe），超过 5 MiB 即终止，所有失败统一为 `AttachmentError`。粘贴文件以内容哈希命名写入：Windows 在 `%LOCALAPPDATA%\coco-paste`（回退系统临时目录，0700 best-effort，隔离依赖 profile ACL），POSIX 在每用户 0700 目录，写图片文件使用 `O_BINARY`。
 
@@ -373,9 +434,9 @@ provider:
 
 TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧出现变更栏（`changes this turn` 标题下按首次修改顺序堆叠卡片，每张卡带路径、动词与 +/- 计数，补丁以 diff 语法高亮），同时发一条通知（`✎ wrote path (+a -r) — /changes`）；`ctrl+g` 或 `/changes` 隐藏/显示变更栏，点击卡片折叠或展开补丁，点击通知直接显示变更栏。工具插件在同一轮的回调里通过 `turn_notes` 把本轮改动的文件与 +/- 计数作为一次性提示回传给模型，不改写会话历史。
 
-裸 `/model` 由终端前端按名打开模型菜单——`agent-panels` 经 `coco.api.ui` 的 `PanelSpec.panels` 扩展点贡献的 ModelPanel，每次打开现读目录：已配置模型逐行列出，前端随 intent 交出当前选择、当前项标 `← current`，其后是每个 provider 的 `add model · <provider>` 行与 `add provider…` 行。选中模型即由面板经宿主向驱动发 `/model provider/model`。添加表单是面板返回的 form 视图，前端以模态渲染并在校验失败时原样重渲染；保存写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值，`secret` 只是凭据条目名。
+裸 `/model` 由终端前端按 kind 打开 `Model` 资源的 `overlay` 列表视图；目录投影控制器从配置层同步 `Model` / `Provider` / `Profile` / `Command` 资源，投影上下文按 `Session.status.model` 标出当前项。行选择经 `select` 动作成为 `ResourceIntent`；`add model` / `add provider` 动作的输入 schema 由 `FrontKernel.action_form` 投影为通用 `form` 视图，前端以模态或在输入卡内渲染，校验失败时控制器抛 `ActionRejected`，前端的回执错误在原地重渲染并保留草稿。保存写入拥有该 provider 的配置层（用户配置或项目 `.coco/config.yaml`），不写凭据值，`secret` 只是凭据条目名；成功后控制器发 `agent.model.selected` 事件，前端宿主把它转成 `/model provider/model` 发给驱动。
 
-面板的线程模型在宿主：前端只渲染视图，面板语义在贡献者。`agent-panels` 装运审批栏、会话选择器与模型菜单（含添加表单），cli 把它注入在前端（`ui:`）之前——profile 显式列出该插件则不注入，行模式前端没有面板面、同样不注入；profile 里没有它时，审批被拒绝并通知，裸 `/model` 报告无面板。前端线程的每次打开与提交作为 bridge intent 过桥，ChatUI 以 `ctx.task` 在循环线程开的面板服务器应答：按名现查注册表（`PanelSpec.panels` 每次 intent 现读，setup 顺序无关，同名首个交付者胜并报告冲突一次），跑面板的 `open` / `submit`（后者可 await），把视图、关闭或通知送回应用；驱动侧的请求（裸 `/sessions`）直接在循环线程开面板、不经桥。面板的答复走宿主门面回程：行选择经 `PanelHost.send` 上的既有命令路径，审批裁决经 `PanelHost.answer` 回到 gate。
+前端的消费模型一致：前端只渲染投影视图，资源语义在所属插件的控制器。共享 `FrontHost` 只提供 `ResourceFront`，`FrontKernel` 把选中行、按钮与表单提交构造成 `ResourceIntent`，经 `Bridge.resource_intent` 送入 `ctx.apply_resource_intent`，回执经 `show_intent_reply` 回到前端线程；失败文本留在表单，`ViewRef` 打开下一视图，通知文本呈现为通知行或 toast。会话与 profile 选择、命令面板与 `Task` 停止都走同一组视图加意图路径。
 
 `state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。`keymap.yaml` 也在此目录：按动作名覆盖终端前端的键位，未知动作与非法值在启动时报告并忽略，文件缺失即默认值。
 
@@ -383,7 +444,7 @@ TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧�
 
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
-一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 带本回合的 `{"reply"}`，回合被 provider 错误中止时另带 `{"error"}` 类别，并同时发一条 `ERROR` 事件携带错误全文。TUI 把思考收成一行折叠摘要（`thinking · N chars`，点击或 `ctrl+t` 展开为暗色纯文本块）、正文实时按 Markdown 重渲染并在完成时定稿；行模式只写正文，在每次调用结束时换行。工具轨迹同样上屏：铁轨行的标题、状态与折叠体由 `UiSpec.tool_view` 扩展点贡献的 ToolView 绘出（`coco-tools` 逐内置与 web 工具装运视图实现），宿主渲染视图并把 TOOL_FINISHED 的 `duration`（执行的墙钟秒数，数字）格式化后接在状态之后（`exit 0 · 4.2s`）；无视图的工具回退到参数摘要与原始结果，台账与导出永远携带原始结果文本。
+一次回合里每次模型调用都流式：循环按 kind 分别缓冲 sink 的分片，切换 kind 时先冲刷旧缓冲，因此 provider 先发思考时 `ASSISTANT_REASONING` 排在 `ASSISTANT_DELTA` 之前；同 kind 的缓冲按 64 字符或 100ms 合并，各 kind 的第一片立即发出。调用结束发一次 `ASSISTANT_FINISHED`，携带权威回复；调用失败或取消时该回复为空串，前端据此关闭实时块。`TURN_FINISHED` 带本回合的 `{"reply"}`，回合被 provider 错误中止时另带 `{"error"}` 类别，并同时发一条 `ERROR` 事件携带错误全文。TUI 把思考显示为暗色文本块、正文分片追加到实时块并在 `ASSISTANT_FINISHED` 定稿，行模式只写正文并在每次调用结束时换行。工具轨迹由资源层呈现：工具呈现提供者经中性 `ToolDisplay` 给出标题、元信息与内容节点，投影控制器写入 `ToolCall.status`，前端从 `inline` 视图按能力渲染节点；无呈现提供者的工具回退到通用行，台账与导出永远携带原始结果文本。
 
 提交无工具回复之前，循环把它交给最终答案验收门（`coco.api.hooks.FinishSpec.review_finish`）：非空纠正文本令该回复不落账本，文本作为只随下一次调用发出的提示，预算为 `finish_retries`（每个已提交工具轮重新武装，`0` 关闭验收门）；实现抛错时记一条 `category: finish_gate` 的 `ERROR` 并接受回复（fail-open）。轮数预算耗尽或守卫停止后的收尾回合，其回复以 `closing=True` 交给验收门：打回时回复不落账本，回合落在 marker（`(round limit reached)` 或 `(work guard stopped)`），记一条 `ROLLBACK {reason: review_rejected}`，无修复轮；`finish_retries: 0` 连收尾咨询一并跳过。`TURN_STARTED` 的 detail 带 `{"session", "model"}`；`GUARD` 的 detail 另带截至该快照各次模型调用（含被丢弃的尝试）累计的 `input_tokens` / `output_tokens`，收尾回合在最后一次快照之后、其计量随该次提交的 `ASSISTANT_FINISHED`。
 
@@ -391,13 +452,13 @@ TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧�
 
 会话持久化由 `sessions` 插件（能力 `Sessions`，发行版 `coco-sessions`）与驱动协作完成，核心不知道会话。每个会话是存储目录里的一个 `{id}.jsonl`，JSONL 回合日志，行序即历史（每行显式 LF 追加）：`begin` 行在 `begin()` 时立即落盘预留 id（只有 begin 行的文件在列表与恢复中不可见，即占位语义）；`turn_done` 单次 `write` 追加一行——默认落 `turn` 行（只携带本回合新增的消息，落盘 O(回合)）；折叠由调用方显式声明（`turn_done(session, compact=True)`，`/compact` 路径如此），落 `compact` 行（payload 重置累计），折叠结果不必短于原列表；未声明的缩短列表同样落 `compact` 行——重置累计是唯一不让游标倒退的落法。读侧逐行折叠：turn 累加、compact 重置、撕裂或坏行跳过；`updated` 取最后一行的戳；标题由折叠结果的首条 user 消息截断自算，不在盘上存标题。消息级时间戳随行携带（短键 `ts`，未盖章则省略），fold 还原回 `Message.timestamp`；模型的思考单独落盘：全文追加进 `{id}.reasoning.jsonl`（按调用一行 `{seq, ts, call, text}`），消息行只留 `reasoning_chars`，读侧经 `SessionStore.reasoning()` 取全文，账本不携带思考正文；旧格式会话的内联 `reasoning` 仍照原样读取。带图回合在消息内写入内容部件：文本部件原样，图片部件只存 `media_type`、`name` 与 `ref`；图片字节落在 `assets/{id}/{sha256}.{ext}`，同会话按内容去重，临时文件加原子改名落盘，且先于行追加。读侧只在恢复会话时把 `ref` 回读成 base64 `data`，列表、标题与计数器只做结构折叠、不碰资源目录；资源缺失、`ref` 非法或文件改名导致目录对不上时，该部件降级为 `[image missing: name]` 文本，会话照常打开。`keep` 裁剪会话时一并删除其资源目录。目录可配：顶层 `sessions` 节（声明的 `SessionsConfig`，`coco explain sessions` 渲染）。`location` 是 `user`——默认，落 core 授予的存储槽 `<data home>/sessions/sessions/`（插件键，再槽名；`COCO_DATA_HOME` 可搬迁）——或 `project`（`.coco/sessions`，随仓库走）；授权前旧落点（`<data home>/sessions/` 一级）的转录、思考侧车与 `assets/` 树在首个 setup 迁入授予目录，从不覆盖已存在的文件；`keep` 滚动留存最近 N 个会话（默认 20，`0` 不裁剪，当前会话永不裁）。装配里没有该插件时，驱动静默退化为不持久化。
 
-三个恢复入口：`coco chat` 默认续上次的会话；`coco agent` 默认新建，只有 `--resume` 才载入存储（`--new` 对两者都强制开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/new` 开新会话（等同于面板首行的 `/sessions new`：存储预留新 id、记录区清空、报告 `new session <id>`），`/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端按名打开 `agent-panels` 贡献的 sessions 面板，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
+三个恢复入口：`coco chat` 默认续上次的会话；`coco agent` 默认新建，只有 `--resume` 才载入存储（`--new` 对两者都强制开新）；`--resume <id前缀>` 按前缀恢复，前缀必须唯一命中，零匹配或多匹配都只报告原因并开新会话；会话内 `/new` 开新会话（等同于 `Session` overlay 视图的 kind 级 `new` 动作：存储预留新 id、记录区清空、报告 `new session <id>`），`/sessions` 热切换。恢复时驱动报告 `resumed <id> — <标题>`，标题取自存储，不做二次推导。`/sessions` 无参：终端前端按 kind 打开 `Session` 资源的 `overlay` 视图，行模式打印编号列表；`/sessions <前缀>` 载入并重绑驱动侧会话、前端重放记录、报告 `switched to <id>`；`/sessions new` 开新会话并清空记录区。持久化挂在每回合的 `finally` 上：发完即退的半回合与被打断后修复过的回合一样落盘。
 
 `/compact` 把当前会话交给 `session_context` 扩展点修改。契约在 `coco.api.hooks.SessionSpec`：驱动以会话的完整消息列表加当前选择的适配器与已解析 spec 调用 `session_context(messages, model, spec)`；实现是 async 的，pluggy 把各实现的协程一次性交给驱动，驱动按 pluggy 的交付顺序逐个 await，第一个非 None 的回答就是替换列表；`None` 婉拒（上下文不变），实现抛错则向上传播——驱动只上报 `ProviderError`，其余异常与回合失败同路径展开，失败与婉拒是两种结局；没有实现时钩子不存在。装运实现是 `coco-compaction` 发行版（插件 `compaction`，在其 `setup` 里注册 hookspec 与实现）：把最近 `keep_turns`（配置 `compaction: {keep_turns: 2}`）个用户回合之外的旧回合经当前模型摘要。钩子直接 await 模型调用，摘要以 delta 事件流式过总线，折叠收尾发一条空回复的 `ASSISTANT_FINISHED` 关闭前端活动块；provider 失败向上抛出，由驱动上报。压缩是契约的一种装运实现，契约允许任何修改上下文的实现。驱动的流程：无钩子 → 报告 `no compaction plugin in this profile`；全部婉拒 → `nothing folded`；实现抛错 → 以 `(...)` 上报异常；被取消 → `(fold cancelled)`；拿到列表则就地替换会话消息、`turn_done(compact=True)` 落 `compact` 行、前端重放折叠后的记录、报告 `folded N -> M messages`。
 
 命令规则在审查之前跑一步确定性判定。`agent-loop.allow` / `agent-loop.deny` 各是一组命令规则：一条规则点名一个头部（精确或 `:*` 前缀）加可选的 `path` 作用域（`.` 是项目子树，`~` 与 `$VAR` 展开，相对作用域从项目目录走）；复合命令按所在 shell 家族的分隔符表拆开——表与选择都在 `coco.api.shells`（平台决定：POSIX 说 bash，Windows 说 PowerShell；`COCO_SHELL` 可覆盖——家族名如 `zsh`/`pwsh` 或可执行文件路径，这是 POSIX 上的 pwsh 会话说明自己的方式，`shell_name()` 判族、`shell_executable()` 给出实际启动的二进制；家族名按折叠大小写的 basename 辨认并去掉尾随 `.exe`，未配置的 PowerShell 在 `powershell` 缺失时任何平台都回退 `pwsh`，Windows 可执行判定按 `PATHEXT`；PowerShell invocation 前置 `[Console]::OutputEncoding=[Text.Encoding]::UTF8;` 使输出为 UTF-8），工具的进程调用与规则层的拆分器读同一个名字，永不互相说谎；拆分器引号感知、转义感知，bash 的 `$()` 与反引号体整体跳过、注释从 token 边界开始且只丢当前行（后续行继续参与规则）——逐子命令沿 `cd` 跟踪目录（`cd /tmp && rm x` 的 `rm` 在 /tmp 下评估，裸 `cd` 回家，`cd -` 与解不开的目录不命中任何作用域），allow 需要每个子命令在自己的目录里命中，任一 deny 命中即拒：deny 优先，`allow` 策略下也拒；`python -m X` 与 `uv run python -m X` 以工具形匹配规则——规则看到 `X` 与 `uv run X`，deny 与 allow 双向同看原形与模块形，实际执行与钩子收到的仍是原文；带写文件重定向、输入重定向（`<`）或命令替换的子命令永不命中 allow——它们能写或运行规则看不见的东西（进程替换 `<(...)` 执行命令），无害的流搬移（`2>&1`、`>/dev/null` 及同类）在拆分前剥除——拆分器会在 `&` 处切开 `2>&1`——剥除只改匹配视图，不再取消命中；PowerShell 下拆分器按反引号转义、`''`/`""` 字面引号，`&`/`.` 是调用/点源操作符不作分隔符，`$null`/`2>$null` 与 `2>&1` 同样按无害流搬移剥除；规则在 PowerShell 下大小写不敏感（与 cmdlet/参数一致），每段除原形外还以 invoked 视图匹配（去掉前导 `&`/`.` 操作符与首 token 引号）；`find` 因 `-delete`/`-exec` 有意缺席内置集；内置只读集零配置生效（检查类头部、git 只读形态、`uv run pytest`/`ruff`、pyright/mypy/pylint/flake8 的裸形与 `uv run` 形；PowerShell 行点名 cmdlet 而非别名——别名表是动态的，`rm` 在 PS 里指 `Remove-Item`），`builtin_rules`（默认 true）把内置集加进 allow 侧、false 只留配置的规则，配置的 allow 追加在内置之后。工具的文件引导策略（cat/head/ls 改走文件工具）是 bash 分词器，其他 shell 上一律婉拒，规则与审查照常。规则判定之后、模型审查之前，`CommandRuleSpec` 钩子按交付顺序应答自己认识的命令——`allow` 即批准（一条 REVIEW 点名），`deny` 即拒签，`ask` 不是钩子的答案，钩子不能决就婉拒；钩子失败同审查一样 fail-open，报告一条 REVIEW 后照常走。这些规则与钩子是便利层，不是安全边界——引号、展开与拆分器看不见的东西照旧穿过，硬保证要靠人。
 
-自动审查挂在工具调用的执行前，位于门槛之前。契约在 `coco.api.hooks.ToolReviewSpec`，覆盖每一个非只读调用——permissions 配置放行的、默认策略放行的，都在策略 deny 判定之后、门槛询问之前接受审查；只读工具整段跳过。实现的规格与 `session_context` 同构：async hookspec，pluggy 按交付顺序逐个 await，第一个非 None 的裁决生效，`None` 婉拒（轮到下一实现，全部婉拒则回落到正常审批路径）；实现抛错则由循环兜住，发一条 `REVIEW` 事件携带 `(auto-review unavailable: ...)`，同样回落正常审批路径；门槛的 `ask` 升级与操作者拒绝同样发 `REVIEW` 事件，拒绝理由不再只留在工具结果里——审查是安全网，fail-open 是契约的一部分，坏掉的审查器只报告、不挡路，也绝不在没把握时替人放行。`allow` 就是批准：调用直接执行，不再弹人工审批，执行前发一条 `REVIEW` 事件（`auto-review allowed <工具名>`，有理由时附理由）——放行本身不留别的痕迹，没有这一行，被审查的调用与未审查的调用在屏幕上无从分辨。`deny` 走循环既有的拒签路径：`(auto-review denied: <理由>)` 成为该调用的结果文本，TOOL_STARTED / TOOL_FINISHED 照发，模型读到理由并调整，回合继续。`ask` 升级：循环带着审查器的理由弹门槛重问操作者，无论该调用原本走哪条放行路径——审查前置，所以这就是它唯一的一次询问；操作者的否落在 `(denied by operator)`，接不到 UI 的升级拒绝调用——无法送达人类的升级不能默默放行。装运实现是 `coco-auto-review` 发行版（插件 `auto-review`）：一次非流式模型调用当裁判，prompt 是一条 user 消息（固定审查指令 + 配置的 `auto-review.instructions` + 工具名与参数 JSON），固定审查指令把经 heredoc 或管道（`<<`、`<<<`、`| python`、`| bash`）喂内容给解释器或写文件命令的调用视为专用工具的活：medium 起评、倾向 deny、理由点名工具（文件内容给 write_file，代码落成文件再运行），回复按封闭协议解析——只认 `{"risk", "decision"[, "reason"]}` 的组合：allow 只配 low 且禁 reason，ask 只配 medium，deny 配 medium/high 且 reason 可选——越出组合即解析失败，与 provider 失败同归 fail-open 路径；裁决调用钉死 temperature 0。没有审查插件时钩子不存在，循环静默跳过。局限要说清：参数是模型生成的文本，直接进入裁判的 prompt，裁判可被其诱导，严格的解析只约束回复的形状，约束不了判断本身；裁判与发起调用的回合共用同一个模型与 spec，且只看见这一次调用，不见会话上下文；审查器补充权限与门槛，从不取代它们。审查也不免费：审查严格串行在阶段一里，一轮里 N 个非只读调用要付 N 次串行的模型往返，全部裁决落地之后才轮到任何调用执行。`auto-review.enabled`（默认 true）在插件 setup 时读取，与 `instructions` 同走声明的节：值不合声明类型是配置错误点名字段。禁用时 `review_tool` 立即婉拒（返回 `None`，零模型调用），改动在进程启动时生效，重载不重建插件。驱动装配后探测 `ReviewGuard` 能力并把状态交给前端；TUI 在审查生效（插件在场且启用）时于状态行模型与回合状态之间显示 `🛡 auto-review` 徽标，缺席或禁用时不显示，行模式没有状态行。
+自动审查挂在工具调用的执行前，位于门槛之前。契约在 `coco.api.hooks.ToolReviewSpec`，覆盖每一个非只读调用——permissions 配置放行的、默认策略放行的，都在策略 deny 判定之后、门槛询问之前接受审查；只读工具整段跳过。实现的规格与 `session_context` 同构：async hookspec，pluggy 按交付顺序逐个 await，第一个非 None 的裁决生效，`None` 婉拒（轮到下一实现，全部婉拒则回落到正常审批路径）；实现抛错则由循环兜住，发一条 `REVIEW` 事件携带 `(auto-review unavailable: ...)`，同样回落正常审批路径；门槛的 `ask` 升级与操作者拒绝同样发 `REVIEW` 事件，拒绝理由不再只留在工具结果里——审查是安全网，fail-open 是契约的一部分，坏掉的审查器只报告、不挡路，也绝不在没把握时替人放行。`allow` 就是批准：调用直接执行，不再弹人工审批，执行前发一条 `REVIEW` 事件（`auto-review allowed <工具名>`，有理由时附理由）——放行本身不留别的痕迹，没有这一行，被审查的调用与未审查的调用在屏幕上无从分辨。`deny` 走循环既有的拒签路径：`(auto-review denied: <理由>)` 成为该调用的结果文本，TOOL_STARTED / TOOL_FINISHED 照发，模型读到理由并调整，回合继续。`ask` 升级：循环带着审查器的理由弹门槛重问操作者，无论该调用原本走哪条放行路径——审查前置，所以这就是它唯一的一次询问；操作者的否落在 `(denied by operator)`，接不到 UI 的升级拒绝调用——无法送达人类的升级不能默默放行。装运实现是 `coco-auto-review` 发行版（插件 `auto-review`）：一次非流式模型调用当裁判，prompt 是一条 user 消息（固定审查指令 + 配置的 `auto-review.instructions` + 工具名与参数 JSON），固定审查指令把经 heredoc 或管道（`<<`、`<<<`、`| python`、`| bash`）喂内容给解释器或写文件命令的调用视为专用工具的活：medium 起评、倾向 deny、理由点名工具（文件内容给 write_file，代码落成文件再运行），回复按封闭协议解析——只认 `{"risk", "decision"[, "reason"]}` 的组合：allow 只配 low 且禁 reason，ask 只配 medium，deny 配 medium/high 且 reason 可选——越出组合即解析失败，与 provider 失败同归 fail-open 路径；裁决调用钉死 temperature 0。没有审查插件时钩子不存在，循环静默跳过。局限要说清：参数是模型生成的文本，直接进入裁判的 prompt，裁判可被其诱导，严格的解析只约束回复的形状，约束不了判断本身；裁判与发起调用的回合共用同一个模型与 spec，且只看见这一次调用，不见会话上下文；审查器补充权限与门槛，从不取代它们。审查也不免费：审查严格串行在阶段一里，一轮里 N 个非只读调用要付 N 次串行的模型往返，全部裁决落地之后才轮到任何调用执行。`auto-review.enabled`（默认 true）在插件 setup 时读取，与 `instructions` 同走声明的节：值不合声明类型是配置错误点名字段。禁用时 `review_tool` 立即婉拒（返回 `None`，零模型调用），改动在进程启动时生效，重载不重建插件。驱动装配后探测 `ReviewGuard` 能力并把状态交给前端；`auto-review` 发布 `core/StatusItem`（label `auto-review`）；TUI 与 Flet 状态带只消费 `status` surface 投影，按 `status.yaml` 布局顺序取同名标签，并把布局外的 `StatusItem`（如 `auto-review`）按 `order` 追加，无本地兜底值，行模式没有状态带。
 命令拦截挂在 `run_command` 的 shell 启动之前。契约在 `coco.api.hooks.CommandSpec`：`command_policy(command, cwd) -> CommandVerdict | None`（`cwd` 是命令将运行于的已解析目录，实现可只声明 `command`），同步 hookspec，pluggy 交付各实现的裁决，工具取第一个非 `None`——后注册者覆盖内置策略。裁决三态：`serve` 不启动 shell，直接以 `tool` + `arguments` 调用文件工具，结果加 `[served by <tool>]` 前缀返回；`deny` 以理由作为该调用的错误文本（`(error: ...)`；一轮里只有这类拒绝时计入无进展计数）；`None` 照原样执行。内置实现随 `coco-tools` 发行（`CodingTools.command_policy`）：命令行先按 shell 分隔符切分（`&&`、`||`、`;`、`|`、`|&`、`&`、换行，引号内不算，流重定向如 `2>&1`、`2>&-` 先抹去，`&>`、`&>>`、`>|` 读作 `>`/`>>`；非写入命令后的重定向不遮住命令本身，`sed -i … 2>/dev/null` 照样拒绝），逐段裁决——任一段 deny 则整行以该段的理由拒绝；全是 serve 则整行 serve，`[served by …]` 首行列出各改道工具与各段（与结果里的 `(in <path>)` 一样统一使用 POSIX 分隔符）；管道里的过滤器由它前面的读段承载（`cat f | grep x` 是 pattern 读，`cat f | head -50`、`cat f | tail -5` 是行切片），承载不了的（`sort -u`、`wc -l`）从 serve 中略去并在首行写明；其余含无意见段（`git`、测试命令、`ls -la`）的行照原样执行，shell 反正要为那一段启动。读类（`cat` 含多文件、`head`、`tail`、`sed -n`、`nl`、整行打印或按行号选行的 `awk`、`ls`、单文件 `grep`）改道 `read_file`/`glob`，`tail`/`sed -n` 落成 `read_file` 的 `offset`（负值自末尾起算）/`limit`；纯 GET 的 `curl`（`http(s)://`，仅静默、跟随、头部一类旗标）改道 `web_fetch`；写类（`sed -i`、`perl -pi`、`tee`——管道之后的也算，来自普通写入命令（`echo`、`cat`、`:`、`true` 一类）的重定向，目标（`..` 折叠后）不在 `/dev`、`/tmp`、`/proc` 下，`cp`/`mv` 目标在 `cwd` 下已存在，`dd of=`、`sort -o`，解释器 `-c` 代码以写模式 `open`）拒绝并指名 `edit_file`/`write_file`；带数据、表单、上传、方法或输出旗标的 `curl` 与一切 `wget` 拒绝并指名 `web_fetch`；heredoc / here-string 输入（`cat << EOF > f`、`python3 << 'PY'`、`xargs <<< "$t"`、`<<$EOF`；算术左移与引号内的 `<<` 不算）先于一切拒绝并指名 `write_file`——内容先落文件再运行，经输入喂给解释器或写入命令正是专用工具要堵的口子；目录变更（`cd`、`pushd`、`popd`，`VAR=` 赋值、`builtin`/`command`/`exec`/`env` 前缀、子 shell 的 `(` 与分组的 `{` 之后的也算，`cd$IFS/x` 一样；`eval cd`、`bash -c 'cd …'` 是另一个 shell 的文本，留给循环的命令规则与闸门）拒绝并指名 `cwd`；读类操作数是绝对路径或 `~` 开头的不改道，交给 shell；命令替换、通配符仍不介入。`tools.intercept_commands: false` 关闭拦截。eval 沙箱孪生携带同一策略，parity 测试用同一命令表钉住两边裁决一致。`read_file` 的 `pattern`（文件内逐行正则）、`glob`（列目录）、`offset`/`limit`（分段读）是 `serve` 改道的落点，模型也可以直接使用。
 
 `read_file` 的目录列举（`glob`）、`glob` 与 `grep` 共用同一个遍历：进入前剪枝搜索根以下的硬忽略目录（`.git`、`.hg`、`.svn`、`.venv`、`venv`、`node_modules`、`__pycache__`、`.mypy_cache`、`.pytest_cache`、`.tox`、`.nox`、`dist`、`build`），任意层级生效，`!` 取反与字面写出 `.venv/**/*.py` 都不能把它们带回。遍历只读搜索根及以下的 `.gitignore`，不读全局 gitignore、`.git/info/exclude` 或上层目录规则；规则由 `pathspec` 解析，支持注释、转义、锚定、目录尾斜杠与 `!` 取反，深层规则压过浅层，坏行跳过而其余规则照常生效。显式 `path` 指向文件时，`read_file` 与 `grep` 都直接读该文件、绕过忽略；指向目录时是新的搜索根，不继承上层规则，只应用该目录内及以下的规则与子目录硬忽略，显式目录自身即使名字在硬忽略名单里也照常进入。作为显式 `path` 的目录符号链接解析后只进入一次作为该根（自身规则生效、路径保留调用者写法、不读上层规则），根以下的目录符号链接不跟随，文件符号链接仍可检索；Windows 下硬忽略目录名大小写不敏感，目录 junction 视同目录符号链接不进入也不列出（作为显式根进入一次）。遍历用按路径段排序的惰性堆流式产出，只读到达下一个文件所需的目录，缺失或不可读目录不贡献条目且继续其余树；`read_file` 列举与 `glob` 共用 200 条上限，在忽略过滤后计算，输出顺序一致，到上限即停、不物化整棵树；`grep` 的 `include`/`exclude` 各是单个锚定（anchored）的 glob（按候选文件相对搜索根的路径整串匹配），`include` 先收窄、`exclude` 后排除，两者都在 2000 文件与 200 命中上限之前生效，`path` 指向单个文件时按该文件相对其父目录的 basename 匹配且过滤仍作用于显式文件，两者都省略时行为不变，空 pattern、绝对 glob 与尾部斜杠目录形式明确报错（目录下的文件用 `vendor/**` 这类递归形式）；Windows 输入路径与 glob 接受反斜杠，驱动器与 UNC 绝对 glob 按绝对形式拒绝。过滤后的文件取前 2000 个（`islice`），达到 200 条 hit 后不再读后续文件，当前文件继续扫到下一处匹配才标记截断，单文件扫描携带剩余 hit 预算且先检查大小再读。stat/read 抛 `OSError`（权限、消失、断链）或解码被拒的候选跳过并计数，其余文件照常计数；输出格式与截断提示不变，不新增跳过目录的提示。
@@ -432,6 +493,7 @@ TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧�
 | `subscribe(handler, …)` | `_subs[key]`（订阅句柄，dispose 时取消） |
 | `task(coro)` | `_tasks[key]`（每个任务一个取消作用域） |
 | `on_shutdown(cb)` | `_shutdown[key]` |
+| `register_resource_controller(kind, controller)` / 资源定义 / watch 订阅 / 调谐任务 | `ResourceRuntime` 按 owner 账本；`dispose_owner` 时撤销控制器与定义、取消 watch 与 worker、清除内存实例 |
 
 `installing(key)` 之后的所有注册都归 `key`。注册只在 setup 期间允许，且实现名必须先在 `provides` 里声明——这是 `select` 能在 setup 之前校验的前提。
 
@@ -443,8 +505,8 @@ TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧�
 
 ## 核心不含什么
 
-- 任何具体协议：`Loop` / `Toolset` / `Gate` / `Console` 属于应用层（`coco.agent.capabilities`），`Tool` 与 `Sessions` 契约在 `coco.api`；
-- 任何具体扩展点：`tools(session, spec)` 之类的 hookspec 由定义它的层注册，UI 显示契约（`ToolView` / `PanelView`）因此住在 `coco.api.ui`、由消费它的前端声明；
+- 任何具体协议：`Loop` / `Toolset` / `ResourceFront` 与应用内部的 `DriverChannel` / `ApprovalSeat` 属于应用层（`coco.agent.capabilities`），`Tool` 与 `Sessions` 契约在 `coco.api`；资源运行时只承载定义、存储、watch、调谐、动作与迁移机制，不认识业务 kind；
+- 任何具体扩展点：`tools(session, spec)` 之类的 hookspec 由定义它的层注册；共享呈现词表（`UiRole` / `UiTone` / `UiNode` / `UiCapabilities`）住在 `coco.api.ui`，功能视图由插件 YAML 定义声明并由前端消费；
 - 模型调用、工具实现、Agent Loop、会话存储格式、权限规则、沙箱、UI 渲染；
 - 任何 `openai` / `docker` / `react` 这类业务名词；
 - 任何插件实现：内置的也没有，`default` Profile 就是空列表；
@@ -463,12 +525,15 @@ TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧�
 | 关闭能撤销全部副作用 | 取消作用域、钩子、能力名、关闭回调逐项核对 |
 | 事件总线内循环不递归 | 栈深恒定，广度优先，有测试 |
 | 环路不挂住 | 两道界各挡一种形状，有测试 |
-| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli，provider 包、`coco-tools`、`coco-sessions`、`coco-history`、`coco-compaction`、`coco-context`、`coco-clock`、`coco-instruction`、`coco-skill`、`coco-browser`、`coco-auto-learning`、`coco-trace`、`coco-code-agent`、`coco-auto-review`、`coco-meter` 与 `coco-work-guard` 只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证）；`coco.flet` 只依赖 `coco-api` 与 `coco-agent`，且 `coco.agent` 不 import `coco.flet` |
+| 层间 import 单向 | `.importlinter` 拦 api→core、core→runtime/cli、runtime→cli；各插件发行版只依赖 `coco-api`，且彼此互不 import（`plugins-are-independent`，做过负向验证）；`coco.flet` 只依赖 `coco-api` 与 `coco-agent`，且 `coco.agent` 不 import `coco.flet` |
+| 资源定义规划期校验 | 坏 YAML、未知字段、重复全称类型、非法 scope/retention 组合、视图绑定缺字段、非法动作与坏迁移目录在规划期失败（`tests/test_resources_definitions.py`） |
+| 资源运行时契约 | 非法意图被拒且资源不变，spec 写入推进 generation 并入队，status 写入只广播，陈旧 status 冲突并重调谐，调谐合并与退避，dispose 清理所有权，SQLite 单事务版本递增与冲突，迁移 up/down 顺序、回滚、隔离与双向审计（`tests/test_resources_*.py`） |
+| 前端作为消费方 | TUI 与 Flet 无功能面板或工具视图代码；通用 surface / component 渲染器按能力协商降级；TUI、GUI 与进程外前端投影一致；收件箱、Inspector 与状态条按 surface 聚合；前端本地状态不落资源（`tests/test_panels.py`、`tests/test_tui.py`、`tests/test_flet_front.py`） |
 
 ## 装配、运行时与前端端口
 
 `coco.api.assembly` 把装配请求从进程全局拆出来：`ProjectRef` 标明项目工作目录，`PluginSource` 描述插件类与可选工厂，`AssemblyRequest` 携带 profile、项目、显式配置、外部插件来源、额外插件、外部 profile 文件和运行 id。`coco.core.plan.plan(request)` 是新的规划入口，`plan_for` 保留为兼容包装；`PluginSource.build()` 在 setup 阶段构造实例，`Assembler` 仍统一负责所有权、回滚与关闭。`coco.core.config.load(root)` 与 `project_config_file(root)` 支持显式项目根；`Context` 暴露 `root` 与 `project`，工具和上下文钩子据此工作。
 
-`coco.api.front` 描述前端与运行时的公共边界：`RuntimeRef`、`FrontEvent`、`ApprovalRequest`、`PanelRequest`、`FrontSnapshot`、`RuntimePort` 与 `RuntimeHost`。`Console`、`Gate`、`PanelFront` 仍是每运行时一个的运行时侧适配协议；`coco.agent.runtime.LocalRuntimeHost` 在同一进程按装配创建运行时，`ProcessRuntimeHost` 通过 `python -m coco.agent.runtime.daemon` 的换行分隔 JSON stdio 帧连接进程外运行时，两者向 `RuntimeFrontHost` 提供同一组 `RuntimeView` 语义调用。项目列表归前端所有，Flet 前端的 `coco.flet.projects.ProjectRegistry` 将其持久化在 `state.yaml`。
+`coco.api.front` 描述前端与运行时的公共边界：`RuntimeRef`、`FrontEvent`、`ApprovalRequest`、`FrontSnapshot`（含 `definitions`）、`RuntimeHost` 与 `RuntimePort`，以及资源通道帧 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame`、`ViewRefFrame`；`FrontPort` 是运行时侧的前端回调。`RuntimePort` 暴露 `resources`、`resource_definitions()`、`list_resources()`、`watch_resources()` 与 `apply_resource_intent()`；交互前端只提供 `ResourceFront`，旧 `Console` / `Gate` / `PanelFront` 协议已退场，驱动与行模式改用 `coco-agent` 内部的 `DriverChannel` / `ApprovalSeat`。`coco.agent.runtime.LocalRuntimeHost` 在同一进程按装配创建运行时，`ProcessRuntimeHost` 通过 `python -m coco.agent.runtime.daemon` 的换行分隔 JSON stdio 帧连接进程外运行时（编解码定义、资源快照/事件、意图与 `ViewRef`），两者向 `RuntimeFrontHost` 提供同一组 `RuntimeView` 语义调用。项目列表归前端所有，Flet 前端的 `coco.flet.projects.ProjectRegistry` 将其持久化在 `state.yaml`。
 
 `coco.api.tasks` 定义 `TaskInfo`、`BackgroundTasks` 与任务事件约定；`coco-tools` 按装配提供任务服务并在后台任务启动、状态变化和退出时发出事件、提供停止能力。`coco-sessions` 在会话记录中保存可选的 `project`/`cwd`，旧记录保持缺省空值，由前端归入未归类。
