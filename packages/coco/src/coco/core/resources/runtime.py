@@ -32,6 +32,8 @@ from coco.api.errors import (
 from coco.api.models import Event, EventKind
 from coco.api.resources import (
     MISSING,
+    ActionResult,
+    CommandResult,
     IntentReply,
     ObjectMeta,
     ReconcileApi,
@@ -41,8 +43,8 @@ from coco.api.resources import (
     ResourceDefinition,
     ResourceEvent,
     ResourceIntent,
+    ResourceRef,
     ResourceWatch,
-    ViewRef,
     validate_action_args,
     validate_fields,
 )
@@ -71,6 +73,52 @@ _BUS_EVENT_KIND: Mapping[str, str] = {
 }
 
 
+def _error_field(message: str) -> str:
+    """The field path a validation message names, when it names one."""
+    if ":" not in message:
+        return ""
+    head = message.split(":", 1)[0].strip()
+    return head if head and " " not in head else ""
+
+
+def _action_reply(request_id: str, result: Any) -> IntentReply:
+    """Wrap one controller's domain result in a UI-agnostic reply."""
+    if result is None:
+        return IntentReply(request_id=request_id, ok=True)
+    if isinstance(result, ActionResult):
+        payload = result.result
+        resources = tuple(result.resources)
+    elif isinstance(result, CommandResult):
+        payload = result
+        resources = ()
+    elif isinstance(result, Mapping):
+        payload = dict(result)
+        resources = ()
+    elif isinstance(result, (str, list, tuple)):
+        payload = result
+        resources = ()
+    else:
+        return IntentReply(
+            request_id=request_id,
+            ok=False,
+            error="controller returned an unsupported action result",
+            error_code="invalid_result",
+        )
+    if not isinstance(payload, (CommandResult, Mapping, list, tuple, str, int, float, bool, type(None))):
+        return IntentReply(
+            request_id=request_id,
+            ok=False,
+            error="controller returned an unsupported action result",
+            error_code="invalid_result",
+        )
+    return IntentReply(
+        request_id=request_id,
+        ok=True,
+        result=payload,
+        resources=resources,
+    )
+
+
 # --- builtin generic presentation controllers ---------------------------------
 
 
@@ -81,11 +129,10 @@ class NoticeController:
         status = {
             key: resource.spec.get(key, default)
             for key, default in (
-                ("tone", "info"),
+                ("level", "info"),
                 ("text", ""),
                 ("source", ""),
                 ("session", None),
-                ("placement", "inline"),
                 ("dismissed", False),
             )
         }
@@ -97,7 +144,7 @@ class NoticeController:
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del args
         if action != "dismiss":
             raise ActionRejected(f"unknown action {action!r} for a Notice")
@@ -129,11 +176,8 @@ class StatusItemController:
             key: resource.spec.get(key, default)
             for key, default in (
                 ("id", ""),
-                ("label", ""),
                 ("value", ""),
-                ("tone", "neutral"),
-                ("slot", "segment"),
-                ("order", 0),
+                ("active", True),
             )
         }
         await api.status(status)
@@ -144,7 +188,7 @@ class StatusItemController:
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del resource, args, api
         raise ActionRejected(f"StatusItem has no action {action!r}")
 
@@ -487,6 +531,7 @@ class ResourceRuntime(ResourceApi):
                     request_id=intent.request_id,
                     ok=False,
                     error="resource runtime is shutting down",
+                    error_code="unavailable",
                 )
             self._ensure_started_locked()
         await self._process_quarantine()
@@ -495,8 +540,29 @@ class ResourceRuntime(ResourceApi):
             return await self._apply_action(intent)
         try:
             commit = self._commit_intent(intent)
-        except (ResourceValidationError, ResourceConflict, ResourceNotFound) as exc:
-            return IntentReply(request_id=intent.request_id, ok=False, error=str(exc))
+        except ResourceValidationError as exc:
+            message = str(exc)
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error=message,
+                error_code="validation",
+                error_field=_error_field(message),
+            )
+        except ResourceConflict as exc:
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error=str(exc),
+                error_code="conflict",
+            )
+        except ResourceNotFound as exc:
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error=str(exc),
+                error_code="not_found",
+            )
         if commit is None:
             # Idempotent rewrite with identical spec: succeed without advancing
             # a version or causing any broadcast.
@@ -1219,6 +1285,7 @@ class ResourceRuntime(ResourceApi):
                     request_id=intent.request_id,
                     ok=False,
                     error=f"unknown resource kind {intent.kind!r}; known: {known}",
+                    error_code="unknown_kind",
                 )
             action = definition.action(intent.action)
             if action is None:
@@ -1226,6 +1293,7 @@ class ResourceRuntime(ResourceApi):
                     request_id=intent.request_id,
                     ok=False,
                     error=f"unknown action {intent.action!r} for {intent.kind!r}",
+                    error_code="unknown_action",
                 )
             controller = self._controllers.get(intent.kind)
             if controller is None:
@@ -1233,19 +1301,32 @@ class ResourceRuntime(ResourceApi):
                     request_id=intent.request_id,
                     ok=False,
                     error=f"no controller registered for resource kind {intent.kind!r}",
+                    error_code="no_controller",
                 )
             try:
                 args = validate_action_args(action, intent.args)
             except ResourceValidationError as exc:
-                return IntentReply(request_id=intent.request_id, ok=False, error=str(exc))
+                message = str(exc)
+                return IntentReply(
+                    request_id=intent.request_id,
+                    ok=False,
+                    error=message,
+                    error_code="validation",
+                    error_field=_error_field(message),
+                )
             if action.kind_level:
                 key = (intent.kind, intent.namespace, intent.name)
             else:
                 try:
                     namespace = self._namespace_for(definition, intent.namespace)
                 except ResourceValidationError as exc:
+                    message = str(exc)
                     return IntentReply(
-                        request_id=intent.request_id, ok=False, error=str(exc)
+                        request_id=intent.request_id,
+                        ok=False,
+                        error=message,
+                        error_code="validation",
+                        error_field=_error_field(message),
                     )
                 key = (intent.kind, namespace, intent.name)
             lock_key = intent.kind if action.kind_level else repr(key)
@@ -1259,12 +1340,14 @@ class ResourceRuntime(ResourceApi):
                 request_id=intent.request_id,
                 ok=False,
                 error="resource runtime is shutting down",
+                error_code="unavailable",
             )
         if not action.kind_level and target is None:
             return IntentReply(
                 request_id=intent.request_id,
                 ok=False,
                 error=f"resource {key[0]}/{key[1]}/{key[2]} not found",
+                error_code="not_found",
             )
         async with lock:
             if not action.kind_level:
@@ -1275,39 +1358,45 @@ class ResourceRuntime(ResourceApi):
                         request_id=intent.request_id,
                         ok=False,
                         error=f"resource {key[0]}/{key[1]}/{key[2]} not found",
+                        error_code="not_found",
                     )
             api = _ReconcileApi(self, target or _empty_resource(intent.kind), definition)
             try:
                 result = await controller.on_action(target, action.name, args, api)
             except ActionRejected as exc:
                 return IntentReply(
-                    request_id=intent.request_id, ok=False, error=str(exc)
+                    request_id=intent.request_id,
+                    ok=False,
+                    error=str(exc),
+                    error_code="rejected",
+                )
+            except ResourceValidationError as exc:
+                message = str(exc)
+                return IntentReply(
+                    request_id=intent.request_id,
+                    ok=False,
+                    error=message,
+                    error_code="validation",
+                    error_field=_error_field(message),
+                )
+            except ResourceConflict as exc:
+                return IntentReply(
+                    request_id=intent.request_id,
+                    ok=False,
+                    error=str(exc),
+                    error_code="conflict",
                 )
             except anyio.get_cancelled_exc_class():
                 raise
             except Exception as exc:
                 self._emit_error(exc)
                 return IntentReply(
-                    request_id=intent.request_id, ok=False, error=str(exc)
+                    request_id=intent.request_id,
+                    ok=False,
+                    error=str(exc),
+                    error_code="internal",
                 )
-        notice = ""
-        view: ViewRef | None = None
-        if isinstance(result, str):
-            notice = result
-        elif isinstance(result, ViewRef):
-            view = result
-        elif result is not None:
-            return IntentReply(
-                request_id=intent.request_id,
-                ok=False,
-                error="controller returned an unsupported action result",
-            )
-        return IntentReply(
-            request_id=intent.request_id,
-            ok=True,
-            notice=notice,
-            view=view,
-        )
+        return _action_reply(intent.request_id, result)
 
     async def _run_on_deleted(
         self, controller: ResourceController, resource: Resource

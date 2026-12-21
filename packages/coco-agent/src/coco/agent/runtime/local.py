@@ -50,11 +50,9 @@ class LocalRuntimePort:
         self,
         ref: RuntimeRef,
         bridge: Bridge,
-        front: str = "gui",
     ) -> None:
         self._ref = ref
         self._bridge = bridge
-        self._front = front
         self._thread: threading.Thread | None = None
         self._started = threading.Event()
         self._closed = threading.Event()
@@ -249,13 +247,8 @@ class LocalRuntimeHost:
     def __init__(
         self,
         view_factory: Callable[[RuntimeRef, LocalRuntimePort], RuntimeView],
-        *,
-        front: str = "gui",
-        capabilities: Any | None = None,
     ) -> None:
         self._view_factory = view_factory
-        self._front = front
-        self._capabilities = capabilities
         self._ports: dict[str, LocalRuntimePort] = {}
         self._lock = threading.Lock()
 
@@ -287,7 +280,7 @@ class LocalRuntimeHost:
             session=resume,
         )
         bridge = Bridge()
-        port = LocalRuntimePort(ref, bridge, front=self._front)
+        port = LocalRuntimePort(ref, bridge)
         view = self._view_factory(ref, port)
         plugin = RuntimeFrontHost(
             ref,
@@ -295,8 +288,6 @@ class LocalRuntimeHost:
             bridge,
             emit_event=port._emit,
             on_snapshot=port._set_snapshot,
-            front=self._front,
-            capabilities=self._capabilities,
         )
         extra = dict(request.extra)
         listed = set(extra)

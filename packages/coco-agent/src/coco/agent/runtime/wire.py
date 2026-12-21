@@ -1,18 +1,19 @@
 """Wire helpers for the process runtime host.
 
-Frames are newline-delimited UTF-8 JSON objects.  The runtime's semantic view
-calls travel as ``view`` frames; the daemon and client share the small codec
-here so both sides speak the same vocabulary without importing a toolkit.
+Frames are newline-delimited UTF-8 JSON objects. The protocol is versioned and
+UI-agnostic: definitions carry field schemas and action input schemas only,
+resources cross as plain metadata/spec/status data, and action replies carry
+domain results and resource references. Views, UI node trees and UI
+capability descriptors never enter the wire.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import msgspec
-from collections.abc import Mapping
-from types import MappingProxyType
 
 from coco.api.assembly import ProjectRef
 from coco.api.front import FrontSnapshot, RuntimeRef
@@ -20,7 +21,7 @@ from coco.api.models import Event, ImagePart, Message
 from coco.api.resources import (
     MISSING,
     ActionSpec,
-    Condition,
+    CommandResult,
     FieldSpec,
     IntentReply,
     ObjectMeta,
@@ -28,14 +29,12 @@ from coco.api.resources import (
     ResourceDefinition,
     ResourceEvent,
     ResourceIntent,
+    ResourceRef,
     SchemaSpec,
-    ViewRef,
-    ViewSpec,
 )
 from coco.api.tasks import TaskInfo
-from coco.api.ui import UiCapabilities, UiCode, UiDiff, UiImage, UiText
 
-WIRE_VERSION = 1
+WIRE_VERSION = 2
 
 
 def encode_frame(kind: str, **fields: Any) -> bytes:
@@ -79,28 +78,10 @@ def encode_snapshot(snapshot: FrontSnapshot) -> Any:
             "profile": snapshot.ref.profile,
             "session": snapshot.ref.session,
         }
-    caps = snapshot.capabilities
-    capabilities = (
-        None
-        if caps is None
-        else {
-            "front": caps.front,
-            "nodes": sorted(caps.nodes),
-            "mouse": caps.mouse,
-            "modal": caps.modal,
-        }
-    )
     return {
         "ref": ref,
-        "front": snapshot.front,
-        "capabilities": capabilities,
-        "labels": dict(snapshot.labels),
-        "selection": snapshot.selection,
         "error": snapshot.error,
         "notice": snapshot.notice,
-        "commands": [list(pair) for pair in snapshot.commands],
-        "status_left": list(snapshot.status_left),
-        "status_right": list(snapshot.status_right),
         "tasks": [msgspec.to_builtins(task) for task in snapshot.tasks],
         "context_window": snapshot.context_window,
         "definitions": [encode_definition(item) for item in snapshot.definitions],
@@ -127,17 +108,6 @@ def decode_snapshot(data: Any) -> FrontSnapshot:
             profile=str(ref_raw.get("profile", "")),
             session=ref_raw.get("session"),
         )
-    caps_raw = raw.get("capabilities")
-    capabilities = (
-        UiCapabilities(
-            front=str(caps_raw.get("front", "")),
-            nodes=frozenset(caps_raw.get("nodes") or ()),
-            mouse=bool(caps_raw.get("mouse", False)),
-            modal=bool(caps_raw.get("modal", False)),
-        )
-        if isinstance(caps_raw, dict)
-        else None
-    )
     tasks = tuple(msgspec.convert(item, TaskInfo) for item in (raw.get("tasks") or ()))
     raw_window = raw.get("context_window")
     context_window = (
@@ -149,15 +119,8 @@ def decode_snapshot(data: Any) -> FrontSnapshot:
     )
     return FrontSnapshot(
         ref=ref,
-        front=str(raw.get("front", "")),
-        capabilities=capabilities,
-        labels=dict(raw.get("labels") or {}),
-        selection=raw.get("selection"),
         error=raw.get("error"),
         notice=raw.get("notice"),
-        commands=tuple((str(pair[0]), str(pair[1])) for pair in (raw.get("commands") or ())),
-        status_left=tuple(raw.get("status_left") or ("model", "review")),
-        status_right=tuple(raw.get("status_right") or ("ctx", "tok", "state")),
         tasks=tasks,
         context_window=context_window,
         definitions=tuple(
@@ -172,22 +135,6 @@ def encode_event(event: Event) -> Any:
 
 def decode_event(data: Any) -> Event:
     return msgspec.convert(data, Event)
-
-
-def _decode_node(data: Any) -> Any:
-    if not isinstance(data, dict):
-        return UiText(str(data))
-    if "alt" in data:
-        return UiImage(path=str(data.get("path", "")), alt=str(data.get("alt", "")), mime=str(data.get("mime", "")))
-    if "patch" in data:
-        return UiDiff(patch=str(data.get("patch", "")), path=str(data.get("path", "")))
-    if "language" in data:
-        return UiCode(text=str(data.get("text", "")), language=str(data.get("language", "")))
-    return UiText(
-        text=str(data.get("text", "")),
-        format=cast(Any, data.get("format", "plain")),
-        tone=cast(Any, data.get("tone", "neutral")),
-    )
 
 
 def decode_args(method: str, args: list[Any]) -> tuple[Any, ...]:
@@ -215,24 +162,7 @@ def decode_args(method: str, args: list[Any]) -> tuple[Any, ...]:
 
 
 def _encode_value(value: Any) -> Any:
-    if isinstance(value, UiText):
-        return {
-            "$node": "text",
-            "text": value.text,
-            "format": value.format,
-            "tone": value.tone,
-        }
-    if isinstance(value, UiCode):
-        return {"$node": "code", "text": value.text, "language": value.language}
-    if isinstance(value, UiDiff):
-        return {"$node": "diff", "patch": value.patch, "path": value.path}
-    if isinstance(value, UiImage):
-        return {
-            "$node": "image",
-            "path": value.path,
-            "alt": value.alt,
-            "mime": value.mime,
-        }
+    """Encode plain resource data; only JSON containers and scalars cross."""
     if isinstance(value, Mapping):
         return {str(key): _encode_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -242,26 +172,54 @@ def _encode_value(value: Any) -> Any:
 
 def _decode_value(value: Any) -> Any:
     if isinstance(value, Mapping):
-        tag = value.get("$node")
-        if tag == "text":
-            return UiText(
-                str(value.get("text", "")),
-                format=value.get("format", "plain"),
-                tone=value.get("tone", "neutral"),
-            )
-        if tag == "code":
-            return UiCode(str(value.get("text", "")), str(value.get("language", "")))
-        if tag == "diff":
-            return UiDiff(str(value.get("patch", "")), str(value.get("path", "")))
-        if tag == "image":
-            return UiImage(
-                str(value.get("path", "")),
-                str(value.get("alt", "")),
-                str(value.get("mime", "")),
-            )
         return {str(key): _decode_value(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_decode_value(item) for item in value]
+    return value
+
+
+def _encode_ref(ref: ResourceRef) -> Any:
+    return {"kind": ref.kind, "namespace": ref.namespace, "name": ref.name}
+
+
+def _decode_ref(data: Any) -> ResourceRef:
+    raw = dict(data or {})
+    return ResourceRef(
+        kind=str(raw.get("kind", "")),
+        namespace=str(raw.get("namespace", "")),
+        name=str(raw.get("name", "")),
+    )
+
+
+def _encode_payload(value: Any) -> Any:
+    if isinstance(value, CommandResult):
+        return {
+            "$type": "command_result",
+            "level": value.level,
+            "text": value.text,
+        }
+    if isinstance(value, ResourceRef):
+        return {"$type": "resource_ref", **_encode_ref(value)}
+    if isinstance(value, Mapping):
+        return {str(key): _encode_payload(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_payload(item) for item in value]
+    return value
+
+
+def _decode_payload(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        tag = value.get("$type")
+        if tag == "command_result":
+            return CommandResult(
+                level=value.get("level", "info"),
+                text=str(value.get("text", "")),
+            )
+        if tag == "resource_ref":
+            return _decode_ref(value)
+        return {str(key): _decode_payload(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode_payload(item) for item in value]
     return value
 
 
@@ -308,34 +266,6 @@ def _decode_field(data: Any) -> FieldSpec:
     )
 
 
-def _freeze(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        tag = value.get("$condition")
-        if tag is not None:
-            raw = dict(tag)
-            return Condition(
-                path=str(raw["path"]),
-                equals=_decode_value(raw["equals"]) if "equals" in raw else MISSING,
-            )
-        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
-    if isinstance(value, list):
-        return tuple(_freeze(item) for item in value)
-    return value
-
-
-def _encode_config(value: Any) -> Any:
-    if isinstance(value, Condition):
-        data = {"path": value.path}
-        if value.equals is not MISSING:
-            data["equals"] = _encode_value(value.equals)
-        return {"$condition": data}
-    if isinstance(value, Mapping):
-        return {str(key): _encode_config(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_encode_config(item) for item in value]
-    return _encode_value(value)
-
-
 def encode_definition(definition: ResourceDefinition) -> Any:
     return {
         "owner": definition.owner,
@@ -346,23 +276,11 @@ def encode_definition(definition: ResourceDefinition) -> Any:
             "spec": [_encode_field(item) for item in definition.schema.spec],
             "status": [_encode_field(item) for item in definition.schema.status],
         },
-        "views": [
-            {
-                "name": view.name,
-                "surface": view.surface,
-                "component": view.component,
-                "config": _encode_config(view.config),
-            }
-            for view in definition.views
-        ],
         "actions": [
             {
                 "name": action.name,
-                "label": action.label,
-                "tone": action.tone,
-                "key": action.key,
                 "kind_level": action.kind_level,
-                "args": _encode_value(action.args),
+                "args": _encode_value(dict(action.args)),
                 "input": [_encode_field(item) for item in action.input],
             }
             for action in definition.actions
@@ -386,26 +304,12 @@ def decode_definition(data: Any) -> ResourceDefinition:
             spec=tuple(_decode_field(item) for item in schema_raw.get("spec", ())),
             status=tuple(_decode_field(item) for item in schema_raw.get("status", ())),
         ),
-        views=tuple(
-            ViewSpec(
-                name=str(view["name"]),
-                surface=view["surface"],
-                component=view["component"],
-                config=_freeze(view.get("config") or {}),
-            )
-            for view in raw.get("views", ())
-        ),
         actions=tuple(
             ActionSpec(
                 name=str(action["name"]),
-                label=str(action.get("label", "")),
-                tone=action.get("tone", "neutral"),
-                key=str(action.get("key", "")),
                 kind_level=bool(action.get("kind_level", False)),
-                args=_freeze(_decode_value(action.get("args") or {})),
-                input=tuple(
-                    _decode_field(item) for item in action.get("input", ())
-                ),
+                args=_decode_value(action.get("args") or {}),
+                input=tuple(_decode_field(item) for item in action.get("input", ())),
             )
             for action in raw.get("actions", ())
         ),
@@ -438,6 +342,8 @@ def encode_resource(resource: Resource) -> Any:
 
 
 def decode_resource(data: Any) -> Resource:
+    from types import MappingProxyType
+
     raw = dict(data)
     meta_raw = dict(raw.get("metadata") or {})
     return Resource(
@@ -506,34 +412,15 @@ def decode_intent(data: Any) -> ResourceIntent:
     )
 
 
-def encode_view_ref(ref: ViewRef) -> Any:
-    return {
-        "kind": ref.kind,
-        "view": ref.view,
-        "namespace": ref.namespace,
-        "name": ref.name,
-        "payload": _encode_value(dict(ref.payload)),
-    }
-
-
-def decode_view_ref(data: Any) -> ViewRef:
-    raw = dict(data)
-    return ViewRef(
-        kind=str(raw["kind"]),
-        view=str(raw["view"]),
-        namespace=str(raw.get("namespace", "")),
-        name=str(raw.get("name", "")),
-        payload=MappingProxyType(dict(_decode_value(raw.get("payload") or {}))),
-    )
-
-
 def encode_intent_reply(reply: IntentReply) -> Any:
     return {
         "request_id": reply.request_id,
         "ok": reply.ok,
         "error": reply.error,
-        "notice": reply.notice,
-        "view": encode_view_ref(reply.view) if reply.view is not None else None,
+        "error_code": reply.error_code,
+        "error_field": reply.error_field,
+        "result": _encode_payload(reply.result),
+        "resources": [_encode_ref(item) for item in reply.resources],
     }
 
 
@@ -543,8 +430,10 @@ def decode_intent_reply(data: Any) -> IntentReply:
         request_id=str(raw.get("request_id", "")),
         ok=bool(raw.get("ok", False)),
         error=str(raw.get("error", "")),
-        notice=str(raw.get("notice", "")),
-        view=(
-            decode_view_ref(raw["view"]) if raw.get("view") is not None else None
+        error_code=str(raw.get("error_code", "")),
+        error_field=str(raw.get("error_field", "")),
+        result=_decode_payload(raw.get("result")),
+        resources=tuple(
+            _decode_ref(item) for item in (raw.get("resources") or ())
         ),
     )

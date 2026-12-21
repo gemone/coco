@@ -83,7 +83,7 @@ async def _main() -> None:
     def view_factory(ref: RuntimeRef, port: LocalRuntimePort) -> RuntimeView:
         return cast(RuntimeView, WireView(ref.runtime))
 
-    host = LocalRuntimeHost(view_factory, front="gui")
+    host = LocalRuntimeHost(view_factory)
     ports: dict[str, LocalRuntimePort] = {}
     tasks: set[asyncio.Task[Any]] = set()
 

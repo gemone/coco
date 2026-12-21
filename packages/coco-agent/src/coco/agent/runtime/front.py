@@ -15,8 +15,7 @@ from typing import ClassVar, Protocol
 
 import anyio
 from coco.agent.bridge import Bridge
-from coco.agent.front import FrontHost, FrontMode, event_actions
-from coco.agent.uiconfig import status_layout
+from coco.agent.front import FrontHost, event_actions
 from coco.api.context import Context
 from coco.api.front import FrontEvent, FrontSnapshot, RuntimeRef
 from coco.api.models import Event, Message
@@ -30,7 +29,6 @@ from coco.api.resources import (
     ResourceWatch,
 )
 from coco.api.tasks import TASK_EVENT_KINDS, BackgroundTasks
-from coco.api.ui import UiCapabilities
 
 
 class RuntimeView(Protocol):
@@ -86,7 +84,6 @@ class RuntimeFrontHost(FrontHost):
     attention state and forward events to other consumers.
     """
 
-    front: ClassVar[FrontMode] = "gui"
     interactive = True
 
     def __init__(
@@ -97,8 +94,6 @@ class RuntimeFrontHost(FrontHost):
         *,
         emit_event: Callable[[FrontEvent], None] | None = None,
         on_snapshot: Callable[[FrontSnapshot], None] | None = None,
-        front: str = "gui",
-        capabilities: UiCapabilities | None = None,
     ) -> None:
         super().__init__()
         self._ref = ref
@@ -106,8 +101,6 @@ class RuntimeFrontHost(FrontHost):
         self._bridge = bridge
         self._emit_event = emit_event
         self._on_snapshot = on_snapshot
-        self._front_id = front
-        self._capabilities = capabilities
         self._session_id = ref.session
         self.snapshot: FrontSnapshot | None = None
         self._app = view
@@ -116,11 +109,6 @@ class RuntimeFrontHost(FrontHost):
 
     def _snapshot(self, ctx: Context) -> FrontSnapshot:
         front = self._front(ctx)
-        commands = tuple(self._commands(ctx))
-        try:
-            left, right, _ = status_layout()
-        except Exception:
-            left, right = ("model", "review"), ("ctx", "tok", "state")
         tasks: tuple[object, ...] = ()
         service = ctx.try_select(BackgroundTasks)
         if service is not None:
@@ -130,15 +118,8 @@ class RuntimeFrontHost(FrontHost):
                 tasks = ()
         return FrontSnapshot(
             ref=self._ref,
-            front=self._front_id,
-            capabilities=self._capabilities,
-            labels=front.labels,
-            selection=front.selection,
             error=front.error,
             notice=front.notice,
-            commands=commands,
-            status_left=tuple(left),
-            status_right=tuple(right),
             tasks=tasks,
             context_window=front.context_window,
             definitions=ctx.resource_definitions(),
