@@ -379,7 +379,7 @@ def _package_dir(owner: str, cls: type) -> Path:
 
 def _resolve_inside(owner: str, base: Path, relative: str) -> Path:
     raw = Path(relative)
-    if raw.is_absolute() or raw.drive:
+    if raw.is_absolute() or raw.drive or raw.root:
         raise ContractViolation(
             f"plugin {owner!r}: resource path {relative!r} must be relative to the plugin package"
         )
@@ -400,7 +400,8 @@ def _load_resource_files(
     paths: list[Path] = []
     seen_paths: set[Path] = set()
     for pattern in patterns:
-        if Path(pattern).is_absolute() or Path(pattern).drive:
+        raw_pattern = Path(pattern)
+        if raw_pattern.is_absolute() or raw_pattern.drive or raw_pattern.root:
             raise ContractViolation(
                 f"plugin {owner!r}: resource file pattern {pattern!r} must be relative"
             )

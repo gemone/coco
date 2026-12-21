@@ -5292,7 +5292,8 @@ async def test_front_local_state_never_enters_resources_or_intents(tmp_path):
     assert controller.inbox_views() == ()
     snapshot = controller.workspace.snapshot()
     assert snapshot["root"]["type"] in ("pane", "split")
-    assert str(source.resolve()) in repr(snapshot)
+    expected_path = str(source.resolve())
+    assert expected_path.replace("\\", "\\\\") in repr(snapshot)
     assert controller.views[rid].state.draft == "unsubmitted draft"
     assert editor.buffer.dirty is True
 
