@@ -1,8 +1,8 @@
-"""Resource views replace the old panels: definitions, projections and intents.
+"""Resource views live in UI manifests: projection and action intents.
 
-A front no longer registers panels or tool views; it projects contract views
-from the definitions and sends ``ResourceIntent`` values back. These tests
-cover the functional surfaces the old panel tests named: approval bar,
+A front no longer registers panels or tool views; each UI distribution maps
+resource kinds and fields to its own layouts, labels and key hints. These
+tests cover the functional surfaces the old panel tests named: approval bar,
 session/model/profile/command pickers, task and usage status.
 """
 
@@ -13,28 +13,24 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
-from conftest import TEST_PROFILE, entry
 
 from coco.agent.front_kernel import FrontKernel
 from coco.agent.loop import AgentLoop
+from coco.agent.presentation import ProjectionContext, project
+from coco.agent.tui_presentation import TUI_MANIFEST
 from coco.agent.tui_render import (
     list_rows,
+    plain_text,
     render_bar,
     render_form,
-    plain_text,
     render_inbox,
     render_list,
 )
 from coco.api.assembly import PluginSource
-from coco.api.front import (
-    DefinitionFrame,
-    FrontSnapshot,
-    ResourceSnapshotFrame,
-    ViewRefFrame,
-)
-from coco.api.resources import ObjectMeta, Resource, ResourceIntent, ViewRef, project
-from coco.api.ui import UiCapabilities, UiText
+from coco.api.front import DefinitionFrame, ResourceSnapshotFrame
+from coco.api.resources import ObjectMeta, Resource, ResourceIntent
 from coco.core.resources.definitions import load_plugin_resources
+from coco.flet.presentation import FLET_MANIFEST
 from coco.sessions import SessionStore
 from coco.tools.builtin import CodingTools
 
@@ -75,6 +71,16 @@ def _resource(
     )
 
 
+def _view(definition: Any, resources: list[Resource], surface: str, view: str) -> Any:
+    context = ProjectionContext()
+    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
+        views = project(manifest, definition, resources, context)
+        found = next(item for item in views if item.view == view)
+        assert found.surface == surface
+        return found
+    raise AssertionError("unreachable")
+
+
 def test_old_panel_module_and_contracts_are_retired():
     assert importlib.util.find_spec("coco.agent.panels") is None
     from coco.agent.front import FrontHost
@@ -83,19 +89,35 @@ def test_old_panel_module_and_contracts_are_retired():
     assert not hasattr(FrontHost, "_open_panel")
 
 
-def test_functional_surfaces_are_declared_in_definitions():
+def test_functional_surfaces_are_declared_in_ui_manifests():
     definitions = _definitions()
-    by_kind = {definition.kind: definition for definition in definitions}
-    assert by_kind["Approval"].view("bar") is not None
-    assert by_kind["Approval"].view("inbox") is not None
-    assert by_kind["Session"].view("list").surface == "overlay"
-    assert by_kind["Model"].view("overlay").surface == "overlay"
-    assert by_kind["Profile"].view("overlay").surface == "overlay"
-    assert by_kind["Command"].view("overlay").surface == "overlay"
-    assert by_kind["Task"].view("inbox") is not None
-    assert by_kind["SessionUsage"].view("inspector") is not None
-    assert any(view.surface == "status" for view in by_kind["SessionUsage"].views)
-    assert any(view.surface == "status" for view in by_kind["Turn"].views)
+    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
+        for definition in definitions:
+            assert not hasattr(definition, "views")
+        approval = _definition(definitions, "Approval")
+        assert {item.name for item in manifest.views_for(approval.type)} >= {
+            "bar",
+            "inbox",
+            "inspector",
+        }
+        session = _definition(definitions, "Session")
+        assert any(
+            item.name == "list" and item.surface == "overlay"
+            for item in manifest.views_for(session.type)
+        )
+        for kind in ("Model", "Profile", "Command"):
+            definition = _definition(definitions, kind)
+            assert any(
+                item.name == "overlay" and item.surface == "overlay"
+                for item in manifest.views_for(definition.type)
+            )
+        task = _definition(definitions, "Task")
+        assert any(item.surface == "inbox" for item in manifest.views_for(task.type))
+        usage = _definition(definitions, "SessionUsage")
+        assert any(item.surface == "inspector" for item in manifest.views_for(usage.type))
+        assert any(item.surface == "status" for item in manifest.views_for(usage.type))
+        turn = _definition(definitions, "Turn")
+        assert any(item.surface == "status" for item in manifest.views_for(turn.type))
 
 
 def test_approval_bar_and_inbox_project_for_the_generic_renderer():
@@ -109,13 +131,13 @@ def test_approval_bar_and_inbox_project_for_the_generic_renderer():
             "session": "s1",
             "call": "c1",
             "tool": "write_file",
-            "preview": (UiText("write a.py"),),
+            "preview": "write a.py",
             "facts": {"cwd": "/w", "read_only": False},
             "question": "write a.py?",
         },
         status={"decision": "pending"},
     )
-    kernel = FrontKernel(UiCapabilities(front="tui"))
+    kernel = FrontKernel()
     kernel.apply_definitions(
         DefinitionFrame(runtime="r1", definitions=definitions)
     )
@@ -129,6 +151,11 @@ def test_approval_bar_and_inbox_project_for_the_generic_renderer():
     )
     bar = kernel.views(runtime="r1", surface="bar", kind=approval.type)[0]
     assert [action["name"] for action in bar.data["actions"]] == [
+        "allow",
+        "deny",
+        "always",
+    ]
+    assert [action["label"] for action in bar.data["actions"]] == [
         "allow",
         "deny",
         "always",
@@ -149,7 +176,7 @@ def test_approval_bar_and_inbox_project_for_the_generic_renderer():
 
 def test_session_model_profile_and_command_lists_project_as_overlays():
     definitions = _definitions()
-    kernel = FrontKernel(UiCapabilities(front="tui"))
+    kernel = FrontKernel()
     kernel.apply_definitions(
         DefinitionFrame(runtime="r1", definitions=definitions)
     )
@@ -213,7 +240,6 @@ def test_session_model_profile_and_command_lists_project_as_overlays():
     assert [row.name for row in list_rows(profile_view.view)] == ["code"]
     assert [row.name for row in list_rows(command_view.view)] == ["demo"]
     assert render_list(model_view.view) is not None
-    # Context is derived from resources: Session.status.model + Profile.current.
     context = kernel.context("r1")
     assert context.model == "local/fast"
     assert context.profile == "code"
@@ -222,7 +248,7 @@ def test_session_model_profile_and_command_lists_project_as_overlays():
 
 def test_action_form_projects_input_schema_generically():
     definitions = _definitions()
-    kernel = FrontKernel(UiCapabilities(front="tui"))
+    kernel = FrontKernel()
     kernel.apply_definitions(
         DefinitionFrame(runtime="r1", definitions=definitions)
     )
@@ -245,27 +271,7 @@ def test_action_form_projects_input_schema_generically():
     )
     assert rename is not None
     assert [field["name"] for field in rename.view.data["fields"]] == ["title"]
-
-
-def test_view_ref_resolves_to_the_projected_overlay():
-    definitions = _definitions()
-    kernel = FrontKernel(UiCapabilities(front="tui"))
-    kernel.apply_definitions(
-        DefinitionFrame(runtime="r1", definitions=definitions)
-    )
-    model = _definition(definitions, "Model")
-    kernel.apply_snapshot(
-        ResourceSnapshotFrame(runtime="r1", resources=(), resource_version=0)
-    )
-    resolved = kernel.resolve_view_ref(
-        ViewRefFrame(
-            runtime="r1",
-            view=ViewRef(kind=model.type, view="overlay"),
-        )
-    )
-    assert resolved is not None
-    assert resolved.view.view == "overlay"
-    assert resolved.identity == f"r1:{model.type}/overlay"
-    assert kernel.resolve_view_ref(
-        ViewRefFrame(runtime="r1", view=ViewRef(kind="nope/K", view="overlay"))
-    ) is None
+    spec = kernel.action_spec("r1", provider.type, "add-provider")
+    assert spec is not None and spec["kind_level"] is True
+    assert spec["label"] == "add provider"
+    assert kernel.action_spec("r1", provider.type, "nope") is None

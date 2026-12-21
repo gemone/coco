@@ -15,10 +15,10 @@ import pytest
 from coco.api.errors import MigrationError, ResourceConflict
 from coco.api.models import Event, EventKind
 from coco.api.resources import (
+    ActionResult,
     Resource,
     ResourceController,
     ResourceIntent,
-    ViewRef,
 )
 from coco.core.discovery import PluginSource
 from coco.core.resources.definitions import (
@@ -48,7 +48,6 @@ spec:
   stage: {type: text, default: ""}
 status:
   ok: {type: bool, default: false}
-views: {}
 actions: {}
 """
 
@@ -59,7 +58,6 @@ retention: durable
 spec:
   old_stage: {type: text, default: ""}
 status: {}
-views: {}
 actions: {}
 """
 
@@ -324,7 +322,7 @@ async def test_quarantine_row_can_be_repaired_or_deleted_by_controller_migrate(t
             action: str,
             args: Mapping[str, Any],
             api: Any,
-        ) -> str | ViewRef | None:
+        ) -> ActionResult | None:
             del resource, action, args, api
             return None
 

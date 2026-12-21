@@ -8,7 +8,6 @@ does not know declines to the front's generic rail.
 """
 
 import pytest
-from coco.api.ui import UiText
 from coco.tools.views import ToolDisplay, ToolDisplaySpec, ToolDisplays, WebViews
 
 VIEWS = ToolDisplays()
@@ -490,7 +489,6 @@ def test_tool_display_is_neutral_data_for_the_tool_call_projection():
         failed=False,
         duration=0.2,
         syntax="text",
-        content=(UiText("content"),),
     )
 
     class Hook:
@@ -505,7 +503,7 @@ def test_tool_display_is_neutral_data_for_the_tool_call_projection():
     assert status["headline"] == "x"
     assert status["meta"] == "read"
     assert status["detail"] == "1 line"
-    assert status["body"] == (UiText("content"),)
+    assert status["body"] == "content"
     assert status["failed"] is False
     assert status["duration"] == 0.2
     assert status["syntax"] == "text"
@@ -516,8 +514,6 @@ def test_tool_display_projects_body_and_syntax_without_content():
     from typing import Any, cast
 
     from coco.agent.resources import AgentProjection
-    from coco.api.ui import UiDiff
-
     display = ToolDisplay(headline="cmd", meta="exit 0", body="out", syntax="diff")
 
     class Hook:
@@ -531,7 +527,7 @@ def test_tool_display_projects_body_and_syntax_without_content():
     )
     assert status["headline"] == "cmd"
     assert status["meta"] == "exit 0"
-    assert status["body"] == (UiDiff("out"),)
+    assert status["body"] == "out"
     assert status["duration"] == 0.4
 
 

@@ -25,16 +25,16 @@ from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.api.models import Event
 from coco.api.plugin import Plugin
+from coco.agent.presentation import ProjectionContext, project
+from coco.agent.tui_presentation import TUI_MANIFEST
+from coco.flet.presentation import FLET_MANIFEST
 from coco.api.resources import (
     ObjectMeta,
-    ProjectionContext,
     Resource,
     ResourceDefinition,
     ResourceEvent,
     ResourceIntent,
-    project,
 )
-from coco.api.ui import UiCapabilities
 from coco.core.bus import EventBus
 from coco.core.paths import config_file
 from coco.core.resolve import solve
@@ -105,18 +105,24 @@ def test_catalog_definitions_match_the_prd_table():
     for kind in ("Model", "Provider", "Profile", "Command"):
         definition = defs[kind]
         assert (definition.scope, definition.retention) == ("assembly", "ephemeral")
-        assert any(view.surface == "overlay" for view in definition.views)
+        assert not hasattr(definition, "views")
+        assert any(
+            view.surface == "overlay"
+            for view in TUI_MANIFEST.views_for(definition.type)
+        )
     model = defs["Model"]
     assert {
         "provider",
         "name",
         "wire_id",
-        "label",
         "type",
         "params",
         "meta",
     } <= {field.name for field in model.schema.spec}
-    assert any(view.surface == "status" for view in model.views)
+    assert any(
+        view.surface == "status"
+        for view in FLET_MANIFEST.views_for(model.type)
+    )
     assert {action.name for action in model.actions} == {"select", "set-effort"}
     select = model.action("select")
     assert select is not None
@@ -184,12 +190,8 @@ def test_catalog_views_project_deterministically():
         },
     )
     context = ProjectionContext(session="s1", model="local/fast", profile="default")
-    tui = project(
-        defs["Model"], [model], UiCapabilities(front="tui"), context
-    )
-    gui = project(
-        defs["Model"], [model], UiCapabilities(front="gui"), context
-    )
+    tui = project(TUI_MANIFEST, defs["Model"], [model], context)
+    gui = project(FLET_MANIFEST, defs["Model"], [model], context)
     assert tui == gui
     by_surface = {view.surface: view for view in tui}
     assert by_surface["overlay"].component == "list"
@@ -213,9 +215,9 @@ def test_catalog_views_project_deterministically():
         ),
     ]
     projected = project(
+        TUI_MANIFEST,
         defs["Profile"],
         profiles,
-        UiCapabilities(front="tui"),
         ProjectionContext(profile="code"),
     )[0]
     rows = projected.data["rows"]
@@ -297,7 +299,6 @@ async def test_catalog_resources_project_config_and_commands(homes):
         assert model.spec["provider"] == "local"
         assert model.spec["name"] == "fast"
         assert model.spec["wire_id"] == "echo-1"
-        assert model.spec["label"] == "local / fast (echo-1)"
         assert model.spec["type"] == "echo"
         assert model.spec["params"] == {}
         assert model.spec["meta"] == {}
@@ -378,7 +379,7 @@ async def test_model_select_and_set_effort_write_state_and_config(homes):
                 args={"session": "s1"},
             )
         )
-        assert reply.ok and "selected local/fast" in reply.notice
+        assert reply.ok and reply.result == {"model": "local/fast", "selected": True}
         assert state.read_selection() == "local/fast"
         await bus.drain()
         events = [event for event in seen if event.kind == MODEL_SELECTED]
@@ -397,7 +398,7 @@ async def test_model_select_and_set_effort_write_state_and_config(homes):
                 args={"level": "high"},
             )
         )
-        assert reply.ok and "reasoning_effort high" in reply.notice
+        assert reply.ok and reply.result == {"model": "local/fast", "reasoning_effort": "high"}
         raw = read_yaml(config_file(), what="configuration")
         assert raw["provider"]["local"]["model"]["fast"]["params"] == {
             "reasoning_effort": "high"
@@ -416,7 +417,7 @@ async def test_model_select_and_set_effort_write_state_and_config(homes):
                 args={"level": "-"},
             )
         )
-        assert clear.ok and "reasoning_effort unset" in clear.notice
+        assert clear.ok and clear.result["reasoning_effort"] == "unset"
         raw = read_yaml(config_file(), what="configuration")
         assert "params" not in raw["provider"]["local"]["model"]["fast"]
         # Schema rejects an empty level before the controller runs.
@@ -470,7 +471,7 @@ async def test_provider_add_model_and_add_provider_write_config(homes):
                 },
             )
         )
-        assert reply.ok and "local/slow" in reply.notice
+        assert reply.ok and reply.result["model"] == "local/slow"
         raw = read_yaml(config_file(), what="configuration")
         assert raw["provider"]["local"]["model"]["slow"] == {
             "id": "echo-2",
@@ -538,7 +539,7 @@ async def test_provider_add_model_and_add_provider_write_config(homes):
                 },
             )
         )
-        assert reply.ok and "extra/m1" in reply.notice
+        assert reply.ok and reply.result["model"] == "extra/m1"
         raw = read_yaml(config_file(), what="configuration")
         assert raw["provider"]["extra"] == {
             "type": "openai",
@@ -623,7 +624,7 @@ async def test_profile_select_updates_current_and_config(homes):
                 action="select",
             )
         )
-        assert reply.ok and "selected profile" in reply.notice
+        assert reply.ok and reply.result["profile"] == selected
         raw = read_yaml(config_file(), what="configuration")
         assert raw["core"]["profile"] == selected
         await wait_until(
@@ -686,7 +687,7 @@ async def test_command_invoke_runs_plugin_and_forwards_runtime_commands(homes):
                 args={"arguments": "hello world"},
             )
         )
-        assert reply.ok and reply.notice == "demo:hello world"
+        assert reply.ok and reply.result.text == "demo:hello world"
 
         runtime = await ctx.apply_resource_intent(
             ResourceIntent(

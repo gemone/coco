@@ -1,190 +1,133 @@
-"""The display vocabulary: node primitives and capability negotiation.
+"""The contract surface keeps resource/field/action contracts and nothing UI.
 
-The contract surface keeps only the shared node vocabulary (``UiRole``,
-``UiTone``, ``UiNode`` types) and the capability primitives fronts use to
-negotiate them. The old panel, tool-view, gate and console contracts have
-retired: plugins describe state as resources and fronts render projected
-views.
+All presentation vocabulary — view specs, projected views, view references,
+UI node trees and capability descriptors — has moved to the UI side. The
+contract itself is field-only and transportable.
 """
 
+from __future__ import annotations
+
+import importlib.util
 from dataclasses import FrozenInstanceError, fields
 from typing import get_args
 
+import pytest
+
 import coco.api as api
 import coco.api.front as front
-import coco.api.ui as ui
-import pytest
+import coco.api.resources as resources
 from coco.api import (
-    UiCapabilities,
-    UiCode,
-    UiDiff,
-    UiImage,
-    UiNode,
-    UiRole,
-    UiText,
-    UiTone,
-    adapt_nodes,
-    node_fallback,
-    node_kind,
+    ActionResult,
+    ActionSpec,
+    CommandResult,
+    FieldSpec,
+    IntentReply,
+    ResourceDefinition,
+    ResourceRef,
+    SchemaSpec,
 )
+from coco.api.front import FrontSnapshot
 
 
-def test_node_kinds_name_the_capability_each_node_needs():
-    assert node_kind(UiText("plain")) == "text"
-    assert node_kind(UiText("rich", format="markdown")) == "markdown"
-    assert node_kind(UiCode("x = 1", "python")) == "code"
-    assert node_kind(UiDiff("+added")) == "diff"
-    assert node_kind(UiImage("diagram.png", "a diagram")) == "image"
-    assert node_kind(object()) == "unknown"
-
-
-def test_every_node_carries_a_plain_text_fallback():
-    assert node_fallback(UiText("hello")) == "hello"
-    assert node_fallback(UiCode("print(1)")) == "print(1)"
-    assert node_fallback(UiDiff("+a\n-b")) == "+a\n-b"
-    assert node_fallback(UiDiff("", path="a.py")) == "a.py"
-    assert node_fallback(UiImage("a.png", "alt text")) == "alt text"
-    assert node_fallback(UiImage("a.png", "")) == "[image: a.png]"
-    assert node_fallback(42) == "42"
-
-    class Custom:
-        def fallback(self) -> str:
-            return "custom fallback"
-
-    class Broken:
-        def fallback(self) -> str:
-            raise RuntimeError("broken")
-
-        def __str__(self) -> str:
-            return "broken text"
-
-    assert node_fallback(Custom()) == "custom fallback"
-    assert node_fallback(Broken()) == "broken text"
-
-
-def test_capabilities_default_to_text_only_and_negotiate_by_node_kind():
-    caps = UiCapabilities(front="tui")
-    assert caps.nodes == frozenset({"text"})
-    assert caps.mouse is False
-    assert caps.modal is False
-    assert caps.supports(UiText("plain"))
-    assert not caps.supports(UiText("rich", format="markdown"))
-    assert not caps.supports(UiCode("x"))
-    assert not caps.supports(UiDiff("+a"))
-    assert not caps.supports(UiImage("a.png", "alt"))
-    assert not caps.supports(object())
-
-
-def test_adapt_nodes_keeps_supported_nodes_and_degrades_the_rest():
-    caps = UiCapabilities(front="gui", nodes=frozenset({"text", "code", "diff"}), mouse=True)
-    unknown = object()
-    nodes = (
-        UiText("kept"),
-        UiText("rich text", format="markdown", tone="warning"),
-        UiCode("x = 1", "python"),
-        UiDiff("+added", "a.py"),
-        UiImage("a.png", "alt text"),
-        unknown,
-    )
-    adapted = adapt_nodes(nodes, caps)
-    assert adapted == (
-        UiText("kept"),
-        UiText("rich text", tone="warning"),
-        UiCode("x = 1", "python"),
-        UiDiff("+added", "a.py"),
-        UiText("alt text"),
-        UiText(str(unknown)),
-    )
-    assert all(isinstance(node, (UiText, UiCode, UiDiff, UiImage)) for node in adapted)
-
-
-def test_adapt_nodes_uses_a_custom_fallback_and_drops_its_unknown_tone():
-    class Custom:
-        tone = "error"
-
-        def fallback(self) -> str:
-            return "plain text"
-
-    adapted = adapt_nodes((Custom(),), UiCapabilities(front="outsider"))
-    assert adapted == (UiText("plain text"),)
-
-
-def test_the_shared_vocabularies_are_closed_sets():
-    assert set(get_args(UiRole)) == {
-        "prompt",
-        "agent",
-        "thinking",
-        "tool",
-        "notice",
-        "error",
-        "change",
-        "review",
-        "status",
-        "approval",
-    }
-    assert set(get_args(UiTone)) == {
-        "neutral",
-        "accent",
-        "success",
-        "warning",
-        "error",
-        "muted",
-    }
-    assert get_args(UiNode) == (UiText, UiCode, UiDiff, UiImage)
-
-
-def test_the_nodes_and_capabilities_are_frozen():
-    node = UiText("hello")
-    name = "text"
-    with pytest.raises(FrozenInstanceError):
-        setattr(node, name, "other")
-    caps = UiCapabilities(front="tui")
-    name = "front"
-    with pytest.raises(FrozenInstanceError):
-        setattr(caps, name, "gui")
-
-
-def test_the_retired_presentation_contracts_are_gone():
+def test_the_retired_ui_contract_is_absent_from_coco_api():
     retired = (
-        "Console",
-        "Gate",
-        "Panel",
-        "PanelAction",
-        "PanelField",
-        "PanelFront",
-        "PanelHost",
-        "PanelOption",
-        "PanelPlugin",
-        "PanelRequest",
-        "PanelSpec",
-        "PanelView",
-        "ToolView",
-        "UiPlugin",
-        "UiSpec",
-        "tool_view_nodes",
-    )
-    for name in retired:
-        assert not hasattr(api, name), f"coco.api still exports {name}"
-        assert not hasattr(ui, name), f"coco.api.ui still defines {name}"
-    assert not hasattr(front, "PanelRequest")
-    assert "open_panel" not in {field.name for field in fields(front.FrontSnapshot)}
-    assert "panel" not in {method for method in dir(front.RuntimePort) if not method.startswith("_")}
-    assert "panel" not in {method for method in dir(front.FrontPort) if not method.startswith("_")}
-
-
-def test_the_retained_display_primitives_are_exported():
-    retained = (
         "UiCapabilities",
+        "UiNode",
+        "UiText",
         "UiCode",
         "UiDiff",
         "UiImage",
-        "UiNode",
         "UiRole",
-        "UiText",
         "UiTone",
         "adapt_nodes",
         "node_fallback",
         "node_kind",
+        "ViewSpec",
+        "ProjectedView",
+        "ProjectionContext",
+        "project",
+        "ViewRef",
+        "Condition",
+        "SURFACES",
+        "COMPONENTS",
+        "VIEW_FORMATS",
+        "bind_value",
+        "binding_paths",
+        "binding_references",
+        "evaluate_condition",
+        "validate_binding_path",
     )
-    for name in retained:
-        assert getattr(api, name) is getattr(ui, name)
+    for name in retired:
+        assert not hasattr(api, name), f"coco.api still exports {name}"
+    assert importlib.util.find_spec("coco.api.ui") is None
+    for name in retired:
+        assert not hasattr(resources, name), f"coco.api.resources still defines {name}"
+
+
+def test_the_front_contract_carries_no_ui_vocabulary():
+    assert not hasattr(front, "ViewRefFrame")
+    snapshot_fields = {item.name for item in fields(FrontSnapshot)}
+    assert snapshot_fields == {
+        "ref",
+        "error",
+        "notice",
+        "tasks",
+        "context_window",
+        "definitions",
+    }
+    assert "capabilities" not in snapshot_fields
+    assert "status_left" not in snapshot_fields
+    assert "status_right" not in snapshot_fields
+    assert all(not name.startswith("Ui") for name in dir(api))
+
+
+def test_resource_definitions_and_actions_are_field_only():
+    definition_fields = {item.name for item in fields(ResourceDefinition)}
+    assert "views" not in definition_fields
+    assert not hasattr(ResourceDefinition, "view")
+    action_fields = {item.name for item in fields(ActionSpec)}
+    assert action_fields == {"name", "kind_level", "args", "input"}
+    field_types = get_args(resources.FieldType)
+    assert "nodes" not in field_types
+    assert "text" in field_types
+
+
+def test_action_results_are_domain_values_not_presentation_notices():
+    reply_fields = {item.name for item in fields(IntentReply)}
+    assert "view" not in reply_fields
+    assert "notice" not in reply_fields
+    assert {"ok", "error", "error_code", "error_field", "result", "resources"} <= reply_fields
+    command = CommandResult(level="warning", text="careful")
+    result = ActionResult(
+        result=command,
+        resources=(ResourceRef(kind="demo/Note", namespace="s1", name="a"),),
+    )
+    assert result.result == command
+    assert result.resources[0].name == "a"
+    reply = IntentReply(
+        request_id="r1",
+        ok=True,
+        result=command,
+        resources=result.resources,
+    )
+    assert reply.ok and reply.result is command
+
+
+def test_field_specs_and_records_are_frozen():
+    spec = FieldSpec(name="title", type="text")
+    with pytest.raises(FrozenInstanceError):
+        spec.name = "other"  # type: ignore[misc]
+    reply = IntentReply(request_id="r", ok=False, error="bad", error_code="rejected")
+    with pytest.raises(FrozenInstanceError):
+        reply.ok = True  # type: ignore[misc]
+    definition = ResourceDefinition(
+        owner="demo",
+        kind="Note",
+        scope="user",
+        retention="durable",
+        schema=SchemaSpec(spec=(FieldSpec(name="title", type="text"),)),
+        actions=(ActionSpec(name="rename"),),
+        immutable=frozenset(),
+    )
+    assert definition.type == "demo/Note"
+    assert definition.schema_hash

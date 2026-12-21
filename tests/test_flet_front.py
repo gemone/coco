@@ -25,15 +25,14 @@ from coco.api.assembly import PluginSource, ProjectRef
 from coco.api.front import FrontEvent, FrontSnapshot, RuntimeRef
 from coco.api.models import Event, EventKind, ImagePart, Message
 from coco.api.resources import (
+    CommandResult,
     IntentReply,
     ObjectMeta,
     Resource,
     ResourceDefinition,
     ResourceEvent,
     ResourceIntent,
-    ViewRef,
 )
-from coco.api.ui import UiCapabilities, UiCode, UiDiff, UiImage, UiText
 from coco.core.resources.definitions import (
     builtin_definitions,
     load_plugin_resources,
@@ -461,14 +460,8 @@ class FakeHost:
         port._view = self._view_factory(ref, port)
         port._initial_snapshot = FrontSnapshot(
             ref=ref,
-            front="gui",
-            labels=dict(self.labels),
-            selection=self.selection,
             notice=self.notice,
             error=self.error,
-            commands=self.commands,
-            status_left=self.status_left,
-            status_right=self.status_right,
             tasks=self.tasks,
             definitions=self.definitions,
         )
@@ -2196,9 +2189,6 @@ def test_runtime_view_delivers_calls_through_dispatcher_thread_safely():
     view = FletRuntimeView(ref, port, controller, dispatcher=dispatcher)
     snapshot = FrontSnapshot(
         ref=RuntimeRef(runtime="rt-1", profile="agent", session="s1"),
-        front="gui",
-        status_left=("model",),
-        status_right=("ctx", "state"),
     )
 
     worker = threading.Thread(target=view.configure, args=(snapshot,))
@@ -2209,8 +2199,8 @@ def test_runtime_view_delivers_calls_through_dispatcher_thread_safely():
     assert loop.run_all() >= 1
     assert view.state.connected is True
     assert view.state.session == "s1"
-    assert view.state.status_left == ("model",)
-    assert view.state.status_right == ("ctx", "state")
+    assert view.state.status_left == ("model", "review")
+    assert view.state.status_right == ("ctx", "tok", "state")
 
     # Streaming calls cross the same seam and stay buffered until the tick.
     worker = threading.Thread(target=view.show_delta, args=("hello",))
@@ -2240,7 +2230,7 @@ def test_runtime_view_outbox_coalesces_stream_chunks_and_keeps_order():
     dispatcher.bind(loop)
     ref = RuntimeRef(runtime="rt-1", profile="agent")
     view = FletRuntimeView(ref, FakePort(ref), controller, dispatcher=dispatcher)
-    view.configure(FrontSnapshot(ref=ref, front="gui"))
+    view.configure(FrontSnapshot(ref=ref))
     loop.run_all()
 
     # A burst from the runtime thread costs one UI-loop callback; adjacent
@@ -2399,7 +2389,7 @@ async def test_streaming_reply_reasoning_inline_tool_and_change_views(tmp_path):
             "headline": "README.md",
             "meta": "96 lines",
             "detail": "96 lines",
-            "body": (UiCode("a\nb\nc", "text"), UiImage("/missing.png", "shot"), UiText("done")),
+            "body": "done",
             "failed": False,
             "duration": 0.2,
             "syntax": "text",
@@ -2416,7 +2406,7 @@ async def test_streaming_reply_reasoning_inline_tool_and_change_views(tmp_path):
             "verb": "edited",
             "added": 1,
             "removed": 1,
-            "patch": (UiDiff("--- a/a.py\n+++ b/a.py\n@@\n-x\n+y", path="a.py"),),
+            "patch": "--- a/a.py\n+++ b/a.py\n@@\n-x\n+y",
             "order": 1,
         },
         status={"turn": "1"},
@@ -2430,8 +2420,7 @@ async def test_streaming_reply_reasoning_inline_tool_and_change_views(tmp_path):
     assert any("96 lines" in text for text in transcript_texts)
     assert any("a.py" in text for text in transcript_texts)
     assert any("edited" in text for text in transcript_texts)
-    # The unsupported image degrades to its fallback text through the renderer.
-    assert any("shot" in text for text in transcript_texts)
+    assert any("done" in text for text in transcript_texts)
 
     # The Change resource also projects an inspector view into the context bar.
     app._tick()
@@ -2540,35 +2529,32 @@ async def test_streaming_front_events_do_not_dirty_app(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_image_nodes_render_on_gui_with_fallback(tmp_path):
+async def test_plain_tool_body_renders_with_its_manifest_format(tmp_path):
     app, _page, controller, host, _modes = await build_app(tmp_path)
     rid = controller.runtime_order[0]
     controller.open_workbench(rid)
     app._tick()
     call = _resource(
         "ToolCall",
-        "shot-1",
+        "call-1",
         namespace="sess-1",
-        spec={"session": "sess-1", "call": "c1", "tool": "screenshot", "args": {}},
+        spec={"session": "sess-1", "call": "c1", "tool": "run_command", "args": {}},
         status={
             "phase": "succeeded",
-            "headline": "screenshot",
+            "headline": "run_command",
             "meta": "",
             "detail": "",
-            "body": (UiImage("/missing.png", "a screenshot"), UiText("done")),
+            "body": "hello output",
             "failed": False,
             "duration": None,
-            "syntax": "",
+            "syntax": "text",
         },
     )
     host.ports[0].push_resource("added", call)
     app._tick()
     workbench = app._workbench(rid)
     transcript = walk_texts(workbench._transcript)
-    assert any("a screenshot" in text for text in transcript)
-    assert any("done" in text for text in transcript)
-    controls = walk_controls(workbench._transcript)
-    assert any(isinstance(control, ft.Image) for control in controls)
+    assert any("hello output" in text for text in transcript)
 
 
 # -- approvals / inbox --------------------------------------------------------
@@ -2591,7 +2577,7 @@ def _approval_resource(
             "session": "sess-1",
             "call": "c1",
             "tool": "run_command",
-            "preview": (UiText(question),),
+            "preview": question,
             "facts": {"cwd": "/w", "read_only": False},
             "question": question,
         },
@@ -3007,39 +2993,31 @@ async def test_generic_overlay_form_detail_viewref_and_runtime_intents(tmp_path)
     assert app._form_fields is not None
     assert app._form_fields["session"].value == "draft-session"
 
-    # A successful reply carrying a ViewRef opens the named view next.
+    # A successful reply carrying a domain result closes the form and shows
+    # the UI's own presentation of that result.
     port.on_intent = lambda intent: IntentReply(
         request_id=intent.request_id,
         ok=True,
-        notice="saved",
-        view=ViewRef(kind=_definition("Session").type, view="list"),
+        result=CommandResult(level="info", text="saved"),
     )
     app._submit_form()
     await anyio.sleep(0.01)
     app._tick()
-    assert view.state.overlay is not None
-    assert view.state.overlay.view.kind == _definition("Session").type
-    assert view.state.overlay.view.component == "list"
-    assert workbench._overlay_menu_box.visible is True
-    assert any("sessions" in text for text in walk_texts(workbench._overlay_menu_box))
+    assert view.state.overlay is None
+    assert app._dialog_open is False
     toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
     assert any("saved" in text for dialog in toasts for text in walk_texts(dialog.content))
 
-    # Closing the inline overlay hides the menu.
-    controller.close_overlay(rid)
-    app._tick()
-    assert workbench._overlay_menu_box.visible is False
-
-    # A ViewRef to an inspector detail renders in a generic info dialog.
-    controller.open_view_ref(
-        rid,
-        ViewRef(
-            kind=_definition("Approval").type,
-            view="inspector",
-            namespace="sess-1",
-            name="a1",
-        ),
+    # A detail view opened locally from the UI's own projected views renders
+    # in a generic info dialog.
+    inspector = next(
+        item
+        for item in controller.kernel.views(
+            runtime=rid, kind=_definition("Approval").type
+        )
+        if item.view.component == "detail"
     )
+    controller.open_overlay(rid, inspector)
     app._tick()
     assert app._dialog_kind == "overlay"
     assert any(
@@ -4750,9 +4728,8 @@ async def test_more_menu_language_toggle_rebuilds_and_keeps_runtime_state(tmp_pa
 async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_path):
     from coco.agent.front_kernel import FrontKernel
     from coco.api.front import ResourceSnapshotFrame
-    from coco.api.resources import project
     from coco.flet import resource_views
-    from coco.flet.render import GUI_CAPABILITIES
+    from coco.flet.presentation import FLET_MANIFEST
 
     session = _session_resource(
         "sess-1", title="chat", model="local/fast", namespace="runtime-1"
@@ -4772,7 +4749,7 @@ async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_pat
             "verb": "edited",
             "added": 1,
             "removed": 1,
-            "patch": (UiDiff("--- a\n+++ b\n-x\n+y", path="one.py"),),
+            "patch": "--- a\n+++ b\n-x\n+y",
             "order": 1,
         },
         status={"turn": "1"},
@@ -4811,11 +4788,10 @@ async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_pat
         },
     )
     notice_spec = {
-        "tone": "warning",
+        "level": "warning",
         "text": "heads up",
         "source": "demo",
         "session": None,
-        "placement": "inline",
         "dismissed": False,
     }
     notice = _resource(
@@ -4827,12 +4803,9 @@ async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_pat
         status=notice_spec,
     )
     status_spec = {
-        "id": "custom",
-        "label": "alpha",
+        "id": "alpha",
         "value": "on",
-        "tone": "accent",
-        "slot": "badge",
-        "order": 9,
+        "active": True,
     }
     item = _resource(
         "StatusItem",
@@ -4853,13 +4826,13 @@ async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_pat
             "headline": "screenshot",
             "meta": "1 line",
             "detail": "done",
-            "body": (UiImage("/missing.png", "a screenshot"), UiText("finished")),
+            "body": "finished",
             "failed": False,
             "duration": 0.2,
             "syntax": "",
         },
     )
-    kernel = FrontKernel(GUI_CAPABILITIES)
+    kernel = FrontKernel(FLET_MANIFEST)
     kernel.configure("runtime-1", FrontSnapshot(definitions=_definitions()))
     kernel.set_session("runtime-1", "sess-1")
     kernel.apply_snapshot(
@@ -4953,7 +4926,6 @@ async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_pat
     inline_texts = walk_texts(inline_control)
     assert any("screenshot" in text for text in inline_texts)
     assert any("0.2s" in text for text in inline_texts)
-    assert any("a screenshot" in text for text in inline_texts)
     assert any("finished" in text for text in inline_texts)
 
     notice_inline = next(
@@ -4992,14 +4964,6 @@ async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_pat
     for kernel_view in status_views:
         assert resource_views.status_control(kernel_view.view, tokens=tokens) is not None
 
-    toast_view = next(
-        k.view
-        for k in kernel.views(runtime="runtime-1", surface="toast")
-        if k.view.kind == _definition("Notice").type
-    )
-    toast_control = resource_views.render_view(toast_view, tokens=tokens)
-    assert any("heads up" in text for text in walk_texts(toast_control))
-
     # Every component dispatches through the one generic render_view entry.
     for component, sample in (
         ("list", models.view),
@@ -5015,27 +4979,23 @@ async def test_generic_component_renderers_cover_the_contract_vocabulary(tmp_pat
         assert resource_views.render_view(sample, tokens=tokens, keys=keys) is not None
 
 
-def test_projection_is_consistent_across_fronts_and_degrades_nodes():
-    from coco.agent.tui_render import TUI_CAPABILITIES
-    from coco.api.front import ResourceSnapshotFrame
-    from coco.api.resources import ProjectionContext, project
-    from coco.flet.render import GUI_CAPABILITIES, TONE_COLORS, node_control
+def test_projection_is_consistent_across_front_manifests():
+    from coco.agent.presentation import ProjectionContext, project
+    from coco.agent.tui_presentation import TUI_MANIFEST
+    from coco.flet.presentation import FLET_MANIFEST
     from coco.flet.resource_views import render_inline
 
     call = _resource(
         "ToolCall",
         "call-1",
         namespace="sess-1",
-        spec={"session": "sess-1", "call": "c1", "tool": "screenshot", "args": {}},
+        spec={"session": "sess-1", "call": "c1", "tool": "edit_file", "args": {}},
         status={
             "phase": "succeeded",
-            "headline": "screenshot",
+            "headline": "edit_file",
             "meta": "1 line",
             "detail": "done",
-            "body": (
-                UiDiff("--- a\n+++ b\n-x\n+y", path="a.py"),
-                UiImage("/missing.png", "a screenshot"),
-            ),
+            "body": "--- a\n+++ b\n-x\n+y",
             "failed": False,
             "duration": 0.25,
             "syntax": "diff",
@@ -5043,46 +5003,21 @@ def test_projection_is_consistent_across_fronts_and_degrades_nodes():
     )
     definition = _definition("ToolCall")
     context = ProjectionContext(session="sess-1")
-    tui = project(definition, [call], TUI_CAPABILITIES, context)[0]
-    gui = project(definition, [call], GUI_CAPABILITIES, context)[0]
-    process = project(
-        definition,
-        [call],
-        UiCapabilities(front="process", nodes=frozenset({"text"})),
-        context,
-    )[0]
-    for view in (tui, gui, process):
+    tui = project(TUI_MANIFEST, definition, [call], context)[0]
+    gui = project(FLET_MANIFEST, definition, [call], context)[0]
+    for view in (tui, gui):
         assert view.surface == "inline"
-        assert view.data["headline"] == "screenshot"
+        assert view.data["headline"] == "edit_file"
         assert view.data["meta"] == "1 line"
         assert view.data["duration"] == 0.25
         assert view.data["failed"] is False
-    # TUI keeps code/diff but degrades images; the process front degrades both.
-    assert isinstance(tui.data["body"][0], UiDiff)
-    assert isinstance(tui.data["body"][1], UiText)
-    assert tui.data["body"][1].text == "a screenshot"
-    assert isinstance(gui.data["body"][0], UiDiff)
-    assert isinstance(gui.data["body"][1], UiImage)
-    assert all(isinstance(node, UiText) for node in process.data["body"])
-    assert process.data["body"][1].text == "a screenshot"
+        assert view.data["format"] == "code"
+        assert view.data["syntax"] == "diff"
+        assert view.data["body"] == "--- a\n+++ b\n-x\n+y"
 
     gui_control = render_inline(gui, tokens=theme.DARK)
     gui_texts = walk_texts(gui_control)
     assert any("-x" in text for text in gui_texts)
-    assert any("a screenshot" in text for text in gui_texts)
-    assert any(isinstance(control, ft.Image) for control in walk_controls(gui_control))
-
-    # An unknown node falls back to plain text while preserving its tone.
-    class Unknown:
-        tone = "error"
-
-        def fallback(self) -> str:
-            return "plain fallback"
-
-    fallback = node_control(Unknown())
-    assert isinstance(fallback, ft.Text)
-    assert fallback.value == "plain fallback"
-    assert fallback.color == TONE_COLORS["error"]
 
 
 @pytest.mark.anyio
@@ -5139,11 +5074,8 @@ async def test_multi_runtime_inbox_inspector_status_aggregate_with_runtime_prefi
     )
     alpha = {
         "id": "alpha",
-        "label": "alpha",
         "value": "1",
-        "tone": "accent",
-        "slot": "badge",
-        "order": 5,
+        "active": True,
     }
     port1.push_resource(
         "added",
@@ -5185,11 +5117,8 @@ async def test_multi_runtime_inbox_inspector_status_aggregate_with_runtime_prefi
     )
     beta = {
         "id": "beta",
-        "label": "beta",
         "value": "2",
-        "tone": "muted",
-        "slot": "segment",
-        "order": 6,
+        "active": False,
     }
     port2.push_resource(
         "added",
@@ -5347,88 +5276,42 @@ def test_flet_front_has_no_legacy_panel_or_tool_view_code():
     assert hits == []
 
 @pytest.mark.anyio
-async def test_notice_toast_surface_renders_as_toast_and_inline_as_record(tmp_path):
-    app, page, controller, host, _modes = await build_app(tmp_path)
+async def test_notice_renders_as_inline_record_and_dismisses_through_intent(tmp_path):
+    app, _page, controller, host, _modes = await build_app(tmp_path)
     rid = controller.runtime_order[0]
     port = host.ports[0]
     controller.open_workbench(rid)
     app._tick()
-    toast_spec = {
-        "tone": "warning",
-        "text": "toast heads up",
-        "source": "demo",
-        "session": None,
-        "placement": "toast",
-        "dismissed": False,
-    }
-    toast_notice = _resource(
-        "Notice",
-        "toast-1",
-        namespace=rid,
-        version=1,
-        spec=toast_spec,
-        status=toast_spec,
-    )
-    port.push_resource("added", toast_notice)
-    app._tick()
-    toasts = [dialog for dialog in page.dialogs if isinstance(dialog, ft.SnackBar)]
-    assert any(
-        "toast heads up" in text for dialog in toasts for text in walk_texts(dialog.content)
-    )
-    workbench = app._workbench(rid)
-    assert not any(
-        "toast heads up" in text for text in walk_texts(workbench._transcript)
-    )
-    # The same revision does not repeat the toast on later ticks.
-    before = len([d for d in page.dialogs if isinstance(d, ft.SnackBar)])
-    app._tick()
-    assert len([d for d in page.dialogs if isinstance(d, ft.SnackBar)]) == before
-
-    inline_spec = {
-        "tone": "warning",
+    notice_spec = {
+        "level": "warning",
         "text": "inline heads up",
         "source": "demo",
         "session": None,
-        "placement": "inline",
         "dismissed": False,
     }
-    inline_notice = _resource(
+    notice = _resource(
         "Notice",
         "inline-1",
         namespace=rid,
-        version=2,
-        spec=inline_spec,
-        status=inline_spec,
+        version=1,
+        spec=notice_spec,
+        status=notice_spec,
     )
-    port.push_resource("added", inline_notice)
+    port.push_resource("added", notice)
     app._tick()
     assert any(
         "inline heads up" in text
         for text in walk_texts(app._workbench(rid)._transcript)
     )
-    labels = app._workbench(rid)._transcript.controls
-    assert labels
 
-    # The Notice inbox action is declared by its definition and sends an intent.
-    controller.open_inbox_detail(
-        controller.inbox_item_id(
-            next(
-                item
-                for item in controller.inbox_views("all")
-                if item.view.name == "inline-1"
-            )
-        )
+    item = next(
+        item
+        for item in controller.inbox_views("all")
+        if item.view.name == "inline-1"
     )
+    controller.open_inbox_detail(controller.inbox_item_id(item))
     app._tick()
-    inbox_bar = controller.inbox_view(
-        controller.inbox_item_id(
-            next(
-                item
-                for item in controller.inbox_views("all")
-                if item.view.name == "inline-1"
-            )
-        )
-    )
+    inbox_bar = controller.inbox_view(controller.inbox_item_id(item))
     assert inbox_bar is not None
     dismiss = next(
         action
@@ -5439,4 +5322,3 @@ async def test_notice_toast_surface_renders_as_toast_and_inline_as_record(tmp_pa
     await anyio.sleep(0.01)
     assert port.intents[-1].action == "dismiss"
     assert port.intents[-1].kind == _definition("Notice").type
-

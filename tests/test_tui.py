@@ -8,23 +8,25 @@ from typing import Any
 import pytest
 
 from coco.agent.bridge import Bridge
-from coco.agent.front_kernel import FrontKernel
 from coco.agent.loop import AgentLoop
 from coco.agent.tui import ChatApp
-from coco.agent.tui_render import TUI_CAPABILITIES, plain_text
+from coco.agent.front_kernel import FrontKernel
+from coco.agent.presentation import ProjectionContext, project
+from coco.agent.tui_presentation import TUI_MANIFEST
+from coco.agent.tui_render import plain_text, render_inline, render_inspector
 from coco.api.assembly import PluginSource
 from coco.api.front import DefinitionFrame, ResourceSnapshotFrame
 from coco.api.resources import (
+    CommandResult,
     IntentReply,
     ObjectMeta,
     Resource,
     ResourceEvent,
     ResourceIntent,
-    ViewRef,
 )
-from coco.api.ui import UiCapabilities, UiDiff, UiText
 from coco.core.resources.definitions import builtin_definitions, load_plugin_resources
 from coco.sessions import SessionStore
+from textual.widgets import Static
 
 pytestmark = pytest.mark.anyio
 
@@ -36,9 +38,7 @@ def anyio_backend() -> str:
 
 @pytest.fixture
 def tui_definitions() -> tuple[Any, ...]:
-    loop = load_plugin_resources(
-        PluginSource(key="agent-loop", cls=AgentLoop, version="0.1.0")
-    ).definitions
+    loop = load_plugin_resources(PluginSource(key="agent-loop", cls=AgentLoop, version="0.1.0")).definitions
     sessions = load_plugin_resources(
         PluginSource(key="sessions", cls=SessionStore, version="0.1.0")
     ).definitions
@@ -60,9 +60,7 @@ def _resource(
 ) -> Resource:
     return Resource(
         kind=definition.type,
-        metadata=ObjectMeta(
-            namespace=namespace, name=name, resource_version=version, generation=1
-        ),
+        metadata=ObjectMeta(namespace=namespace, name=name, resource_version=version, generation=1),
         spec=MappingProxyType(dict(spec or {})),
         status=MappingProxyType(dict(status or {})),
     )
@@ -247,15 +245,12 @@ def test_intent_reply_rerenders_form_on_error_and_opens_view_ref(tui_definitions
         IntentReply(
             request_id="r2",
             ok=True,
-            notice="done",
-            view=ViewRef(kind=model.type, view="overlay"),
+            result=CommandResult(level="info", text="done"),
         ),
         ResourceIntent(op="action", kind=model.type, action="select"),
     )
     assert app._form_error == ""
-    assert app._overlay is not None
-    assert app._overlay.view.view == "overlay"
-    assert app._overlay.kind == model.type
+    assert app._overlay is None
 
 
 def test_resource_event_updates_the_kernel_and_surfaces(tui_definitions):
@@ -415,10 +410,11 @@ async def test_mounted_tui_status_bar_is_projection_and_statusitem_driven(
             status.index("auto-learning on"),
         ]
         assert positions == sorted(positions)
-        surfaces = plain_text(app.query_one("#surfaces").render(), width=200)
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
         assert "state streaming" not in surfaces
         assert "model local / fast" not in surfaces
         assert "ctx 12/100" not in surfaces
+
 
 async def test_mounted_tui_renders_status_bar_overlay_and_notice(tui_definitions):
     profile = _def(tui_definitions, "Profile")
@@ -489,9 +485,9 @@ async def test_tui_slash_command_uses_command_resource_and_local_builtins(
     assert pending[-1].args == {"arguments": "hi there"}
 
 
-def test_renderer_degrades_tool_body_nodes_in_tui_capabilities(tui_definitions):
+def test_renderer_reads_plain_tool_body_and_its_format(tui_definitions):
     tool_call = _def(tui_definitions, "ToolCall")
-    view = _resource(
+    resource = _resource(
         tool_call,
         "c1",
         namespace="s1",
@@ -501,30 +497,26 @@ def test_renderer_degrades_tool_body_nodes_in_tui_capabilities(tui_definitions):
             "headline": "edit a.py",
             "meta": "+1",
             "detail": "",
-            "body": (UiDiff("+new", "a.py"),),
+            "body": "--- a\n+++ b\n+new",
             "failed": False,
             "duration": 0.2,
             "syntax": "diff",
         },
     )
-    kernel = FrontKernel(TUI_CAPABILITIES)
-    kernel.apply_definitions(
-        DefinitionFrame(runtime="r", definitions=tui_definitions)
-    )
-    kernel.apply_snapshot(
-        ResourceSnapshotFrame(runtime="r", resources=(view,), resource_version=1)
-    )
+    kernel = FrontKernel()
+    kernel.apply_definitions(DefinitionFrame(runtime="r", definitions=tui_definitions))
+    kernel.apply_snapshot(ResourceSnapshotFrame(runtime="r", resources=(resource,), resource_version=1))
     projected = kernel.views(runtime="r", surface="inline", kind=tool_call.type)[0]
-    assert isinstance(projected.view.data["body"][0], UiDiff)
-    text_only = FrontKernel(UiCapabilities(front="plain", nodes=frozenset({"text"})))
-    text_only.apply_definitions(
-        DefinitionFrame(runtime="r", definitions=tui_definitions)
-    )
-    text_only.apply_snapshot(
-        ResourceSnapshotFrame(runtime="r", resources=(view,), resource_version=1)
-    )
-    degraded = text_only.views(runtime="r", surface="inline", kind=tool_call.type)[0]
-    assert isinstance(degraded.view.data["body"][0], UiText)
+    assert projected.view.data["body"] == "--- a\n+++ b\n+new"
+    assert projected.view.data["format"] == "code"
+    assert projected.view.data["syntax"] == "diff"
+    gui = project(
+        __import__("coco.flet.presentation", fromlist=["FLET_MANIFEST"]).FLET_MANIFEST,
+        tool_call,
+        [resource],
+        ProjectionContext(),
+    )[0]
+    assert gui.data["body"] == projected.view.data["body"]
 
 
 def test_turn_cancel_action_is_sent_through_the_resource_channel(tui_definitions):
@@ -563,3 +555,167 @@ def test_turn_cancel_action_is_sent_through_the_resource_channel(tui_definitions
     assert pending[-1].kind == turn.type
     assert pending[-1].namespace == "s1"
     assert pending[-1].name == "turn-1"
+
+
+async def test_tui_accumulates_streamed_reasoning_in_one_folded_block(
+    tui_definitions,
+):
+    app = ChatApp(Bridge(), definitions=tui_definitions)
+    async with app.run_test() as pilot:
+        app.show_reasoning("The")
+        app.show_reasoning(" user")
+        app.show_reasoning(" asked")
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "thinking · 14 chars" in text
+        assert "The user asked" not in text
+        app.action_toggle_detail()
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "The user asked" in text
+        app.action_toggle_detail()
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "The user asked" not in text
+        app.show_delta("Hello")
+        app.show_delta(" world")
+        app.finish_assistant("Hello world")
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert text.count("Hello world") == 1
+
+
+async def test_tui_hides_inspector_until_opened_and_closes_overlays(tui_definitions):
+    usage_def = _def(tui_definitions, "SessionUsage")
+    usage = _resource(
+        usage_def,
+        "usage",
+        namespace="s1",
+        status={
+            "session": "s1",
+            "input_tokens": 40,
+            "output_tokens": 6,
+            "last_input_tokens": 12,
+            "peak_input_tokens": 12,
+            "context_window": 100,
+            "headroom": 88,
+            "calls": 1,
+        },
+    )
+    app = ChatApp(
+        Bridge(),
+        definitions=tui_definitions,
+        resources=(usage,),
+        resource_version=1,
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert "peak input" not in surfaces
+        app.action_open_detail()
+        await pilot.pause()
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert "peak input" in surfaces
+        app.open_kind_surface("SessionUsage")
+        app.action_close_commands()
+        await pilot.pause()
+        assert app._overlay is None
+
+
+def test_inline_tool_body_is_hidden_and_inspector_keeps_full_body(
+    tui_definitions,
+):
+    tool_call = _def(tui_definitions, "ToolCall")
+    resource = _resource(
+        tool_call,
+        "c1",
+        namespace="s1",
+        spec={"session": "s1", "call": "c1", "tool": "read_file", "args": {}},
+        status={
+            "phase": "succeeded",
+            "headline": "read README.md",
+            "meta": "3 lines",
+            "detail": "",
+            "body": "first line\nsecond line\nthird line",
+            "failed": False,
+            "duration": 0.1,
+            "syntax": "plain",
+        },
+    )
+    kernel = FrontKernel()
+    kernel.apply_definitions(
+        DefinitionFrame(runtime="r", definitions=tui_definitions)
+    )
+    kernel.apply_snapshot(
+        ResourceSnapshotFrame(runtime="r", resources=(resource,), resource_version=1)
+    )
+    inline = kernel.views(runtime="r", surface="inline", kind=tool_call.type)[0]
+    preview = plain_text(render_inline(inline.view), width=200)
+    assert "read README.md" in preview
+    assert "3 lines" in preview
+    assert "first line" not in preview
+    assert "third line" not in preview
+    inspector = kernel.views(runtime="r", surface="inspector", kind=tool_call.type)[0]
+    full = plain_text(render_inspector(inspector.view), width=200)
+    assert "second line" in full
+    assert "third line" in full
+
+
+async def test_inline_resources_flow_into_transcript_and_update_in_place(
+    tui_definitions,
+):
+    tool_call = _def(tui_definitions, "ToolCall")
+    app = ChatApp(Bridge(), definitions=tui_definitions)
+    async with app.run_test() as pilot:
+        app.show_assistant("before the tool")
+        running = _resource(
+            tool_call,
+            "c1",
+            namespace="s1",
+            spec={"session": "s1", "call": "c1", "tool": "read_file", "args": {}},
+            status={
+                "phase": "running",
+                "headline": "read README.md",
+                "meta": "running",
+                "detail": "",
+                "body": "first\nsecond",
+                "failed": False,
+                "duration": 0.1,
+                "syntax": "plain",
+            },
+            version=2,
+        )
+        app.on_resource_event(
+            ResourceEvent(op="added", resource=running, resource_version=2)
+        )
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert "before the tool" in text
+        assert text.index("before the tool") < text.index("tool read README.md")
+        assert "tool read README.md" not in surfaces
+        done = _resource(
+            tool_call,
+            "c1",
+            namespace="s1",
+            spec={"session": "s1", "call": "c1", "tool": "read_file", "args": {}},
+            status={
+                "phase": "succeeded",
+                "headline": "read README.md",
+                "meta": "1 line",
+                "detail": "",
+                "body": "first\nsecond",
+                "failed": False,
+                "duration": 0.2,
+                "syntax": "plain",
+            },
+            version=3,
+        )
+        app.on_resource_event(
+            ResourceEvent(op="modified", resource=done, resource_version=3)
+        )
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert text.count("tool read README.md") == 1
+        assert "1 line" in text
+        assert "running" not in text

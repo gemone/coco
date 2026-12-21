@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from coco.agent import keymap, uiconfig
 from coco.agent.front_kernel import KernelView
-from coco.api.resources import ProjectedView
+from coco.agent.presentation import ProjectedView
 from coco.core.paths import gui_file, keymap_file
 from coco.core.yaml import write_yaml
 from coco.flet import config as gui_config

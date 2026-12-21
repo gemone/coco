@@ -11,7 +11,7 @@ import pytest
 from coco.agent import cli
 from coco.agent.front_kernel import FrontKernel
 from coco.agent.loop import AgentLoop
-from coco.agent.tui_render import TUI_CAPABILITIES, list_rows
+from coco.agent.tui_render import list_rows
 from coco.api.assembly import PluginSource
 from coco.api.front import DefinitionFrame, ResourceSnapshotFrame
 from coco.api.resources import ObjectMeta, Resource
@@ -25,7 +25,7 @@ def test_profile_resources_project_visible_profiles_marking_the_current():
         PluginSource(key="agent-loop", cls=AgentLoop, version="0.1.0")
     ).definitions
     profile = next(item for item in definitions if item.kind == "Profile")
-    kernel = FrontKernel(TUI_CAPABILITIES)
+    kernel = FrontKernel()
     kernel.apply_definitions(DefinitionFrame(runtime="r1", definitions=definitions))
     kernel.apply_snapshot(
         ResourceSnapshotFrame(

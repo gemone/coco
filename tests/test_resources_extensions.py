@@ -25,12 +25,10 @@ from coco.api.hooks import TurnSnapshot
 from coco.api.models import EventKind, Message, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Model, ModelSpec
-from coco.api.resources import (
-    ProjectionContext,
-    ResourceIntent,
-    project,
-)
-from coco.api.ui import UiCapabilities
+from coco.agent.presentation import ProjectionContext, project
+from coco.agent.tui_presentation import TUI_MANIFEST
+from coco.flet.presentation import FLET_MANIFEST
+from coco.api.resources import ResourceIntent
 from coco.core.bus import EventBus
 from coco.core.discovery import PluginSource
 from coco.core.resolve import solve
@@ -143,8 +141,12 @@ def test_skill_definition_declares_the_catalog_kind() -> None:
         "warnings",
         "unchecked",
     ]
-    view = definition.view("list")
-    assert view is not None
+    assert not hasattr(definition, "views")
+    view = next(
+        item
+        for item in TUI_MANIFEST.views_for(definition.type)
+        if item.name == "list"
+    )
     assert (view.surface, view.component) == ("overlay", "list")
     assert view.config["row_action"] == "load"
     assert view.config["kind_actions"] == ("check",)
@@ -204,8 +206,7 @@ async def test_skill_plugin_projects_catalog_and_serves_resource_actions(
         )
         assert settled.metadata.name == "pdf"
 
-        caps = UiCapabilities(front="tui", nodes=frozenset({"text"}))
-        views = project(definition, [settled], caps, ProjectionContext())
+        views = project(TUI_MANIFEST, definition, [settled], ProjectionContext())
         list_view = next(view for view in views if view.view == "list")
         assert (list_view.kind, list_view.surface, list_view.component) == (
             "skill/Skill",
@@ -229,7 +230,7 @@ async def test_skill_plugin_projects_catalog_and_serves_resource_actions(
             )
         )
         assert loaded.ok is True
-        assert "pdf" in loaded.notice
+        assert "pdf" in loaded.result.text
         fragments = ctx.hook.system_context(
             root=tmp_path, session=Session(id="s"), spec=ModelSpec(id="wire")
         )
@@ -241,7 +242,7 @@ async def test_skill_plugin_projects_catalog_and_serves_resource_actions(
             ResourceIntent(op="action", kind="skill/Skill", action="check")
         )
         assert checked.ok is True
-        assert "not judged" in checked.notice
+        assert "not judged" in checked.result.text
 
         rejected = await ctx.apply_resource_intent(
             ResourceIntent(
@@ -294,41 +295,25 @@ async def test_skill_catalog_refreshes_when_a_new_skill_appears(
 
 
 def test_status_item_and_notice_project_identically_in_every_front() -> None:
-    """StatusItem and Notice views are data: TUI and GUI capabilities project
-    the same labels, values and surfaces."""
-    from coco.core.resources.definitions import builtin_definitions
+    """StatusItem and Notice are plain domain resources; TUI and GUI
+    manifests project the same views from fields and their own presentation."""
+    from coco.agent.presentation import project
     from coco.api.resources import ObjectMeta, Resource
+    from coco.core.resources.definitions import builtin_definitions
 
-    tui = UiCapabilities(front="tui", nodes=frozenset({"text"}))
-    gui = UiCapabilities(
-        front="gui",
-        nodes=frozenset({"text", "markdown", "code", "diff", "image"}),
-        mouse=True,
-        modal=True,
-    )
     definitions = {item.kind: item for item in builtin_definitions()}
     item = Resource(
         kind="core/StatusItem",
         metadata=ObjectMeta(namespace="", name="auto-review"),
-        spec={
-            "id": "auto-review",
-            "label": "auto-review",
-            "value": "on",
-            "tone": "accent",
-            "slot": "badge",
-            "order": 10,
-        },
-        status={
-            "id": "auto-review",
-            "label": "auto-review",
-            "value": "on",
-            "tone": "accent",
-            "slot": "badge",
-            "order": 10,
-        },
+        spec={"id": "auto-review", "value": "on", "active": True},
+        status={"id": "auto-review", "value": "on", "active": True},
     )
-    status_tui = project(definitions["StatusItem"], [item], tui, ProjectionContext())
-    status_gui = project(definitions["StatusItem"], [item], gui, ProjectionContext())
+    status_tui = project(
+        TUI_MANIFEST, definitions["StatusItem"], [item], ProjectionContext()
+    )
+    status_gui = project(
+        FLET_MANIFEST, definitions["StatusItem"], [item], ProjectionContext()
+    )
     assert [(v.view, v.surface, v.component, dict(v.data)) for v in status_tui] == [
         (v.view, v.surface, v.component, dict(v.data)) for v in status_gui
     ]
@@ -344,24 +329,26 @@ def test_status_item_and_notice_project_identically_in_every_front() -> None:
         kind="core/Notice",
         metadata=ObjectMeta(namespace="", name="n1"),
         spec={
-            "tone": "error",
+            "level": "error",
             "text": "auto-review deny run_command: nope",
             "source": "auto-review",
             "session": None,
-            "placement": "inline",
             "dismissed": False,
         },
         status={
-            "tone": "error",
+            "level": "error",
             "text": "auto-review deny run_command: nope",
             "source": "auto-review",
             "session": None,
-            "placement": "inline",
             "dismissed": False,
         },
     )
-    notice_tui = project(definitions["Notice"], [notice], tui, ProjectionContext())
-    notice_gui = project(definitions["Notice"], [notice], gui, ProjectionContext())
+    notice_tui = project(
+        TUI_MANIFEST, definitions["Notice"], [notice], ProjectionContext()
+    )
+    notice_gui = project(
+        FLET_MANIFEST, definitions["Notice"], [notice], ProjectionContext()
+    )
     assert [(v.view, v.surface, dict(v.data)) for v in notice_tui] == [
         (v.view, v.surface, dict(v.data)) for v in notice_gui
     ]
@@ -369,6 +356,7 @@ def test_status_item_and_notice_project_identically_in_every_front() -> None:
     assert inline.surface == "inline"
     assert inline.data["headline"] == notice.spec["text"]
     assert inline.data["meta"] == "auto-review"
+    assert inline.data["tone"] == "error"
     inbox = next(view for view in notice_tui if view.view == "inbox")
     assert inbox.surface == "inbox"
     assert inbox.data["title"] == notice.spec["text"]
@@ -397,8 +385,7 @@ async def test_auto_review_publishes_its_badge_and_deny_notice(
     ) as ctx:
         badge = await wait_for(lambda: status_item(ctx, "auto-review"))
         assert badge.spec["value"] == "on"
-        assert badge.spec["tone"] == "accent"
-        assert badge.spec["slot"] == "badge"
+        assert badge.spec["active"] is True
 
         answers = ctx.hook.review_tool(
             call=ToolCall(id="t1", name="run_command", arguments='{"command": "rm -rf /"}'),
@@ -412,16 +399,15 @@ async def test_auto_review_publishes_its_badge_and_deny_notice(
         notice = await wait_for(
             lambda: next(iter(notices_from(ctx, "auto-review")), None)
         )
-        assert notice.spec["tone"] == "error"
+        assert notice.spec["level"] == "error"
         assert "deny" in notice.spec["text"]
         assert "run_command" in notice.spec["text"]
-        assert notice.spec["placement"] == "inline"
 
         definition = ctx.resource_definition("core/Notice")
         views = project(
+            TUI_MANIFEST,
             definition,
             [notice],
-            UiCapabilities(front="tui"),
             ProjectionContext(),
         )
         inline = next(view for view in views if view.view == "inline")
@@ -436,7 +422,7 @@ async def test_a_disabled_auto_review_reports_off(coco_home: Path) -> None:
     ) as ctx:
         badge = await wait_for(lambda: status_item(ctx, "auto-review"))
         assert badge.spec["value"] == "off"
-        assert badge.spec["tone"] == "muted"
+        assert badge.spec["active"] is False
 
 
 # --- work-guard: StatusItem; instruction: StatusItem ------------------------
@@ -445,9 +431,9 @@ async def test_a_disabled_auto_review_reports_off(coco_home: Path) -> None:
 async def test_work_guard_publishes_its_status_item(coco_home: Path) -> None:
     async with plugin_context(WorkGuard, "work-guard") as ctx:
         badge = await wait_for(lambda: status_item(ctx, "work-guard"))
-        assert badge.spec["label"] == "work-guard"
+        assert badge.spec["id"] == "work-guard"
         assert badge.spec["value"] == "on"
-        assert badge.spec["tone"] == "accent"
+        assert badge.spec["active"] is True
         snapshot = TurnSnapshot(
             rounds=1,
             model_calls=2,
@@ -467,9 +453,9 @@ async def test_work_guard_publishes_its_status_item(coco_home: Path) -> None:
 async def test_instruction_publishes_its_status_item(coco_home: Path) -> None:
     async with plugin_context(Instructions, "instruction", bus=EventBus()) as ctx:
         badge = await wait_for(lambda: status_item(ctx, "instruction"))
-        assert badge.spec["label"] == "instruction"
+        assert badge.spec["id"] == "instruction"
         assert badge.spec["value"] == "on"
-        assert badge.spec["slot"] == "badge"
+        assert badge.spec["active"] is True
 
 
 # --- auto-learning: StatusItem, failure Notice, domain storage authority ----
@@ -536,7 +522,7 @@ async def test_auto_learning_publishes_status_and_failure_notice(
 
         badge = await wait_for(lambda: status_item(ctx, "auto-learning"))
         assert badge.spec["value"] == "on"
-        assert badge.spec["tone"] == "accent"
+        assert badge.spec["active"] is True
 
         assert plugin._store is not None
         plugin._store.append(
@@ -547,7 +533,7 @@ async def test_auto_learning_publishes_status_and_failure_notice(
         notice = await wait_for(
             lambda: next(iter(notices_from(ctx, "auto-learning")), None)
         )
-        assert notice.spec["tone"] == "error"
+        assert notice.spec["level"] == "error"
         assert "startup failed" in notice.spec["text"]
         assert "boom" in notice.spec["text"]
         # Memory stays in its own store: the resource layer carries no body.
@@ -582,7 +568,7 @@ async def test_monitor_publishes_status_and_direction_notice(coco_home: Path) ->
 
         badge = await wait_for(lambda: status_item(ctx, "monitor"))
         assert badge.spec["value"] == "on"
-        assert badge.spec["tone"] == "accent"
+        assert badge.spec["active"] is True
 
         reply = await monitor.complete(
             [Message.human("build the file")],
@@ -591,7 +577,7 @@ async def test_monitor_publishes_status_and_direction_notice(coco_home: Path) ->
         )
         assert reply.text == "done"
         notice = await wait_for(lambda: next(iter(notices_from(ctx, "monitor")), None))
-        assert notice.spec["tone"] == "info"
+        assert notice.spec["level"] == "info"
         assert "write /app/out.json" in notice.spec["text"]
         assert notice.spec["source"] == "monitor"
 
@@ -620,7 +606,7 @@ async def test_monitor_failure_publishes_a_warning_notice(coco_home: Path) -> No
         )
         assert reply is give_up
         notice = await wait_for(lambda: next(iter(notices_from(ctx, "monitor")), None))
-        assert notice.spec["tone"] == "warning"
+        assert notice.spec["level"] == "warning"
         assert "failed" in notice.spec["text"]
 
 
@@ -638,11 +624,10 @@ async def test_trace_records_resource_events(coco_home: Path) -> None:
                 kind="core/Notice",
                 name="n1",
                 spec={
-                    "tone": "info",
+                    "level": "info",
                     "text": "hello",
                     "source": "test",
                     "session": None,
-                    "placement": "inline",
                     "dismissed": False,
                 },
             )

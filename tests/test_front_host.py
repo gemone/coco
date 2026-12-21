@@ -18,7 +18,7 @@ from coco.agent.front import (
 from coco.api.context import Context
 from coco.api.errors import CocoError
 from coco.api.models import Event, EventKind
-from coco.api.resources import IntentReply, ResourceIntent, ViewRef
+from coco.api.resources import CommandResult, IntentReply, ResourceIntent
 from coco.api.sessions import SessionInfo
 
 pytestmark = pytest.mark.anyio
@@ -155,9 +155,18 @@ async def test_serve_routes_resource_intents_and_replies():
     class FakeCtx:
         async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
             if intent.action == "bad":
-                return IntentReply(request_id=intent.request_id, ok=False, error="field title: required")
-            view = ViewRef(kind=intent.kind, view="form", name=intent.name)
-            return IntentReply(request_id=intent.request_id, ok=True, view=view)
+                return IntentReply(
+                    request_id=intent.request_id,
+                    ok=False,
+                    error="field title: required",
+                    error_code="validation",
+                    error_field="title",
+                )
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=True,
+                result=CommandResult(level="info", text="done"),
+            )
 
     def show_reply(request_id: str, reply: IntentReply, intent: ResourceIntent) -> None:
         replied.append(reply)
@@ -172,8 +181,8 @@ async def test_serve_routes_resource_intents_and_replies():
     bridge.close()
     await host._serve(cast(Context, FakeCtx()), bridge, app)
     assert [reply.ok for reply in replied] == [True, False]
-    assert replied[0].view is not None and replied[0].view.view == "form"
-    assert "title" in replied[1].error
+    assert replied[0].result == CommandResult(level="info", text="done")
+    assert "title" in replied[1].error and replied[1].error_code == "validation"
 
 
 async def test_serve_reports_a_failing_intent_and_continues():

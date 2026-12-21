@@ -28,7 +28,7 @@ class CapturingView:
 
     def configure(self, snapshot: Any) -> None:
         self.configured = snapshot
-        self.calls.append(("configure", (snapshot.selection, len(snapshot.definitions))))
+        self.calls.append(("configure", (snapshot.ref, len(snapshot.definitions))))
 
     def __getattr__(self, name: str):
         if name.startswith("_"):

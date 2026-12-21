@@ -7,7 +7,7 @@ import sys
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -17,13 +17,13 @@ from coco.api.config import AppConfig
 from coco.api.errors import ContractViolation, ResourceConflict, ResourceValidationError
 from coco.api.models import Event, EventKind
 from coco.api.resources import (
+    ActionResult,
+    CommandResult,
     Resource,
     ResourceController,
     ResourceIntent,
-    ViewRef,
-    project,
+    ResourceRef,
 )
-from coco.api.ui import UiCapabilities
 from coco.core.context import RealContext
 from coco.core.discovery import PluginSource
 from coco.core.resolve import solve
@@ -43,20 +43,11 @@ spec:
 status:
   seen: {type: text, default: ""}
 immutable: [fixed]
-views:
-  list:
-    surface: overlay
-    component: list
-    title: notes
-    columns:
-      - {label: text, bind: "{spec.text}"}
 actions:
   poke:
-    label: poke
     input:
       value: {type: int, default: 1}
   touch:
-    label: touch
     kind_level: true
 """
 
@@ -68,7 +59,6 @@ spec:
   text: {type: text, required: true}
 status:
   ready: {type: bool, default: false}
-views: {}
 actions: {}
 """
 
@@ -80,16 +70,8 @@ spec:
   title: {type: text, required: true}
 status:
   seen: {type: text, default: ""}
-views:
-  list:
-    surface: overlay
-    component: list
-    title: docs
-    columns:
-      - {label: title, bind: "{spec.title}"}
 actions:
   touch:
-    label: touch
     input:
       note: {type: text, default: "n"}
 """
@@ -102,7 +84,6 @@ spec:
   label: {type: text, default: ""}
 status:
   done: {type: bool, default: false}
-views: {}
 actions: {}
 """
 
@@ -167,7 +148,7 @@ class RecordingController(ResourceController):
         self.status_fn = status_fn
         self.fail_times = 0
         self.delay = 0.0
-        self.action_result: str | ViewRef | None = None
+        self.action_result: ActionResult | CommandResult | str | None = None
         self.on_reconcile: Callable[[Resource, Any], Awaitable[None]] | None = None
 
     async def reconcile(self, resource: Resource, api: Any) -> None:
@@ -190,7 +171,7 @@ class RecordingController(ResourceController):
         action: str,
         args: Mapping[str, Any],
         api: Any,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | CommandResult | str | None:
         del api
         self.actions.append((resource, action, dict(args)))
         return self.action_result
@@ -400,19 +381,28 @@ async def test_create_patch_update_delete_versions_generation_and_events(tmp_pat
     assert not full.ok and "expected text" in full.error
     assert get_one(runtime, "p/Doc", "a").metadata.generation == 2
 
-    # Actions: validation, execution, notice and ViewRef replies.
+    # Actions: validation, execution and UI-agnostic domain results.
     doc_controller.action_result = "done"
     acted = await runtime.apply(
         ResourceIntent(op="action", kind="p/Doc", name="a", action="touch", args={"note": "hi"})
     )
-    assert acted.ok and acted.notice == "done"
+    assert acted.ok and acted.result == "done"
     assert doc_controller.actions[-1][1:] == ("touch", {"note": "hi"})
-    view_ref = ViewRef(kind="p/Doc", view="list")
-    doc_controller.action_result = view_ref
+    ref = ResourceRef(kind="p/Doc", name="a")
+    doc_controller.action_result = ActionResult(
+        result=CommandResult(level="warning", text="careful"), resources=(ref,)
+    )
     acted = await runtime.apply(
         ResourceIntent(op="action", kind="p/Doc", name="a", action="touch")
     )
-    assert acted.ok and acted.view == view_ref
+    assert acted.ok
+    assert acted.result == CommandResult(level="warning", text="careful")
+    assert acted.resources == (ref,)
+    cast(Any, doc_controller).action_result = object()
+    invalid = await runtime.apply(
+        ResourceIntent(op="action", kind="p/Doc", name="a", action="touch")
+    )
+    assert not invalid.ok and invalid.error_code == "invalid_result"
     bad_action = await runtime.apply(
         ResourceIntent(op="action", kind="p/Doc", name="a", action="nope")
     )
@@ -797,7 +787,7 @@ async def test_builtin_notice_and_status_item_data_and_actions(tmp_path):
             op="create",
             kind="core/Notice",
             name="n1",
-            spec={"tone": "warning", "text": "careful", "source": "core"},
+            spec={"level": "warning", "text": "careful", "source": "core"},
             request_id="n1",
         )
     )
@@ -806,6 +796,7 @@ async def test_builtin_notice_and_status_item_data_and_actions(tmp_path):
     assert notice is not None
     assert notice.metadata.generation == 1
     assert dict(notice.status)["text"] == "careful"
+    assert dict(notice.status)["level"] == "warning"
     assert dict(notice.status)["dismissed"] is False
 
     dismissed = await runtime.apply(
@@ -825,23 +816,13 @@ async def test_builtin_notice_and_status_item_data_and_actions(tmp_path):
             op="create",
             kind="core/StatusItem",
             name="model",
-            spec={"id": "model", "label": "model", "value": "gpt", "tone": "accent", "order": 3},
+            spec={"id": "model", "value": "gpt", "active": True},
         )
     )
     assert item.ok
     status = runtime.get("core/StatusItem", "", "model")
     assert status is not None
-    status_definition = runtime.definition("core/StatusItem")
-    assert status_definition is not None
-    views = project(
-        status_definition,
-        [status],
-        UiCapabilities(front="tui"),
-    )
-    status_view = next(view for view in views if view.view == "status")
-    assert status_view.data["value"] == "gpt"
-    assert status_view.data["tone"] == "accent"
-    assert status_view.data["order"] == 3
+    assert dict(status.status) == {"id": "model", "value": "gpt", "active": True}
 
 
 async def test_request_reconcile_triggers_controller_without_state_changes(tmp_path):
