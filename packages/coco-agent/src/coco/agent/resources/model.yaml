@@ -1,0 +1,41 @@
+kind: Model
+scope: assembly
+retention: ephemeral
+spec:
+  provider: {type: text, default: ""}
+  name: {type: text, default: ""}
+  wire_id: {type: text, default: ""}
+  label: {type: text, default: ""}
+  type: {type: text, default: ""}
+  params: {type: mapping, default: {}}
+  meta: {type: mapping, default: {}}
+status: {}
+views:
+  overlay:
+    surface: overlay
+    component: list
+    title: models
+    columns:
+      - {label: model, bind: "{spec.label}", format: plain}
+      - {label: provider, bind: "{spec.provider}", format: plain}
+      - {label: type, bind: "{spec.type}", format: plain}
+    search: true
+    row_action: select
+    empty: no models configured
+  status:
+    surface: status
+    component: status
+    label: model
+    value: "{spec.label}"
+    tone: neutral
+    slot: segment
+    order: 0
+actions:
+  select:
+    label: select
+    input:
+      session: {type: text, default: ""}
+  set-effort:
+    label: set effort
+    input:
+      level: {type: text, required: true, min_length: 1}

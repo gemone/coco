@@ -1,0 +1,44 @@
+kind: Skill
+scope: assembly
+retention: ephemeral
+spec:
+  name: {type: text, required: true}
+  description: {type: text, default: ""}
+  path: {type: path, default: ""}
+  source_dir: {type: path, default: ""}
+  warnings:
+    type: list
+    of: text
+    default: []
+  unchecked: {type: bool, default: false}
+status:
+  name: {type: text, required: true}
+  description: {type: text, default: ""}
+  path: {type: path, default: ""}
+  source_dir: {type: path, default: ""}
+  warnings:
+    type: list
+    of: text
+    default: []
+  unchecked: {type: bool, default: false}
+views:
+  list:
+    surface: overlay
+    component: list
+    title: skills
+    columns:
+      - {label: name, bind: "{spec.name}"}
+      - {label: description, bind: "{spec.description}"}
+      - {label: source, bind: "{spec.source_dir}"}
+    search: true
+    row_action: load
+    kind_actions: [check]
+    empty: no skills
+actions:
+  load:
+    label: load
+    input:
+      arguments: {type: text, default: ""}
+  check:
+    label: check
+    kind_level: true

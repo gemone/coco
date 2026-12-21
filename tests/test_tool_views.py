@@ -8,14 +8,14 @@ does not know declines to the front's generic rail.
 """
 
 import pytest
-from coco.api.ui import ToolView
-from coco.tools.views import ToolViews, WebViews
+from coco.api.ui import UiText
+from coco.tools.views import ToolDisplay, ToolDisplaySpec, ToolDisplays, WebViews
 
-VIEWS = ToolViews()
+VIEWS = ToolDisplays()
 WEB = WebViews()
 
 
-def view(tool, arguments, result=None, duration=None) -> ToolView:
+def view(tool, arguments, result=None, duration=None) -> ToolDisplay:
     """The built-in view for a tool the module knows; ``None`` would be a
     broken dispatch, so it fails here rather than in an attribute read."""
     v = VIEWS.tool_view(tool=tool, arguments=arguments, result=result, duration=duration)
@@ -23,7 +23,7 @@ def view(tool, arguments, result=None, duration=None) -> ToolView:
     return v
 
 
-def web(tool, arguments, result=None, duration=None) -> ToolView:
+def web(tool, arguments, result=None, duration=None) -> ToolDisplay:
     v = WEB.tool_view(tool=tool, arguments=arguments, result=result, duration=duration)
     assert v is not None
     return v
@@ -472,3 +472,106 @@ def test_unknown_tools_decline():
     assert VIEWS.tool_view(tool="mystery", arguments={"x": 1}, result="y", duration=None) is None
     assert WEB.tool_view(tool="read_file", arguments={"path": "f"}, result="x", duration=None) is None
     assert WEB.tool_view(tool="mystery", arguments={}, result="y", duration=None) is None
+
+
+def test_tool_display_is_neutral_data_for_the_tool_call_projection():
+    """Providers return plain display data; the agent layer consumes it by
+    attribute into a ToolCall status without a shared presentation class."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from coco.agent.resources import AgentProjection
+
+    display = ToolDisplay(
+        headline="x",
+        meta="read",
+        detail="1 line",
+        body="content",
+        failed=False,
+        duration=0.2,
+        syntax="text",
+        content=(UiText("content"),),
+    )
+
+    class Hook:
+        def tool_view(self, **kwargs):
+            return [display]
+
+    ctx = cast(Any, SimpleNamespace(hook=Hook()))
+    projection = AgentProjection(ctx, "p")
+    status = projection._tool_status_dict(
+        ctx, "peek", {"path": "a.txt"}, "content", 0.2, "succeeded"
+    )
+    assert status["headline"] == "x"
+    assert status["meta"] == "read"
+    assert status["detail"] == "1 line"
+    assert status["body"] == (UiText("content"),)
+    assert status["failed"] is False
+    assert status["duration"] == 0.2
+    assert status["syntax"] == "text"
+
+
+def test_tool_display_projects_body_and_syntax_without_content():
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from coco.agent.resources import AgentProjection
+    from coco.api.ui import UiDiff
+
+    display = ToolDisplay(headline="cmd", meta="exit 0", body="out", syntax="diff")
+
+    class Hook:
+        def tool_view(self, **kwargs):
+            return [display]
+
+    ctx = cast(Any, SimpleNamespace(hook=Hook()))
+    projection = AgentProjection(ctx, "p")
+    status = projection._tool_status_dict(
+        ctx, "run_command", {"command": "cmd"}, "out", 0.4, "succeeded"
+    )
+    assert status["headline"] == "cmd"
+    assert status["meta"] == "exit 0"
+    assert status["body"] == (UiDiff("out"),)
+    assert status["duration"] == 0.4
+
+
+def test_hook_spec_relay_uses_neutral_display():
+    """Registering ToolDisplaySpec still lets the assembly relay a provider's
+    ToolDisplay through ctx.hook.tool_view."""
+    import anyio
+    from coco.api.config import AppConfig
+    from coco.api.hooks import hookimpl
+    from coco.api.plugin import Plugin
+    from coco.core.resolve import solve
+    from coco.tools.builtin import CodingTools
+    from conftest import TEST_PROFILE, assembly, entry
+
+    class Extra(Plugin):
+        provides = ()
+
+        async def setup(self, ctx):
+            ctx.register_hookspecs(ToolDisplaySpec)
+            ctx.register_hooks(self)
+
+        @hookimpl
+        def tool_view(self, tool, arguments, result, duration):
+            if tool == "peek":
+                return ToolDisplay(headline="peek", meta=result or "")
+            return None
+
+    found = {
+        "tools": entry("tools", CodingTools),
+        "extra": entry("extra", Extra),
+    }
+    plan = solve(list(found), found, AppConfig(), TEST_PROFILE)
+
+    async def run() -> None:
+        async with assembly(plan) as (ctx, asm):
+            await asm.setup_all()
+            (display,) = ctx.hook.tool_view(
+                tool="peek", arguments={}, result="done", duration=None
+            )
+            assert isinstance(display, ToolDisplay)
+            assert (display.headline, display.meta) == ("peek", "done")
+
+    anyio.run(run)

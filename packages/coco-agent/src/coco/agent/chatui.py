@@ -1,11 +1,12 @@
-"""The chat front plugin: the UI contract and its two entries.
+"""The chat front plugin: the resource front and its two entries.
 
-``ChatUI`` is the plugin the drive injects as ``Gate`` and ``Console``: a
-textual chat front on a tty (``AgentUI``) and stdin/stdout line mode
-everywhere else (``LineUI``). The textual application itself lives in
-:mod:`coco.agent.tui`; this module imports it lazily, on the first ``AgentUI``
-start, so ``coco chat`` and every command that never opens the TUI pay none of
-textual's import cost.
+``ChatUI`` is the plugin the drive injects: a textual chat front on a tty
+(``AgentUI``) and stdin/stdout line mode everywhere else (``LineUI``). It
+provides the resource front marker, and line mode provides the internal
+approval seat that refuses prompts without a surface. The textual application
+itself lives in :mod:`coco.agent.tui`; this module imports it lazily, on the
+first ``AgentUI`` start, so ``coco chat`` and every command that never opens
+the TUI pay none of textual's import cost.
 """
 
 from __future__ import annotations
@@ -21,19 +22,21 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import typer
 lazy from coco.agent import keymap, statusbar
 from coco.agent.bridge import Bridge
+from coco.agent.capabilities import ApprovalSeat, ResourceFront
 from coco.agent.front import (
     Front,
     FrontHost,
     FrontMode,
     _labels,
-    _view_arguments,
     event_actions,
     session_list,
 )
-from coco.api import Console, Gate, PromptHistory
+from coco.api import PromptHistory
 from coco.api.context import Context
 from coco.api.errors import CocoError
 from coco.api.models import Event, EventKind
+from coco.api.resources import ResourceEvent
+from coco.agent.tui_render import TUI_CAPABILITIES
 
 if TYPE_CHECKING:
     from coco.agent.tui import ChatApp
@@ -51,7 +54,6 @@ __all__ = [
     "FrontMode",
     "LineUI",
     "_labels",
-    "_view_arguments",
     "event_actions",
     "session_list",
 ]
@@ -64,14 +66,13 @@ NEEDS_TERMINAL = "coco agent needs a terminal; use `coco chat` for line mode"
 class ChatUI(FrontHost):
     """The UI plugin: a textual chat front on a tty, line mode everywhere else.
 
-    ``Gate`` and ``Console`` are implemented against whichever front won at
-    setup. On a tty that front is a ``ChatApp`` on a daemon thread, joined at
+    On a tty the front is a ``ChatApp`` on a daemon thread, joined at
     shutdown; the ``Bridge`` is the only object either side shares. Off a tty,
-    ``Gate`` refuses everything -- line mode has no prompt surface, and the
-    loop turns a refusal into the call's result text -- while ``Console``
-    reads stdin lines in a worker thread (a blocking read must not park the
-    loop), reports through ``typer.echo``, and owns the cancel wake the
-    drive's watcher awaits.
+    the internal approval seat refuses everything -- line mode has no prompt
+    surface, and the loop turns a refusal into the call's result text -- while
+    the driver channel reads stdin lines in a worker thread (a blocking read
+    must not park the loop), reports through ``typer.echo``, and owns the
+    cancel wake the drive's watcher awaits.
 
     ``front`` names the entry's contract: ``"tui"`` requires a terminal and
     refuses to start without one, ``"line"`` never starts the TUI, and
@@ -80,7 +81,7 @@ class ChatUI(FrontHost):
     automatic for direct use and tests.
     """
 
-    provides = ((Gate, "ui"), (Console, "ui"))
+    provides = ((ApprovalSeat, "ui"), (ResourceFront, "ui"))
 
     #: ``"auto"``, ``"tui"``, ``"gui"`` or ``"line"``; see the class docstring.
     front: ClassVar[FrontMode] = "auto"
@@ -107,6 +108,7 @@ class ChatUI(FrontHost):
             await self._start_tui(ctx, front)
         else:
             self.interactive = False
+            ctx.provide(ApprovalSeat, "ui", self)
             self._line_notice(front)
 
     def _use_tui(self) -> bool:
@@ -141,9 +143,7 @@ class ChatUI(FrontHost):
 
     async def _start_tui(self, ctx: Context, front: Front) -> None:
         """The tty branch: build the bridge, start the app on its own thread
-        and the panel server on the loop's."""
-        # The TUI's own configuration: reading it here keeps textual (the
-        # keymap's Binding) out of line mode's import graph.
+        and the resource intent server on the loop's."""
         self._bindings, problems = keymap.read()
         for problem in problems:
             typer.echo(f"coco: {problem}", err=True)
@@ -154,11 +154,10 @@ class ChatUI(FrontHost):
         bridge = Bridge()
         await bridge.start()
         plugin = ctx.try_select(PromptHistory)
+        definitions = ctx.resource_definitions()
+        resources, version = ctx.list_resources()
         app = _tui.ChatApp.configured(self._bindings)(
             bridge,
-            labels=front.labels,
-            selection=front.selection,
-            open_panel=front.open_panel,
             commands=self._commands(ctx),
             notice=front.notice or front.error,
             history_of=plugin.current if plugin is not None else None,
@@ -166,16 +165,25 @@ class ChatUI(FrontHost):
             status=self._status,
             action_keys=_action_keys(self._bindings),
             on_ready=self._on_app_ready,
+            definitions=definitions,
+            resources=resources,
+            resource_version=version,
+            capabilities=TUI_CAPABILITIES,
         )
-        bridge.ask_ui = self._ask_ui
         self._bridge = bridge
         self._app = app
+        ctx.watch_resources(self._on_resource_event, since=version)
         ctx.task(self._serve(ctx, bridge, app))
         self._thread = threading.Thread(
             target=self._run_app, args=(app, bridge), daemon=True, name="coco-tui"
         )
         self._thread.start()
         ctx.on_shutdown(self._join)
+
+    def _on_resource_event(self, event: ResourceEvent) -> None:
+        """Forward one committed resource delta to the TUI thread."""
+        if self._app is not None:
+            self._to_app(self._app.on_resource_event, event)
 
     @staticmethod
     def _run_app(app: ChatApp, bridge: Bridge) -> None:
@@ -223,6 +231,11 @@ class ChatUI(FrontHost):
         with contextlib.suppress(RuntimeError):  # the app is leaving; drop it
             self._app.call_from_thread(method, *args)
 
+    async def ask(self, tool: str, preview: str) -> bool:
+        """Line mode has no approval surface: an ask-policy call refuses."""
+        del tool, preview
+        return False
+
     async def _on_event(self, event: Event) -> None:
         """Deliver the turn's flow to whichever front is attached: streamed
         reasoning and body fragments, each model call's finish and its token
@@ -237,7 +250,7 @@ class ChatUI(FrontHost):
         detail = event.detail or {}
         tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
         if self._app is not None:
-            for name, args in event_actions(event, self._tool_view_of):
+            for name, args in event_actions(event):
                 self._to_app(getattr(self._app, name), *args)
             return
 

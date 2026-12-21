@@ -17,11 +17,9 @@ from pathlib import Path
 from typing import Any
 
 import flet as ft
-from coco.api.ui import PanelAction
 from coco.flet import config as gui_config
 from coco.flet import components, dialogs, i18n, icons
 from coco.flet import keys as gui_keys
-from coco.flet import panels as panel_surfaces
 from coco.flet import theme
 from coco.flet import widgets
 from coco.flet.config import (
@@ -52,10 +50,11 @@ from coco.flet.inbox import build_inbox, build_inspector
 from coco.flet.lsp import LspDiagnostic, LspManager
 from coco.flet.palette import palette_items, palette_list
 from coco.flet.projects import ProjectRegistry, existing_directory
-from coco.flet.render import TONE_COLORS, action_button, markdown
+from coco.flet.render import markdown
+from coco.flet.resource_views import render_form, render_view, status_text
 from coco.flet.shell import build_pane_tabs, build_sidebar, layout_for
+from coco.flet.status import ordered_status_views, workbench_text
 from coco.flet.workspace import Pane
-from coco.flet.status import compose as compose_status, workbench_text
 from coco.flet.workbench import WorkbenchView
 
 _FRONT_COMMANDS = (("export", "write the transcript to a Markdown file"),)
@@ -162,7 +161,7 @@ class FletApp:
         self._dialog_content_box: ft.Container | None = None
         self._dialog_inner_width: tuple[Any, int] | None = None
         self._form_fields: dict[str, ft.TextField] | None = None
-        self._form_panel: tuple[str, str] | None = None
+        self._form_runtime: str | None = None
         self._palette_open = False
         self._palette_query = ""
         self._palette_index = 0
@@ -185,6 +184,7 @@ class FletApp:
         self._delete_runtime: str | None = None
 
         self.boot_error: str | None = None
+        self.controller.on_toast = self.show_toast
         self._build_shell()
         self._unlisten = self.controller.add_listener(self._on_controller_change)
 
@@ -592,6 +592,9 @@ class FletApp:
     def _tick(self) -> None:
         if self._closed:
             return
+        self.controller.sync_resources()
+        for message in self.controller.consume_toasts():
+            self.show_toast(message)
         moved = self.controller.flush()
         if self._dirty:
             self._render()
@@ -1536,37 +1539,32 @@ class FletApp:
     def _context_signature_value(
         self, tokens: Any, inbox_open: bool, runtime: str | None
     ) -> Any:
-        """Everything the context panel renders from, without control objects.
-
-        The panel hosts a scrollable body; rebuilding it when nothing it shows
-        changed remounts the scrollbar and makes it flicker during streaming.
-        """
+        """Everything the context panel renders from, without control objects."""
         controller = self.controller
         mode = tokens.mode
         actions = tuple(sorted(controller.action_keys.items()))
+        versions = tuple(
+            (rid, controller.kernel.resource_version(rid))
+            for rid in controller.runtime_order
+        )
 
         def item_signature(item: Any) -> tuple[Any, ...]:
             return (
-                item.id,
-                item.kind,
-                item.category,
+                controller.inbox_item_id(item),
                 item.runtime,
-                item.title,
-                item.summary,
-                item.status,
-                item.submitted,
-                item.project,
-                item.cwd,
-                item.tool,
-                item.preview,
-                item.session,
-                item.created_at,
+                item.kind,
+                item.view.view,
+                item.view.namespace,
+                item.view.name,
+                repr(item.view.data),
             )
 
         if inbox_open:
-            items = tuple(item_signature(item) for item in controller.inbox_items("all"))
+            items = tuple(
+                item_signature(item) for item in controller.inbox_views("all")
+            )
             detail = controller.inbox_detail
-            detail_item = controller.inbox_item(detail) if detail is not None else None
+            detail_item = controller.inbox_view(detail) if detail is not None else None
             detail_signature = (
                 item_signature(detail_item)
                 if detail_item is not None
@@ -1580,53 +1578,37 @@ class FletApp:
                 detail_signature,
                 items,
                 actions,
+                versions,
             )
         if runtime is None or runtime not in controller.views:
-            return ("empty", mode, runtime)
+            return ("empty", mode, runtime, versions)
         view = controller.views[runtime]
         state = view.state
         entry = controller.project_for(runtime)
         summary = controller.summary(runtime)
-        approvals = tuple(
-            (rid, notice.id, notice.tool, notice.preview, notice.session, notice.submitted)
-            for notice, rid in controller.pending_approvals()
+        inspector = tuple(
+            (
+                item.runtime,
+                item.kind,
+                item.view.view,
+                item.view.namespace,
+                item.view.name,
+                repr(item.view.data),
+            )
+            for item in controller.kernel.views(surface="inspector")
         )
         return (
             "inspector",
             mode,
             runtime,
-            controller.inspector_tab(runtime),
             summary.title,
             summary.state not in ("exited", "failed"),
             state.connected,
             entry.name if entry is not None else "",
             str(entry.root) if entry is not None else "",
-            state.selected_change,
-            tuple(
-                (
-                    card.change.verb,
-                    card.change.path,
-                    card.change.added,
-                    card.change.removed,
-                    card.change.diff,
-                )
-                for card in state.changes
-            ),
-            tuple(
-                (
-                    task.id,
-                    task.state,
-                    task.command,
-                    task.exit_code,
-                    task.started_at,
-                    task.finished_at,
-                    task.cwd,
-                )
-                for task in state.tasks.values()
-            ),
-            tuple(state.usage_log),
-            approvals,
+            inspector,
             actions,
+            versions,
         )
 
     def _pane_tab_signature(
@@ -2580,7 +2562,7 @@ class FletApp:
         active_view = controller.views.get(active_runtime) if active_runtime else None
         if active_view is not None:
             state = active_view.state
-            if state.approval is not None or state.state == "waiting":
+            if active_runtime is not None and controller.bar_views(active_runtime):
                 status_color = tokens.warn
             elif state.turn_active:
                 status_color = tokens.accent
@@ -2588,7 +2570,7 @@ class FletApp:
                 status_color = tokens.ok
         self._status_dot.bgcolor = status_color
 
-        self._sync_panels()
+        self._sync_overlay_dialog()
         self._resize_active_dialog()
 
     def open_model_picker(self, runtime: str | None = None) -> None:
@@ -2598,7 +2580,7 @@ class FletApp:
         if target is None or target not in controller.views:
             self.show_notice("(open a conversation before choosing its model)")
             return
-        controller.spawn(controller.run_command("model", target))
+        controller.open_kind_surface(target, "Model")
 
     def _empty_workspace(self, tokens: Any) -> ft.Container:
         return ft.Container(
@@ -2657,26 +2639,37 @@ class FletApp:
         summary = controller.summary(runtime)
         if view is None:
             return workbench_text(left="", right="", project=summary.project_name)
-        state = view.state
-        wait_state = "waiting" if state.approval is not None else state.state
-        snapshot = compose_status(
-            state.status_left,
-            state.status_right,
-            model=state.model_label(),
-            review=state.review,
-            usage=state.usage_log,
-            state=wait_state,
-            tool=state.tool,
-            elapsed=state.elapsed(),
-            narrow=layout.width < 1120,
-        )
-        running_tasks = sum(1 for task in summary.tasks if task.state == "running")
+        runtime_ids = [
+            rid
+            for rid in controller.runtime_order
+            if rid in controller.views
+        ]
+        groups: list[str] = []
+        for rid in runtime_ids:
+            rid_view = controller.views[rid]
+            ordered = ordered_status_views(
+                controller.status_views(rid),
+                rid_view.state.status_left,
+                rid_view.state.status_right,
+                narrow=layout.width < 1120,
+            )
+            parts = [
+                status_text(item.view)
+                for item in ordered
+                if status_text(item.view)
+            ]
+            if not parts:
+                continue
+            chunk = "  ".join(parts)
+            if len(runtime_ids) > 1:
+                chunk = f"{rid}: {chunk}"
+            groups.append(chunk)
+        pending = len(controller.inbox_views("decision")) if layout.width >= 480 else 0
         return workbench_text(
-            left=snapshot.left,
-            right=snapshot.right,
+            left=" | ".join(groups),
+            right="",
             project=summary.project_name if layout.width >= 820 else "",
-            tasks=running_tasks if layout.width >= 560 else 0,
-            pending=len(controller.pending_approvals()) if layout.width >= 480 else 0,
+            pending=pending,
             hint="Ctrl+K command" if layout.width >= 760 else "",
         )
 
@@ -2725,7 +2718,7 @@ class FletApp:
             self._dialog_content_box = None
             self._dialog_inner_width = None
             self._form_fields = None
-            self._form_panel = None
+            self._form_runtime = None
         if was_open:
             self._focus_active_input()
         if self._pending_toasts and not self._dialog_open:
@@ -2792,27 +2785,43 @@ class FletApp:
                 self._palette_holder.width = bounds.fit_width(560)
                 self._palette_holder.height = max(80, palette_height - 70)
 
-    def _sync_panels(self) -> None:
-        if self._palette_open or self._dialog_kind == "menu" or self._dialog_kind == "add_project":
+    def _sync_overlay_dialog(self) -> None:
+        if self._palette_open or self._dialog_kind in ("menu", "add_project"):
             return
-        target: tuple[str, str, Any] | None = None
+        target: tuple[str, Any, Mapping[str, str], str] | None = None
         order = list(self.controller.runtime_order)
         if self.controller.active_runtime in order:
             order.remove(self.controller.active_runtime)
             order.insert(0, self.controller.active_runtime)
         for runtime in order:
             view = self.controller.views.get(runtime)
-            if view is not None and view.state.panel is not None:
-                name, panel_view = view.state.panel
-                target = (runtime, name, panel_view)
+            if view is None:
+                continue
+            overlay = view.state.overlay
+            if overlay is not None and overlay.view.component != "list":
+                target = (
+                    runtime,
+                    overlay,
+                    view.state.form_values,
+                    view.state.form_error,
+                )
                 break
         if target is None:
-            if self._dialog_kind == "panel":
+            if self._dialog_kind == "overlay":
                 self._dismiss_dialog()
             return
-        runtime, name, panel_view = target
-        signature = (runtime, name, id(panel_view))
-        if signature == self._dialog_sig and self._dialog_kind == "panel":
+        runtime, overlay, values, error = target
+        signature = (
+            runtime,
+            overlay.view.kind,
+            overlay.view.view,
+            overlay.view.namespace,
+            overlay.view.name,
+            repr(overlay.view.data),
+            tuple(sorted(values.items())),
+            error,
+        )
+        if signature == self._dialog_sig and self._dialog_kind == "overlay":
             return
         if self._dialog_open:
             with contextlib.suppress(Exception):
@@ -2820,122 +2829,73 @@ class FletApp:
             self._dialog_open = False
             self._dialog_kind = None
         self._form_fields = None
-        self._form_panel = None
-        kind = getattr(panel_view, "kind", "info")
-        if kind == "options":
-            # Option panels are menus rendered inline by the workbench, not
-            # modal dialogs: the conversation and composer stay in context.
-            if self._dialog_kind == "panel":
-                self._dismiss_dialog()
-            self._dialog_sig = signature
-            return
+        self._form_runtime = None
         tokens = self._tokens_current
         bounds = self._dialog_bounds()
-        dialog_title = t("模型设置") if name == "model" else (panel_view.title or name)
-        preferred_width = 480
+        dialog_title = overlay.view.title or overlay.view.kind.rsplit("/", 1)[-1]
+        preferred_width = 460 if overlay.view.component == "form" else 520
         preferred_height: int | None = None
         inner_width: tuple[Any, int] | None = None
-        if kind == "options":
-            rows = panel_surfaces.option_rows(
-                panel_view,
-                on_choose=lambda value, rid=runtime, panel=name: self._submit_panel(rid, panel, value),
+        if overlay.view.component == "form":
+            content, fields = render_form(
+                overlay.view,
                 tokens=tokens,
-            )
-            preferred_height = min(
-                420, max(120, 46 * max(1, len(panel_view.options)))
-            )
-            dialog = dialogs.options(
-                bounds,
-                title=dialog_title,
-                content=ft.Column([rows], scroll=ft.ScrollMode.AUTO, tight=True),
-                on_close=self.close_panel,
-                preferred_width=preferred_width,
-                preferred_height=preferred_height,
-            )
-        elif kind == "form":
-            preferred_width = 460
-            content, fields = panel_surfaces.form_fields(
-                panel_view,
-                tokens=tokens,
-                width=bounds.fit_width(preferred_width),
+                keys=self.controller.action_keys,
+                values=values,
+                error=error,
                 on_submit=self._submit_form,
+                on_cancel=self._close_overlay_dialog,
             )
             self._form_fields = fields
-            self._form_panel = (runtime, name)
+            self._form_runtime = runtime
             inner_width = (content, preferred_width)
             dialog = dialogs.form(
                 bounds,
                 title=dialog_title,
                 content=content,
-                on_cancel=self.close_panel,
+                on_cancel=self._close_overlay_dialog,
                 on_save=self._submit_form,
                 preferred_width=preferred_width,
             )
         else:
-            preferred_width = 520
-            content = panel_surfaces.info_body(
-                panel_view, tokens=tokens, width=bounds.fit_width(preferred_width)
+            content = render_view(
+                overlay.view,
+                tokens=tokens,
+                keys=self.controller.action_keys,
+                on_action=lambda action, runtime=runtime, overlay=overlay: self.controller.trigger_action(
+                    runtime, overlay, action
+                ),
             )
             inner_width = (content, preferred_width)
             dialog = dialogs.info(
                 bounds,
                 title=dialog_title,
                 content=content,
-                on_close=self.close_panel,
+                on_close=self._close_overlay_dialog,
                 preferred_width=preferred_width,
             )
         self._dialog_sig = signature
         self._show_dialog(
             dialog,
-            "panel",
+            "overlay",
             preferred_width=preferred_width,
             preferred_height=preferred_height,
             inner_width=inner_width,
         )
 
-    def _submit_panel(self, runtime: str, name: str, value: str | Mapping[str, str]) -> None:
-        self.controller.spawn(self.controller.submit_panel(runtime, name, value))
-
     def _submit_form(self) -> None:
         fields = self._form_fields
-        panel = self._form_panel
-        if fields is None or panel is None:
+        runtime = self._form_runtime
+        if fields is None or runtime is None:
             return
-        value = {key: (control.value or "") for key, control in fields.items()}
-        runtime, name = panel
-        self.controller.spawn(self.controller.submit_panel(runtime, name, value))
+        values = {key: (control.value or "") for key, control in fields.items()}
+        self.controller.submit_form(runtime, values)
 
-    def submit_panel(self, name: str, value: str | Mapping[str, str]) -> None:
-        """Submit a panel on the focused runtime (keyboard/test seam)."""
-        runtime = self._interaction_runtime()
-        if runtime is None:
-            return
-        self._submit_panel(runtime, name, value)
-
-    def close_panel(self) -> None:
-        controller = self.controller
-        runtime = self._interaction_runtime()
-        if runtime is None and controller.runtime_order:
-            runtime = controller.runtime_order[0]
-        view = controller.views.get(runtime) if runtime is not None else None
-        if view is not None:
-            state = view.state
-            if state.approval is not None and state.approval.submitted is None:
-                # The approval must be answered; closing just removes dialogs.
-                self._dismiss_dialog()
-                controller.notify()
-                return
-            state.panel = None
-            if state.bar is not None and state.bar[0] != "approval":
-                state.bar = None
-        self._dismiss_dialog()
-        controller.notify()
-        self._dirty = True
-
-    def open_panel(self, name: str, payload: str | None = None) -> None:
-        runtime = self._interaction_runtime()
+    def _close_overlay_dialog(self) -> None:
+        runtime = self._form_runtime or self._interaction_runtime()
         if runtime is not None:
-            self.controller.spawn(self.controller.open_panel(runtime, name, payload))
+            self.controller.close_overlay(runtime)
+        self._dismiss_dialog()
 
     # -- command palette ----------------------------------------------------
 
@@ -3783,7 +3743,9 @@ class FletApp:
                 self.controller.spawn(self.controller.send_line(runtime, line))
 
         def open_profile() -> None:
-            self.open_panel("profile")
+            runtime = self._interaction_runtime() or self.controller.active_runtime
+            if runtime is not None:
+                self.controller.open_kind_surface(runtime, "Profile")
 
         def open_model() -> None:
             self.open_model_picker()
@@ -4157,15 +4119,8 @@ class FletApp:
 
         action = gui_keys.action_for(self._chords, pressed)
         if action in ("approve", "refuse", "always"):
-            runtime = target_runtime
-            view = self.controller.views.get(runtime) if runtime is not None else None
-            if runtime is not None and view is not None:
-                notice = view.state.approval
-                if notice is not None and notice.submitted is None:
-                    decision = {"approve": "allow", "refuse": "deny", "always": "always"}[action]
-                    self.controller.spawn(
-                        self.controller.answer_approval(runtime, decision, notice.id)
-                    )
+            if target_runtime is not None:
+                self.controller.submit_bar_key(target_runtime, action)
             return
         if action == "command_palette":
             self.toggle_palette()
@@ -4181,7 +4136,7 @@ class FletApp:
                 self.close_palette()
                 return
             if self._dialog_open and self._dialog_kind in (
-                "panel",
+                "overlay",
                 "text",
                 "menu",
                 "add_project",
@@ -4189,8 +4144,8 @@ class FletApp:
                 "file",
                 "delete",
             ):
-                if self._dialog_kind == "panel":
-                    self.close_panel()
+                if self._dialog_kind == "overlay":
+                    self._close_overlay_dialog()
                 else:
                     self._dismiss_dialog()
                 return
@@ -4273,7 +4228,5 @@ class FletApp:
 
 __all__ = [
     "FletApp",
-    "PanelAction",
-    "action_button",
     "markdown",
 ]

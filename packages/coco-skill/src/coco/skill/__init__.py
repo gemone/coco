@@ -36,9 +36,11 @@ import msgspec
 from coco.api.commands import CommandsSpec
 from coco.api.config import Section
 from coco.api.context import Context
+from coco.api.errors import ActionRejected
 from coco.api.hooks import SystemSpec, hookimpl
 from coco.api.models import Event, EventKind, Session
 from coco.api.plugin import Plugin
+from coco.api.resources import ReconcileApi, Resource, ResourceIntent, ViewRef
 from coco.api.text import clip
 from coco.api.tools import ToolsSpec
 from coco.api.yaml import YAMLTextError, loads
@@ -312,6 +314,7 @@ class _SkillTool:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         """The named skill's body, or a ``ValueError`` naming what is available."""
         skills = self._plugin._discover(Path.cwd())
+        await self._plugin._project(skills)
         name = arguments.get("name")
         skill = skills.get(name) if isinstance(name, str) else None
         if skill is None:
@@ -334,6 +337,7 @@ class _SkillsCommand:
 
     async def run(self, ctx: Context, arguments: str) -> str | None:
         skills = self._plugin._discover(Path.cwd())
+        await self._plugin._project(skills)
         if not skills:
             return "no skills found"
         parts = arguments.strip().split(maxsplit=1)
@@ -361,12 +365,67 @@ class _SkillCommand:
         name = parts[0] if parts else ""
         extra = parts[1] if len(parts) > 1 else ""
         skills = self._plugin._discover(Path.cwd())
+        await self._plugin._project(skills)
         skill = skills.get(name)
         if skill is None:
             return f"unknown skill {name!r}; run /skills to list the available skills"
         self._plugin._loaded = _note(skill, self._plugin._body(skill, extra))
         self._plugin._announce(skill, None)
         return f"skill {skill.name} queued; it loads with your next message"
+
+
+class _SkillController:
+    """Controller for ``Skill`` resources: mirror the catalogue and serve its actions.
+
+    The plugin projects each discovered skill into one assembly-scoped
+    ephemeral ``Skill`` resource. ``reconcile`` mirrors the spec into status;
+    ``load`` queues the selected skill's body for the next turn exactly as
+    ``/skill`` does, and the kind-level ``check`` runs the advisory rubric.
+    """
+
+    def __init__(self, plugin: Skills) -> None:
+        self._plugin = plugin
+
+    async def reconcile(self, resource: Resource, api: ReconcileApi) -> None:
+        """Mirror the projected skill fields into status."""
+        await api.status(dict(resource.spec))
+
+    async def on_action(
+        self,
+        resource: Resource | None,
+        action: str,
+        args: Mapping[str, Any],
+        api: ReconcileApi,
+    ) -> str | ViewRef | None:
+        del api
+        plugin = self._plugin
+        if action == "load":
+            if resource is None:
+                raise ActionRejected("load needs a Skill target")
+            root = plugin._action_root()
+            skills = plugin._discover(root)
+            await plugin._project(skills)
+            name = resource.spec.get("name")
+            chosen = skills.get(name) if isinstance(name, str) else None
+            if chosen is None:
+                raise ActionRejected(
+                    f"unknown skill {name!r}; run check to refresh the catalogue"
+                )
+            arguments = args.get("arguments", "")
+            if not isinstance(arguments, str):
+                arguments = ""
+            return plugin._queue_load(chosen, arguments)
+        if action == "check":
+            root = plugin._action_root()
+            skills = plugin._discover(root)
+            await plugin._project(skills)
+            if not skills:
+                return "no skills found"
+            return plugin._check(skills)
+        raise ActionRejected(f"unknown action {action!r} for a Skill")
+
+    async def on_deleted(self, resource: Resource) -> None:
+        del resource
 
 
 class Skills(Plugin):
@@ -381,6 +440,7 @@ class Skills(Plugin):
 
     provides = ()
     config_spec = SkillConfig
+    resource_files = ("resources/*.yaml",)
 
     def __init__(self) -> None:
         self._cfg = SkillConfig()
@@ -388,6 +448,10 @@ class Skills(Plugin):
         self._config_dir: Path | None = None
         self._cache: dict[Path, _Entry] = {}
         self._loaded: str | None = None
+        self._kind: str | None = None
+        self._root: Path | None = None
+        self._last_root: Path | None = None
+        self._signature: tuple[Any, ...] = ()
 
     async def setup(self, ctx: Context) -> None:
         """Register the three extension points and this implementation, then
@@ -401,6 +465,17 @@ class Skills(Plugin):
         self._cfg = ctx.config(SkillConfig)
         self._ctx = ctx
         self._config_dir = ctx.config_home()
+        self._root = ctx.root
+        self._last_root = ctx.root
+        ctx.register_resource_controller("Skill", _SkillController(self))
+        owner = ctx.plugin
+        definitions = ctx.resource_definitions()
+        for definition in definitions:
+            if definition.kind == "Skill" and (not owner or definition.owner == owner):
+                self._kind = definition.type
+                break
+        if self._kind is not None:
+            await self._refresh_resources(ctx.root)
 
     @hookimpl
     def system_context(self, root: Path) -> str | None:
@@ -438,6 +513,156 @@ class Skills(Plugin):
         """The operator's two doors: list the catalogue, load one body."""
         return (_SkillsCommand(self), _SkillCommand(self))
 
+    def _action_root(self) -> Path:
+        """The root actions read skills from: the last turn's root, else setup's."""
+        return self._last_root or self._root or Path.cwd()
+
+    def _queue_load(self, skill: _Skill, arguments: str) -> str:
+        """Queue one skill's body for the next turn, as ``/skill`` does."""
+        self._loaded = _note(skill, self._body(skill, arguments))
+        self._announce(skill, None)
+        return f"skill {skill.name} queued; it loads with your next message"
+
+    def _entries_for(self, skills: Mapping[str, _Skill]) -> dict[str, tuple[_Skill, _Parsed]]:
+        """The resource projection source for already-discovered skills.
+
+        Parses come from the plugin's stat cache and never report: a refused
+        file is not in ``skills`` -- discovery already reported it.
+        """
+        entries: dict[str, tuple[_Skill, _Parsed]] = {}
+        for name, skill in skills.items():
+            parsed = self._load(skill.path)
+            if parsed is None or parsed.skill is None:
+                continue
+            entries[name] = (skill, parsed)
+        return entries
+
+    def _resource_entries(self, root: Path) -> dict[str, tuple[_Skill, _Parsed]]:
+        """Discover valid skills for the resource projection without side effects.
+
+        Unlike the turn hooks, this scan neither reports refused files nor
+        populates the stat cache: an invalid file stays a hook-time ``ERROR``
+        report and is left out of the resource catalog.
+        """
+        entries: dict[str, tuple[_Skill, _Parsed]] = {}
+        for scan_root in self._roots(root):
+            try:
+                children = sorted(scan_root.iterdir(), key=lambda item: item.name)
+            except OSError:
+                continue
+            for child in children:
+                if not child.is_dir():
+                    continue
+                if self._cfg.include and not _any(child.name, self._cfg.include):
+                    continue
+                if _any(child.name, self._cfg.ignore):
+                    continue
+                path = child / "SKILL.md"
+                if not path.is_file():
+                    continue
+                try:
+                    resolved = path.resolve()
+                    info = resolved.stat()
+                    stat = (info.st_mtime_ns, info.st_size)
+                    cached = self._cache.get(path)
+                    if cached is not None and cached.stat == stat:
+                        parsed = cached.parsed
+                    else:
+                        raw = resolved.read_text(encoding="utf-8", errors="replace")
+                        parsed = _parse(path, raw)
+                        if parsed.skill is not None:
+                            self._cache[path] = _Entry(stat=stat, parsed=parsed)
+                except (OSError, _Invalid):
+                    continue
+                if parsed.skill is None:
+                    continue
+                entries[parsed.skill.name] = (parsed.skill, parsed)
+        return entries
+
+    def _spec_for(self, skill: _Skill, parsed: _Parsed) -> dict[str, Any]:
+        """The ``Skill`` spec for one parsed skill."""
+        return {
+            "name": skill.name,
+            "description": skill.description,
+            "path": str(skill.path),
+            "source_dir": str(skill.base),
+            "warnings": list(parsed.warnings),
+            "unchecked": len(parsed.body.strip()) < _RUBRIC_MIN_CHARS,
+        }
+
+    def _signature_of(
+        self, entries: Mapping[str, tuple[_Skill, _Parsed]]
+    ) -> tuple[Any, ...]:
+        """A deterministic fingerprint of the projected catalog."""
+        return tuple(
+            sorted(
+                (
+                    name,
+                    skill.description,
+                    str(skill.path),
+                    str(skill.base),
+                    parsed.warnings,
+                    len(parsed.body.strip()) < _RUBRIC_MIN_CHARS,
+                )
+                for name, (skill, parsed) in entries.items()
+            )
+        )
+
+    async def _refresh_resources(self, root: Path) -> None:
+        """Rebuild the ``Skill`` projection for ``root`` from disk."""
+        entries = self._resource_entries(root)
+        self._signature = self._signature_of(entries)
+        await self._sync_entries(entries)
+
+    async def _sync_entries(
+        self, entries: Mapping[str, tuple[_Skill, _Parsed]]
+    ) -> None:
+        """Apply the catalog diff to the resource runtime through intents."""
+        ctx = self._ctx
+        kind = self._kind
+        if ctx is None or kind is None:
+            return
+        listed, _ = ctx.list_resources(kind=kind)
+        existing = {item.metadata.name: item for item in listed}
+        for name in sorted(entries):
+            skill, parsed = entries[name]
+            spec = self._spec_for(skill, parsed)
+            current = existing.get(name)
+            if current is None:
+                await ctx.apply_resource_intent(
+                    ResourceIntent(op="create", kind=kind, name=name, spec=spec)
+                )
+            elif dict(current.spec) != spec:
+                await ctx.apply_resource_intent(
+                    ResourceIntent(
+                        op="update",
+                        kind=kind,
+                        name=name,
+                        spec=spec,
+                        resource_version=current.metadata.resource_version,
+                    )
+                )
+        for name, current in existing.items():
+            if name in entries:
+                continue
+            await ctx.apply_resource_intent(
+                ResourceIntent(
+                    op="delete",
+                    kind=kind,
+                    name=name,
+                    resource_version=current.metadata.resource_version,
+                )
+            )
+
+    async def _project(self, skills: Mapping[str, _Skill]) -> None:
+        """Refresh the resource projection from one discovery result."""
+        entries = self._entries_for(skills)
+        signature = self._signature_of(entries)
+        if signature == self._signature:
+            return
+        self._signature = signature
+        await self._sync_entries(entries)
+
     def _discover(self, root: Path) -> dict[str, _Skill]:
         """Every skill found this call, by name.
 
@@ -465,6 +690,7 @@ class Skills(Plugin):
                 parsed = self._load(path)
                 if parsed is not None and parsed.skill is not None:
                     found[parsed.skill.name] = parsed.skill
+        self._last_root = root
         return found
 
     def _roots(self, root: Path) -> list[Path]:

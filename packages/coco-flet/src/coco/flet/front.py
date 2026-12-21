@@ -1,4 +1,4 @@
-"""The Flet UI plugin: Gate / Console / PanelFront over the shared kernel."""
+"""The Flet UI plugin over the shared resource front kernel."""
 
 from __future__ import annotations
 
@@ -27,9 +27,6 @@ class FletUI(FrontHost):
         self._session_id = ""
         self._status: tuple[tuple[str, ...], tuple[str, ...]] = (("model", "review"), ("ctx", "tok", "state"))
 
-    def _always_session(self) -> str:
-        return self._session_id
-
     async def _start(self, ctx: Context) -> None:
         session = self._session
         bridge = session.bridge
@@ -37,7 +34,6 @@ class FletUI(FrontHost):
         self._bridge = bridge
         self._app = app
         await bridge.start()
-        bridge.ask_ui = self._ask_ui
         front = self._front(ctx)
         plugin = ctx.try_select(PromptHistory)
         left, right, status_problems = status_layout()
@@ -49,7 +45,6 @@ class FletUI(FrontHost):
             app.configure,
             labels=front.labels,
             selection=front.selection,
-            open_panel=front.open_panel,
             commands=self._commands(ctx),
             notice=front.notice or front.error,
             history_of=plugin.current if plugin is not None else None,
@@ -79,7 +74,7 @@ class FletUI(FrontHost):
             self._session_id = candidate
         # Flet shares the TUI's event-to-view mapping; the host methods have
         # the same names.
-        for name, args in event_actions(event, self._tool_view_of):
+        for name, args in event_actions(event):
             self._to_app(getattr(self._app, name), *args)
 
 

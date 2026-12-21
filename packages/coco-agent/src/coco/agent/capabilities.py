@@ -6,12 +6,11 @@ adapt to, and they must not depend on this application to get them. ``Loop``
 is the application's own protocol: only this distribution's loop provides it,
 and only its driver selects it. ``Toolset`` is the loop's own view of the
 tools a turn may call: the aggregation with the profile's exclusions applied.
-``Gate`` is the approval seam: the loop
-consults it when the permission policy says ``ask``; implementations come from
-a UI plugin, driver-injected. ``Console`` is the driver's front door: one line
-in, cancellation, out-of-band reports; like ``Gate``, implementations come
-from a UI plugin, driver-injected, and the drive loop is mode-agnostic against
-this interface.
+``DriverChannel`` is the agent's own internal driver front: one line in,
+cancellation, out-of-band reports and status updates, implemented by a front
+host. ``ApprovalSeat`` is the internal approval seam used by line mode and
+headless assemblies; interactive resource fronts decide approvals through the
+``Approval`` resource instead.
 """
 
 from typing import Protocol
@@ -20,9 +19,14 @@ from coco.api.context import Context
 from coco.api.models import Session
 from coco.api.provider import Model, ModelSpec
 from coco.api.tools import Tool
-from coco.api.ui import Console, Gate
 
-__all__ = ["Console", "Gate", "Loop", "Toolset"]
+__all__ = [
+    "ApprovalSeat",
+    "DriverChannel",
+    "Loop",
+    "ResourceFront",
+    "Toolset",
+]
 
 
 class Loop(Protocol):
@@ -59,3 +63,50 @@ class Toolset(Protocol):
     def tools(
         self, ctx: Context, session: Session, spec: ModelSpec
     ) -> tuple[Tool, ...]: ...
+
+
+class ResourceFront(Protocol):
+    """Marker capability: a front that consumes the resource layer.
+
+    Provided under the name ``"ui"`` by a front that renders resource
+    definitions, list-watch data and projected views. The catalog projections
+    (``Model``, ``Provider``, ``Profile``, ``Command``) wait for it so a
+    headless assembly creates no display-only resources.
+    """
+
+
+class DriverChannel(Protocol):
+    """The driver's internal front door in this application.
+
+    A front host implements ``receive``, cancellation, out-of-band reports
+    and status updates for the drive loop; the drive is mode-agnostic against
+    this interface. It is internal to ``coco-agent`` and no longer part of the
+    shared presentation contract.
+    """
+
+    interactive: bool
+
+    async def receive(self) -> str | None: ...
+
+    def request_cancel(self) -> None: ...
+
+    async def wait_cancel(self) -> None: ...
+
+    def report(self, text: str) -> None: ...
+
+    def set_model(self, selection: str | None) -> None: ...
+
+    def set_review(self, enabled: bool) -> None: ...
+
+    def refresh_models(self) -> None: ...
+
+
+class ApprovalSeat(Protocol):
+    """The internal approval seam for line mode and headless assemblies.
+
+    Interactive resource fronts answer through the ``Approval`` resource's
+    status and actions; a non-resource front (or a test double) provides this
+    seat instead.
+    """
+
+    async def ask(self, tool: str, preview: str) -> bool: ...

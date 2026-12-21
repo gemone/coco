@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
@@ -61,6 +62,7 @@ from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Message, Provenance
 from coco.api.plugin import Plugin
 from coco.api.provider import complete_with_policy
+from coco.api.resources import ResourceIntent
 from coco.api.review import ReviewGuard
 from coco.api.shells import Segment, invoked_views, segments, shell_name
 from coco.api.text import digest
@@ -346,6 +348,74 @@ class AutoReviewConfig(Section, frozen=True):
     default_rules: bool = True
 
 
+_STATUS_ID = "auto-review"
+
+
+async def _publish_status(ctx: Context, enabled: bool) -> None:
+    """Contribute the reviewer's badge as a generic status item."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "id": _STATUS_ID,
+        "label": "auto-review",
+        "value": "on" if enabled else "off",
+        "tone": "accent" if enabled else "muted",
+        "slot": "badge",
+        "order": 10,
+    }
+    try:
+        reply = await apply(
+            ResourceIntent(
+                op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
+            )
+        )
+        if reply.ok:
+            return
+        api = getattr(ctx, "resources", None)
+        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
+        if current is not None and dict(current.spec) != spec:
+            await apply(
+                ResourceIntent(
+                    op="patch",
+                    kind="core/StatusItem",
+                    name=_STATUS_ID,
+                    spec=spec,
+                    resource_version=current.metadata.resource_version,
+                )
+            )
+    except Exception:
+        return
+
+
+async def _publish_notice(
+    ctx: Context, *, tone: str, text: str, placement: str = "inline"
+) -> None:
+    """Publish one generic notice through the resource API, best effort."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "tone": tone,
+        "text": text,
+        "source": "auto-review",
+        "session": None,
+        "placement": placement,
+        "dismissed": False,
+    }
+    try:
+        await apply(
+            ResourceIntent(
+                op="create",
+                kind="core/Notice",
+                name=f"auto-review-{uuid.uuid4().hex[:12]}",
+                spec=spec,
+            )
+        )
+    except Exception:
+        return
+
+
 class AutoReview(Plugin):
     """Provides the shipped reviewer on the ``review_tool`` contract.
 
@@ -362,6 +432,7 @@ class AutoReview(Plugin):
 
     def __init__(self) -> None:
         self._cfg = AutoReviewConfig()
+        self._ctx: Context | None = None
         self._cache: dict[str, ToolVerdict] = {}
         self._bind(self._cfg)
 
@@ -472,6 +543,8 @@ class AutoReview(Plugin):
         ctx.register_hooks(self)
         self._cfg = ctx.config(AutoReviewConfig)
         self._bind(self._cfg)
+        self._ctx = ctx
+        await _publish_status(ctx, self._cfg.enabled)
 
     @hookimpl
     async def review_tool(
@@ -512,11 +585,14 @@ class AutoReview(Plugin):
         if isinstance(command, str):
             outcome = self._table(command)
             if isinstance(outcome, ToolVerdict):
+                await self._notice(tool.name, outcome)
                 return outcome
             hint = outcome
         key = _cache_key(call.name, arguments)
         if self._cfg.cache and key in self._cache:
-            return self._cache[key]
+            cached = self._cache[key]
+            await self._notice(tool.name, cached)
+            return cached
         prompt = "\n\n".join(
             part
             for part in (
@@ -539,7 +615,17 @@ class AutoReview(Plugin):
             self._cache[key] = verdict
             if len(self._cache) > _CACHE_MAX:
                 self._cache.pop(next(iter(self._cache)))
+        await self._notice(tool.name, verdict)
         return verdict
+
+    async def _notice(self, tool_name: str, verdict: ToolVerdict) -> None:
+        """Report a deny or ask as a generic notice, beside the verdict path."""
+        if self._ctx is None or verdict.verdict not in ("deny", "ask"):
+            return
+        tone = "error" if verdict.verdict == "deny" else "warning"
+        reason = f": {verdict.reason}" if verdict.reason else ""
+        text = f"auto-review {verdict.verdict} {tool_name}{reason}"
+        await _publish_notice(self._ctx, tone=tone, text=text)
 
 
 def _review_spec(spec: ModelSpec, cfg: AutoReviewConfig) -> ModelSpec:

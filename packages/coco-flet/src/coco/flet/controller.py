@@ -18,28 +18,47 @@ import time
 from typing import Any, cast
 import uuid
 
+from coco.agent.front_kernel import FrontKernel, KernelView
 from coco.agent.runtime.front import RuntimeView
 from coco.api.assembly import AssemblyRequest, ProjectRef
 from coco.api.front import (
-    APPROVAL_RESOLVED_EVENT,
     FrontEvent,
-    PanelRequest,
+    FrontSnapshot,
+    ResourceSnapshotFrame,
     RuntimeRef,
+    ViewRefFrame,
 )
 from coco.api.models import EventKind
-from coco.api.tasks import TASK_EVENT_KINDS, TaskInfo
+from coco.api.resources import (
+    IntentReply,
+    Resource,
+    ResourceEvent,
+    ResourceIntent,
+    ViewRef,
+)
 from coco.flet import keys as gui_keys
 from coco.flet.config import GuiConfig
-from coco.flet.i18n import t
 from coco.flet.projects import ProjectEntry, ProjectRegistry, entry_for
 from coco.flet.render import GUI_CAPABILITIES
-from coco.flet.view import ApprovalNotice, Dispatcher, FletRuntimeView
+from coco.flet.view import Dispatcher, FletRuntimeView
 from coco.flet.workspace import Workspace
 
 # Streaming text events are rendered by the runtime view's coalesced outbox;
 # the controller only logs them and never dirties the app for a token.
 _STREAMING_EVENT_KINDS = frozenset(
     {EventKind.ASSISTANT_DELTA, EventKind.ASSISTANT_REASONING}
+)
+
+#: Front-local slash shortcuts that open a projected overlay by kind hint.
+_COMMAND_KINDS: dict[str, str] = {
+    "model": "Model",
+    "profile": "Profile",
+    "sessions": "Session",
+    "commands": "Command",
+}
+
+_FRONT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("export", "write the transcript to a Markdown file"),
 )
 
 
@@ -58,28 +77,8 @@ class LaunchOptions:
 
 
 @dataclass
-class AttentionItem:
-    """One inbox entry: a pending approval, a failed session or a task result."""
-
-    id: str
-    kind: str  # approval | failed | task
-    category: str  # decision | done | failed
-    runtime: str
-    title: str
-    summary: str
-    session: str | None = None
-    project: str = ""
-    cwd: str = ""
-    tool: str = ""
-    preview: str = ""
-    status: str = "pending"  # pending | submitted | done
-    created_at: float = field(default_factory=time.time)
-    submitted: str | None = None
-
-
-@dataclass
 class RuntimeSummary:
-    """Workspace/tab view of one live runtime."""
+    """Workspace/tab view of one live runtime derived from its resources."""
 
     runtime: str
     project_key: str
@@ -91,11 +90,7 @@ class RuntimeSummary:
     model: str
     active: bool
     hidden: bool
-    approval: ApprovalNotice | None
-    tasks: tuple[TaskInfo, ...]
     elapsed: str
-    change_count: int
-    usage_total: int
     connected: bool = False
 
 
@@ -136,11 +131,11 @@ class FrontController:
         self._host_factory = host_factory or create_host
         self.ports: dict[str, Any] = {}
         self.views: dict[str, FletRuntimeView] = {}
+        self.kernel = FrontKernel(GUI_CAPABILITIES)
         self.runtime_order: list[str] = []
         self.hidden_runtimes: set[str] = set()
         self._runtime_projects: dict[str, ProjectEntry] = {}
         self._unsubscribers: dict[str, Callable[[], None]] = {}
-        self._event_items: dict[str, AttentionItem] = {}
         self._events_log: list[FrontEvent] = []
         self._events_lock = threading.Lock()
         self._started = False
@@ -149,7 +144,9 @@ class FrontController:
         self.closed = False
         self._counter = 0
         self.error: str | None = None
-        self._approval_serial = 0
+        self.on_toast: Callable[[str], None] | None = None
+        self.toasts: list[str] = []
+        self._seen_toasts: set[str] = set()
         self.viewport_width = self.config.width
 
         self.active_runtime: str | None = None
@@ -161,7 +158,6 @@ class FrontController:
         self.inbox_open = False
         self.inbox_filter = "all"
         self.inbox_detail: str | None = None
-        self.inspector_tabs: dict[str, str] = {}
         self.focused_panel: str = "center"
         self.collapsed_projects: set[str] = set()
         self._listeners: list[Callable[[], None]] = []
@@ -303,8 +299,6 @@ class FrontController:
         if view is None:
             return "failed"
         state = view.state
-        if state.approval is not None:
-            return "waiting"
         if state.closed:
             return "exited"
         port_state = getattr(port, "state", "idle") if port is not None else "idle"
@@ -312,6 +306,8 @@ class FrontController:
             return "failed"
         if port_state in ("stopped", "exited"):
             return "exited"
+        if self.bar_views(runtime):
+            return "waiting"
         if state.turn_active or state.state in ("running", "thinking") or port_state == "running":
             return "running"
         return "idle"
@@ -321,24 +317,466 @@ class FrontController:
         state = view.state
         entry = self.project_for(runtime)
         session = state.session or view.state.ref.session
+        title = self.session_title(runtime, session) or state.title or (session or "当前会话")
         return RuntimeSummary(
             runtime=runtime,
             project_key=(entry.key if entry is not None else ""),
             project_name=(entry.name if entry is not None else "project"),
             project_root=(str(entry.root) if entry is not None else ""),
-            title=state.title or (session or "当前会话"),
+            title=title,
             state=self.runtime_state(runtime),
             session=session,
-            model=state.model_label(),
+            model=self.model_label(runtime),
             active=runtime == self.active_runtime,
             hidden=runtime in self.hidden_runtimes,
-            approval=state.approval,
-            tasks=tuple(state.tasks.values()),
             elapsed=state.elapsed(),
-            change_count=len(state.changes),
-            usage_total=state.usage_total(),
             connected=state.connected,
         )
+
+    # -- resource projections -------------------------------------------------
+
+    def kernel_views(
+        self,
+        *,
+        runtime: str | None = None,
+        surface: str | None = None,
+        kind: str | None = None,
+        namespace: str | None = None,
+    ) -> tuple[KernelView, ...]:
+        return self.kernel.views(
+            runtime=runtime, surface=surface, kind=kind, namespace=namespace
+        )
+
+    def definitions(self, runtime: str) -> tuple[Any, ...]:
+        return self.kernel.definitions(runtime)
+
+    def bar_views(self, runtime: str) -> tuple[KernelView, ...]:
+        return self.kernel.views(runtime=runtime, surface="bar")
+
+    def status_views(self, runtime: str) -> tuple[KernelView, ...]:
+        """Project status surface views, keeping one view per label.
+
+        Per-resource status views (for example every projected model's label)
+        may share a label; the runtime's projection context picks the current
+        one when its resource name is the active model or profile.
+        """
+        raw = self.kernel.views(runtime=runtime, surface="status")
+        context = self.kernel.context(runtime)
+        preferred = {
+            name for name in (context.model, context.profile) if name
+        }
+        groups: dict[tuple[str, str], list[KernelView]] = {}
+        order: list[tuple[str, str]] = []
+        for item in raw:
+            label = str(item.view.data.get("label", "") or "")
+            key = (item.kind, label)
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(item)
+        selected: list[KernelView] = []
+        for key in order:
+            group = groups[key]
+            if len(group) == 1:
+                selected.append(group[0])
+                continue
+            matched = [item for item in group if item.view.name in preferred]
+            selected.append(matched[0] if matched else group[-1])
+        return tuple(selected)
+
+    @staticmethod
+    def _view_placement(view: Any) -> str:
+        for key in ("spec", "status"):
+            mapping = view.data.get(key)
+            if isinstance(mapping, Mapping):
+                placement = mapping.get("placement")
+                if placement in ("inline", "toast"):
+                    return str(placement)
+        return ""
+
+    @staticmethod
+    def _view_dismissed(view: Any) -> bool:
+        status = view.data.get("status")
+        return bool(isinstance(status, Mapping) and status.get("dismissed"))
+
+    def inline_views(self, runtime: str) -> tuple[KernelView, ...]:
+        return tuple(
+            item
+            for item in self.kernel.views(runtime=runtime, surface="inline")
+            if self._view_placement(item.view) != "toast"
+            and not self._view_dismissed(item.view)
+        )
+
+    def consume_toasts(self) -> tuple[str, ...]:
+        """New toast-surface views as transient messages, once per revision."""
+        from coco.flet.resource_views import status_text
+
+        messages: list[str] = []
+        for item in self.kernel.aggregate("toast"):
+            view = item.view
+            if self._view_placement(view) == "inline":
+                continue
+            if self._view_dismissed(view):
+                continue
+            version = view.data.get("resource_version", 0)
+            identity = f"{item.runtime}:{view.kind}/{view.namespace}/{view.name}/{version}"
+            if identity in self._seen_toasts:
+                continue
+            self._seen_toasts.add(identity)
+            message = (
+                str(view.data.get("headline", "") or "")
+                or str(view.data.get("text", "") or "")
+                or str(view.data.get("summary", "") or "")
+                or status_text(view)
+                or view.title
+            )
+            if message:
+                messages.append(message)
+        return tuple(messages)
+
+    def usage_lines(self, runtime: str) -> list[str]:
+        from coco.flet.resource_views import status_text
+
+        return [
+            status_text(item.view)
+            for item in self.status_views(runtime)
+            if status_text(item.view)
+        ]
+
+    def usage_ratio(self, runtime: str) -> float | None:
+        """The context-usage fraction parsed from the projected ctx view."""
+        for item in self.status_views(runtime):
+            label = str(item.view.data.get("label", "") or "")
+            if label != "ctx":
+                continue
+            value = str(item.view.data.get("value", "") or "")
+            if "/" not in value:
+                continue
+            head, _, tail = value.partition("/")
+            try:
+                used = float(head.strip())
+                window = float(tail.strip())
+            except ValueError:
+                continue
+            if window > 0:
+                return max(0.0, min(1.0, used / window))
+        return None
+
+    def model_label(self, runtime: str) -> str:
+        """The current model's projected label, read from resources."""
+        from coco.flet.resource_views import format_field
+
+        context = self.kernel.context(runtime)
+        if not context.model:
+            return "no model selected"
+        for item in self.kernel.views(runtime=runtime, surface="overlay"):
+            view = item.view
+            if view.component != "list":
+                continue
+            for row in view.data.get("rows", ()):
+                if str(row.get("name", "")) == context.model or str(
+                    row.get("uid", "")
+                ) == context.model:
+                    cells = tuple(row.get("cells", ()))
+                    if cells:
+                        shown = format_field(cells[0])
+                        if shown:
+                            return shown
+        return context.model
+
+    def session_title(self, runtime: str, session: str | None) -> str:
+        if not session:
+            return ""
+        for resource in self.kernel.resources(runtime):
+            definition = self.kernel.definition(runtime, resource.kind)
+            if definition is None or definition.kind != "Session":
+                continue
+            if resource.metadata.name != session:
+                continue
+            title = resource.status.get("title") or resource.spec.get("title")
+            if isinstance(title, str) and title:
+                return title
+        return ""
+
+    def project_of_runtime(self, runtime: str) -> str:
+        entry = self.project_for(runtime)
+        return entry.name if entry is not None else ""
+
+    def _inbox_identity(self, item: KernelView) -> str:
+        view = item.view
+        return f"{item.runtime}:{view.kind}/{view.namespace}/{view.name}/{view.view}"
+
+    def inbox_views(
+        self, filter_name: str | None = None, *, runtime: str | None = None
+    ) -> tuple[KernelView, ...]:
+        views = tuple(
+            item
+            for item in self.kernel.aggregate("inbox", runtime=runtime)
+            if not self._view_dismissed(item.view)
+        )
+        chosen = filter_name if filter_name is not None else self.inbox_filter
+        if chosen in ("decision", "done", "failed"):
+            return tuple(
+                item
+                for item in views
+                if str(item.view.data.get("category", "") or "") == chosen
+            )
+        return views
+
+    def inbox_counts(self) -> dict[str, int]:
+        counts = {"decision": 0, "done": 0, "failed": 0}
+        for item in self.inbox_views("all"):
+            category = str(item.view.data.get("category", "") or "decision")
+            counts[category] = counts.get(category, 0) + 1
+        return counts
+
+    def inbox_view(self, item_id: str | None) -> KernelView | None:
+        if item_id is None:
+            return None
+        for item in self.inbox_views("all"):
+            if self._inbox_identity(item) == item_id:
+                return item
+        return None
+
+    def inbox_item_id(self, item: KernelView) -> str:
+        return self._inbox_identity(item)
+
+    # -- overlay and intent handling ----------------------------------------
+
+    def open_kind_surface(
+        self, runtime: str, kind_hint: str, *, view: str | None = None
+    ) -> KernelView | None:
+        """Open the first overlay view of the named functional kind."""
+        candidates = [
+            item
+            for item in self.kernel.views(runtime=runtime, surface="overlay")
+            if _kind_matches(item.view.kind, kind_hint)
+        ]
+        if not candidates:
+            self.toast(f"(no {kind_hint} view in this definition set)")
+            return None
+        chosen = candidates[0]
+        if view is not None:
+            for item in candidates:
+                if item.view.view == view:
+                    chosen = item
+                    break
+        self.open_overlay(runtime, chosen)
+        return chosen
+
+    def open_overlay(self, runtime: str, kernel_view: KernelView) -> None:
+        view = self.views.get(runtime)
+        if view is None:
+            return
+        state = view.state
+        state.overlay = kernel_view
+        state.overlay_search = ""
+        state.overlay_selected = 0
+        state.form_values = {}
+        state.form_error = ""
+        self.notify()
+
+    def close_overlay(self, runtime: str | None = None) -> None:
+        rid = runtime or self.active_runtime
+        if rid is None:
+            return
+        view = self.views.get(rid)
+        if view is None:
+            return
+        state = view.state
+        state.overlay = None
+        state.overlay_search = ""
+        state.overlay_selected = 0
+        state.form_values = {}
+        state.form_error = ""
+        self.notify()
+
+    def set_overlay_search(self, runtime: str, text: str) -> None:
+        view = self.views.get(runtime)
+        if view is None:
+            return
+        view.state.overlay_search = text
+        view.state.overlay_selected = 0
+        self.notify()
+
+    def open_view_ref(self, runtime: str, ref: ViewRef) -> KernelView | None:
+        found = self.kernel.resolve_view_ref(ViewRefFrame(runtime=runtime, view=ref))
+        if found is None:
+            self.toast(f"(no view {ref.kind}/{ref.view})")
+            return None
+        self.open_overlay(runtime, found)
+        return found
+
+    def toast(self, text: str) -> None:
+        if not text:
+            return
+        self.toasts.append(text)
+        if self.on_toast is not None:
+            with contextlib.suppress(Exception):
+                self.on_toast(text)
+
+    def trigger_action(
+        self,
+        runtime: str,
+        kernel_view: KernelView,
+        action: Mapping[str, Any],
+        *,
+        namespace: str | None = None,
+        name: str | None = None,
+        kind_level: bool = False,
+    ) -> None:
+        """Open an action's input form or send its intent straight away."""
+        kind = kernel_view.view.kind
+        action_name = str(action.get("name", "") or "")
+        if not action_name:
+            return
+        if kind_level or action.get("kind_level"):
+            target_namespace = ""
+            target_name = ""
+        else:
+            target_namespace = (
+                kernel_view.view.namespace if namespace is None else namespace
+            )
+            target_name = kernel_view.view.name if name is None else name
+        spec = self.kernel.action_spec(runtime, kind, action_name)
+        if spec is not None and spec.get("input"):
+            form = self.kernel.action_form(
+                runtime,
+                kind,
+                action_name,
+                namespace=target_namespace,
+                name=target_name,
+            )
+            if form is not None:
+                self.open_overlay(runtime, form)
+                return
+        self.spawn(
+            self.submit_action(
+                runtime,
+                kind=kind,
+                action=action_name,
+                namespace=target_namespace,
+                name=target_name,
+            )
+        )
+
+    def submit_form(self, runtime: str, values: Mapping[str, str]) -> None:
+        """Submit the open generic form with its draft values."""
+        view = self.views.get(runtime)
+        if view is None:
+            return
+        state = view.state
+        overlay = state.overlay
+        if overlay is None or overlay.view.component != "form":
+            return
+        state.form_values = {str(key): str(value) for key, value in values.items()}
+        submit = overlay.view.data.get("submit_action")
+        action_name = str(submit.get("name", "")) if isinstance(submit, Mapping) else ""
+        if not action_name:
+            return
+        descriptors = {
+            str(field.get("name", "")): field
+            for field in overlay.view.data.get("fields", ())
+            if isinstance(field, Mapping)
+        }
+        args = {
+            str(key): _coerce_form_value(
+                descriptors.get(str(key)), str(value)
+            )
+            for key, value in values.items()
+        }
+        intent = self.kernel.intent_for(
+            runtime=runtime,
+            kind=overlay.view.kind,
+            action=action_name,
+            namespace=overlay.view.namespace,
+            name=overlay.view.name,
+            args=args,
+            request_id=uuid.uuid4().hex,
+        )
+        self.spawn(self.submit_intent(runtime, intent))
+
+    async def submit_action(
+        self,
+        runtime: str,
+        *,
+        kind: str,
+        action: str,
+        namespace: str = "",
+        name: str = "",
+        args: Mapping[str, Any] | None = None,
+        resource_version: int | None = None,
+    ) -> IntentReply:
+        intent = self.kernel.intent_for(
+            runtime=runtime,
+            kind=kind,
+            action=action,
+            namespace=namespace,
+            name=name,
+            args=args,
+            resource_version=resource_version,
+            request_id=uuid.uuid4().hex,
+        )
+        return await self.submit_intent(runtime, intent)
+
+    async def submit_intent(self, runtime: str, intent: ResourceIntent) -> IntentReply:
+        port = self.ports.get(runtime)
+        if port is None:
+            reply = IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error="this runtime is no longer open",
+            )
+        else:
+            try:
+                reply = await port.apply_resource_intent(intent)
+            except Exception as exc:
+                reply = IntentReply(
+                    request_id=intent.request_id,
+                    ok=False,
+                    error=str(exc),
+                )
+        self._apply_intent_reply(runtime, intent, reply)
+        return reply
+
+    def _apply_intent_reply(
+        self, runtime: str, intent: ResourceIntent, reply: IntentReply
+    ) -> None:
+        view = self.views.get(runtime)
+        state = view.state if view is not None else None
+        if not reply.ok:
+            error = reply.error or "the action was refused"
+            if (
+                state is not None
+                and state.overlay is not None
+                and state.overlay.view.component == "form"
+                and intent.op == "action"
+            ):
+                state.form_error = error
+            else:
+                self.toast(error)
+            self.notify()
+            return
+        if state is not None:
+            state.form_error = ""
+            state.form_values = {}
+        if reply.notice:
+            self.toast(reply.notice)
+        if reply.view is not None:
+            self.open_view_ref(runtime, reply.view)
+        elif state is not None and state.overlay is not None:
+            state.overlay = None
+            state.overlay_search = ""
+            state.overlay_selected = 0
+        self.notify()
+
+    def submit_bar_key(self, runtime: str, key: str) -> bool:
+        for item in self.bar_views(runtime):
+            for action in item.view.data.get("actions", ()):
+                if isinstance(action, Mapping) and action.get("key") == key:
+                    self.trigger_action(runtime, item, action)
+                    return True
+        return False
 
     def summaries(self) -> list[RuntimeSummary]:
         return [self.summary(runtime) for runtime in self.runtime_order if runtime in self.views]
@@ -470,7 +908,8 @@ class FrontController:
                     Callable[[], None],
                     subscribe(lambda update, rid=actual_id: self._on_front_event(rid, update)),
                 )
-            await port.start()
+            snapshot = await port.start()
+            self._configure_resources(actual_id, snapshot)
         except Exception as exc:
             view = self.views.get(actual_id)
             if view is not None:
@@ -513,67 +952,109 @@ class FrontController:
             return
         self.dispatcher.schedule(lambda: self._handle_front_event(runtime, update))
 
+    def _configure_resources(self, runtime: str, snapshot: FrontSnapshot | None) -> None:
+        if snapshot is not None:
+            self.kernel.configure(runtime, snapshot)
+            ref = snapshot.ref
+            if ref is not None and ref.session:
+                self.kernel.set_session(runtime, ref.session)
+        port = self.ports.get(runtime)
+        rows: tuple[Resource, ...] = ()
+        version = 0
+        if port is not None:
+            try:
+                rows, version = port.list_resources()
+            except Exception:
+                rows, version = (), 0
+        if rows or version:
+            self.kernel.apply_snapshot(
+                ResourceSnapshotFrame(
+                    runtime=runtime,
+                    resources=tuple(rows),
+                    resource_version=int(version),
+                )
+            )
+
+    def sync_resources(self) -> bool:
+        """Reconcile each runtime's kernel state with its port's current list.
+
+        In-process runtimes push deltas through the port's event channel; the
+        periodic list check also folds in a process runtime's startup snapshot
+        and any commits another process made through the shared store.
+        """
+        changed = False
+        for runtime in self.runtime_order:
+            port = self.ports.get(runtime)
+            view = self.views.get(runtime)
+            if port is None or view is None or view.state.closed:
+                continue
+            try:
+                rows, version = port.list_resources()
+            except Exception:
+                continue
+            seen: set[tuple[str, str, str]] = set()
+            for resource in rows:
+                key = (
+                    resource.kind,
+                    resource.metadata.namespace,
+                    resource.metadata.name,
+                )
+                seen.add(key)
+                existing = self.kernel.resource(runtime, *key)
+                if (
+                    existing is not None
+                    and existing.metadata.resource_version
+                    >= resource.metadata.resource_version
+                ):
+                    continue
+                if existing == resource:
+                    continue
+                self.kernel.apply_resource_event(
+                    runtime,
+                    ResourceEvent(
+                        op="added" if existing is None else "modified",
+                        resource=resource,
+                        resource_version=resource.metadata.resource_version,
+                    ),
+                )
+                changed = True
+            for resource in self.kernel.resources(runtime):
+                key = (
+                    resource.kind,
+                    resource.metadata.namespace,
+                    resource.metadata.name,
+                )
+                if key in seen:
+                    continue
+                self.kernel.apply_resource_event(
+                    runtime,
+                    ResourceEvent(
+                        op="deleted",
+                        resource=resource,
+                        resource_version=max(
+                            version, self.kernel.resource_version(runtime)
+                        ),
+                    ),
+                )
+                changed = True
+        if changed:
+            self.notify()
+        return changed
+
     def _handle_front_event(self, runtime: str, update: FrontEvent) -> None:
         view = self.views.get(runtime)
         if view is None:
             return
         self._log_event(update)
+        if update.resource is not None:
+            self.kernel.apply_resource_event(runtime, update.resource)
+            self.notify()
+            return
         state = view.state
         if update.session:
             state.session = update.session
-        event = update.event
-        detail = event.detail or {}
-        kind = event.kind
-        if kind in TASK_EVENT_KINDS:
-            task = _task_from_detail(detail.get("task"))
-            if task is not None:
-                state.tasks[task.id] = task
-                if kind == TASK_EVENT_KINDS[2] or task.state != "running":
-                    self._record_task_item(runtime, task)
-        if kind == APPROVAL_RESOLVED_EVENT:
-            if state.approval is not None:
-                state.approval = None
-                if state.bar is not None and state.bar[0] == "approval":
-                    state.bar = None
-                if state.turn_active and state.state == "waiting":
-                    state.state = "thinking"
-            self.notify()
-            return
-        if kind == EventKind.TURN_FINISHED and detail.get("error"):
-            project = self.project_for(runtime)
-            self._event_items[f"{runtime}:turn:{time.monotonic_ns()}"] = AttentionItem(
-                id=f"{runtime}:turn:{time.monotonic_ns()}",
-                kind="failed",
-                category="failed",
-                runtime=runtime,
-                title=t("会话失败"),
-                summary=str(detail.get("error")),
-                session=state.session,
-                project=(project.name if project is not None else ""),
-                cwd=(str(project.root) if project is not None else ""),
-                status="done",
-            )
+            self.kernel.set_session(runtime, update.session)
         self.notify()
-
-    def _record_task_item(self, runtime: str, task: TaskInfo) -> None:
-        entry = self.project_for(runtime)
-        failed = task.state in ("failed", "stopped")
-        self._event_items[f"task:{runtime}:{task.id}"] = AttentionItem(
-            id=f"task:{runtime}:{task.id}",
-            kind="task",
-            category="failed" if failed else "done",
-            runtime=runtime,
-            title=t("任务失败") if failed else t("任务完成"),
-            summary=(
-                f"{task.command} · exit {task.exit_code}"
-                if task.exit_code is not None
-                else task.command
-            ),
-            session=task.session or self.views[runtime].state.session,
-            project=(entry.name if entry is not None else ""),
-            cwd=task.cwd or (str(entry.root) if entry is not None else ""),
-            status="done",
-        )
 
     # -- runtime actions ----------------------------------------------------
 
@@ -597,6 +1078,26 @@ class FrontController:
             view.show_user_now(text, images)
         return await self.send_line(runtime, text)
 
+    async def cancel_turn(self, runtime: str) -> bool:
+        """Cancel through the active resource's ``cancel`` action, else input."""
+        for resource in self.kernel.resources(runtime):
+            definition = self.kernel.definition(runtime, resource.kind)
+            if definition is None or definition.action("cancel") is None:
+                continue
+            state = str(resource.status.get("state", "") or "")
+            if state in ("done", "error", "stopped"):
+                continue
+            reply = await self.submit_action(
+                runtime,
+                kind=resource.kind,
+                action="cancel",
+                namespace=resource.metadata.namespace,
+                name=resource.metadata.name,
+            )
+            return reply.ok
+        self.cancel(runtime)
+        return False
+
     def cancel(self, runtime: str | None = None) -> None:
         rid = runtime or self.active_runtime
         if rid is None:
@@ -605,117 +1106,6 @@ class FrontController:
         if port is not None:
             with contextlib.suppress(Exception):
                 port.cancel()
-
-    async def open_panel(self, runtime: str, name: str, payload: str | None = None) -> bool:
-        port = self.ports.get(runtime)
-        if port is None:
-            return False
-        request = PanelRequest(
-            id=f"{runtime}:{name}:open:{uuid.uuid4().hex[:8]}",
-            runtime=runtime,
-            action="open",
-            name=name,
-            session=(self.views[runtime].state.session if runtime in self.views else None),
-            value=payload,
-        )
-        try:
-            await port.panel(request)
-        except Exception as exc:
-            view = self.views.get(runtime)
-            if view is not None:
-                view.state.add_notice(f"(panel {name!r} failed to open: {exc})")
-            self.notify()
-            return False
-        return True
-
-    async def submit_panel(self, runtime: str, name: str, value: object) -> bool:
-        port = self.ports.get(runtime)
-        if port is None:
-            return False
-        view = self.views.get(runtime)
-        if name == "sessions" and isinstance(value, str):
-            # A session picker row opens that conversation in its own tab:
-            # the current conversation keeps running instead of being replaced.
-            if view is not None:
-                view.state.panel = None
-                if view.state.bar is not None and view.state.bar[0] != "approval":
-                    view.state.bar = None
-            if value == "new":
-                await self.new_session(runtime)
-            else:
-                await self.open_session(runtime, value)
-            self.notify()
-            return True
-        if view is not None and not isinstance(value, Mapping):
-            view.state.panel = None
-        request = PanelRequest(
-            id=f"{runtime}:{name}:submit:{uuid.uuid4().hex[:8]}",
-            runtime=runtime,
-            action="submit",
-            name=name,
-            session=(view.state.session if view is not None else None),
-            value=value,
-        )
-        try:
-            await port.panel(request)
-        except Exception as exc:
-            if view is not None:
-                view.state.add_notice(f"(panel {name!r} failed: {exc})")
-            self.notify()
-            return False
-        self.notify()
-        return True
-
-    async def answer_approval(
-        self,
-        runtime: str,
-        decision: str,
-        request_id: str | None = None,
-    ) -> bool:
-        """Route one approval verdict to the runtime port by runtime id."""
-        port = self.ports.get(runtime)
-        view = self.views.get(runtime)
-        notice = view.state.approval if view is not None else None
-        rid = request_id or (notice.id if notice is not None else f"{runtime}:approval")
-        if decision not in ("allow", "deny", "always"):
-            decision = "deny"
-        if notice is not None and view is not None:
-            notice.submitted = decision
-            view.state.state = "waiting"
-            view.state.thinking_hide()
-        self.notify()
-        if port is None:
-            if notice is not None:
-                notice.submitted = None
-            return False
-        try:
-            await port.answer(rid, cast(Any, decision))
-        except Exception as exc:
-            if notice is not None:
-                notice.submitted = None
-            if view is not None:
-                view.state.add_notice(f"(approval failed: {exc})")
-            self.notify()
-            return False
-        return True
-
-    async def stop_task(self, runtime: str, task_id: str) -> bool:
-        port = self.ports.get(runtime)
-        view = self.views.get(runtime)
-        if view is not None and task_id in view.state.tasks:
-            task = view.state.tasks[task_id]
-            if task.state == "running":
-                self.notify()
-        if port is None:
-            return False
-        try:
-            await port.stop_task(task_id)
-        except Exception as exc:
-            if view is not None:
-                view.state.add_notice(f"(task stop failed: {exc})")
-            self.notify()
-            return False
-        return True
 
     async def shutdown_runtime(self, runtime: str) -> bool:
         port = self.ports.get(runtime)
@@ -886,56 +1276,25 @@ class FrontController:
         self.inbox_detail = None
         self.notify()
 
-    def inspector_tab(self, runtime: str | None = None) -> str:
-        rid = runtime or self.active_runtime
-        return self.inspector_tabs.get(rid or "", "changes")
-
-    def set_inspector_tab(self, runtime: str | None, tab: str) -> None:
-        rid = runtime or self.active_runtime
-        if rid is None:
-            return
-        self.inspector_tabs[rid] = tab
-        self.notify()
-
-    def select_change(self, runtime: str, index: int) -> None:
-        view = self.views.get(runtime)
-        if view is None:
-            return
-        count = len(view.state.changes)
-        view.state.selected_change = max(0, min(index, count - 1)) if count else 0
-        self.inspector_tabs[runtime] = "changes"
-        self.notify()
-
     def focus_change(self, runtime: str, index: int) -> None:
-        if runtime not in self.views:
-            return
-        self.open_workbench(runtime)
-        self.select_change(runtime, index)
+        del index
+        if runtime in self.views:
+            self.open_workbench(runtime)
 
     def focus_changes(self, runtime: str | None = None) -> None:
         rid = runtime or self.active_runtime
-        if rid is None:
-            return
-        self.inspector_tabs[rid] = "changes"
-        self.notify()
+        if rid is not None and rid in self.views:
+            self.open_workbench(rid)
 
     def set_focused_panel(self, name: str) -> None:
         self.focused_panel = name
         self.notify()
 
-    def pending_approvals(self) -> list[tuple[ApprovalNotice, str]]:
-        items: list[tuple[ApprovalNotice, str]] = []
-        for runtime in self.runtime_order:
-            view = self.views.get(runtime)
-            if view is not None and view.state.approval is not None:
-                items.append((view.state.approval, runtime))
-        return items
-
     def next_decision(self) -> str | None:
-        approvals = self.pending_approvals()
-        if not approvals:
+        views = self.inbox_views("decision")
+        if not views:
             return None
-        ids = [notice.id for notice, _ in approvals]
+        ids = [self._inbox_identity(item) for item in views]
         current = self.inbox_detail
         index = (ids.index(current) + 1) % len(ids) if current in ids else 0
         target = ids[index]
@@ -944,89 +1303,6 @@ class FrontController:
         self.focused_panel = "inbox"
         self.notify()
         return target
-
-    # -- attention inbox ----------------------------------------------------
-
-    def inbox_items(self, filter_name: str | None = None) -> list[AttentionItem]:
-        items: list[AttentionItem] = []
-        for runtime in self.runtime_order:
-            view = self.views.get(runtime)
-            if view is None:
-                continue
-            entry = self.project_for(runtime)
-            state = view.state
-            notice = state.approval
-            if notice is not None:
-                session = notice.session or state.session
-                items.append(
-                    AttentionItem(
-                        id=notice.id,
-                        kind="approval",
-                        category="decision",
-                        runtime=runtime,
-                        title=_approval_title(action_session=session or "session", notice=notice),
-                        summary=notice.preview,
-                        session=session,
-                        project=(entry.name if entry is not None else ""),
-                        cwd=(str(entry.root) if entry is not None else ""),
-                        tool=notice.tool,
-                        preview=notice.preview,
-                        status="pending" if notice.submitted is None else "submitted",
-                        created_at=notice.created_at,
-                        submitted=notice.submitted,
-                    )
-                )
-            if self.runtime_state(runtime) == "failed":
-                detail = state.error or "runtime failed"
-                items.append(
-                    AttentionItem(
-                        id=f"{runtime}:error",
-                        kind="failed",
-                        category="failed",
-                        runtime=runtime,
-                        title=t("会话失败"),
-                        summary=detail,
-                        session=state.session,
-                        project=(entry.name if entry is not None else ""),
-                        cwd=(str(entry.root) if entry is not None else ""),
-                        status="done",
-                    )
-                )
-        items.extend(self._event_items.values())
-        for item in items:
-            if item.runtime in self._runtime_projects:
-                entry = self.project_for(item.runtime)
-                if entry is not None:
-                    if not item.project:
-                        item.project = entry.name
-                    if not item.cwd:
-                        item.cwd = str(entry.root)
-        chosen = filter_name if filter_name is not None else self.inbox_filter
-        if chosen == "decision":
-            return [item for item in items if item.category == "decision"]
-        if chosen == "done":
-            return [item for item in items if item.category == "done"]
-        if chosen == "failed":
-            return [item for item in items if item.category == "failed"]
-        return items
-
-    def inbox_counts(self) -> dict[str, int]:
-        counts = {"decision": 0, "done": 0, "failed": 0}
-        for item in self.inbox_items("all"):
-            counts[item.category] = counts.get(item.category, 0) + 1
-        return counts
-
-    def inbox_item(self, item_id: str | None) -> AttentionItem | None:
-        for item in self.inbox_items("all"):
-            if item.id == item_id:
-                return item
-        return None
-
-    def find_approval(self, item_id: str) -> tuple[ApprovalNotice, str] | None:
-        for notice, runtime in self.pending_approvals():
-            if notice.id == item_id:
-                return notice, runtime
-        return None
 
     # -- project/session entry points --------------------------------------
 
@@ -1103,61 +1379,69 @@ class FrontController:
 
     # -- command palette / misc helpers ------------------------------------
 
-    def command_catalog(self) -> list[tuple[str, str]]:
+    def command_catalog(self, runtime: str | None = None) -> list[tuple[str, str]]:
+        """Runtime and plugin commands projected as ``Command`` resources."""
+        rid = runtime or self.active_runtime or self.active_conversation()
         seen: set[str] = set()
         commands: list[tuple[str, str]] = []
-        if self.active_runtime is not None:
-            view = self.views.get(self.active_runtime)
-            if view is not None:
-                for name, summary in view.state.commands:
-                    if name not in seen:
+        if rid is not None:
+            for item in self.kernel.views(runtime=rid, surface="overlay"):
+                definition = self.kernel.definition(rid, item.view.kind)
+                if definition is None or definition.kind != "Command":
+                    continue
+                for row in item.view.data.get("rows", ()):
+                    spec = row.get("spec") or {}
+                    name = str(spec.get("name") or row.get("name") or "")
+                    summary = str(spec.get("summary") or "")
+                    if name and name not in seen:
                         seen.add(name)
                         commands.append((name, summary))
-        defaults = [
-            ("model", "switch the model, or pick one"),
-            ("profile", "switch the active profile"),
-            ("changes", "review the files changed this turn"),
-            ("new", "start a fresh session"),
-            ("sessions", "list, switch or start saved sessions"),
-            ("export", "write the transcript to a Markdown file"),
-        ]
-        for name, summary in defaults:
+        for name, summary in _FRONT_COMMANDS:
             if name not in seen:
                 seen.add(name)
                 commands.append((name, summary))
         return commands
+
+    async def submit_command(
+        self, runtime: str, name: str, arguments: str = ""
+    ) -> bool:
+        """Invoke a runtime or plugin command through its ``Command`` resource."""
+        for item in self.kernel.views(runtime=runtime, surface="overlay"):
+            definition = self.kernel.definition(runtime, item.view.kind)
+            if definition is None or definition.kind != "Command":
+                continue
+            for row in item.view.data.get("rows", ()):
+                if str(row.get("name")) != name:
+                    continue
+                await self.submit_action(
+                    runtime,
+                    kind=item.view.kind,
+                    action="invoke",
+                    namespace=str(row.get("namespace", "")),
+                    name=name,
+                    args={"arguments": arguments},
+                )
+                return True
+        return False
 
     async def run_command(self, name: str, runtime: str | None = None) -> None:
         rid = runtime or self.active_runtime
         if name == "new":
             await self.new_session(rid)
             return
-        if name == "model":
-            target = runtime or self.active_conversation()
-            if target is None:
-                notice_runtime = self.active_runtime or (
-                    self.runtime_order[0] if self.runtime_order else None
-                )
-                notice_view = self.views.get(notice_runtime) if notice_runtime else None
-                if notice_view is not None:
-                    notice_view.state.add_notice("(open a conversation before choosing its model)")
-                    self.notify()
-                return
-            view = self.views.get(target)
-            payload = view.state.selection if view is not None else None
-            await self.open_panel(target, "model", payload)
+        if rid is None:
             return
-        if name in ("profile", "sessions"):
-            if rid is not None:
-                await self.open_panel(rid, name)
+        kind_hint = _COMMAND_KINDS.get(name)
+        if kind_hint is not None:
+            self.open_kind_surface(rid, kind_hint)
             return
         if name == "changes":
-            if rid is not None:
-                self.open_workbench(rid)
-                self.focus_changes(rid)
+            self.open_workbench(rid)
+            self.focus_changes(rid)
             return
-        if rid is not None:
-            await self.send_line(rid, f"/{name}")
+        if await self.submit_command(rid, name):
+            return
+        await self.send_line(rid, f"/{name}")
 
     def flush(self) -> bool:
         moved = False
@@ -1167,19 +1451,41 @@ class FrontController:
         return moved
 
 
-def _approval_title(*, action_session: str, notice: ApprovalNotice) -> str:
-    return f"{notice.tool or 'approval'} · {action_session}"
+def _coerce_form_value(field: Mapping[str, Any] | None, raw: str) -> Any:
+    """Turn a form's text draft into the field's declared input type.
 
-
-def _task_from_detail(raw: object) -> TaskInfo | None:
-    if isinstance(raw, TaskInfo):
+    Values that do not parse are passed through unchanged so the core's
+    schema validation answers with its readable field error.
+    """
+    if not isinstance(field, Mapping):
         return raw
-    if isinstance(raw, Mapping):
+    kind = str(field.get("type", "text") or "text")
+    text = raw.strip()
+    if kind == "int":
         try:
-            return TaskInfo(**dict(raw))
-        except (TypeError, ValueError):
-            return None
-    return None
+            return int(text)
+        except ValueError:
+            return raw
+    if kind == "float":
+        try:
+            return float(text)
+        except ValueError:
+            return raw
+    if kind == "bool":
+        lowered = text.lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off", ""):
+            return False
+        return raw
+    if kind == "list":
+        return [item.strip() for item in raw.split(",") if item.strip()] if raw else []
+    return raw
+
+
+def _kind_matches(kind: str, hint: str) -> bool:
+    local = kind.rsplit("/", 1)[-1].lower()
+    return local == hint.lower()
 
 
 def _consume_task_error(task: Any) -> None:
@@ -1188,7 +1494,6 @@ def _consume_task_error(task: Any) -> None:
 
 
 __all__ = [
-    "AttentionItem",
     "FrontController",
     "LaunchOptions",
     "RuntimeSummary",

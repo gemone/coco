@@ -1,7 +1,7 @@
 """A toolkit-neutral runtime-side front over the shared :class:`FrontHost`.
 
 The GUI and the process worker both need the same drive-facing plumbing:
-``Console`` and ``Gate`` are provided by ``FrontHost``, events are mapped by
+``FrontHost`` provides the resource front marker, events are mapped by
 ``event_actions``, and a view object receives semantic calls.  A local Flet
 controller implements that view and marshals to the UI thread itself; the
 process worker implements the same methods by writing wire frames.
@@ -13,12 +13,22 @@ import contextlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, Protocol
 
+import anyio
 from coco.agent.bridge import Bridge
 from coco.agent.front import FrontHost, FrontMode, event_actions
 from coco.agent.uiconfig import status_layout
 from coco.api.context import Context
-from coco.api.front import APPROVAL_RESOLVED_EVENT, FrontEvent, FrontSnapshot, RuntimeRef
+from coco.api.front import FrontEvent, FrontSnapshot, RuntimeRef
 from coco.api.models import Event, Message
+from coco.api.resources import (
+    IntentReply,
+    Resource,
+    ResourceApi,
+    ResourceDefinition,
+    ResourceEvent,
+    ResourceIntent,
+    ResourceWatch,
+)
 from coco.api.tasks import TASK_EVENT_KINDS, BackgroundTasks
 from coco.api.ui import UiCapabilities
 
@@ -28,14 +38,10 @@ class RuntimeView(Protocol):
 
     Implementations own their thread handoff.  ``configure`` receives the
     startup snapshot; the remaining methods match ``event_actions`` plus the
-    panel/console calls made by ``FrontHost``.
+    driver/output calls made by ``FrontHost``.
     """
 
     def configure(self, snapshot: FrontSnapshot) -> None: ...
-
-    def show_panel(self, name: str, view: object) -> None: ...
-
-    def close_panel(self) -> None: ...
 
     def show_notice(self, text: str) -> None: ...
 
@@ -105,6 +111,8 @@ class RuntimeFrontHost(FrontHost):
         self._session_id = ref.session
         self.snapshot: FrontSnapshot | None = None
         self._app = view
+        self._ctx: Context | None = None
+        self._resource_watch: ResourceWatch | None = None
 
     def _snapshot(self, ctx: Context) -> FrontSnapshot:
         front = self._front(ctx)
@@ -126,7 +134,6 @@ class RuntimeFrontHost(FrontHost):
             capabilities=self._capabilities,
             labels=front.labels,
             selection=front.selection,
-            open_panel=front.open_panel,
             error=front.error,
             notice=front.notice,
             commands=commands,
@@ -134,9 +141,11 @@ class RuntimeFrontHost(FrontHost):
             status_right=tuple(right),
             tasks=tasks,
             context_window=front.context_window,
+            definitions=ctx.resource_definitions(),
         )
 
     async def _start(self, ctx: Context) -> None:
+        self._ctx = ctx
         snapshot = self._snapshot(ctx)
         self.snapshot = snapshot
         if self._on_snapshot is not None:
@@ -144,17 +153,88 @@ class RuntimeFrontHost(FrontHost):
         bridge = self._bridge
         if bridge is None:
             raise RuntimeError("runtime front has no bridge")
-        # The bridge is created by the host before the plugin is built; bind
-        # it on the loop and hand it to the panel server / approval seat.
         await bridge.start()
-        bridge.ask_ui = self._ask_ui
         self._view.configure(snapshot)
         ctx.task(self._serve(ctx, bridge, self._view))
         ctx.subscribe(self._on_task_event, kinds=TASK_EVENT_KINDS, name="tasks")
+        self._resource_watch = ctx.watch_resources(self._on_resource_delta)
         ctx.on_shutdown(self._stop)
         self._on_app_ready()
 
-    def _emit_front(self, event: Event) -> None:
+    @property
+    def resource_api(self) -> ResourceApi:
+        return RuntimeResources(self)
+
+    async def _apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+        ctx = self._ctx
+        if ctx is None:
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error="runtime front has not started",
+            )
+        bridge = self._bridge
+        if bridge is None:
+            return await ctx.apply_resource_intent(intent)
+        call = bridge.call_resource(intent)
+        await anyio.to_thread.run_sync(call.done.wait, 30.0)
+        if call.reply is None:
+            return IntentReply(
+                request_id=intent.request_id,
+                ok=False,
+                error="the runtime did not answer the resource intent",
+            )
+        return call.reply
+
+    def definitions(self) -> tuple[ResourceDefinition, ...]:
+        ctx = self._ctx
+        return () if ctx is None else ctx.resource_definitions()
+
+    def list_resources(
+        self, kind: str | None = None, namespace: str = "", since: int | None = None
+    ) -> tuple[tuple[Resource, ...], int]:
+        ctx = self._ctx
+        if ctx is None:
+            return (), 0
+        return ctx.list_resources(kind, namespace, since)
+
+    def watch_resources(
+        self,
+        handler: Callable[[ResourceEvent], None],
+        *,
+        since: int = 0,
+        kind: str | None = None,
+        namespace: str = "",
+    ) -> ResourceWatch | None:
+        ctx = self._ctx
+        if ctx is None:
+            return None
+        return ctx.watch_resources(
+            handler, since=since, kind=kind, namespace=namespace
+        )
+
+    async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+        return await self._apply_resource_intent(intent)
+
+    def _on_resource_delta(self, event: ResourceEvent) -> None:
+        detail = {
+            "kind": event.resource.kind,
+            "namespace": event.resource.metadata.namespace,
+            "name": event.resource.metadata.name,
+            "resource_version": event.resource_version,
+        }
+        self._emit_front(
+            Event(kind=f"resource.{event.op}", detail=detail),
+            resource=event,
+        )
+        callback = getattr(self._view, "on_resource_event", None)
+        if callable(callback):
+            with contextlib.suppress(Exception):
+                callback(event)
+
+    def _emit_front(
+        self, event: Event, *, resource: ResourceEvent | None = None
+    ) -> None:
         if self._emit_event is not None:
             with contextlib.suppress(Exception):
                 self._emit_event(
@@ -162,6 +242,7 @@ class RuntimeFrontHost(FrontHost):
                         runtime=self._ref.runtime,
                         event=event,
                         session=self._session_id,
+                        resource=resource,
                     )
                 )
 
@@ -189,30 +270,13 @@ class RuntimeFrontHost(FrontHost):
         except Exception:
             return False
 
-    def _always_session(self) -> str:
-        return self._session_id or ""
-
-    async def ask(self, tool: str, preview: str) -> bool:
-        allowed = await super().ask(tool, preview)
-        self._emit_front(
-            Event(
-                kind=APPROVAL_RESOLVED_EVENT,
-                detail={
-                    "tool": tool,
-                    "allowed": allowed,
-                    "session": self._session_id or "",
-                },
-            )
-        )
-        return allowed
-
     async def _on_event(self, event: Event) -> None:
         detail = event.detail or {}
         candidate = detail.get("session")
         if isinstance(candidate, str) and candidate:
             self._session_id = candidate
         self._emit_front(event)
-        for name, args in event_actions(event, self._tool_view_of):
+        for name, args in event_actions(event):
             method = getattr(self._view, name, None)
             if method is not None:
                 method(*args)
@@ -229,4 +293,64 @@ class RuntimeFrontHost(FrontHost):
             close()
 
 
-__all__ = ["RuntimeFrontHost", "RuntimeView"]
+class RuntimeResources(ResourceApi):
+    """The runtime-side ResourceApi adapter a RuntimePort exposes."""
+
+    def __init__(self, host: RuntimeFrontHost) -> None:
+        self._host = host
+
+    @property
+    def _ctx(self) -> Context:
+        ctx = self._host._ctx
+        if ctx is None:
+            raise RuntimeError("runtime front has not started")
+        return ctx
+
+    def definitions(self) -> tuple[ResourceDefinition, ...]:
+        return self._host.definitions()
+
+    def definition(self, kind: str) -> ResourceDefinition | None:
+        return self._ctx.resource_definition(kind)
+
+    def get(self, kind: str, namespace: str, name: str) -> Resource | None:
+        return self._ctx.resources.get(kind, namespace, name)
+
+    def list(
+        self, kind: str | None = None, namespace: str = "", since: int | None = None
+    ) -> tuple[tuple[Resource, ...], int]:
+        return self._host.list_resources(kind, namespace, since)
+
+    def watch(
+        self,
+        handler: Callable[[ResourceEvent], None],
+        *,
+        since: int = 0,
+        kind: str | None = None,
+        namespace: str = "",
+    ) -> ResourceWatch:
+        watch = self._host.watch_resources(
+            handler, since=since, kind=kind, namespace=namespace
+        )
+        if watch is None:
+            raise RuntimeError("runtime front has no resource channel")
+        return watch
+
+    async def apply(self, intent: ResourceIntent) -> IntentReply:
+        return await self._host._apply_resource_intent(intent)
+
+    def request_reconcile(
+        self, kind: str, namespace: str = "", name: str = ""
+    ) -> None:
+        self._ctx.resources.request_reconcile(kind, namespace, name)
+
+    async def activate_session(self, namespace: str) -> None:
+        await self._ctx.resources.activate_session(namespace)
+
+    async def leave_session(self, namespace: str) -> None:
+        await self._ctx.resources.leave_session(namespace)
+
+    async def purge_namespace(self, namespace: str) -> None:
+        await self._ctx.resources.purge_namespace(namespace)
+
+
+__all__ = ["RuntimeFrontHost", "RuntimeResources", "RuntimeView"]

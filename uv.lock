@@ -448,12 +448,14 @@ name = "coco-instruction"
 version = "0.1.0"
 source = { editable = "packages/coco-instruction" }
 dependencies = [
+    { name = "anyio" },
     { name = "coco-api" },
     { name = "msgspec" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.15.1" },
     { name = "coco-api", editable = "packages/coco-api" },
     { name = "msgspec", specifier = ">=0.22.0" },
 ]

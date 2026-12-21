@@ -23,7 +23,9 @@ from coco.agent.runtime.local import LocalRuntimeHost, LocalRuntimePort
 from coco.agent.runtime import wire
 from coco.api.assembly import AssemblyRequest, ProjectRef
 from coco.api.config import AppConfig
+from coco.api.errors import CocoError
 from coco.api.front import RuntimeRef
+from coco.api.resources import IntentReply
 
 _WRITE_LOCK = threading.Lock()
 
@@ -95,6 +97,32 @@ async def _main() -> None:
             await port.start()
         except Exception as exc:
             send_frame("error", runtime=rid, text=str(exc))
+            return
+        api = port.resources
+        if api is None:
+            return
+        resources, version = api.list()
+        send_frame(
+            "definitions",
+            runtime=rid,
+            definitions=[wire.encode_definition(item) for item in api.definitions()],
+            resource_version=version,
+        )
+        send_frame(
+            "resource_snapshot",
+            runtime=rid,
+            resources=[wire.encode_resource(item) for item in resources],
+            resource_version=version,
+        )
+
+        def forward_resource(event: Any, runtime_id: str = rid) -> None:
+            send_frame(
+                "resource_event",
+                runtime=runtime_id,
+                event=wire.encode_resource_event(event),
+            )
+
+        api.watch(forward_resource, since=version)
 
     async def handle(frame: dict[str, Any]) -> bool:
         kind = frame.get("type")
@@ -145,10 +173,60 @@ async def _main() -> None:
             port.cancel()
         elif kind == "answer":
             track(port.answer(str(frame.get("request_id", "")), frame.get("decision", "deny")))
-        elif kind == "panel":
-            track(port.panel(wire.decode_panel_request(frame.get("request"))))
         elif kind == "stop_task":
             track(port.stop_task(str(frame.get("task_id", ""))))
+        elif kind == "resource_intent":
+            intent_raw = frame.get("intent")
+            request_id = str(frame.get("request_id", ""))
+
+            async def answer_intent(
+                runtime_id: str = str(rid),
+                raw: Any = intent_raw,
+                request_id: str = request_id,
+            ) -> None:
+                item = ports.get(runtime_id)
+                try:
+                    api = None if item is None else item.resources
+                    if api is None:
+                        raise CocoError("unknown runtime or no resource channel")
+                    reply = await api.apply(wire.decode_intent(raw))
+                except Exception as exc:
+                    reply = IntentReply(request_id=request_id, ok=False, error=str(exc))
+                send_frame(
+                    "intent_reply",
+                    runtime=runtime_id,
+                    request_id=request_id,
+                    reply=wire.encode_intent_reply(reply),
+                )
+
+            track(answer_intent())
+        elif kind == "resource_reconcile":
+            api = port.resources
+            if api is not None:
+                api.request_reconcile(
+                    str(frame.get("resource_kind", "")),
+                    str(frame.get("namespace", "")),
+                    str(frame.get("name", "")),
+                )
+        elif kind == "resource_session":
+            action = str(frame.get("action", ""))
+            namespace = str(frame.get("namespace", ""))
+
+            async def run_session_op(
+                target: LocalRuntimePort = port, verb: str = action, ns: str = namespace
+            ) -> None:
+                api = target.resources
+                if api is None:
+                    return
+                with contextlib.suppress(Exception):
+                    if verb == "activate":
+                        await api.activate_session(ns)
+                    elif verb == "leave":
+                        await api.leave_session(ns)
+                    elif verb == "purge":
+                        await api.purge_namespace(ns)
+
+            track(run_session_op())
         elif kind == "close":
             async def close_one(target: str = str(rid), item: LocalRuntimePort = port) -> None:
                 await item.close()

@@ -1,0 +1,36 @@
+kind: Change
+scope: session
+retention: ephemeral
+spec:
+  session: {type: text, default: ""}
+  path: {type: text, required: true}
+  verb: {type: text, default: ""}
+  added: {type: int, default: 0}
+  removed: {type: int, default: 0}
+  patch: {type: nodes, default: []}
+  order: {type: int, default: 0}
+status:
+  turn: {type: text, default: ""}
+views:
+  inline:
+    surface: inline
+    component: inline
+    role: change
+    tone: neutral
+    headline: "{spec.verb} {spec.path}"
+    meta: "{spec.path}"
+    detail: "{spec.added} added, {spec.removed} removed"
+    body: "{spec.patch}"
+    format: nodes
+    failed: false
+  inspector:
+    surface: inspector
+    component: inspector
+    title: "{spec.path}"
+    fields:
+      - {label: verb, bind: "{spec.verb}", format: plain}
+      - {label: added, bind: "{spec.added}", format: plain}
+      - {label: removed, bind: "{spec.removed}", format: plain}
+    tables: []
+    nodes: "{spec.patch}"
+actions: {}

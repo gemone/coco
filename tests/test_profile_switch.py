@@ -1,67 +1,66 @@
-"""The profile picker and the restart it asks the drive for."""
+"""Profile projection and the restart it asks the drive for."""
 
 from __future__ import annotations
 
 import sys
-from types import SimpleNamespace
-from typing import Any, cast
+from types import MappingProxyType, SimpleNamespace
+from typing import Any
 
 import pytest
 
-from coco.agent import cli, panels
-from coco.agent.panels import ProfilePanel
+from coco.agent import cli
+from coco.agent.front_kernel import FrontKernel
+from coco.agent.loop import AgentLoop
+from coco.agent.tui_render import TUI_CAPABILITIES, list_rows
+from coco.api.assembly import PluginSource
+from coco.api.front import DefinitionFrame, ResourceSnapshotFrame
+from coco.api.resources import ObjectMeta, Resource
+from coco.core.resources.definitions import load_plugin_resources
 
 pytestmark = pytest.mark.anyio
 
 
-class Host:
-    """The panel host's seam: only ``send`` is used by the profile picker."""
-
-    def __init__(self) -> None:
-        self.sent: list[str] = []
-
-    def send(self, line: str) -> None:
-        self.sent.append(line)
-
-    def answer(self, ok: bool) -> None:
-        raise AssertionError("the profile picker never answers an approval")
-
-    def always(self) -> None:
-        raise AssertionError("the profile picker never answers an approval")
-
-
-def test_the_profile_panel_lists_visible_profiles_and_marks_the_active(monkeypatch, tmp_path):
-    """Every profile the registry sees is a row, sorted, with the active one
-    marked so the picker reads at a glance."""
-    monkeypatch.setattr(
-        panels.registry,
-        "profile_files",
-        lambda config=None: {"code": tmp_path / "code.yaml", "agent": tmp_path / "agent.yaml"},
+def test_profile_resources_project_visible_profiles_marking_the_current():
+    definitions = load_plugin_resources(
+        PluginSource(key="agent-loop", cls=AgentLoop, version="0.1.0")
+    ).definitions
+    profile = next(item for item in definitions if item.kind == "Profile")
+    kernel = FrontKernel(TUI_CAPABILITIES)
+    kernel.apply_definitions(DefinitionFrame(runtime="r1", definitions=definitions))
+    kernel.apply_snapshot(
+        ResourceSnapshotFrame(
+            runtime="r1",
+            resources=(
+                Resource(
+                    kind=profile.type,
+                    metadata=ObjectMeta(name="code", resource_version=1),
+                    spec=MappingProxyType({"name": "code", "summary": "tools"}),
+                    status=MappingProxyType({"current": False}),
+                ),
+                Resource(
+                    kind=profile.type,
+                    metadata=ObjectMeta(name="agent", resource_version=1),
+                    spec=MappingProxyType({"name": "agent", "summary": "agent-loop"}),
+                    status=MappingProxyType({"current": True}),
+                ),
+            ),
+            resource_version=2,
+        )
     )
-    monkeypatch.setattr(panels, "load", lambda: SimpleNamespace(core=SimpleNamespace(profile="agent")))
-
-    view = ProfilePanel().open(cast(Any, None))
-
-    assert view.kind == "options"
-    assert view.title == panels.PROFILE
-    assert [(row.label, row.value, row.current) for row in view.options] == [
-        ("agent", "agent", True),
-        ("code", "code", False),
-    ]
-
-
-async def test_choosing_a_profile_sends_the_drive_the_same_line_a_typed_switch_takes():
-    host = Host()
-
-    result = await ProfilePanel().submit(cast(Any, None), "code", host)
-
-    assert result is None
-    assert host.sent == ["/profile code"]
+    view = kernel.views(runtime="r1", surface="overlay", kind=profile.type)[0]
+    rows = list_rows(view.view)
+    assert [row.name for row in rows] == ["agent", "code"]
+    assert {row.name: row.current for row in rows} == {
+        "agent": True,
+        "code": False,
+    }
+    intent = kernel.intent_for(
+        runtime="r1", kind=profile.type, action="select", name="code"
+    )
+    assert (intent.op, intent.action, intent.name) == ("action", "select", "code")
 
 
 def test_the_restart_drops_the_old_profile_and_resumes_the_current_session(monkeypatch):
-    """The command line keeps every non-profile flag; the chosen profile
-    replaces the old override and the current session is resumed."""
     monkeypatch.setattr(
         sys,
         "argv",
@@ -75,7 +74,6 @@ def test_the_restart_drops_the_old_profile_and_resumes_the_current_session(monke
 
 
 def test_remembering_a_profile_preserves_the_rest_of_the_configuration(monkeypatch, tmp_path):
-    """The write is whole-file: unrelated core keys and plugin sections stay."""
     path = tmp_path / "config.yaml"
     monkeypatch.setattr(cli, "config_file", lambda: path)
     path.write_text("core:\n  profile: agent\n  journal:\n    enabled: true\nprovider:\n  glm:\n    type: openai\n")
@@ -99,29 +97,7 @@ def test_restart_argv_leaves_a_plain_command_line_alone(monkeypatch):
     ]
 
 
-def test_the_profile_panel_reports_an_unreadable_profile_directory(monkeypatch):
-    from coco.api.errors import CocoError
-
-    def broken(config: Any = None) -> dict[str, Any]:
-        raise CocoError("profiles: cannot read")
-
-    monkeypatch.setattr(panels.registry, "profile_files", broken)
-
-    view = ProfilePanel().open(cast(Any, None))
-
-    assert view.kind == "info"
-    assert "cannot list profiles" in view.body
-
-
-def test_the_drive_opens_the_picker_by_the_panel_address():
-    """The CLI's own ``PROFILE`` is a Typer option, not the panel's address;
-    the drive must open the picker by the latter."""
-    assert cli.PROFILE_PANEL == panels.PROFILE == "profile"
-
-
 def test_the_restart_does_not_resume_an_ephemeral_run(monkeypatch):
-    """``--ephemeral`` and ``--resume`` exclude each other: an ephemeral run
-    has nothing on disk, so the restart keeps the flag and drops the resume."""
     monkeypatch.setattr(sys, "argv", ["/usr/bin/coco", "chat", "--ephemeral"])
 
     assert cli._restart_argv("code", "s-42") == [
@@ -134,8 +110,6 @@ def test_the_restart_does_not_resume_an_ephemeral_run(monkeypatch):
 
 
 def test_a_failed_exec_falls_back_to_running_the_restart_command(monkeypatch):
-    """A Windows shim can make ``execvp`` raise ``OSError``; the restart then
-    runs the same command line as a child and exits with its status."""
     monkeypatch.setattr(sys, "argv", ["/usr/bin/coco", "chat"])
 
     def failed_exec(_file: str, _args: list[str]) -> None:
@@ -158,8 +132,6 @@ def test_a_failed_exec_falls_back_to_running_the_restart_command(monkeypatch):
 
 
 def test_a_failed_restart_fallback_is_reported(monkeypatch):
-    """When neither ``execvp`` nor the child launch works, the failure is a
-    reported CocoError, not a bare traceback."""
     monkeypatch.setattr(sys, "argv", ["/usr/bin/coco", "chat"])
 
     def failed_exec(_file: str, _args: list[str]) -> None:

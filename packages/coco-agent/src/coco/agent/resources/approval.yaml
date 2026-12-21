@@ -1,0 +1,54 @@
+kind: Approval
+scope: session
+retention: ephemeral
+spec:
+  session: {type: text, default: ""}
+  call: {type: text, default: ""}
+  tool: {type: text, default: ""}
+  preview: {type: nodes, default: []}
+  facts:
+    type: section
+    fields:
+      cwd: {type: text, default: ""}
+      read_only: {type: bool, default: false}
+  question: {type: text, default: ""}
+status:
+  decision:
+    type: enum
+    values: [pending, allowed, denied, always]
+    default: pending
+views:
+  bar:
+    surface: bar
+    component: bar
+    when: {path: status.decision, equals: pending}
+    title: approval
+    question: "{spec.question}"
+    body: ""
+    actions: [allow, deny, always]
+  inbox:
+    surface: inbox
+    component: inbox
+    when: {path: status.decision, equals: pending}
+    category: decision
+    title: "{spec.tool}"
+    summary: "{spec.question}"
+    detail: "{spec.question}"
+    actions: [allow, deny, always]
+  inspector:
+    surface: inspector
+    component: detail
+    title: "{spec.tool}"
+    sections:
+      - title: approval
+        fields:
+          - {label: call, bind: "{spec.call}", format: plain}
+          - {label: session, bind: "{spec.session}", format: plain}
+          - {label: cwd, bind: "{spec.facts.cwd}", format: plain}
+          - {label: read-only, bind: "{spec.facts.read_only}", format: plain}
+          - {label: question, bind: "{spec.question}", format: plain}
+          - {label: preview, bind: "{spec.preview}", format: nodes}
+actions:
+  allow: {label: allow, tone: success, key: approve}
+  deny: {label: deny, tone: error, key: refuse}
+  always: {label: always, key: always}

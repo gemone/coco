@@ -1,1282 +1,82 @@
-"""The textual host: ``ChatApp``, its widgets and the tool rail.
+"""The terminal front: a Textual host rendering projected resource views.
 
-The plugin that fills the ``Gate``/``Console`` contract lives in
-:mod:`coco.agent.chatui`; this module is the textual application it starts on
-a tty. Importing this module pulls in textual, so ``chatui`` reaches it
-through a PEP 810 lazy import -- line mode and ``--help`` never pay for it.
+The TUI is a resource consumer. Conversation blocks (user, assistant, thought,
+review) still arrive as bus events; every functional surface -- the approval
+bar, model/session/profile/command menus, tool and change rows, inbox,
+inspector and status segments -- is rendered generically from projected
+``ResourceDefinition`` views. Search text, selected rows, form drafts and
+scroll position stay here on the front.
 """
 
-import asyncio
+from __future__ import annotations
+
 import contextlib
-import io
-import json
-import os
-import signal
-import sys
-import threading
 import time
 import types
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from pathlib import Path
-from typing import Any, ClassVar, Literal, Protocol
+from typing import Any, ClassVar
 
-import anyio
-import typer
-from coco.agent import attachments, keymap, state, statusbar
-from coco.agent.present import (
-    FileChange,
-    action_label,
-    char_count as _char_count,
-    duration_text as _duration,
-    file_change as _file_change,
+from coco.agent import keymap, statusbar
+from coco.agent.bridge import Bridge
+from coco.agent.front_kernel import FrontKernel, KernelView, action_hint
+from coco.agent.tui_render import (
+    TUI_CAPABILITIES,
+    list_rows,
+    render_status,
+    render_view,
+    tone_style,
 )
-from coco.agent.tui_render import render_tool_body
-from coco.agent.bridge import Bridge, Intent
-from coco.agent.capabilities import Console, Gate
-from coco.agent.catalogue import CatalogueError, choices
-from coco.agent.panels import APPROVAL, MODEL, PROFILE, _turn_count
-from coco.api import (
-    Panel,
-    PanelField,
-    PanelOption,
-    PanelSpec,
-    PanelView,
-    PromptHistory,
-    SessionInfo,
-    ToolView,
-    UiSpec,
+from coco.api.front import (
+    DefinitionFrame,
+    ResourceEventFrame,
+    ResourceSnapshotFrame,
+    ViewRefFrame,
 )
-from coco.api.context import Context
-from coco.api.errors import CocoError
-from coco.api.models import Event, EventKind, ImagePart, Message
-from coco.api.plugin import Plugin
-from coco.api.text import clip
-from coco.core.config import load
-from rich.console import Console as RichConsole
-from rich.console import Group
-from rich.errors import StyleSyntaxError
-from rich.markdown import Markdown
-from rich.style import Style
-from rich.syntax import Syntax
-from rich.table import Table
+from coco.api.models import ImagePart, Message
+from coco.api.resources import (
+    MISSING,
+    IntentReply,
+    Resource,
+    ResourceDefinition,
+    ResourceEvent,
+    ResourceIntent,
+    ViewRef,
+)
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.binding import Binding, BindingType
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
-from textual.widgets import Button, Input, OptionList, Static, TextArea
-from textual.widgets.option_list import Option
-
-
-class ViewerScreen(ModalScreen[None]):
-    """A scrollable overlay holding one block's full text.
-
-    The transcript bounds a live reply to a tail window and folds tool results,
-    so the viewer is where the whole text is readable. The title names the
-    source and its size; the body scrolls with the arrows, and escape closes.
-    """
-
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "close", "close"),
-        Binding("up", "scroll(-1)", "scroll up", show=False),
-        Binding("down", "scroll(1)", "scroll down", show=False),
-    ]
-
-    def __init__(self, title: str, body: str) -> None:
-        super().__init__()
-        self._title = title
-        self._body = body
-
-    def compose(self) -> ComposeResult:
-        with Container(id="viewer") as box:
-            box.border_title = self._title
-            with VerticalScroll(id="viewer-body"):
-                yield Static(Text(self._body), id="viewer-text")
-
-    def on_mount(self) -> None:
-        """Bound the body to the rows a screen leaves around the modal, so the
-        title stays visible and the body scrolls beneath it."""
-        body = self.query_one("#viewer-body", VerticalScroll)
-        body.styles.max_height = max(3, self.app.size.height - 10)
-
-    def action_scroll(self, direction: int) -> None:
-        """Move the body by a few rows when the text overflows."""
-        self.query_one("#viewer-body", VerticalScroll).scroll_relative(
-            y=direction * 3, animate=False
-        )
-
-    def action_close(self) -> None:
-        self.dismiss(None)
-
-
-#: The tool rail's headline width, ellipsis included: the path, command line
-#: or pattern a contributed view titles a row with, and the first-argument
-#: summary when no view does.
-_HEADLINE = 60
-
-#: Tools whose folded body is a patch: highlighted as a diff even when the
-#: view does not name a lexer (an older contributor, a hand-built view).
-_DIFF_TOOLS = frozenset({"write_file", "edit_file"})
-
-#: The ribbon's spinner frames, one per 0.12s tick while a turn runs.
-_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-#: A live reply renders at most its trailing ``_LIVE_PAINT_LIMIT`` characters
-#: while streaming; the finish renders the whole buffer once. Rendering the
-#: whole buffer made a paint cost grow with the reply -- measured 0.24s at 10k
-#: characters and 2.8s at 250k -- and the app thread also feeds keystrokes and
-#: every ``call_from_thread`` from the loop, so a long stream starved input
-#: (echo measured 2.6s near 100k). The tail keeps each paint near 0.1s however
-#: long the reply grows. Above the limit a paint still waits
-#: ``_LIVE_PAINT_SECONDS``, so the bounded paint stays a small share of the
-#: thread. The finish always renders everything, so nothing streamed is left
-#: unpainted.
-_LIVE_PAINT_LIMIT = 12_000
-_LIVE_PAINT_SECONDS = 0.5
-_LIVE_PAINT_RATE = 150_000
-
-#: Prefixed to a live block's windowed tail so a reader scrolled up can see the
-#: text is cut, not the whole reply. Retired by the finish's full render.
-_LIVE_TAIL_MARK = "…\n\n"
-
-#: How long the clipboard probe may run off the app thread before the action
-#: gives up. The tool itself has its own timeout inside ``attachments``; this
-#: bounds the whole hop.
-_PASTE_TIMEOUT = 6.0
-
-#: How long the second ctrl+c may follow the first for the app to exit. The
-#: first press cancels the turn and arms the exit; a later press starts over.
-_EXIT_WINDOW = 2.0
-
-#: Commands the front answers itself, offered alongside the drive's catalogue
-#: in completion. ``export`` never crosses the bridge: it writes what the
-#: screen shows, which only the front holds.
-_FRONT_COMMANDS = (("export", "write the transcript to a Markdown file"),)
-
-def _paint_due(last: float, size: int, now: float) -> bool:
-    """Whether a live block of ``size`` characters may repaint now.
-
-    Both the reply and the thinking block render their whole content, and both
-    share the app thread with input; past the limit the same budget applies.
-    """
-    if size <= _LIVE_PAINT_LIMIT:
-        return True
-    return now - last >= max(_LIVE_PAINT_SECONDS, size / _LIVE_PAINT_RATE)
-
-
-def _live_tail(text: str) -> str:
-    """The text a live block paints: the whole buffer, or its marked tail.
-
-    Bounded at ``_LIVE_PAINT_LIMIT`` so a paint's cost does not grow with the
-    reply; the finish renders the whole text once.
-    """
-    if len(text) <= _LIVE_PAINT_LIMIT:
-        return text
-    return _LIVE_TAIL_MARK + text[-_LIVE_PAINT_LIMIT:]
-
-
-
-def _args_summary(arguments: str) -> str:
-    """The rail's argument summary: the first value of the first key, clipped;
-    the raw arguments when they do not parse; empty when there are none. A
-    value's line breaks collapse to spaces -- the rail is one line, and a
-    command quoted across lines must not break it."""
-    if not arguments:
-        return ""
-    text = " ".join(arguments.split())
-    try:
-        parsed = json.loads(arguments)
-    except ValueError:
-        return clip(text, _HEADLINE)
-    if not isinstance(parsed, dict):
-        return clip(text, _HEADLINE)
-    if not parsed:
-        return ""
-    return clip(" ".join(str(next(iter(parsed.values()))).split()), _HEADLINE)
-
-
-    return (
-        "failed"
-        if result.startswith(("(error:", "(unknown tool:", "(invalid arguments:", "(denied"))
-        else "done"
-    )
-
-
-def _command_text(arguments: str) -> str:
-    """The ``run_command`` call's command line, or "" when the arguments do
-    not parse or carry none: the code block names what produced the output."""
-    try:
-        parsed = json.loads(arguments)
-    except ValueError:
-        return ""
-    if not isinstance(parsed, dict):
-        return ""
-    command = parsed.get("command")
-    return command if isinstance(command, str) else ""
-
-
-def _tool_state(result: str) -> str:
-    """The rail state a finished call lands in: failed on a tool error."""
-    return (
-        "failed"
-        if result.startswith(("(error:", "(unknown tool:", "(invalid arguments:", "(denied"))
-        else "done"
-    )
-
-
-def _meta_text(view: ToolView | None, state: str, result: str, error: str) -> Text | None:
-    """The right-aligned rail metadata.
-
-    A view decides: its ``meta`` and the duration the host formats join on
-    `` · ``, error-styled when the call failed and dim otherwise. The fold's
-    one line joins them when nothing unfolds it -- a one-line ``body`` is
-    content the rail would otherwise drop (a one-line ``read_file`` showed
-    only its path), and a raw one-line result stands in the same way when the
-    view gave no status of its own; under a view that did give one the raw
-    line is already summarized there. Without a view the rail reads the
-    result itself: a single-line result has no detail line to live under, so
-    the rail carries it (``created n.txt (3 lines, 13 bytes)``) and a
-    failure's first line is its reason; a longer result folds beneath instead.
-    """
-    if view is not None:
-        parts = [part for part in (view.meta, _duration(view.duration)) if part]
-        fold = view.body if view.body is not None else result
-        lines = fold.splitlines()
-        line = lines[0].strip() if state != "running" and len(lines) == 1 else ""
-        if line and (view.body is not None or not view.meta):
-            parts.append(line)
-        return Text(" · ".join(parts), style=error if view.failed else "dim") if parts else None
-    lines = result.splitlines()
-    first = lines[0] if lines else ""
-    if state == "failed" and first:
-        return Text(first, style=error)
-    if state == "done" and len(lines) == 1 and first:
-        return Text(first, style="dim")
-    return None
-
-
-def _two_column(left: Text, right: Text) -> Table:
-    """One line with the right side against the transcript's trailing edge."""
-    grid = Table.grid(expand=True, padding=(0, 1))
-    grid.add_column(ratio=1)
-    grid.add_column(justify="right")
-    grid.add_row(left, right)
-    return grid
-
-
-#: Below this many columns the right-aligned metadata is dropped: the rail
-#: keeps its glyph and text, the exit codes and reasons give way to width.
-_NARROW = 60
-
-
-def _is_narrow(width: int) -> bool:
-    """Narrow, unless the widget has not been laid out yet (width 0)."""
-    return 0 < width < _NARROW
-
-
-def _trailing_backslashes(text: str) -> int:
-    """The run of backslashes closing ``text``; ``0`` when it does not."""
-    return len(text) - len(text.rstrip("\\"))
-
-
-def _tool_line(
-    tool: str,
-    headline: str,
-    state: str,
-    meta: Text | None,
-    *,
-    accent: str,
-    ok: str,
-    error: str,
-    narrow: bool = False,
-) -> Text | Table:
-    """One tool rail line; with meta it is a two-column grid so the meta sits
-    against the right edge of the transcript."""
-    glyph, style = {
-        "running": ("▸", accent),
-        "done": ("●", ok),
-        "failed": ("✕", error),
-    }[state]
-    line = Text()
-    line.append(f"{glyph} ", style=style)
-    line.append(tool, style="bold")
-    if headline:
-        line.append(f"  {headline}")
-    if meta is None or narrow:
-        return line
-    return _two_column(line, meta)
-
-
-#: The user rail glyph (U+276F), built from its code point because the lint
-#: reads the literal as ambiguous.
-_USER_GLYPH = chr(0x276F)
-
-#: The attached-image glyph (U+25B8), likewise built from its code point.
-_IMAGE_GLYPH = chr(0x25B8)
-
-
-def _image_size(image: ImagePart) -> int:
-    """The image's raw byte count, derived from its base64 payload."""
-    padding = len(image.data) - len(image.data.rstrip("="))
-    return len(image.data) * 3 // 4 - padding
-
-
-def _human_size(size: int) -> str:
-    """A short size label: ``342 KB``, ``12 B``, ``1.4 MB``."""
-    if size < 1024:
-        return f"{size} B"
-    if size < 1024 * 1024:
-        return f"{round(size / 1024)} KB"
-    return f"{size / (1024 * 1024):.1f} MB"
-
-
-class UserBlock(Static):
-    """A user turn: the accent glyph and the plain text, never markup.
-
-    Attached images add a dim line per image under the question -- the
-    terminal renders no pixels, so it names each image and its size instead.
-    """
-
-    def __init__(
-        self,
-        text: str,
-        *,
-        accent: str,
-        images: Sequence[ImagePart] = (),
-        muted: str = "dim",
-    ) -> None:
-        rendered = Text()
-        rendered.append(f"{_USER_GLYPH} ", style=accent)
-        rendered.append(text)
-        for image in images:
-            label = image.name or "image"
-            rendered.append(
-                f"\n  {_IMAGE_GLYPH} {label} · {_human_size(_image_size(image))}",
-                style=muted,
-            )
-        super().__init__(rendered)
-
-
-class AgentBlock(Static):
-    """An agent reply: rendered Markdown, indented, no glyph.
-
-    A block built with text is a finished reply and renders once. A block
-    built empty is the live reply: :meth:`extend` accumulates painted
-    fragments and :meth:`repaint` re-renders the buffer as Markdown, and
-    :meth:`finalize` pins the authoritative reply as the block's last render.
-    """
-
-    def __init__(self, text: str = "") -> None:
-        self._buffer = text
-        super().__init__(Markdown(text) if text else Text())
-
-    @property
-    def text(self) -> str:
-        """The text the block currently renders."""
-        return self._buffer
-
-    def extend(self, chunk: str) -> None:
-        """Append one painted fragment to the buffer, without repainting."""
-        self._buffer += chunk
-
-    def repaint(self) -> None:
-        """Re-render the buffer as Markdown, bounded to the tail while live.
-
-        A streamed paint renders at most ``_LIVE_PAINT_LIMIT`` trailing
-        characters so a long reply does not make every tick cost more; the
-        finish renders the whole text once.
-        """
-        self.update(Markdown(_live_tail(self._buffer)))
-
-    def finalize(self, text: str) -> None:
-        """Replace the streamed buffer with the authoritative reply."""
-        self._buffer = text
-        self.update(Markdown(text) if text else Text())
-
-
-class ReasoningBlock(Static):
-    """Streamed model reasoning: dim plain text, never Markdown.
-
-    The block starts folded and stays folded until opened: a click or ctrl+t
-    flips :attr:`expanded`, showing a muted ``thinking`` header over the dim
-    text; the summary line reads ``thinking · {count} chars``. ``result`` and
-    :meth:`toggle` are the same surface a completed tool block offers.
-    """
-
-    def __init__(self, *, accent: str = "cyan", muted: str = "dim") -> None:
-        self.result = ""
-        #: Whether the reasoning text is shown; folded until opened.
-        self.expanded = False
-        #: Always foldable: even empty, the header and its char count are two
-        #: states, so the fold hint keeps pointing at a block that has one.
-        self.has_detail = True
-        #: Whether alt+up/alt+down currently points here; the fold line
-        #: carries the accent while it does.
-        self.selected = False
-        #: While the call streams, an open block paints only the tail window;
-        #: folding ends the stream, so opening it again renders the whole text.
-        self._streaming = True
-        #: When the thinking phase opened (first fragment) and how long it
-        #: ran; the fold line stamps the duration once the block folds.
-        self._started = time.monotonic()
-        self._seconds: float | None = None
-        self._accent = accent
-        self._muted = muted
-        super().__init__(self._content())
-
-    def extend(self, chunk: str) -> None:
-        """Accumulate one reasoning fragment without repainting."""
-        self.result += chunk
-
-    def collapse(self) -> None:
-        """Fold to the one-line summary and stamp its duration; an already
-        folded block repaints so the stamp lands."""
-        self._streaming = False
-        if self._seconds is None:
-            self._seconds = time.monotonic() - self._started
-        self.expanded = False
-        self.repaint()
-
-    def toggle(self) -> None:
-        """Expand or fold the reasoning text."""
-        self.expanded = not self.expanded
-        self.repaint()
-
-    def on_click(self, event: Any) -> None:
-        """A click on the thinking row is the mouse twin of ctrl+t."""
-        event.stop()
-        self.toggle()
-
-    @property
-    def label(self) -> str:
-        """The name the ribbon hint uses: thinking blocks are not tool calls."""
-        return "thinking"
-
-    def _content(self) -> Group:
-        """The header and text while expanded, the summary line when folded.
-
-        An expanded streaming block shows the tail window; the whole text lands
-        when the fold ends the stream and the reader expands it again.
-        """
-        if self.expanded:
-            text = _live_tail(self.result) if self._streaming else self.result
-            return Group(
-                Text("thinking", style=self._muted),
-                Text(text, style=self._muted),
-            )
-        line = f"thinking · {_char_count(len(self.result))} chars"
-        if self._seconds is not None:
-            seconds = int(self._seconds)
-            line += f" · {seconds // 60}:{seconds % 60:02d}"
-        return Group(
-            Text(
-                line,
-                style=self._accent if self.selected else self._muted,
-            )
-        )
-
-    def repaint(self) -> None:
-        """Re-render the block from its accumulated text."""
-        self.update(self._content())
-
-
-class NoticeBlock(Static):
-    """One notice line: a glyph and the plain text, never markup."""
-
-    def __init__(self, text: str, *, warn: str, glyph: str = "⚠") -> None:
-        super().__init__(Text(f"{glyph} {text}", style=warn))
-
-
-class ChangeNotice(NoticeBlock):
-    """A file-change notice: clicking it reveals the change rail beside the
-    transcript, where the patch is already highlighted."""
-
-    def __init__(self, change: FileChange, *, accent: str) -> None:
-        super().__init__(
-            f"{change.verb} {change.path} (+{change.added} -{change.removed}) — /changes",
-            warn=accent,
-            glyph="✎",
-        )
-        self.change = change
-
-    def on_click(self, event: Any) -> None:
-        event.stop()
-        reveal = getattr(self.app, "reveal_changes", None)
-        if reveal is not None:
-            reveal()
-
-
-class ChangeCard(Static):
-    """One change in the right rail: the path, verb and +/- counts, then the
-    patch as a highlighted diff. Unfolded when it lands; a click folds it."""
-
-    def __init__(self, change: FileChange, *, accent: str, added: str, removed: str) -> None:
-        self.change = change
-        self.expanded = True
-        self._accent = accent
-        self._added = added
-        self._removed = removed
-        super().__init__(self._content())
-
-    def _content(self) -> Group:
-        head = Text()
-        head.append(self.change.path, style="bold")
-        head.append(f"  {self.change.verb} ", style=self._accent)
-        head.append(f"+{self.change.added}", style=self._added)
-        head.append(" ")
-        head.append(f"-{self.change.removed}", style=self._removed)
-        if not self.expanded:
-            return Group(head, Text("  click to unfold", style="dim"))
-        body = self.change.diff or "(new file: the tool result carries no patch)"
-        return Group(
-            head,
-            Syntax(body, "diff", theme="ansi_dark", word_wrap=True, padding=(0, 0, 0, 1)),
-        )
-
-    def on_click(self, event: Any) -> None:
-        event.stop()
-        self.expanded = not self.expanded
-        self.update(self._content())
-
-
-class ChangeRail(VerticalScroll):
-    """The right-hand change history for the current turn.
-
-    One card per path, in first-touch order with each path's latest patch,
-    stacked and scrollable. It is a column beside the transcript rather than
-    a modal screen: the conversation stays readable while the actual diffs
-    are reviewed, and a new change keeps the newest card in view.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(id="changes-rail")
-
-    def show(self, changes: Sequence[FileChange], *, accent: str, added: str, removed: str) -> None:
-        for child in list(self.children):
-            child.remove()
-        count = len(changes)
-        title = "change this turn" if count == 1 else "changes this turn"
-        self.mount(Static(Text(title, style="bold")))
-        for change in changes:
-            self.mount(ChangeCard(change, accent=accent, added=added, removed=removed))
-        self.call_after_refresh(self.scroll_end, animate=False)
-
-
-class ToolBlock(Static):
-    """One tool call; the same widget walks running -> done/failed in place.
-
-    A contributed :class:`ToolView` shapes the row when there is one -- its
-    headline, its status and failure, and the body the fold holds -- and the
-    result text alone shapes it otherwise. A completed call whose folded text
-    runs to more than one line grows one dim detail line under the rail
-    (``n lines``); ``expanded`` unfolds the stored text beneath it. A one-line
-    result -- ``wrote notes.txt (3 lines, 12 bytes)``, ``exit 0``, a view's
-    one-line body -- has nothing to unfold, so it stays on the rail as the
-    metadata and offers no fold. The loop
-    already bounds results, so the whole text lives on the block and the fold
-    adds no state of its own. The view is display only: the stored result
-    stays the raw text, and the export carries that.
-    """
-
-    def __init__(
-        self,
-        tool: str,
-        arguments: str = "",
-        *,
-        call: str | None = None,
-        result: str | None = None,
-        view: ToolView | None = None,
-        accent: str = "cyan",
-        ok: str = "green",
-        error: str = "red",
-        muted: str = "dim",
-    ) -> None:
-        self.tool = tool
-        self.call_id = call
-        self.arguments = arguments
-        #: The contributed view the rail renders; None is the generic rail.
-        self.view = view
-        #: Whether the stored result is unfolded under the rail.
-        self.expanded = False
-        #: Whether alt+up/alt+down currently points here. The selection names
-        #: itself in the ribbon hint; the fold summary stays dim -- a count is
-        #: not a state.
-        self.selected = False
-        self._accent = accent
-        self._ok = ok
-        self._error = error
-        self._muted = muted
-        self._settle(result, view)
-        super().__init__(self._content())
-
-    def _settle(self, result: str | None, view: ToolView | None) -> None:
-        """Derive the rail from a result and its view: running while no
-        result has landed, then failed -- the view says so or, without one,
-        the result text opens with a tool error -- else done. The headline is
-        the view's when it names one -- a finish carries no ``args``, so an
-        empty view headline keeps the running row's -- else the arguments'
-        summary."""
-        self.result = result or ""
-        self.view = view
-        if result is None:
-            self.state = "running"
-        elif view is not None:
-            self.state = "failed" if view.failed else "done"
-        else:
-            self.state = _tool_state(result)
-        if view is not None:
-            self.headline = clip(view.headline, _HEADLINE) or getattr(self, "headline", "")
-        else:
-            self.headline = _args_summary(self.arguments)
-
-    def on_resize(self, _event: object) -> None:
-        """The rail's metadata depends on the width; repaint when it changes."""
-        self._paint()
-
-    def _narrow(self) -> bool:
-        """Narrow terminal, tolerating the pre-init render (``_content`` runs
-        before ``Static.__init__`` has attached the widget; the size property
-        refuses to answer until then)."""
-        try:
-            return _is_narrow(self.size.width)
-        except AttributeError, RuntimeError:
-            return False
-
-    def update_running(self) -> None:
-        """Back to the running rail for a fresh attempt, with no view yet."""
-        self._settle(None, None)
-        self.expanded = False
-        self._paint()
-
-    def update_finished(self, result: str, view: ToolView | None = None) -> None:
-        """The result settles the rail: failed when the view says so or the
-        result is a tool error, done otherwise."""
-        self._settle(result, view)
-        self._paint()
-
-    def toggle(self) -> None:
-        """Fold or unfold the stored result; idle states have nothing to fold."""
-        if not self.has_detail:
-            return
-        self.expanded = not self.expanded
-        self._paint()
-
-    def on_click(self, event: Any) -> None:
-        """A click on the rail is the mouse twin of ctrl+t: unfold the body,
-        click again to fold it. A one-line call has nothing to unfold."""
-        if self.has_detail:
-            event.stop()
-            self.toggle()
-
-    def repaint(self) -> None:
-        """Re-render the block; the selection marker rides the same paint."""
-        self._paint()
-
-    @property
-    def label(self) -> str:
-        """The rail's tool name, as the ribbon hint names it."""
-        return self.tool
-
-    def export_text(self) -> str:
-        """The block as plain text for the transcript export: the rail line,
-        then the whole result.
-
-        The fold bounds the screen, not a copy: the export is where the full
-        output is worth having, so it is not limited to the detail line. The
-        body is the raw result even when a view shapes the fold -- the view is
-        display only.
-        """
-        head = f"{self.tool}  {self.headline}".rstrip()
-        if not self.result:
-            return head
-        body = "\n".join(f"    {line}" for line in self.result.splitlines())
-        return f"{head}\n{body}"
-
-    @property
-    def fold_text(self) -> str:
-        """The text the fold holds: the view's body, its content nodes'
-        fallbacks, or the raw result when the view leaves the body to the
-        host."""
-        if self.view is not None and self.view.content:
-            from coco.api.ui import node_fallback
-
-            return "\n".join(node_fallback(node) for node in self.view.content)
-        if self.view is not None and self.view.body is not None:
-            return self.view.body
-        return self.result
-
-    @property
-    def has_detail(self) -> bool:
-        """Whether there is a fold at all: only a settled call whose folded
-        text runs to more than one line. A one-line result is already on the
-        rail in full, so folding it would show nothing new. Derived rather than stored:
-        ``state`` and the fold text are written from several places, and this is
-        the one reading of them the fold hint depends on."""
-        return self.state != "running" and len(self.fold_text.splitlines()) > 1
-
-    @property
-    def syntax(self) -> str:
-        """The lexer the unfolded body reads best in: the view's, a patch's
-        diff, command output's text; empty keeps the plain dim fold."""
-        if self.view is not None and self.view.syntax:
-            return self.view.syntax
-        if self.tool in _DIFF_TOOLS:
-            return "diff"
-        if self.tool == "run_command":
-            return "text"
-        return ""
-
-    def _code(self, lexer: str) -> Syntax:
-        """The unfolded body as a code block: a command's own line first, so
-        the output reads as its result, then the body highlighted and wrapped
-        rather than prefixed line by line."""
-        text = self.fold_text
-        if self.tool == "run_command":
-            command = _command_text(self.arguments)
-            if command:
-                text = f"$ {command}\n{text}"
-        return Syntax(
-            text,
-            lexer,
-            theme="ansi_dark",
-            word_wrap=True,
-            line_numbers=False,
-            padding=(0, 0, 0, 4),
-        )
-
-    def _content(self) -> Text | Table | Group:
-        """The rail line, plus the fold summary and the folded text when
-        unfolded."""
-        main = _tool_line(
-            self.tool,
-            self.headline,
-            self.state,
-            _meta_text(self.view, self.state, self.result, self._error),
-            accent=self._accent,
-            ok=self._ok,
-            error=self._error,
-            narrow=self._narrow(),
-        )
-        if not self.has_detail:
-            return main
-        #: ``splitlines``, not ``split("\\n")``: a result ending in a newline
-        #: has no trailing blank line, and the count says what the fold shows.
-        lines = self.fold_text.splitlines()
-        #: The view's own summary, else the count of what the fold shows.
-        summary = self.view.detail if self.view is not None else ""
-        count = f"{len(lines)} lines"
-        #: The block's own CSS indent is two columns; two more spaces put the
-        #: detail rail at the design's four-column indent. Dim: a count is not
-        #: a state, and colour stays with status.
-        details: list[Any] = [Text(f"  │ {summary or count}", style=self._muted)]
-        if self.expanded:
-            nodes = render_tool_body(self.view, muted=self._muted) if self.view is not None else None
-            if nodes is not None:
-                details.extend(nodes)
-            else:
-                lexer = self.syntax
-                if lexer:
-                    details.append(self._code(lexer))
-                else:
-                    details.extend(Text(f"  │ {line}", style=self._muted) for line in lines)
-        return Group(main, *details)
-
-    def _paint(self) -> None:
-        self.update(self._content())
-
-
-def _export_block(block: Static, width: int) -> str:
-    """One transcript block as plain text for the export.
-
-    An agent reply exports its Markdown source -- the exact text the block
-    renders, without paying a full re-render for a long one. Everything else
-    exports through a plain Rich console, which is what the screen shows: a
-    folded thinking block lands folded, a notice keeps its glyph.
-    """
-    if isinstance(block, AgentBlock):
-        return block.text
-    if isinstance(block, ToolBlock):
-        return block.export_text()
-    content = block.content
-    if isinstance(content, Text):
-        return content.plain
-    console = RichConsole(
-        width=width,
-        record=True,
-        file=io.StringIO(),
-        color_system=None,
-        force_terminal=False,
-    )
-    console.print(content)
-    return console.export_text().rstrip("\n")
-
-
-class _Foldable(Protocol):
-    """The ctrl+t surface a completed block offers: the text it folds, whether
-    it is unfolded, whether it has anything to unfold at all, and the toggle
-    between the two. ``ToolBlock`` and ``ReasoningBlock`` match it
-    structurally; no union has to widen when the next foldable block lands.
-
-    ``has_detail`` is what the fold hint asks: a one-line result is on screen
-    in full, so pointing ctrl+t at it would promise text that is already there.
-    ``selected`` marks the one alt+up/alt+down points at; ``label`` names it
-    in the ribbon hint.
-    """
-
-    result: str
-    expanded: bool
-    selected: bool
-
-    @property
-    def label(self) -> str: ...
-
-    @property
-    def has_detail(self) -> bool: ...
-
-    def toggle(self) -> None: ...
-    def repaint(self) -> None: ...
-
-
-def _size_panel(panel: Container, rows: int, cap: int) -> None:
-    """Give a floating panel an explicit height: its border plus the rows.
-
-    The panel is an overlay inside the prompt row, where an ``auto`` height
-    cannot measure the option list (the row's layout has no space to hand
-    down): the list would collapse to zero rows. The height is the list's
-    content height, capped, plus the one-cell border on each side.
-    """
-    panel.styles.height = min(rows, cap) + 2
-
-
-class OptionsPanel(Container):
-    """The floating surface an ``options`` panel view mounts: the view's rows
-    in a list above the editor, titled with the view's title.
-
-    The surface knows no panel semantics: a row is the option's label, then
-    ``← current`` while the option is the active selection, then its hint;
-    choosing one reports the option's value to the app as that panel's
-    submission, and escape closes choosing nothing. A row's id is its
-    position -- textual ids take no ``:`` and a value need not read as an
-    identifier -- and the values sit in a table on the widget, read by the row
-    chosen. A new view refills the list in place rather than remounting:
-    textual prunes a removed widget a turn later, so a rebuild under an id
-    still in use clashes.
-    """
-
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
-
-    def __init__(self, chat: ChatApp, name: str, view: PanelView) -> None:
-        # The app is passed in, not taken from ``self.app``: that property is
-        # typed ``App``, and the screens need the concrete front.
-        super().__init__()
-        self._chat = chat
-        self._list: OptionList | None = None
-        self.show(name, view)
-
-    def show(self, name: str, view: PanelView) -> None:
-        """Point the surface at one panel's view: the rows become the view's
-        options, the title its title, and the height the row count, capped --
-        explicit before the first layout, since as an overlay in the prompt
-        row an auto height cannot measure the list. Before the mount the rows
-        wait for ``compose``; afterwards the list is refilled where it stands
-        and the highlight returns to the first row."""
-        self.panel = name
-        self.border_title = view.title
-        self._values = [option.value for option in view.options]
-        self._rows = [
-            Option(
-                option.label
-                + ("  ← current" if option.current else "")
-                + (f"  {option.hint}" if option.hint else ""),
-                id=f"opt-{index}",
-            )
-            for index, option in enumerate(view.options)
-        ]
-        _size_panel(self, len(view.options), 12)
-        options = self._list
-        if options is None:
-            return
-        options.clear_options()
-        options.add_options(self._rows)
-        options.highlighted = 0
-        self.refresh(layout=True)
-
-    def compose(self) -> ComposeResult:
-        options = OptionList(*self._rows, id="menu", markup=False)
-        self._list = options
-        yield options
-
-    def on_mount(self) -> None:
-        """The list takes the focus: the editor is off the floor while the
-        panel is up, so the keys land on the rows. A panel pruned before its
-        compose mounted no list, and has nothing to focus."""
-        if self._list is not None:
-            self._list.focus()
-
-    def action_close(self) -> None:
-        """escape: leave the panel, choosing nothing."""
-        self._chat.close_panel()
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """A chosen row is the panel's submission: stopped here -- the app's
-        own handlers never see it -- and reported with the value the row
-        stands for; the panel closes either way."""
-        event.stop()
-        self._chat.submit_panel(self.panel, self._values[event.option_index])
-
-
-class CommandPanel(Container):
-    """The slash completion: a floating candidate list above the editor.
-
-    The editor keeps focus while the panel is up -- the panel mirrors what is
-    being typed, it is never typed into. Rows read ``/name  summary``; the
-    highlighted row's bare name is what an accept inserts.
-    """
-
-    def __init__(self, commands: Sequence[tuple[str, str]]) -> None:
-        super().__init__()
-        self.commands: list[tuple[str, str]] = list(commands)
-        _size_panel(self, len(self.commands), 6)
-
-    def compose(self) -> ComposeResult:
-        yield OptionList(*self._options(), id="menu", markup=False)
-
-    def _options(self) -> list[Option]:
-        return [Option(f"/{name}  {summary}", id=name) for name, summary in self.commands]
-
-    def on_mount(self) -> None:
-        """Start on the first row; a fresh filter does the same."""
-        self.query_one(OptionList).highlighted = 0
-
-    def set_commands(self, commands: Sequence[tuple[str, str]]) -> None:
-        """Replace the candidates and highlight the first; focus does not move."""
-        self.commands = list(commands)
-        options = self.query_one(OptionList)
-        options.clear_options()
-        options.add_options(self._options())
-        options.highlighted = 0
-        _size_panel(self, len(self.commands), 6)
-        self.refresh(layout=True)
-
-    def selected(self) -> str | None:
-        """The highlighted command's bare name."""
-        options = self.query_one(OptionList)
-        index = options.highlighted
-        return None if index is None else options.get_option_at_index(index).id
-
-
-class InfoPanel(Container):
-    """The floating surface an ``info`` panel view mounts: the view's body
-    under its title, above the editor -- read-only, no rows and nothing to
-    choose. The panel takes the focus only so escape has a place to land; the
-    editor stays off the floor while it is up, and ``close_panel`` gives the
-    floor back."""
-
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close", "close")]
-
-    can_focus = True
-
-    def __init__(self, chat: ChatApp, name: str, view: PanelView) -> None:
-        # The app is passed in, not taken from ``self.app``: that property is
-        # typed ``App``, and the screens need the concrete front.
-        super().__init__()
-        self._chat = chat
-        self._body = Text()
-        self.show(name, view)
-
-    def show(self, name: str, view: PanelView) -> None:
-        """Point the panel at one info view: the title, the body and the
-        height -- its border plus the body's lines, capped, explicit before
-        the first layout since as an overlay in the prompt row an auto height
-        cannot measure the text. Before the mount the body waits for
-        ``compose``; afterwards the standing text is updated where it is."""
-        self.panel = name
-        self.border_title = view.title
-        self._body = Text(view.body)
-        _size_panel(self, len(view.body.splitlines()), 12)
-        if self.is_mounted:
-            self.query_one(Static).update(self._body)
-            self.refresh(layout=True)
-
-    def compose(self) -> ComposeResult:
-        yield Static(self._body)
-
-    def on_mount(self) -> None:
-        """The focus lands on the panel, so its escape binding has a holder."""
-        self.focus()
-
-    def action_close(self) -> None:
-        """escape: leave the panel, choosing nothing."""
-        self._chat.close_panel()
-
-
-class PanelFormScreen(ModalScreen[None]):
-    """The modal sheet a ``form`` panel view mounts: the view's fields as
-    labelled inputs in order, titled with the view's title.
-
-    The sheet knows no panel semantics: each field is a label and an input
-    whose id is ``field-`` plus the field's name -- an identifier, where a
-    value never goes. Enter walks the inputs in order and the last one submits
-    the form as the mapping of every field's name to its value, the event
-    stopped here so the app's own submitted-line handler never sees it. The
-    sheet stays up while the panel resolves the submission: a rejected form
-    comes back as a view and refills the inputs in place, the reason under
-    them; a saved one is closed by the front. Escape closes it, saving
-    nothing.
-    """
-
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "cancel")]
-
-    def __init__(self, chat: ChatApp, name: str, view: PanelView) -> None:
-        super().__init__()
-        self._chat = chat
-        #: The panel whose form the sheet shows.
-        self.panel = name
-        self._title = view.title
-        self._preamble = view.body
-        self._fields: tuple[PanelField, ...] = ()
-        self._error = ""
-        self.show(view)
-
-    def show(self, view: PanelView) -> None:
-        """Point the sheet at one form view: the title, the fields and the
-        error. Before the mount the fields wait for ``compose``; afterwards the
-        standing inputs take the new values in place -- textual prunes a
-        removed widget a turn later, so a rebuild under an id still in use
-        clashes -- and the focus returns to the first field."""
-        self._title = view.title
-        self._preamble = view.body
-        self._fields = view.fields
-        self._error = view.error
-        if not self.is_mounted:
-            return
-        self.query_one("#panel-form", Container).border_title = view.title
-        for field in view.fields:
-            self.query_one(f"#field-{field.name}", Input).value = field.value
-        error = self.query_one("#form-error", Static)
-        error.update(Text(view.error))
-        error.display = bool(view.error)
-        self._first().focus()
-
-    def _inputs(self) -> list[Input]:
-        """The inputs in field order."""
-        return [self.query_one(f"#field-{field.name}", Input) for field in self._fields]
-
-    def _first(self) -> Input:
-        """The first field's input, where the focus and the walk start."""
-        return self.query_one(f"#field-{self._fields[0].name}", Input)
-
-    def compose(self) -> ComposeResult:
-        with Container(id="panel-form") as box:
-            box.border_title = self._title
-            if self._preamble:
-                yield Static(Text(self._preamble))
-            for field in self._fields:
-                yield Static(Text(field.label))
-                yield Input(
-                    field.value,
-                    placeholder=field.placeholder,
-                    password=field.secret,
-                    id=f"field-{field.name}",
-                )
-            error = Static(Text(self._error), id="form-error")
-            error.display = bool(self._error)
-            yield error
-
-    def on_mount(self) -> None:
-        if self._fields:
-            self._first().focus()
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Enter walks the fields in order; the last one submits the form.
-        Stopped here so the app's own submitted-line handler never treats a
-        form field as a chat line."""
-        event.stop()
-        inputs = self._inputs()
-        index = inputs.index(event.input) if event.input in inputs else len(inputs) - 1
-        if index + 1 >= len(inputs):
-            form = {field.name: widget.value for field, widget in zip(self._fields, inputs, strict=True)}
-            self._chat.submit_panel(self.panel, form)
-        else:
-            inputs[index + 1].focus()
-
-    def action_cancel(self) -> None:
-        """escape: leave the form, saving nothing."""
-        self.dismiss(None)
-        self._chat.close_panel()
-
-
-class BarSurface(Vertical):
-    """The docked bar a ``bar`` panel view mounts: the question on one line,
-    a left-aligned row of buttons under it; hidden until a panel shows it.
-
-    The surface knows no panel semantics: it renders the view it is handed
-    and reports a pressed button to the app as that panel's submission,
-    reading the value from its own table -- a button's id is its position,
-    since textual ids take no ``:`` and a value need not read as an
-    identifier. The buttons are pooled and updated in place, never rebuilt:
-    textual prunes a removed widget a turn later, so mounting under a removed
-    id clashes. The id stays ``#approval-bar`` from the hard-coded approval
-    row this surface replaces, and the styling with it.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(id="approval-bar")
-        #: The panel whose view the bar shows while it is up; None while hidden.
-        self.panel: str | None = None
-        #: Each pooled button with the value it submits under the view shown.
-        self._actions: list[tuple[Button, str]] = []
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id="approval-body"):
-            yield Static("", id="approval-question")
-        with Horizontal(id="approval-actions"):
-            pass
-
-    def show(
-        self, name: str, view: PanelView, action_keys: Mapping[str, str] | None = None
-    ) -> None:
-        """Fill the question, point the buttons at the view's actions and
-        take the floor: the first button takes the focus, so the keys have a
-        place to land and a stray y never reaches the draft."""
-        self.panel = name
-        self.query_one("#approval-question", Static).update(Text(view.question))
-        actions = list(view.actions)
-        pool = self.query_one("#approval-actions", Horizontal)
-        while len(self._actions) < len(actions):
-            button = Button("", id=f"bar-{len(self._actions)}")
-            self._actions.append((button, ""))
-            pool.mount(button)
-        for index, (button, _) in enumerate(self._actions):
-            if index < len(actions):
-                button.label = action_label(actions[index], action_keys or {})
-                tone = actions[index].tone
-                button.variant = "success" if tone == "success" else "error" if tone == "error" else "default"
-                button.display = True
-                self._actions[index] = (button, actions[index].value)
-            else:
-                button.display = False
-        self.display = True
-        if actions:
-            self._actions[0][0].focus()
-
-    def hide(self) -> None:
-        """Take the bar down; the buttons stay pooled for the next view."""
-        self.display = False
-        self.panel = None
-
-    def button(self, value: str) -> Button | None:
-        """The button that submits ``value`` under the view shown, if any."""
-        return next((button for button, held in self._actions if held == value and button.display), None)
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """A press is the panel's submission; stopped here, it never reaches
-        the app's own handlers."""
-        event.stop()
-        if self.panel is None:
-            return
-        value = next((held for button, held in self._actions if button is event.button), None)
-        app = self.app
-        if value is not None and isinstance(app, ChatApp):
-            app.submit_panel(self.panel, value)
+from textual.binding import BindingType
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import Static, TextArea
+
+#: How close together two ctrl+c presses exit.
+_EXIT_WINDOW = 1.5
+
+#: The front's own slash commands, answered without a runtime command.
+_FRONT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("export", "save the conversation transcript"),
+    ("quit", "leave the session"),
+)
 
 
 class ChatApp(App[None]):
-    """The chat front: transcript, context line, prompt, the panel surfaces.
-
-    Runs on its own thread under textual's event loop. The trio side never
-    touches widgets directly -- every entry point below is either called by
-    the app's own loop (key handlers) or crossed onto it via
-    ``call_from_thread``. Rendering is deliberately markup-free: model output
-    is data, not markup to interpret.
-
-    The surfaces are the host's, not any panel's: a contributed view is what
-    they render (:meth:`show_panel`), a press or a bound key is a submission
-    back through the bridge (:meth:`submit_panel`), and the front's panel
-    server on the trio side resolves which panel that is.
-    """
-
-    #: The terminal window title; the app draws no header bar of its own.
-    TITLE = "coco agent"
+    """The terminal application: transcript, prompt editor and resource surfaces."""
 
     CSS = """
-    Static#status { height: auto; width: 1fr; color: $text-muted; padding: 0 2; }
-    #attachment-hint { height: 1; width: 1fr; padding: 0 2; }
-    #prompt-row { height: auto; width: 1fr; margin-top: 1; border: round $panel; padding: 0 1; }
-    OptionsPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
-    OptionsPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
-    OptionsPanel #menu:focus { border: none; }
-    InfoPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
-    InfoPanel:focus { border: round $panel; }
-    InfoPanel Static { width: 1fr; }
-    CommandPanel { overlay: screen; offset-y: -100%; offset-x: 0; width: 100%; height: auto; margin: -1 0 0 0; border: round $panel; padding: 0 1; }
-    CommandPanel #menu { border: none; width: 1fr; height: 1fr; margin: 0; padding: 0; background: transparent; }
-    #prompt-row:focus-within { border: round $primary; }
-    #body { height: 1fr; width: 1fr; }
-    #log { height: 1fr; width: 1fr; padding: 0 2; }
-    ChangeRail { width: 46; height: 1fr; border-left: solid $panel; padding: 0 1; display: none; }
-    ChangeRail ChangeCard { height: auto; margin-bottom: 1; }
-    #log Static { width: 1fr; }
-    UserBlock { margin-top: 1; }
-    AgentBlock { margin-top: 1; padding-left: 2; }
-    ReasoningBlock { margin-top: 1; padding-left: 2; }
-    .thinking-row { margin-top: 1; padding-left: 2; }
-    ToolBlock { margin-top: 1; padding-left: 2; }
-    NoticeBlock { margin-top: 1; padding-left: 2; }
-    #prompt { width: 2; height: 1; color: $accent; }
-    #prompt-editor { border: none; height: auto; max-height: 8; padding: 0; width: 1fr; background: transparent; }
-    Input { border: round $panel; }
-    Input:focus { border: round $primary; }
-    #approval-bar { display: none; height: auto; margin-top: 1; border: round $warning; background: $panel; padding: 0 1; }
-    #approval-body { width: 1fr; height: auto; max-height: 3; }
-    #approval-question { width: 1fr; }
-    #approval-actions { width: 1fr; height: auto; }
-    #approval-bar Button { background: transparent; border: none; height: 1; min-width: 0; padding: 0; color: $text-muted; margin: 0 2 0 0; }
-    #approval-bar Button.-success { color: $success; text-style: bold; }
-    #approval-bar Button.-error { color: $error; text-style: bold; }
-    #approval-bar Button:hover, #approval-bar Button:focus { background: $panel-lighten-1; }
-    ViewerScreen { align: center bottom; }
-    #viewer { width: 90; max-width: 100%; height: auto; border: round $primary; background: $panel; padding: 1 2; margin-bottom: 2; }
-    #viewer-body { height: auto; }
-    #viewer-text { width: 1fr; }
-    #menu { border: round $primary; background: $panel; padding: 0 1; margin: 1 4; width: auto; max-width: 76; }
-    #panel-form { border: round $primary; background: $panel; padding: 1 2; width: 46; height: auto; }
-    PanelFormScreen { align-horizontal: center; }
-    OptionList > .option-list--option-highlighted { background: $panel-lighten-1; text-style: bold; color: $text; }
-    OptionList:focus > .option-list--option-highlighted { background: $panel-lighten-1; text-style: bold; color: $text; }
+    #root { height: 100%; }
+    #transcript { height: 1fr; }
+    #surfaces { height: auto; }
+    #prompt-row { height: auto; }
+    #prompt-editor { height: auto; min-height: 1; max-height: 8; }
+    #status { height: 1; }
     """
 
-    #: The default chords. ``keymap.yaml`` replaces them per action; the
-    #: table, the override schema and the rationale for each chord live in
-    #: ``coco.agent.keymap``.
-    BINDINGS: ClassVar[list[BindingType]] = keymap.default_bindings()
-
-    @classmethod
-    def configured(cls, bindings: Sequence[BindingType]) -> type[ChatApp]:
-        """A subclass carrying the given binding list.
-
-        Textual merges bindings per class and caches the map at class
-        creation. The subclass passes ``inherit_bindings=False`` so its list
-        replaces the default one -- a remapped chord must remove its old key,
-        not leave both active -- and the default class stays untouched for
-        every other app in the process. ``types.new_class`` is how a class
-        keyword reaches ``__init_subclass__``.
-        """
-        return types.new_class(
-            cls.__name__,
-            (cls,),
-            {"inherit_bindings": False},
-            lambda namespace: namespace.update({"BINDINGS": list(bindings)}),
-        )
+    BINDINGS: ClassVar[list[BindingType]] = []
 
     def __init__(
         self,
         bridge: Bridge,
         *,
-        labels: Mapping[str, str] = {},
-        selection: str | None = None,
-        open_panel: str | None = None,
         commands: Sequence[tuple[str, str]] = (),
         notice: str | None = None,
         history_of: Callable[[], Sequence[str]] | None = None,
@@ -1284,406 +84,73 @@ class ChatApp(App[None]):
         status: Sequence[Sequence[str]] = (),
         action_keys: Mapping[str, str] | None = None,
         on_ready: Callable[[], None] | None = None,
+        definitions: Sequence[ResourceDefinition] = (),
+        resources: Sequence[Resource] = (),
+        resource_version: int = 0,
+        capabilities: Any = None,
+        runtime: str = "local",
     ) -> None:
         super().__init__()
         self._bridge = bridge
-        #: The first configured chord per action, for bar-button hints.
+        self._runtime = runtime
         if action_keys is None:
             action_keys = {
                 entry.action: entry.keys[0] for entry in keymap.DEFAULTS if entry.keys
             }
         self._action_keys: dict[str, str] = dict(action_keys)
-        #: Every selectable model's ribbon label by selection id; the
-        #: catalogue is the panel's to read, the ribbon only names the
-        #: selection.
-        self._labels: dict[str, str] = dict(labels)
-        #: No model selected: the model panel is the session's first surface,
-        #: so a session never runs with an implied model.
-        self._first_panel = open_panel
-        #: A setup-time problem to report once the front is mounted.
         self._notice = notice
-        #: The completion catalogue: (bare name, one-line summary) pairs. The
-        #: front's own commands ride alongside the drive's; only the front
-        #: answers them.
-        self.commands: Sequence[tuple[str, str]] = (*_FRONT_COMMANDS, *commands)
-        #: Submitted lines, oldest first; ``history_of`` reads the active
-        #: session's ring and ``on_history`` persists one submitted line. The
-        #: plugin tracks the active session itself. A front built with neither
-        #: keeps the ring for its own process only.
+        self.commands: list[tuple[str, str]] = [*_FRONT_COMMANDS, *commands]
         self._history_of = history_of
         self._on_history = on_history
         self._history: list[str] = []
-        self._cursor = 0  # index into the ring; len() is the bottom (newest+1)
+        self._cursor = 0
         self._draft = ""
-        #: The drive's active selection; None means nothing is selected.
-        self._selection: str | None = selection
-        #: Whether tool-call review is in effect; the status row badges it.
-        self._review = False
-        #: The ribbon's turn state: ready, thinking, running or waiting.
-        self._state = "ready"
-        #: The pending bar while one is up -- the panel's name and its view
-        #: -- and None with no bar; its buttons and bound keys answer it,
-        #: and while it is up the editor holds no floor.
-        self._bar: tuple[str, PanelView] | None = None
-        self._tool = ""
-        self._turn_started: float | None = None
-        #: When the first ctrl+c armed the exit; cleared by the second press,
-        #: by the window expiring, or by a submit.
         self._exit_armed: float | None = None
-        self._frame = 0
-        #: Whether the transcript is pinned to its tail. Textual's anchor keeps
-        #: new content in view until the reader scrolls up, then re-engages on
-        #: returning to the bottom; it is set once the first block exists, so
-        #: the empty transcript never scrolls to a negative offset.
-        self._tail_anchored = False
-        #: ctrl+t's target: the last completed tool result or folded thinking.
-        #: Every foldable in mount order, oldest first, and the one
-        #: alt+up/alt+down points at. ``ctrl+t`` toggles the selected one.
-        self._details: list[_Foldable] = []
-        self._detail_index = -1
-        #: The floating panel while one is up -- an options view's rows or an
-        #: info view's body -- and None with none; while it is up the editor
-        #: holds no floor.
-        self._panel: OptionsPanel | InfoPanel | None = None
-        #: The form sheet while one is up, and None with none; a modal, so
-        #: the screen itself is the floor's holder, and the editor is off it.
-        self._form: PanelFormScreen | None = None
-        #: The slash completion panel while it is up; None when closed.
-        self._command_panel: CommandPanel | None = None
-        #: Called on the app thread once mounted; ChatUI holds its early
-        #: front calls here until then.
         self._on_ready = on_ready
-        #: The live reply block while model text streams; None between calls.
-        self._live: AgentBlock | None = None
-        self._last_live_paint = 0.0
-        self._last_reasoning_paint = 0.0
-        #: Reply text streamed but not yet painted; empty when nothing is pending.
-        self._pending = ""
-        #: The live reasoning block while thinking streams; None between calls.
-        self._reasoning: ReasoningBlock | None = None
-        #: Reasoning streamed but not yet painted; empty when nothing is pending.
-        self._reasoning_pending = ""
-        #: One (input, output) token pair per committed call, oldest first; the
-        #: bar's ``ctx`` segment reads the newest and ctrl+u lists them all.
-        self._usage_log: list[tuple[int, int]] = []
-        #: Every write/edit this turn, in time order: the change rail is a
-        #: history, so a second edit to the same path is a second entry.
-        self._changes: list[FileChange] = []
-        #: The in-place thinking row while the turn sits in its thinking state;
-        #: None otherwise. Re-mounted at the tail whenever a block appends.
-        self._thinking: Static | None = None
-        #: The bar's segment layout, each side in display order; ``status.yaml``
-        #: supplies it through the constructor.
         self._status_left = tuple(status[0]) if status else statusbar.DEFAULTS[0]
         self._status_right = tuple(status[1]) if status else statusbar.DEFAULTS[1]
-
-    def compose(self) -> ComposeResult:
-        with Horizontal(id="body"):
-            yield VerticalScroll(id="log")
-            yield ChangeRail()
-        # The row is hidden until the line names a parseable image.
-        yield Static("", id="attachment-hint")
-        # Hidden until a panel asks; the bar sits above the prompt row, and a
-        # bar view fills it: its buttons answer with a click, its actions'
-        # keys with a keypress.
-        yield BarSurface()
-        with Horizontal(id="prompt-row"):
-            yield Static(f"{_USER_GLYPH} ", id="prompt")
-            yield TextArea(placeholder="message", id="prompt-editor")
-        yield Static("ready", id="status")
-
-    def on_mount(self) -> None:
-        self.set_interval(0.12, self._tick)
-        self.query_one("#attachment-hint", Static).display = False
-        self.query_one(ChangeRail).display = False
-        self._paint_ribbon()
-        if self._notice:
-            self.show_notice(self._notice)
-        # What queued while the app was starting lands before the first
-        # surface: a valueless --resume asks for the sessions panel, and a
-        # panel mounted first would be pruned before its own compose, its
-        # list never built.
-        if self._on_ready is not None:
-            self._on_ready()
-        first = self._first_panel
-        if (
-            first is not None
-            and self._bar is None
-            and self._panel is None
-            and self._form is None
-            # A run-owned selection (``--model`` / ``COCO_MODEL``) is already
-            # active: the drive resolved it before the front mounted, so the
-            # model menu must not open over it with a "no model selected"
-            # notice. The sessions panel is unrelated and still opens.
-            and (first != MODEL or self._selection is None)
-        ):
-            self.show_notice("no model selected — choose one from the menu")
-            self.open_panel(first)
-        self.query_one("#prompt-editor", TextArea).focus()
-
-    @property
-    def selection(self) -> str | None:
-        """The active ``provider/model`` selection, or None."""
-        return self._selection
-
-    def set_model_labels(self, labels: Mapping[str, str]) -> None:
-        """The catalogue's labels after the drive reloaded the configuration:
-        every selectable model's ribbon label by selection id, repainted."""
-        self._labels = dict(labels)
-        self._paint_ribbon()
-
-    def action_swallow_tab(self) -> None:
-        """Keep tab from moving focus: it accepts the highlighted command while
-        the completion panel is up, and does nothing otherwise."""
-        self._accept_command()
-
-    def toggle_menu(self) -> None:
-        """Open or close the model panel above the editor -- the menu a bare
-        ``/model`` line toggles, a contributed panel the front knows only by
-        name. The front hands over the active selection so the panel can mark
-        the current row. A modal (a form) or a pending panel bar owns the
-        floor while it is up, so the entry does nothing then."""
-        if isinstance(self.screen, ModalScreen) or self._bar is not None:
-            return
-        panel = self._panel
-        if panel is not None and panel.panel == MODEL:
-            self.close_panel()
-            return
-        self.close_panel()  # the panels never share the floor
-        self.close_commands()
-        self.open_panel(MODEL, self._selection)
-
-    def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        """Slash completion: a bare ``/word`` opens the candidate list and
-        narrows it as the word grows; anything else closes it."""
-        if event.text_area.id == "prompt-editor":
-            self._complete(event.text_area.text)
-
-    def _complete(self, value: str) -> None:
-        """Recompute the candidates for the prompt's current value."""
-        if not value.startswith("/") or " " in value:
-            self.close_commands()
-            return
-        prefix = value[1:]
-        candidates = [(name, summary) for name, summary in self.commands if name.startswith(prefix)]
-        if not candidates or self._panel is not None:
-            self.close_commands()
-            return
-        panel = self._command_panel
-        if panel is None:
-            panel = CommandPanel(candidates)
-            self._command_panel = panel
-            self._float_above_prompt(panel)
-        else:
-            panel.set_commands(candidates)
-
-    def _float_above_prompt(self, panel: Container) -> None:
-        """Mount a panel as the prompt row's first child, floating above it.
-
-        The panel is ``overlay: screen``, so it is excluded from the flow and
-        from clipping, and ``offset-y: -100%`` lifts it by its own height: the
-        transcript keeps its box, and the panel tracks the row across editor
-        growth and terminal resizes without any repositioning code.
-        """
-        row = self.query_one("#prompt-row")
-        row.mount(panel, before=self.query_one("#prompt"))
-
-    def close_commands(self) -> None:
-        """Take the completion panel down; the editor keeps the focus."""
-        panel, self._command_panel = self._command_panel, None
-        if panel is not None:
-            panel.remove()
-
-    def _accept_command(self) -> bool:
-        """Insert the highlighted command as ``/name `` and put the panel away.
-        Returns whether anything was accepted; submission stays with the next
-        enter, so accepting never reaches the bridge."""
-        panel = self._command_panel
-        name = None if panel is None else panel.selected()
-        if name is None:
-            return False
-        self._fill_editor(f"/{name} ")
-        self.close_commands()
-        return True
-
-    def action_command_down(self) -> None:
-        """down: walk the completion highlight down."""
-        panel = self._command_panel
-        if panel is not None:
-            panel.query_one(OptionList).action_cursor_down()
-
-    def action_command_up(self) -> None:
-        """up: walk the completion highlight up."""
-        panel = self._command_panel
-        if panel is not None:
-            panel.query_one(OptionList).action_cursor_up()
-
-    def action_close_commands(self) -> None:
-        """escape: take the completion panel down, changing nothing."""
-        self.close_commands()
-
-    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """The completion keys exist only while the panel is up; with it down
-        the key travels on to the focused widget (the picker's own list, or
-        the editor's own handling). The prompt actions need the editor to own
-        the floor: while a modal (a form sheet), a pending panel bar, or a
-        floating panel's list holds it, enter and shift+enter stay theirs.
-        The approval keys exist only while a bar is up to answer."""
-        if action in ("approve", "refuse"):
-            return self._bar is not None
-        if action in ("command_down", "command_up", "close_commands"):
-            return self._command_panel is not None
-        if action in ("detail_up", "detail_down", "open_detail", "open_usage"):
-            return not isinstance(self.screen, ModalScreen) and self._panel is None
-        if action in ("submit_prompt", "prompt_newline", "paste_image"):
-            return (
-                not isinstance(self.screen, ModalScreen)
-                and self._bar is None
-                and self._panel is None
+        self._kernel = FrontKernel(capabilities or TUI_CAPABILITIES)
+        self._kernel.apply_definitions(
+            DefinitionFrame(
+                runtime=self._runtime, definitions=tuple(definitions)
             )
-        return True
-
-    def action_submit_prompt(self) -> None:
-        """enter: the raw editor text crosses the bridge as one line; the
-        drive owns what it means -- except a bare ``/model``, which opens the
-        front's own panel, and an accept of the highlighted completion, which
-        only fills the editor.
-
-        A non-command line is parsed here once, before the send, so a bad
-        attachment reports while the editor still holds the text and the echo
-        can name the images. The parse runs on the app thread; the attachment
-        caps (8 images, 20 MiB) bound the read, and the drive parses again
-        as the authoritative pass.
-        """
-        editor = self.query_one("#prompt-editor", TextArea)
-        text = editor.text
-        # A submit is a new intent: it disarms a pending double-ctrl+c exit.
-        self._exit_armed = None
-        # A line ending in an odd run of backslashes escapes the enter: the
-        # last one folds the break instead of sending (``\\`` still sends
-        # two literal backslashes), the shell line-continuation rule.
-        if _trailing_backslashes(text) % 2:
-            editor.text = text[:-1]
-            editor.move_cursor(editor.document.end)
-            editor.insert("\n")
-            return
-        if text.strip() == "/model":
-            editor.clear()
-            self._remember(text)
-            self.close_commands()
-            self._clear_attachment_hint()
-            self.toggle_menu()
-            return
-        if text.strip() == "/changes":
-            editor.clear()
-            self._remember(text)
-            self.close_commands()
-            self._clear_attachment_hint()
-            self.action_open_changes()
-            return
-        if text.strip() == "/profile":
-            editor.clear()
-            self._remember(text)
-            self.close_commands()
-            self._clear_attachment_hint()
-            self.open_panel(PROFILE)
-            return
-        command = text.strip()
-        if command == "/export" or command.startswith("/export "):
-            editor.clear()
-            self._remember(text)
-            self.close_commands()
-            self._clear_attachment_hint()
-            self.export_transcript(command[len("/export") :].strip())
-            return
-        if self._accept_command():
-            return
-        if text.startswith("/"):
-            # A slash command is never parsed for attachments: ``/model a/b``
-            # names no image, whatever follows the command.
-            self._bridge.send(text)
-        else:
-            try:
-                _, images = attachments.parse(text)
-            except attachments.AttachmentError as exc:
-                # The line stays in the editor: the user can fix the path and
-                # submit again instead of retyping it.
-                self.show_notice(f"({exc})")
-                return
-            # The editor clears on submit, so the transcript would lose the
-            # question; echoing it here is the front's own rendering. The
-            # bridge still carries the raw line -- the drive parses it
-            # authoritatively.
-            if text:
-                self.show_user(text, images=images)
-            self._bridge.send(text)
-        self._remember(text)
-        editor.clear()
-        self._clear_attachment_hint()
-
-    async def action_paste_image(self) -> None:
-        """alt+v: attach the clipboard's image to the line as ``@path``.
-
-        The clipboard carries bytes while the input line carries paths, so
-        the image lands in a temp file first and its path is inserted at the
-        cursor. Both the probe and the write run off the app thread: a
-        clipboard tool that hangs must not freeze the UI. A failure is a
-        notice and leaves the editor exactly as it was.
-        """
-        try:
-            image = await asyncio.wait_for(
-                asyncio.to_thread(attachments.clipboard_image, _PASTE_TIMEOUT),
-                timeout=_PASTE_TIMEOUT,
-            )
-            path = await asyncio.to_thread(attachments.materialize, image)
-        except (attachments.AttachmentError, TimeoutError) as exc:
-            self.show_notice(f"({exc})")
-            return
-        editor = self.query_one("#prompt-editor", TextArea)
-        editor.insert(f"@{path} ", maintain_selection_offset=False)
-        editor.focus()
-        self._refresh_attachment_hint(editor.text)
-
-    def action_prompt_newline(self) -> None:
-        """shift+enter: put a newline in the editor, whose height follows the
-        line count up to its cap."""
-        self.query_one("#prompt-editor", TextArea).insert("\n")
-
-    def _fill_editor(self, text: str) -> None:
-        """Replace the editor's text and park the cursor at the end, where
-        typing continues."""
-        editor = self.query_one("#prompt-editor", TextArea)
-        editor.text = text
-        editor.move_cursor(editor.document.end)
-
-    def _refresh_attachment_hint(self, text: str) -> None:
-        """Show the images the editor's line names, or hide the row when none
-        parse. Parsing reads the image files, so it runs on paste and submit
-        rather than on every keystroke."""
-        try:
-            _, images = attachments.parse(text)
-        except attachments.AttachmentError:
-            images = ()
-        hint = self.query_one("#attachment-hint", Static)
-        if not images:
-            self._clear_attachment_hint()
-            return
-        summary = ", ".join(
-            f"{image.name or 'image'} · {_human_size(_image_size(image))}" for image in images
         )
-        hint.update(Text(f"images: {summary}", style=self._token("text-muted", "dim")))
-        hint.display = True
+        self._kernel.apply_snapshot(
+            ResourceSnapshotFrame(
+                runtime=self._runtime,
+                resources=tuple(resources),
+                resource_version=resource_version,
+            )
+        )
+        #: Local front state: overlay view name/kind, search text, selected row,
+        #: form draft values and the last rejected-form error.
+        self._overlay: KernelView | None = None
+        self._overlay_filter = ""
+        self._overlay_selected = 0
+        self._form_values: dict[str, str] = {}
+        self._form_error = ""
+        self._form_target: tuple[str, str] | None = None
+        self._form_action = ""
+        self._overlay_row: tuple[str, str] | None = None
+        self._inspector_open = True
+        self._mounted = False
+        self._transcript_blocks: list[Any] = []
+        self._live_text = ""
+        self._live_block: Text | None = None
 
-    def _clear_attachment_hint(self) -> None:
-        """Empty the attachment row and hide it."""
-        hint = self.query_one("#attachment-hint", Static)
-        hint.update("")
-        hint.display = False
+    @classmethod
+    def configured(cls, bindings: Sequence[BindingType]) -> type[ChatApp]:
+        """A ChatApp subclass whose binding list replaces the default one."""
+        return types.new_class(
+            cls.__name__,
+            (cls,),
+            {"inherit_bindings": False},
+            lambda namespace: namespace.update({"BINDINGS": list(bindings)}),
+        )
+
+    # -- history ring (preserved front-local state) --------------------------
 
     def _ring(self) -> list[str]:
-        """The current ring, re-read through the adapter so a session switch
-        that happened plugin-side is picked up here; a changed ring resets
-        the walk to the bottom."""
         if self._history_of is None:
             return self._history
         fresh = list(self._history_of())
@@ -1693,12 +160,6 @@ class ChatApp(App[None]):
         return self._history
 
     def _remember(self, line: str) -> None:
-        """Ring the submitted lines: adjacent dupes collapse, the cursor resets.
-
-        Persistence rides the history adapter when there is one -- the plugin
-        keys on the session itself -- and is best-effort: a write that cannot
-        land never loses the line the user just submitted.
-        """
         ring = self._ring()
         if line and (not ring or line != ring[-1]):
             ring.append(line)
@@ -1708,9 +169,490 @@ class ChatApp(App[None]):
         self._cursor = len(ring)
         self._draft = ""
 
+    # -- composition and lifecycle ------------------------------------------
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="root"):
+            yield VerticalScroll(Static("", id="transcript"), id="transcript-scroll")
+            yield Static("", id="surfaces")
+            with Horizontal(id="prompt-row"):
+                yield TextArea(id="prompt-editor")
+            yield Static("", id="status")
+
+    async def on_mount(self) -> None:
+        self._mounted = True
+        if self._notice:
+            self._append(Text(self._notice, style="yellow"))
+        self.refresh_surfaces()
+        self.set_focus(self.query_one("#prompt-editor", TextArea))
+        if self._on_ready is not None:
+            self._on_ready()
+
+    def _append(self, renderable: Any) -> None:
+        if not self._mounted:
+            return
+        transcript = self.query_one("#transcript", Static)
+        self._transcript_blocks.append(renderable)
+        transcript.update(
+            renderable
+            if len(self._transcript_blocks) == 1
+            else _join(self._transcript_blocks)
+        )
+        scroll = self.query_one("#transcript-scroll", VerticalScroll)
+        with contextlib.suppress(Exception):
+            scroll.scroll_end(animate=False)
+
+    # -- resource kernel wiring ---------------------------------------------
+
+    @property
+    def kernel(self) -> FrontKernel:
+        return self._kernel
+
+    def on_resource_event(self, event: ResourceEvent) -> None:
+        """Apply one committed delta on the app thread and repaint."""
+        self._kernel.apply_resource_event(
+            self._runtime, event
+        )
+        self.refresh_surfaces()
+
+    def show_intent_reply(
+        self, request_id: str, reply: IntentReply, intent: ResourceIntent
+    ) -> None:
+        """Handle one intent reply on the app thread.
+
+        A refusal re-renders the form in place with the error and the draft
+        values; a ViewRef opens the next view; a notice becomes a toast line.
+        """
+        del request_id, intent
+        if not reply.ok:
+            self._form_error = reply.error or "the action was refused"
+            self._render_overlay()
+            self._append(Text(self._form_error, style="red"))
+            return
+        self._form_error = ""
+        self._form_values = {}
+        if reply.notice:
+            self._append(Text(reply.notice, style="cyan"))
+        if reply.view is not None:
+            self.open_view_ref(reply.view)
+        self.refresh_surfaces()
+
+    def close_surface(self) -> None:
+        self._overlay = None
+        self._form_error = ""
+        self._render_overlay()
+
+    # -- generic surface rendering ------------------------------------------
+
+    def refresh_surfaces(self) -> None:
+        """Repaint every generic surface from the kernel's current projections."""
+        if not self._mounted:
+            return
+        surfaces = self.query_one("#surfaces", Static)
+        blocks: list[Any] = []
+        keys = self._action_keys
+        blocks.extend(
+            render_view(item.view, keys=keys)
+            for surface in ("bar", "inline", "inspector", "toast", "inbox")
+            for item in self._kernel.views(runtime=self._runtime, surface=surface)
+        )
+        if self._overlay is not None:
+            blocks.append(self._render_overlay_widget())
+        surfaces.update(_join(blocks) if blocks else Text(""))
+        self._paint_status()
+
+    def _status_views(self) -> tuple[KernelView, ...]:
+        """Project status views, one per label, current model/profile first.
+
+        Mirrors the GUI status selection: a per-resource status view group
+        (every model's label, for example) keeps the view whose resource name
+        matches the projection context, falling back to the last one.
+        """
+        raw = self._kernel.views(runtime=self._runtime, surface="status")
+        context = self._kernel.context(self._runtime)
+        preferred = {name for name in (context.model, context.profile) if name}
+        groups: dict[tuple[str, str], list[KernelView]] = {}
+        order: list[tuple[str, str]] = []
+        for item in raw:
+            label = _status_label(item)
+            key = (item.kind, label)
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(item)
+        selected: list[KernelView] = []
+        for key in order:
+            group = groups[key]
+            if len(group) == 1:
+                selected.append(group[0])
+                continue
+            matched = [item for item in group if item.name in preferred]
+            selected.append(matched[0] if matched else group[-1])
+        return tuple(selected)
+
+    def _ordered_status(self) -> tuple[KernelView, ...]:
+        """Order projected status views by the status.yaml layout, then extras."""
+        views = self._status_views()
+        by_label: dict[str, KernelView] = {}
+        for item in views:
+            by_label.setdefault(_status_label(item), item)
+        chosen: list[KernelView] = []
+        seen: set[str] = set()
+        for label in (*self._status_left, *self._status_right):
+            item = by_label.get(label)
+            if item is not None and label not in seen:
+                seen.add(label)
+                chosen.append(item)
+        extras = [item for item in views if _status_label(item) not in seen]
+        extras.sort(key=lambda item: (_status_order(item), item.kind, item.name))
+        chosen.extend(extras)
+        return tuple(chosen)
+
+    def _paint_status(self) -> None:
+        if not self._mounted:
+            return
+        line = Text()
+        for item in self._ordered_status():
+            rendered = render_status(item.view)
+            if not rendered.plain.strip():
+                continue
+            if line.plain:
+                line.append("  ", style="dim")
+            line.append_text(rendered)
+        self.query_one("#status", Static).update(line)
+
+    def _render_overlay_widget(self) -> Any:
+        if self._overlay is None:
+            return Text("")
+        view = self._overlay.view
+        renderable = render_view(view, keys=self._action_keys, search=self._overlay_filter)
+        if view.component == "form" and (self._form_values or self._form_error):
+            from coco.agent.tui_render import render_form
+
+            renderable = render_form(
+                view,
+                keys=self._action_keys,
+                values=self._form_values,
+                error=self._form_error,
+            )
+        return renderable
+
+    def _render_overlay(self) -> None:
+        self.refresh_surfaces()
+
+    def open_kind_surface(self, name: str, *, view: str | None = None) -> KernelView | None:
+        """Open the first overlay view of the named functional kind."""
+        candidates = [
+            item
+            for item in self._kernel.views(runtime=self._runtime, surface="overlay")
+            if _kind_matches(item.view.kind, name)
+        ]
+        if not candidates:
+            self.show_notice(f"(no {name} view in this definition set)")
+            return None
+        chosen = candidates[0]
+        if view is not None:
+            for item in candidates:
+                if item.view.view == view:
+                    chosen = item
+                    break
+        self._overlay = chosen
+        self._overlay_filter = ""
+        self._overlay_selected = 0
+        self._form_error = ""
+        self._render_overlay()
+        return chosen
+
+    def open_view_ref(self, ref: ViewRef) -> KernelView | None:
+        """Mount the view a ViewRef names."""
+        found = self._kernel.resolve_view_ref(
+            ViewRefFrame(runtime=self._runtime, view=ref)
+        )
+        if found is None:
+            self.show_notice(f"(no view {ref.kind}/{ref.view})")
+            return None
+        self._overlay = found
+        self._overlay_filter = ""
+        self._overlay_selected = 0
+        self._form_error = ""
+        self._render_overlay()
+        return found
+
+    # -- local overlay interaction ------------------------------------------
+
+    def set_overlay_filter(self, text: str) -> None:
+        self._overlay_filter = text
+        self._overlay_selected = 0
+        self._render_overlay()
+
+    def overlay_rows(self) -> tuple[Any, ...]:
+        if self._overlay is None or self._overlay.view.component != "list":
+            return ()
+        return list_rows(self._overlay.view, self._overlay_filter)
+
+    def select_overlay_row(self, index: int) -> None:
+        if self._overlay is None:
+            return
+        rows = self.overlay_rows()
+        if not rows:
+            return
+        self._overlay_selected = max(0, min(index, len(rows) - 1))
+
+    def activate_overlay_row(self, index: int | None = None) -> bool:
+        """Activate a list row's action: a form for inputs, else an intent."""
+        if self._overlay is None:
+            return False
+        view = self._overlay.view
+        rows = self.overlay_rows()
+        if index is None:
+            index = self._overlay_selected
+        if not rows or index < 0 or index >= len(rows):
+            return False
+        row = rows[index]
+        action = view.data.get("row_action")
+        if not isinstance(action, Mapping):
+            return False
+        action_name = str(action.get("name", ""))
+        return self.open_action_form(
+            kind=view.kind,
+            action=action_name,
+            namespace=row.namespace,
+            name=row.name,
+        )
+
+    def open_action_form(
+        self,
+        *,
+        kind: str,
+        action: str,
+        namespace: str,
+        name: str,
+    ) -> bool:
+        """Open a generic form for an action's input schema, or submit it."""
+        spec = self._kernel.action_spec(self._runtime, kind, action)
+        if spec is None:
+            return False
+        inputs = spec.get("input") or ()
+        if not inputs:
+            return self.submit_action(
+                kind=kind,
+                action=action,
+                namespace=namespace,
+                name=name,
+            )
+        form = self._kernel.action_form(
+            self._runtime, kind, action, namespace=namespace, name=name
+        )
+        if form is None:
+            return False
+        self._overlay = form
+        self._form_target = (namespace, name)
+        self._form_action = action
+        self._form_error = ""
+        self._form_values = {}
+        self._render_overlay()
+        return True
+
+    def activate_kind_action(self, action: str) -> bool:
+        """Open or submit a kind-level action from the current overlay kind."""
+        if self._overlay is None:
+            return False
+        return self.open_action_form(
+            kind=self._overlay.kind, action=action, namespace="", name=""
+        )
+
+    def submit_action(
+        self,
+        *,
+        kind: str,
+        action: str,
+        namespace: str = "",
+        name: str = "",
+        args: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Send one action as a ``ResourceIntent`` through the front channel."""
+        intent = self._kernel.intent_for(
+            runtime=self._runtime,
+            kind=kind,
+            action=action,
+            namespace=namespace,
+            name=name,
+            args=args,
+        )
+        self._bridge.resource_intent(intent)
+        return True
+
+    def submit_action_args(self, args: Mapping[str, str]) -> bool:
+        """Submit the open action form, keeping draft values for re-render."""
+        if self._overlay is None or self._form_target is None:
+            return False
+        kind = self._overlay.kind
+        namespace, name = self._form_target
+        self._form_values = dict(args)
+        intent = self._kernel.intent_for(
+            runtime=self._runtime,
+            kind=kind,
+            action=self._form_action,
+            namespace=namespace,
+            name=name,
+            args=args,
+        )
+        self._bridge.resource_intent(intent)
+        return True
+
+    # -- conversation events (existing channel) -----------------------------
+
+    def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
+        suffix = f" [{len(images)} image]" if images else ""
+        self._append(
+            Text(chr(0x276F) + " " + text + suffix, style=tone_style("accent", "cyan"))
+        )
+
+    def show_assistant(self, text: str) -> None:
+        self._append(Text(text, style=tone_style("neutral")))
+
+    def show_reasoning(self, text: str) -> None:
+        self._append(Text(text, style=tone_style("muted", "dim") + " italic"))
+
+    def show_delta(self, text: str) -> None:
+        """Append one streamed body fragment to the live reply block."""
+        self._live_text += text
+        if self._live_block is None:
+            self._live_block = Text(self._live_text)
+            self._transcript_blocks.append(self._live_block)
+        else:
+            self._live_block = Text(self._live_text)
+            # Replace the live block in place so growth stays one block.
+            for index in range(len(self._transcript_blocks) - 1, -1, -1):
+                if isinstance(self._transcript_blocks[index], Text):
+                    self._transcript_blocks[index] = self._live_block
+                    break
+        self._repaint_transcript()
+
+    def _repaint_transcript(self) -> None:
+        if not self._mounted:
+            return
+        transcript = self.query_one("#transcript", Static)
+        transcript.update(
+            _join(self._transcript_blocks) if self._transcript_blocks else Text("")
+        )
+
+    def finish_assistant(self, reply: str) -> None:
+        if self._live_block is not None:
+            if reply:
+                self._live_text = reply
+                self._live_block = Text(reply)
+                self._transcript_blocks[-1] = self._live_block
+                self._repaint_transcript()
+            else:
+                self._transcript_blocks.pop()
+                self._repaint_transcript()
+            self._live_block = None
+            self._live_text = ""
+            return
+        if reply:
+            self._append(Text(reply))
+
+    def show_usage(self, detail: Mapping[str, object]) -> None:
+        """Usage is displayed from projected resources; event detail is ignored."""
+        del detail
+
+    def show_review(self, text: str) -> None:
+        self._append(Text(text, style=tone_style("warning", "yellow")))
+
+    def show_tool(self, detail: Mapping[str, Any]) -> None:
+        del detail
+
+    def tool_started(self, tool: str) -> None:
+        del tool
+
+    def tool_finished(self) -> None:
+        return None
+
+    def turn_started(self) -> None:
+        self._live_text = ""
+        self._live_block = None
+        self._paint_status()
+
+    def turn_finished(self) -> None:
+        self._paint_status()
+
+    def show_notice(self, text: str) -> None:
+        if self._mounted:
+            self._append(Text(text, style=tone_style("warning", "yellow")))
+        else:
+            self._notice = text
+
+    def show_model(self, selection: str | None) -> None:
+        del selection
+        self._paint_status()
+
+    def set_model_labels(self, labels: Mapping[str, str]) -> None:
+        del labels
+        self._paint_status()
+
+    def set_review(self, enabled: bool) -> None:
+        del enabled
+        self._paint_status()
+
+    def load_history(self, messages: Sequence[Message]) -> None:
+        if self._mounted:
+            transcript = self.query_one("#transcript", Static)
+            self._transcript_blocks = []
+            transcript.update(Text(""))
+        for message in messages:
+            if message.role == "user":
+                self.show_user(message.text)
+            elif message.role == "assistant" and message.text:
+                self.show_assistant(message.text)
+
+    # -- input and local slash commands -------------------------------------
+
+    def action_submit_prompt(self) -> None:
+        editor = self.query_one("#prompt-editor", TextArea)
+        text = editor.text.strip()
+        if not text:
+            return
+        editor.text = ""
+        if text == "/quit":
+            self._quit()
+            return
+        if text.startswith("/"):
+            name, _, arguments = text[1:].partition(" ")
+            name, arguments = name.strip(), arguments.strip()
+            if name in ("model", "sessions", "profile", "commands") and not arguments:
+                self.open_kind_surface(
+                    {"model": "Model", "sessions": "Session", "profile": "Profile", "commands": "Command"}[name]
+                )
+                return
+            if self.submit_command_resource(name, arguments):
+                return
+            self._bridge.send(text)
+            return
+        self._remember(text)
+        self.show_user(text)
+        self._bridge.send(text)
+
+    def submit_command_resource(self, name: str, arguments: str) -> bool:
+        """Submit a slash command through its ``Command`` resource action."""
+        for item in self._kernel.views(runtime=self._runtime, surface="overlay", kind=None):
+            view = item.view
+            definition = self._kernel.definition(self._runtime, view.kind)
+            if definition is None or definition.kind != "Command":
+                continue
+            for row in view.data.get("rows", ()):
+                if str(row.get("name")) == name:
+                    return self.submit_action(
+                        kind=view.kind,
+                        namespace=str(row.get("namespace", "")),
+                        name=name,
+                        action="invoke",
+                        args={"arguments": arguments},
+                    )
+        return False
+
     def action_history_prev(self) -> None:
-        """Step back through submitted lines; the bottom entry is saved as draft."""
-        if self.focused is not self.query_one("#prompt-editor", TextArea):
+        if not self._mounted:
             return
         editor = self.query_one("#prompt-editor", TextArea)
         ring = self._ring()
@@ -1718,965 +660,121 @@ class ChatApp(App[None]):
             self._draft = editor.text
         if self._cursor > 0:
             self._cursor -= 1
-            self._fill_editor(ring[self._cursor])
+            editor.text = ring[self._cursor]
 
     def action_history_next(self) -> None:
-        """Step forward; past the newest entry the saved draft comes back."""
-        if self.focused is not self.query_one("#prompt-editor", TextArea):
+        if not self._mounted:
             return
+        editor = self.query_one("#prompt-editor", TextArea)
         ring = self._ring()
         if self._cursor < len(ring):
             self._cursor += 1
-            self._fill_editor(
+            editor.text = (
                 ring[self._cursor] if self._cursor < len(ring) else self._draft
             )
 
     def action_cancel_turn(self) -> None:
-        """ctrl+c: cancel the turn; a second press within the window exits.
-
-        The first press always cancels -- a running turn stops, an idle app
-        just arms the exit -- and the status line says so. A press after the
-        window starts over, so the exit never fires on muscle memory alone.
-        """
         now = time.monotonic()
         if self._exit_armed is not None and now - self._exit_armed <= _EXIT_WINDOW:
-            self._exit_armed = None
-            self._bridge.close()
-            self.exit()
+            self._quit()
             return
         self._exit_armed = now
         self._bridge.cancel()
-        self._paint_ribbon()
 
-    async def action_quit(self) -> None:
-        """The ``quit`` action: close the bridge, then leave. It ships unbound;
-        the keyboard exit is the second ctrl+c."""
-        self._bridge.close()
-        self.exit()
-
-    def show_panel(self, name: str, view: PanelView) -> None:
-        """Mount one panel's view; the host knows no panel semantics.
-
-        A ``bar`` takes the floor: every other panel closes, the docked
-        surface fills with the view and shows, the editor can take no focus
-        and submit nothing, and the first button holds the focus so the
-        action keys land on the bar. The ribbon reads waiting while the bar
-        is the gate's own panel. An ``options`` view floats the picker above
-        the editor and an ``info`` view a read-only panel in the same place;
-        a ``form`` view raises a modal sheet with the editor off the floor
-        and the first field focused. The three give way to one another --
-        the panels never share the floor -- and a second view refills the
-        standing surface in place. Any of them asked for while a bar is up
-        is refused and reported: the gate's question owns the floor until it
-        is answered. A kind the front has no surface for is reported and
-        mounts nothing.
-        """
-        if view.kind == "options":
-            self._show_options(name, view)
-            return
-        if view.kind == "info":
-            self._show_info(name, view)
-            return
-        if view.kind == "form":
-            self._show_form(name, view)
-            return
-        if view.kind != "bar":
-            self.show_notice(f"panel kind {view.kind!r} is not supported")
-            return
-        self._close_floating()  # the floating panels never share a floor with a bar
-        self._close_form()
-        self.close_commands()
-        self._bar = (name, view)
-        self.query_one("#approval-bar", BarSurface).show(name, view, self._action_keys)
-        self._floor(False)
-        if name == APPROVAL:
-            self.approval_waiting()
-
-    def _floatable(self, name: str) -> bool:
-        """Whether a floating view may mount now. Refused and reported while
-        a bar is up -- the gate's question owns the floor; otherwise the
-        completion gives way and the editor leaves the floor for whatever
-        mounts."""
-        if self._bar is not None:
-            self.show_notice(f"(panel {name!r} waits: answer the bar first)")
+    def submit_turn_cancel(self) -> bool:
+        """Send ``Turn.cancel`` through the resource channel when a Turn exists."""
+        turn_kind = None
+        for item in self._kernel.views(runtime=self._runtime, surface="status"):
+            if item.kind.rsplit("/", 1)[-1] == "Turn":
+                turn_kind = item.kind
+                turn_view = item
+                break
+        else:
+            turn_view = None
+        if turn_kind is None or turn_view is None:
+            self._bridge.cancel()
             return False
-        self.close_commands()
-        self._floor(False)
-        return True
-
-    def _show_options(self, name: str, view: PanelView) -> None:
-        """Float an ``options`` view above the editor: the form sheet gives
-        way -- the panels never share the floor -- and the standing picker
-        takes the new rows, or a fresh one mounts with the focus."""
-        if not self._floatable(name):
-            return
-        self._close_form()
-        panel = self._panel
-        if isinstance(panel, OptionsPanel):
-            panel.show(name, view)
-            return
-        self._close_floating()
-        panel = OptionsPanel(self, name, view)
-        self._panel = panel
-        self._float_above_prompt(panel)
-
-    def _show_info(self, name: str, view: PanelView) -> None:
-        """Float an ``info`` view where the picker floats: the form sheet gives
-        way, and the standing info panel takes the new body, or a fresh one
-        mounts with the focus."""
-        if not self._floatable(name):
-            return
-        self._close_form()
-        panel = self._panel
-        if isinstance(panel, InfoPanel):
-            panel.show(name, view)
-            return
-        self._close_floating()
-        panel = InfoPanel(self, name, view)
-        self._panel = panel
-        self._float_above_prompt(panel)
-
-    def _show_form(self, name: str, view: PanelView) -> None:
-        """Raise a ``form`` view as a modal sheet: the floating panel gives
-        way, and the standing sheet takes a second view in place -- a rejected
-        form comes back with its reason -- or a fresh one is pushed with the
-        first field focused."""
-        if not self._floatable(name):
-            return
-        self._close_floating()
-        form = self._form
-        if form is not None and self.screen is form:
-            form.show(view)
-            return
-        form = PanelFormScreen(self, name, view)
-        self._form = form
-        self.push_screen(form)
-
-    def _close_floating(self) -> None:
-        """Take the floating panel down, if one stands; the floor is the
-        caller's to hand back."""
-        panel, self._panel = self._panel, None
-        if panel is not None:
-            panel.remove()
-
-    def _close_form(self) -> None:
-        """Take the form sheet down when it is the current screen; a sheet
-        buried under another modal is left where it is, since a pop would
-        take the wrong screen."""
-        form, self._form = self._form, None
-        if form is not None and self.screen is form:
-            form.dismiss()
-
-    def close_panel(self) -> None:
-        """Take the pending panel down -- the bar, the floating panel, the
-        form sheet, or any of them together -- and put the editor back on
-        the floor; with nothing pending there is nothing to do. The gate's
-        own panel answers the ribbon on its way down."""
-        bar, self._bar = self._bar, None
-        floating = self._panel is not None
-        sheet = self._form is not None
-        if bar is None and not floating and not sheet:
-            return
-        if bar is not None:
-            self.query_one("#approval-bar", BarSurface).hide()
-            if bar[0] == APPROVAL:
-                self.approval_answered()
-        self._close_floating()
-        self._close_form()
-        self._floor(True)
-
-    def _floor(self, on: bool) -> None:
-        """Hand the editor the floor or take it away: off the floor the
-        editor can take no focus, so a stray y lands on the bar, never in
-        the draft."""
-        editor = self.query_one("#prompt-editor", TextArea)
-        editor.can_focus = on
-        if on:
-            editor.focus()
-
-    def submit_panel(self, name: str, value: str | Mapping[str, str]) -> None:
-        """One action on the pending panel -- the bar's button or bound key,
-        the picker's row, the form's fields. A bar or a picker comes down at
-        once -- the answer reads snappy -- and the form sheet stays up for
-        its resolution; the submission crosses to the panel server, where
-        the panel's ``submit`` resolves it: the sheet is refilled over a
-        rejected form and closed over a saved one."""
-        if self._bar is None and self._panel is None and self._form is None:
-            return
-        if not isinstance(value, Mapping):
-            self.close_panel()
-        self._bridge.intent(Intent("submit", name, value))
-
-    def open_panel(self, name: str, payload: str | None = None) -> None:
-        """Ask the panel server for a panel's first view. ``payload`` is the
-        opener's context for the panel: the active selection, which the model
-        menu marks as the current row."""
-        self._bridge.intent(Intent("open", name, payload))
-
-    def _press(self, key: str) -> None:
-        """A bound action key (``y`` is approve, ``n`` refuse): the pending
-        bar's action bound to that key submits; nothing pending, nothing."""
-        if self._bar is None:
-            return
-        name, view = self._bar
-        for action in view.actions:
-            if action.key == key:
-                self.submit_panel(name, action.value)
-                return
+        name = ""
+        namespace = ""
+        for resource in self._kernel.resources(self._runtime):
+            if resource.kind == turn_kind and resource.status.get("state") not in (
+                "done",
+                "error",
+                "stopped",
+            ):
+                namespace = resource.metadata.namespace
+                name = resource.metadata.name
+        if not name:
+            self._bridge.cancel()
+            return False
+        return self.submit_action(
+            kind=turn_kind,
+            action="cancel",
+            namespace=namespace,
+            name=name,
+        )
 
     def action_approve(self) -> None:
-        """y: the pending bar's approve action; nothing pending, nothing."""
-        self._press("approve")
+        self._submit_bar_key("approve")
 
     def action_refuse(self) -> None:
-        """n: the pending bar's refuse action."""
-        self._press("refuse")
+        self._submit_bar_key("refuse")
 
     def action_always(self) -> None:
-        """a: the pending bar's always action -- allow this tool for the run."""
-        self._press("always")
+        self._submit_bar_key("always")
 
-    def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
-        self._append(
-            UserBlock(
-                text,
-                accent=self._token("accent", "cyan"),
-                images=images,
-                muted=self._token("text-muted", "dim"),
-            )
-        )
-        # A message the operator just sent is the one thing that always returns
-        # the view to the tail, even from a scrollback they were reading.
-        log = self._transcript()
-        if log.max_scroll_y > 0:
-            log.scroll_end(animate=False)
+    def _submit_bar_key(self, key: str) -> None:
+        for item in self._kernel.views(runtime=self._runtime, surface="bar"):
+            for action in item.data.get("actions", ()):
+                if isinstance(action, Mapping) and action.get("key") == key:
+                    self.submit_action(
+                        kind=item.kind,
+                        namespace=item.namespace,
+                        name=item.name,
+                        action=str(action.get("name", "")),
+                    )
+                    return
 
-    def show_assistant(self, text: str) -> None:
-        self._append(AgentBlock(text))
+    async def action_quit(self) -> None:
+        self._quit()
 
-    def show_reasoning(self, text: str) -> None:
-        """Append one reasoning fragment to the live thinking block.
+    def _quit(self) -> None:
+        with contextlib.suppress(Exception):
+            self._bridge.close()
+        with contextlib.suppress(Exception):
+            self.exit()
 
-        The first fragment mounts the block folded. Fragments only accumulate
-        -- the spinner tick repaints the summary line, so the event path never
-        re-renders -- and the block folds itself once the body starts or the
-        call finishes. A click or ctrl+t opens it.
-        Reasoning is rendered where it arrives: every shipped adapter streams
-        it before the body, so the first body fragment folds this block; a
-        provider sending it after body text would have the block appear after
-        that text, folded when the call finishes.
-        """
-        self._reasoning_pending += text
-        block = self._reasoning
-        if block is None:
-            block = ReasoningBlock(accent=self._token("accent", "cyan"), muted=self._token("text-muted", "dim"))
-            self._reasoning = block
-            self._append(block)
-            # The live block is ctrl+t's newest target from its first fragment:
-            # folded by default, it opens on the key as well as on a click.
-            self._remember_detail(block)
 
-    def _collapse_reasoning(self) -> None:
-        """Fold the live thinking block and hand it to ctrl+t; the fold line's
-        count covers the unpainted tail, so it flushes first."""
-        block, self._reasoning = self._reasoning, None
-        if block is None:
-            return
-        if self._reasoning_pending:
-            block.extend(self._reasoning_pending)
-            self._reasoning_pending = ""
-        block.collapse()
-        self._remember_detail(block)
 
-    def show_delta(self, text: str) -> None:
-        """Append one streamed fragment to the live reply block.
+def _status_label(item: KernelView) -> str:
+    label = str(item.data.get("label", "") or "")
+    return label or item.kind.rsplit("/", 1)[-1]
 
-        The first body fragment folds the thinking block that preceded it,
-        and the first non-empty one retires the thinking row -- the body is
-        speaking, so the thinking label has nothing left to announce.
-        Fragments only fill the pending buffer -- the spinner tick repaints,
-        keeping the Markdown re-parse off the event path.
-        """
-        self._collapse_reasoning()
-        block = self._live
-        if block is None:
-            block = AgentBlock()
-            self._live = block
-            self._append(block)
-        if text:
-            self._thinking_hide()
-        self._pending += text
 
-    def finish_assistant(self, reply: str) -> None:
-        """Close the live block with the authoritative reply.
+def _status_order(item: KernelView) -> int:
+    try:
+        return int(item.data.get("order", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
-        The reply wins when non-empty; an empty one (failure or cancel) keeps
-        what the block streamed. A thinking block from the same call folds
-        here too -- a reasoning-only call leaves just its summary line. With
-        no live block -- the call never streamed -- a non-empty reply lands as
-        a finished block, and an empty one adds nothing.
-        """
-        at_tail = self._transcript().is_vertical_scroll_end
-        self._collapse_reasoning()
-        block, self._live = self._live, None
-        accumulated = (block.text if block is not None else "") + self._pending
-        self._pending = ""
-        if block is not None:
-            block.finalize(reply or accumulated)
-            self._follow(at_tail=at_tail)
-        elif reply:
-            self.show_assistant(reply)
 
-    def show_usage(self, detail: Mapping[str, object]) -> None:
-        """One committed call's token accounting: appended when the finish
-        carries both counts, so the ``ctx`` segment reads the newest call and
-        ctrl+u lists them all; a finish without counts is not a record."""
-        try:
-            pair = (int(str(detail["input_tokens"])), int(str(detail["output_tokens"])))
-        except (KeyError, ValueError):
-            return
-        self._usage_log.append(pair)
-        self._paint_ribbon()
+def _kind_matches(kind: str, hint: str) -> bool:
+    local = kind.rsplit("/", 1)[-1].lower()
+    return local == hint.lower()
 
-    def _paint_live(self) -> None:
-        """Feed the unpainted text to the live block and follow it.
 
-        The paint re-renders the whole accumulated reply, so past
-        ``_LIVE_PAINT_LIMIT`` characters it is throttled: an unthrottled long
-        stream spends the app thread's time re-parsing Markdown and starves
-        input. The pending text is not lost -- it accumulates and lands in the
-        next paint, and the finish renders whatever is left.
-        """
-        block = self._live
-        if block is None or not self._pending:
-            return
-        now = time.monotonic()
-        if not _paint_due(self._last_live_paint, len(block.text) + len(self._pending), now):
-            return
-        at_tail = self._transcript().is_vertical_scroll_end
-        block.extend(self._pending)
-        block.repaint()
-        self._pending = ""
-        self._last_live_paint = now
-        self._follow(at_tail=at_tail)
+def _action_inputs(kernel: FrontKernel, runtime: str, kind: str, action: str) -> tuple[Any, ...]:
+    definition = kernel.definition(runtime, kind)
+    if definition is None:
+        return ()
+    found = definition.action(action)
+    return () if found is None else found.input
 
-    def _paint_reasoning(self) -> None:
-        """Flush the unpainted reasoning into the block, repaint it, follow it.
 
-        Reasoning is plain text, not Markdown, but a long thinking block still
-        lays out its whole content per paint -- a 50k-character stream was
-        measured delaying input by roughly a third of a second. The same budget
-        as the reply applies; the pending text lands in the next paint or the
-        fold.
-        """
-        block = self._reasoning
-        if block is None or not self._reasoning_pending:
-            return
-        now = time.monotonic()
-        if not _paint_due(self._last_reasoning_paint, len(block.result) + len(self._reasoning_pending), now):
-            return
-        at_tail = self._transcript().is_vertical_scroll_end
-        block.extend(self._reasoning_pending)
-        self._reasoning_pending = ""
-        block.repaint()
-        self._last_reasoning_paint = now
-        self._follow(at_tail=at_tail)
+def _join(renderables: Sequence[Any]) -> Any:
+    from rich.console import Group
 
-    def show_tool(self, detail: Mapping[str, str], view: ToolView | None = None) -> None:
-        """One tool event: a start mounts a running block; a result updates the
-        block its ``call`` id -- or, without one, the last running block of the
-        same tool -- names, and lands a completed block when no start was seen.
+    return Group(*renderables)
 
-        ``tool`` is optional: a replayed transcript (``load_history``) carries
-        the call id and the result, but the tool's name lived only in the live
-        events -- the rail then renders the result under a bare glyph. ``view``
-        is the contributors' rendering of the call, resolved by the front
-        before the event crossed to this thread; None is the generic rail.
-        """
-        tool = detail.get("tool", "")
-        call = detail.get("call")
-        if "result" not in detail:
-            self._append(self._tool_block(tool, detail.get("args", ""), call, view=view))
-            return
-        block = self._running_tool(call, tool)
-        if block is None:
-            block = self._tool_block(tool, detail.get("args", ""), call, detail["result"], view=view)
-            self._append(block)
-            self._remember_detail(block)
-            self._record_change(detail)
-            return
-        at_tail = self._transcript().is_vertical_scroll_end
-        block.update_finished(detail["result"], view)
-        self._remember_detail(block)
-        self._record_change(detail)
-        self._follow(at_tail=at_tail)
 
-    def _record_change(self, detail: Mapping[str, str]) -> None:
-        """A write/edit result joins the turn's change history and raises the
-        notification. Every event is kept in time order -- a second edit to
-        the same path is another row, which is what "history" means -- and
-        the rail follows the newest card."""
-        change = _file_change(detail)
-        if change is None:
-            return
-        self._changes.append(change)
-        self.show_change(change)
-        self._refresh_changes()
-
-    def _refresh_changes(self) -> None:
-        """Repaint the right-hand rail from the turn's change list; an empty
-        list hides the rail instead of showing an empty column."""
-        rail = self.query_one(ChangeRail)
-        rail.display = bool(self._changes)
-        if not self._changes:
-            return
-        rail.show(
-            self._changes,
-            accent=self._token("accent", "cyan"),
-            added=self._token("success", "green"),
-            removed=self._token("error", "red"),
-        )
-
-    def reveal_changes(self) -> None:
-        """Show the change rail and bring it to its newest card; called by a
-        notice's click, which is the shortcut to the patch it announced."""
-        if not self._changes:
-            return
-        rail = self.query_one(ChangeRail)
-        rail.display = True
-        self._refresh_changes()
-
-    def _remember_detail(self, block: _Foldable) -> None:
-        """A foldable call or the thinking block -- live from its first
-        fragment, re-selected when it folds -- joins the navigable foldables,
-        oldest first, and becomes the selection; the ribbon hint follows it. A
-        result already on the rail in full is skipped: its fold would show
-        nothing new, and pointing at it would promise text that is already
-        there."""
-        if not (block.expanded or block.has_detail):
-            return
-        if block not in self._details:
-            self._details.append(block)
-        self._select_detail(len(self._details) - 1)
-
-    def _select_detail(self, index: int) -> None:
-        """Point alt+up/alt+down at one foldable, clamped into the list.
-
-        The block the selection leaves and the one it lands on repaint so the
-        accent marker follows, and the ribbon names the new target.
-        """
-        if not self._details:
-            self._detail_index = -1
-            self._paint_ribbon()
-            return
-        index = max(0, min(index, len(self._details) - 1))
-        previous = self._detail_target
-        self._detail_index = index
-        current = self._detail_target
-        for block in (previous, current):
-            if block is not None:
-                block.selected = block is current
-                block.repaint()
-        self._paint_ribbon()
-
-    @property
-    def _detail_target(self) -> _Foldable | None:
-        """The foldable the selection points at, or ``None`` with none."""
-        if not self._details or self._detail_index < 0:
-            return None
-        index = min(self._detail_index, len(self._details) - 1)
-        return self._details[index]
-
-    def show_notice(self, text: str) -> None:
-        self._append(NoticeBlock(text, warn=self._token("warning", "yellow")))
-
-    def show_change(self, change: FileChange) -> None:
-        """A file-change notice: the pencil glyph in the accent colour, never
-        a warning -- changing a file is the turn working -- and a click on it
-        stacks the patch."""
-        self._append(ChangeNotice(change, accent=self._token("accent", "cyan")))
-
-    def show_review(self, text: str) -> None:
-        """One review report: a dim plain line, never markup."""
-        self._append(Static(Text(text, style=self._token("text-muted", "dim"))))
-
-    def export_transcript(self, argument: str) -> None:
-        """Write what the screen shows to a Markdown file and report the path.
-
-        The full-screen app keeps the transcript out of the terminal's own
-        scrollback, so copying it by selecting text is not available; this is
-        the copy path. ``argument`` names the file (expanduser applied, a
-        quoting pair stripped); empty picks a timestamped name in the working
-        directory so a second export never overwrites the first. A write
-        failure is a notice -- the transcript stays on screen.
-        """
-        name = argument.strip().strip("\"'") if argument else ""
-        path = (
-            Path(name).expanduser()
-            if name
-            else Path(f"coco-transcript-{time.strftime('%Y%m%d-%H%M%S')}.md")
-        )
-        try:
-            path.write_text(self._transcript_markdown(), encoding="utf-8")
-        except OSError as exc:
-            self.show_notice(f"(export failed: {exc})")
-            return
-        self.show_notice(f"exported transcript to {path.resolve()}")
-
-    def _transcript_markdown(self) -> str:
-        """The transcript blocks as Markdown, in mount order, blocks separated
-        by one blank line. The banner is the front's own placeholder, not part
-        of the conversation."""
-        log = self._transcript()
-        width = max(_NARROW, self.size.width)
-        parts = [
-            _export_block(child, width)
-            for child in log.children
-            if isinstance(child, Static)
-            and not child.has_class("banner")
-            and not child.has_class("thinking-row")
-        ]
-        return "\n\n".join(part for part in parts if part.strip()) + "\n"
-
-    def load_history(self, messages: Sequence[Message]) -> None:
-        """Replay a session's messages onto a cleared transcript.
-
-        The replay is the render entry points themselves, the same ones a live
-        turn paints with: a user message, an assistant reply's text, a tool
-        result as a completed rail block keyed to its call id. An assistant
-        message's reasoning replays as a folded thinking block above its reply
-        -- the same widget, fold line and ctrl+t surface the live path folds
-        to. Assistant tool_calls themselves are not rendered -- only their text
-        content. The placeholder belongs to an empty session, so a non-empty
-        history retires it and an empty one leaves it standing; ctrl+t's target
-        resets with the transcript it pointed into.
-        """
-        log = self._transcript()
-        for child in list(log.children):
-            child.remove()
-        self._details = []
-        self._select_detail(-1)
-        # The crossing state belongs to the session it came from: the token
-        # ledger, the turn's changed files and the thinking row do not survive
-        # a switch either.
-        self._usage_log = []
-        self._changes.clear()
-        self.query_one(ChangeRail).display = False
-        self._thinking_hide()
-        self._ring()
-        for message in messages:
-            if message.reasoning:
-                # A message that thinks shows its thinking, whatever role it
-                # rides under -- the compaction summary is user-role and
-                # carries the fold's reasoning. The block lands folded,
-                # exactly as the live path folds it when the body starts.
-                block = ReasoningBlock(accent=self._token("accent", "cyan"), muted=self._token("text-muted", "dim"))
-                block.extend(message.reasoning)
-                block.collapse()
-                self._append(block)
-                self._remember_detail(block)
-            if message.role == "user":
-                self.show_user(message.text, images=message.images)
-            elif message.role == "assistant":
-                # A tool round's assistant message carries only tool calls --
-                # nothing to say, so it would land as a stray blank bubble.
-                if message.text:
-                    self.show_assistant(message.text)
-            elif message.role == "tool":
-                detail: dict[str, str] = {"result": message.text}
-                if message.tool_call_id is not None:
-                    detail["call"] = message.tool_call_id
-                self.show_tool(detail)
-        if log.max_scroll_y > 0:
-            log.scroll_end(animate=False)
-
-    def show_model(self, selection: str | None) -> None:
-        """The drive's active ``provider/model`` selection; None clears it.
-
-        A selection arriving while the startup model menu is still up closes
-        it: the menu only opened because the front mounted without one, and
-        the drive has now supplied the run's own choice.
-        """
-        was_unselected = self._selection is None
-        self._selection = selection
-        self._paint_ribbon()
-        if selection is not None and was_unselected:
-            panel = self._panel
-            if panel is not None and panel.panel == MODEL:
-                self.close_panel()
-
-    def set_review(self, enabled: bool) -> None:
-        """The drive's review guard state: the status row badges an enabled
-        reviewer and shows nothing when review is off or absent."""
-        self._review = enabled
-        self._paint_ribbon()
-
-    def turn_started(self) -> None:
-        """A turn opened: the ribbon starts thinking and the clock runs.
-
-        Blocks still standing belong to a cancelled turn whose finish never
-        came, so they are finalized from what they streamed first.
-        """
-        self.finish_assistant("")
-        self._changes.clear()
-        self.query_one(ChangeRail).display = False
-        self._turn_started = time.monotonic()
-        self._frame = 0
-        self._state = "thinking"
-        self._thinking_show()
-        self._paint_ribbon()
-
-    def tool_started(self, tool: str) -> None:
-        """One call began: the ribbon names it; the clock keeps running."""
-        self._state = "running"
-        self._tool = tool
-        self._thinking_hide()
-        self._paint_ribbon()
-
-    def tool_finished(self) -> None:
-        """A call settled: back to thinking until the turn ends."""
-        self._state = "thinking"
-        self._thinking_show()
-        self._paint_ribbon()
-
-    def turn_finished(self) -> None:
-        """The turn ended: ready, and the clock stops."""
-        self._turn_started = None
-        self._state = "ready"
-        self._thinking_hide()
-        self._paint_ribbon()
-
-    def approval_waiting(self) -> None:
-        """The approval bar holds the floor."""
-        self._state = "waiting"
-        self._thinking_hide()
-        self._paint_ribbon()
-
-    def approval_answered(self) -> None:
-        """The answer landed: the turn is thinking again."""
-        self._state = "thinking"
-        self._thinking_show()
-        self._paint_ribbon()
-
-    def action_toggle_detail(self) -> None:
-        """ctrl+t: fold or unfold the selected result or thinking block --
-        the one alt+up/alt+down last chose, newest by default.
-
-        Unflushed reasoning paints first: a toggle must show the full text,
-        not the painted prefix.
-        """
-        self._paint_reasoning()
-        block = self._detail_target
-        if block is not None:
-            block.toggle()
-            self._paint_ribbon()
-
-    def action_open_detail(self) -> None:
-        """ctrl+o: the selected foldable's whole text in the viewer; with none
-        selected, the live reply's complete buffer -- including the head the
-        tail window keeps off screen."""
-        block = self._detail_target
-        if block is not None:
-            text = block.result
-            title = f"{block.label} · {_char_count(len(text))} chars"
-        else:
-            live = self._live
-            if live is None:
-                return
-            text = live.text + self._pending
-            title = f"reply · {_char_count(len(text))} chars"
-        self.push_screen(ViewerScreen(title, text))
-
-    def action_open_changes(self) -> None:
-        """ctrl+g: show or hide the right-hand change rail, the turn's files
-        with their patches already unfolded. With no change recorded the key
-        says so instead of opening an empty column."""
-        if not self._changes:
-            self.show_notice("(no files changed this turn)")
-            return
-        rail = self.query_one(ChangeRail)
-        rail.display = not rail.display
-        if rail.display:
-            self._refresh_changes()
-
-    def action_open_usage(self) -> None:
-        """ctrl+u: the token ledger in the viewer -- every committed call's
-        input/output counts and the session's totals; with no record the key
-        does nothing."""
-        if not self._usage_log:
-            return
-        lines = [
-            f"call {index}  in {_char_count(tokens_in)}  out {_char_count(tokens_out)}"
-            for index, (tokens_in, tokens_out) in enumerate(self._usage_log, 1)
-        ]
-        total_in = sum(pair[0] for pair in self._usage_log)
-        total_out = sum(pair[1] for pair in self._usage_log)
-        calls = len(self._usage_log)
-        lines.extend(("", f"total  in {_char_count(total_in)}  out {_char_count(total_out)}"))
-        title = f"usage · {calls} call" + ("" if calls == 1 else "s")
-        self.push_screen(ViewerScreen(title, "\n".join(lines)))
-
-    def action_detail_up(self) -> None:
-        """alt+up: the selection moves one foldable older; at the oldest it
-        stays. The ribbon hint names whatever it lands on."""
-        self._select_detail(self._detail_index - 1)
-
-    def action_detail_down(self) -> None:
-        """alt+down: one foldable newer, clamped at the newest."""
-        self._select_detail(self._detail_index + 1)
-
-    def _tick(self) -> None:
-        """Advance the spinner, repainting a dirty live reply or thinking
-        block first; a running turn's tick also repaints the ribbon (the
-        elapsed clock moves) and the thinking row (the frame advances)."""
-        if not self.is_running:
-            return
-        self._paint_live()
-        self._paint_reasoning()
-        self._paint_thinking()
-        if self._exit_armed is not None and time.monotonic() - self._exit_armed > _EXIT_WINDOW:
-            self._exit_armed = None
-            self._paint_ribbon()
-        if self._turn_started is None:
-            return
-        self._frame = (self._frame + 1) % len(_SPINNER)
-        self._paint_ribbon()
-        self._paint_thinking()
-
-    def _paint_ribbon(self) -> None:
-        """Repaint the status block under the editor: the segment line per the
-        layout read from ``status.yaml`` (each side's named segments, in
-        order) and, only while one applies, a contextual hint line -- the fold
-        hint appears when there is a result to fold, and retires with it."""
-        slots = _two_column(
-            self._bar_side(self._status_left), self._bar_side(self._status_right)
-        )
-        hint = self._fold_hint()
-        content: Table | Group = slots if hint is None else Group(slots, Text(hint, style="dim"))
-        self.query_one("#status", Static).update(content)
-
-    def _bar_side(self, segments: Sequence[str]) -> Text:
-        """One side of the bar: the named segments in order, two spaces apart;
-        a segment with no text is skipped rather than padded."""
-        line = Text()
-        for name in segments:
-            piece = self._segment(name)
-            if not piece.plain:
-                continue
-            if line.plain:
-                line.append("  ")
-            line.append_text(piece)
-        return line
-
-    def _segment(self, name: str) -> Text:
-        """One segment's text: empty when it has nothing to say, so a laid-out
-        slot collapses instead of leaving a gap."""
-        if name == "model":
-            return Text(self._model_label())
-        if name == "review":
-            if not self._review:
-                return Text()
-            return Text("🛡 auto-review", style=self._token("success", "green"))
-        if name == "ctx":
-            if not self._usage_log:
-                return Text()
-            return Text(f"ctx {_char_count(self._usage_log[-1][0])}")
-        if name == "tok":
-            total = self._usage_total()
-            return Text(f"tok {_char_count(total)}") if total else Text()
-        if name == "state":
-            return Text("" if _is_narrow(self.size.width) else self._state_text())
-        return Text()
-
-    def _fold_hint(self) -> str | None:
-        """The contextual hint line: a pending ctrl+c exit outranks the fold
-        hint, which appears only while a completed result or folded thinking
-        text can actually be expanded or collapsed; nothing else is ever hinted
-        at, and a result already shown in full is not."""
-        if self._exit_armed is not None and time.monotonic() - self._exit_armed <= _EXIT_WINDOW:
-            return "ctrl+c again to quit"
-        block = self._detail_target
-        if block is None or not block.has_detail:
-            return None
-        return f"ctrl+t {'collapse' if block.expanded else 'expand'} · {block.label}"
-
-    def on_resize(self, _event: object) -> None:
-        """The ribbon's right side depends on the width; repaint when it changes."""
-        self._paint_ribbon()
-
-    def _model_label(self) -> str:
-        """The left half: the selected model's label -- provider, model name
-        and wire id, as the catalogue named it when the front last read it;
-        with no selection it says so, and a selection the labels do not carry
-        shows verbatim."""
-        selection = self._selection
-        if selection is None:
-            return "no model selected"
-        return self._labels.get(selection, selection)
-
-    def _thinking_show(self) -> None:
-        """Mount the in-place thinking row at the transcript tail: the
-        ``⠋ thinking`` line with its right-aligned elapsed, refreshed by the
-        tick, retired by any state change. Never part of the record."""
-        if self._thinking is not None:
-            return
-        self._thinking = Static(classes="thinking-row")
-        self._transcript().mount(self._thinking)
-        self._paint_thinking()
-
-    def _thinking_hide(self) -> None:
-        """Remove the thinking row: the record keeps no spinner."""
-        row, self._thinking = self._thinking, None
-        if row is not None:
-            row.remove()
-
-    def _paint_thinking(self) -> None:
-        """One paint of the thinking row: the frame and the elapsed, muted."""
-        if self._thinking is None:
-            return
-        left = Text(f"{_SPINNER[self._frame]} thinking", style=self._token("text-muted", "dim"))
-        right = Text("" if _is_narrow(self.size.width) else self._clock_and_tokens())
-        at_tail = self._transcript().is_vertical_scroll_end
-        self._thinking.update(_two_column(left, right))
-        self._follow(at_tail=at_tail)
-
-    def _clock_and_tokens(self) -> str:
-        """The thinking row's right side: the elapsed clock and, once the
-        session has token accounting, its running total."""
-        clock = self._elapsed()
-        total = self._usage_total()
-        return f"{clock} · {_char_count(total)} tok" if total else clock
-
-    def _usage_total(self) -> int:
-        """Every committed call's tokens, input and output together."""
-        return sum(inputs + outputs for inputs, outputs in self._usage_log)
-
-    def _state_text(self) -> str:
-        """The state segment's text: ready, the running and waiting lines
-        with their elapsed. Thinking names nothing here -- it shows in the
-        transcript's own row, so the state side stays empty while it runs."""
-        if self._state == "ready":
-            return "ready"
-        elapsed = self._elapsed()
-        if self._state == "running":
-            return f"▸ running {self._tool}  {elapsed}"
-        if self._state == "waiting":
-            return "⚠ waiting for approval"
-        return ""
-
-    def _elapsed(self) -> str:
-        """Seconds since TURN_STARTED as mm:ss; 0:00 before the first turn."""
-        started = self._turn_started
-        seconds = 0 if started is None else int(time.monotonic() - started)
-        return f"{seconds // 60}:{seconds % 60:02d}"
-
-    def _tool_block(
-        self,
-        tool: str,
-        arguments: str,
-        call: str | None,
-        result: str | None = None,
-        view: ToolView | None = None,
-    ) -> ToolBlock:
-        """One tool block painted with the app's state colours."""
-        return ToolBlock(
-            tool,
-            arguments,
-            call=call,
-            result=result,
-            view=view,
-            accent=self._token("accent", "cyan"),
-            ok=self._token("success", "green"),
-            error=self._token("error", "red"),
-            muted=self._token("text-muted", "dim"),
-        )
-
-    def _running_tool(self, call: str | None, tool: str) -> ToolBlock | None:
-        """The block a result belongs to: its call id when the event carries
-        one, else the last still-running block of the same tool."""
-        for block in reversed(self._transcript().children):
-            if not isinstance(block, ToolBlock):
-                continue
-            if call is not None:
-                if block.call_id == call:
-                    return block
-            elif block.tool == tool and block.state == "running":
-                return block
-        return None
-
-    #: Semantics under NO_COLOR: the glyph and weight carry the meaning that
-    #: colour carries elsewhere.
-    _NO_COLOR_STYLES: ClassVar[dict[str, str]] = {
-        "accent": "bold",
-        "success": "",
-        "warning": "bold",
-        "error": "bold",
-        "text-muted": "dim",
-    }
-
-    def _token(self, name: str, fallback: str) -> str:
-        """One theme colour as a Rich style; the fallback covers themes that
-        do not define it, and NO_COLOR swaps every colour for weight.
-
-        Textual theme values are CSS colour expressions, not Rich styles:
-        ``text-muted`` resolves to ``auto 60%``, which Rich refuses. A value
-        Rich parses -- a colour or a style such as ``dim`` or ``red on black``
-        -- is used as-is; anything else falls back to the Rich-native style.
-        """
-        if os.environ.get("NO_COLOR"):
-            return self._NO_COLOR_STYLES.get(name, "")
-        value = self.theme_variables.get(name, fallback)
-        try:
-            Style.parse(value)
-        except StyleSyntaxError:
-            return fallback
-        return value
-
-    def _append(self, block: Static) -> None:
-        """Mount one block at the tail and follow it. The prompt's placeholder
-        belongs to an empty session, so the first block retires it. The
-        thinking row always stays the transcript's last child."""
-        log = self._transcript()
-        at_tail = log.is_vertical_scroll_end
-        log.mount(block)
-        if self._thinking is not None:
-            log.move_child(self._thinking, after=block)
-        self._follow(at_tail=at_tail)
-        self.query_one("#prompt-editor", TextArea).placeholder = ""
-
-    def _follow(self, *, at_tail: bool | None = None) -> None:
-        """Follow the tail only when the reader was already there.
-
-        Streaming output, tool results and notices must not pull the view away
-        from someone reading earlier blocks: the transcript scrolls to the end
-        only when it was at the end before the change. Sending a prompt is the
-        one action that goes to the tail regardless.
-
-        ``at_tail`` is the reader's position captured *before* the change.
-        Callers that grow or mount content must pass it: after the change the
-        transcript is no longer at its end merely because new rows arrived, so
-        testing it here would read the growth as "the reader scrolled up" and
-        stop following a streaming reply.
-        """
-        log = self._transcript()
-        if at_tail is None:
-            at_tail = log.is_vertical_scroll_end
-        if at_tail:
-            self.call_after_refresh(self._ensure_tail_anchor)
-
-    def _ensure_tail_anchor(self) -> None:
-        """Pin the transcript to its tail once it is actually scrollable.
-
-        Textual keeps an anchored scroll view at its tail while content grows
-        and releases it when the reader scrolls up. Anchoring an empty (or
-        shorter-than-viewport) transcript makes Textual scroll to a negative
-        offset, so the anchor waits for the first real overflow.
-        """
-        log = self._transcript()
-        if self._tail_anchored or log.max_scroll_y <= 0:
-            return
-        self._tail_anchored = True
-        log.anchor()
-
-    def _transcript(self) -> VerticalScroll:
-        return self.query_one("#log", VerticalScroll)
+__all__ = ["ChatApp"]

@@ -1,101 +1,243 @@
-"""UI metadata: node fallback, capability negotiation, action labels."""
+"""UI metadata rendering: generic TUI renderers, node degradation and hints."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pytest
+from rich.text import Text
+
 from coco.agent import present
-from coco.agent.tui_render import TUI_CAPABILITIES, render_tool_body
-from coco.api.ui import (
-    PanelAction,
-    ToolView,
-    UiCapabilities,
-    UiCode,
-    UiDiff,
-    UiImage,
-    UiText,
-    adapt_nodes,
-    node_fallback,
-    node_kind,
-    tool_view_nodes,
+from coco.agent.front_kernel import FrontKernel, action_hint
+from coco.agent.tui_render import (
+    TUI_CAPABILITIES,
+    format_value,
+    list_rows,
+    render_bar,
+    render_detail,
+    render_form,
+    render_inbox,
+    render_inline,
+    render_inspector,
+    render_list,
+    render_node,
+    render_nodes,
+    render_status,
+    plain_text,
+    render_view,
+)
+from coco.api.resources import (
+    ObjectMeta,
+    ProjectedView,
+    Resource,
+    ResourceDefinition,
 )
 
 
-def test_tool_view_legacy_body_normalizes_by_syntax():
-    plain = ToolView(headline="x", body="hello")
-    assert tool_view_nodes(plain, TUI_CAPABILITIES) == (UiText("hello"),)
-
-    code = ToolView(headline="x", body="print(1)", syntax="python")
-    assert node_kind(tool_view_nodes(code, TUI_CAPABILITIES)[0]) == "code"
-
-    diff = ToolView(headline="x", body="--- a\n+++ b", syntax="diff")
-    assert node_kind(tool_view_nodes(diff, TUI_CAPABILITIES)[0]) == "diff"
-
-
-def test_content_nodes_win_over_legacy_body():
-    view = ToolView(
-        headline="shot",
-        body="fallback",
-        content=(UiImage(path="/tmp/shot.png", alt="page screenshot"), UiText("ok")),
+def _view(component: str, surface: str, data: Mapping[str, object], **extra: object) -> ProjectedView:
+    return ProjectedView(
+        kind="p/K",
+        view="v",
+        surface=surface,  # type: ignore[arg-type]
+        component=component,  # type: ignore[arg-type]
+        namespace="ns",
+        name="n",
+        title="title",
+        data=dict(data),
+        **extra,  # type: ignore[arg-type]
     )
-    gui = UiCapabilities(front="gui", nodes=frozenset({"text", "image"}))
-    assert tool_view_nodes(view, gui)[0] == UiImage("/tmp/shot.png", "page screenshot")
-
-    tui_nodes = tool_view_nodes(view, TUI_CAPABILITIES)
-    assert tui_nodes[0] == UiText("page screenshot")
 
 
-def test_unknown_nodes_degrade_to_fallback_text():
-    strange = object()
+def test_tui_capabilities_and_tone_style():
+    assert TUI_CAPABILITIES.front == "tui"
+    assert {"text", "markdown", "code", "diff"} <= TUI_CAPABILITIES.nodes
+    assert "image" not in TUI_CAPABILITIES.nodes
+    assert TUI_CAPABILITIES.modal is True
+
+
+def test_render_node_degrades_unknown_values_preserving_tone():
+    from coco.api.ui import UiText
+
+    rendered = render_node(UiText("hello", tone="warning"))
+    assert isinstance(rendered, Text)
+    assert str(rendered) == "hello"
+    assert rendered.style == "yellow"
 
     class Custom:
         def fallback(self) -> str:
-            return "custom fallback"
+            return "plain fallback"
 
-    assert node_kind(strange) == "unknown"
-    assert node_fallback(Custom()) == "custom fallback"
-    adapted = adapt_nodes((strange, Custom()), TUI_CAPABILITIES)
-    assert adapted == (UiText(str(strange)), UiText("custom fallback"))
+        tone = "error"
 
-
-def test_markdown_node_degrades_when_front_lacks_markdown():
-    node = UiText("**bold**", format="markdown")
-    text_only = UiCapabilities(front="ascii", nodes=frozenset({"text"}))
-    assert adapt_nodes((node,), text_only) == (UiText("**bold**"),)
-    assert adapt_nodes((node,), UiCapabilities(front="md", nodes=frozenset({"markdown"}))) == (node,)
+    fallback = render_node(Custom())
+    assert str(fallback) == "plain fallback"
+    assert "red" in str(fallback.style)
 
 
-def test_panel_action_label_gets_host_key_hint():
-    action = PanelAction("allow", "allow", "approve", tone="success")
-    assert present.action_label(action, {"approve": "y"}) == "allow (y)"
-    explicit = PanelAction("allow", "allow (y)", "approve")
-    assert present.action_label(explicit, {"approve": "z"}) == "allow (y)"
-    assert present.action_label(PanelAction("go", "go"), {"approve": "y"}) == "go"
+def test_render_nodes_handles_text_blocks_and_unknown():
+    from coco.api.ui import UiCode, UiDiff, UiText
 
-
-def test_tui_adapter_renders_nodes_and_falls_back_image():
-    rendered = render_tool_body(
-        ToolView(headline="x", content=(UiImage("missing.png", "missing alt"), UiText("plain")))
-        , muted="dim"
+    nodes = render_nodes(
+        (
+            UiText("line one\nline two", tone="success"),
+            UiCode("x = 1", "python"),
+            UiDiff("+new", "a.py"),
+        )
     )
-    assert rendered is not None
-    assert len(rendered) == 2
-    assert rendered[0].plain == "  │ missing alt"
-    assert rendered[1].plain == "  │ plain"
-    code = render_tool_body(ToolView(headline="x", content=(UiCode("x=1", "python"),)))
-    assert code is not None and type(code[0]).__name__ == "Syntax"
-    diff = render_tool_body(ToolView(headline="x", content=(UiDiff("--- a\n+++ b"),)))
-    assert diff is not None and type(diff[0]).__name__ == "Syntax"
+    assert len(nodes) == 4
+    assert "line one" in str(nodes[0])
 
 
-def test_gui_adapter_renders_code_diff_and_image_controls():
-    ft = pytest.importorskip("flet")
-    from coco.flet import render
+def test_format_value_closed_formats():
+    assert format_value(1024, "bytes") == "1.0 KB"
+    assert format_value(1500, "tokens") == "1.5k"
+    assert format_value(1.5, "duration") == "1.5s"
+    assert format_value(65, "duration") == "1:05"
+    assert format_value(True, "plain") == "true"
+    assert format_value({"a": 1}, "plain") == '{"a": 1}'
 
-    assert render.GUI_CAPABILITIES.supports(UiImage("a.png", "alt"))
-    assert isinstance(render.node_control(UiCode("print(1)", "python")), ft.Container)
-    assert isinstance(render.node_control(UiDiff("--- a\n+++ b", "a.txt")), ft.Container)
-    image = render.node_control(UiImage("/missing.png", "a screenshot"))
-    assert isinstance(image, ft.Container)
-    view = ToolView(headline="x", content=(UiCode("x=1"),))
-    controls = render.tool_body_controls(view)
-    assert controls is not None and len(controls) == 1
+
+def test_action_hint_uses_keymap_chord_and_avoids_double_hint():
+    action = {"name": "allow", "label": "allow", "key": "approve"}
+    assert action_hint(action, {"approve": "y"}) == "allow (y)"
+    assert action_hint(action, {}) == "allow"
+    assert action_hint({"label": "allow (y)", "key": "approve"}, {"approve": "y"}) == "allow (y)"
+
+
+def test_ui_metadata_action_label_still_accepts_generic_actions():
+    assert present.action_label({"label": "allow", "key": "approve"}, {"approve": "y"}) == "allow (y)"
+    assert present.action_label({"label": "go"}, {"approve": "y"}) == "go"
+
+
+def test_list_rows_filter_locally_and_mark_current():
+    view = _view(
+        "list",
+        "overlay",
+        {
+            "title": "models",
+            "columns": (
+                {"label": "name", "bind": "{spec.name}", "format": "plain"},
+                {"label": "id", "bind": "{spec.wire_id}", "format": "plain"},
+            ),
+            "rows": (
+                {
+                    "namespace": "",
+                    "name": "a/fast",
+                    "uid": "u1",
+                    "current": True,
+                    "cells": (
+                        {"value": "fast", "format": "plain"},
+                        {"value": "echo-1", "format": "plain"},
+                    ),
+                },
+                {
+                    "namespace": "",
+                    "name": "a/slow",
+                    "uid": "u2",
+                    "current": False,
+                    "cells": (
+                        {"value": "slow", "format": "plain"},
+                        {"value": "echo-2", "format": "plain"},
+                    ),
+                },
+            ),
+            "empty": "none",
+        },
+    )
+    rows = list_rows(view)
+    assert [row.name for row in rows] == ["a/fast", "a/slow"]
+    assert rows[0].current is True
+    assert [row.name for row in list_rows(view, "echo-2")] == ["a/slow"]
+    table = render_list(view)
+    assert table is not None
+
+
+def test_form_detail_bar_status_inspector_inbox_renderers():
+    keys = {"approve": "y", "refuse": "n", "always": "a"}
+    form = _view(
+        "form",
+        "overlay",
+        {
+            "title": "add",
+            "body": "",
+            "fields": (
+                {"name": "name", "label": "name", "required": True, "secret": False},
+                {"name": "key", "label": "key", "required": False, "secret": True},
+            ),
+            "submit_action": {"name": "add", "label": "add", "key": "approve", "tone": "accent"},
+        },
+    )
+    assert render_form(form, keys=keys) is not None
+    assert render_form(form, keys=keys, values={"name": "x"}, error="bad") is not None
+    bar = _view(
+        "bar",
+        "bar",
+        {
+            "question": "write file?",
+            "body": "",
+            "actions": (
+                {"name": "allow", "label": "allow", "key": "approve", "tone": "success"},
+                {"name": "deny", "label": "deny", "key": "refuse", "tone": "error"},
+            ),
+        },
+    )
+    rendered_bar = render_bar(bar, keys=keys)
+    assert "write file?" in plain_text(rendered_bar)
+    assert render_view(bar, keys=keys) is not None
+    detail = _view(
+        "detail",
+        "inspector",
+        {
+            "title": "usage",
+            "sections": ({
+                "title": "tokens",
+                "fields": ({"label": "input", "value": 10, "format": "tokens", "tone": "muted"},),
+            },),
+        },
+    )
+    assert "usage" in plain_text(render_detail(detail))
+    status = _view(
+        "status",
+        "status",
+        {"label": "state", "value": "running", "tone": "accent", "slot": "segment", "order": 1},
+    )
+    assert str(render_status(status)) == "state running"
+    inspector = _view(
+        "inspector",
+        "inspector",
+        {
+            "title": "t",
+            "fields": ({"label": "a", "value": "b", "format": "plain", "tone": "neutral"},),
+            "tables": ("row",),
+            "nodes": (),
+        },
+    )
+    assert "a: b" in plain_text(render_inspector(inspector))
+    inbox = _view(
+        "inbox",
+        "inbox",
+        {
+            "category": "decision",
+            "title": "approval",
+            "summary": "question",
+            "detail": "question",
+            "actions": ({"name": "allow", "label": "allow", "key": "approve", "tone": "success"},),
+        },
+    )
+    assert "decision: approval" in plain_text(render_inbox(inbox, keys=keys))
+    inline = _view(
+        "inline",
+        "inline",
+        {
+            "role": "tool",
+            "tone": "neutral",
+            "headline": "read a.py",
+            "meta": "ok",
+            "detail": "",
+            "body": (),
+            "failed": False,
+            "duration": 0.5,
+            "syntax": "text",
+        },
+    )
+    assert "read a.py" in plain_text(render_inline(inline))

@@ -1,26 +1,26 @@
-"""The inbox list/detail and the workbench Inspector context bar."""
+"""The resource-driven inbox list/detail and Inspector context bar.
+
+Both panels aggregate projected views across every live runtime: inbox items
+come from resources declaring an ``inbox`` surface view and the Inspector
+groups resources declaring an ``inspector`` surface view by kind. Nothing here
+knows a functional panel or tool name; the runtime-prefixed identity keeps
+items from different runtimes distinct.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import datetime
 from typing import Any
 
 import flet as ft
-from coco.agent.present import char_count
+from coco.agent.front_kernel import KernelView
 from coco.flet import components, icons, widgets
 from coco.flet.i18n import t
-from coco.flet.inspector import ChangeCard
-
-_MONO = "monospace"
+from coco.flet.resource_views import render_inbox, render_view
 
 
 def _muted(tokens: Any) -> Any:
     return getattr(tokens, "text_secondary", ft.Colors.ON_SURFACE_VARIANT)
-
-
-def _tertiary(tokens: Any) -> Any:
-    return getattr(tokens, "text_tertiary", ft.Colors.ON_SURFACE_VARIANT)
 
 
 def _text(tokens: Any) -> Any:
@@ -31,23 +31,16 @@ def _line(tokens: Any) -> Any:
     return getattr(tokens, "line_subtle", ft.Colors.OUTLINE_VARIANT)
 
 
-def _stamp(created_at: float) -> str:
-    try:
-        return datetime.fromtimestamp(created_at).astimezone().strftime("%H:%M")
-    except (OSError, ValueError, OverflowError):
-        return ""
+def _source(controller: Any, item: KernelView) -> str:
+    project = controller.project_of_runtime(item.runtime)
+    parts = [part for part in (project, item.runtime) if part]
+    return " / ".join(parts)
 
 
-def _icon_for(item: Any) -> tuple[str, str]:
-    if item.kind == "approval":
-        return ("warning", "warn")
-    if item.category == "failed":
-        return ("error", "error")
-    return ("success", "ok")
-
-
-def _action_chord(controller: Any, action: str) -> str:
-    return controller.action_keys.get(action, "")
+def _submit_action(controller: Any, item: KernelView, action: Any) -> None:
+    if not hasattr(action, "get"):
+        return
+    controller.trigger_action(item.runtime, item, action)
 
 
 def build_inbox(
@@ -58,7 +51,7 @@ def build_inbox(
     dock_handle: ft.Control | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> ft.Control:
-    """The inbox context bar: list or the selected item's detail."""
+    """The inbox context bar: the aggregated list or one item's detail."""
     from coco.flet import theme
 
     tokens = tokens or theme.DARK
@@ -74,6 +67,24 @@ def build_inbox(
     )
 
 
+def _inbox_card(
+    controller: Any,
+    item: KernelView,
+    tokens: Any,
+    keys: Mapping[str, str],
+) -> ft.Control:
+    return render_inbox(
+        item.view,
+        tokens=tokens,
+        keys=keys,
+        on_action=lambda action: _submit_action(controller, item, action),
+        on_open=lambda: controller.open_inbox_detail(
+            controller.inbox_item_id(item)
+        ),
+        source=_source(controller, item),
+    )
+
+
 def _inbox_list(
     controller: Any,
     tokens: Any,
@@ -83,7 +94,7 @@ def _inbox_list(
     on_close: Callable[[], None] | None = None,
 ) -> ft.Column:
     counts = controller.inbox_counts()
-    total = counts.get("decision", 0) + counts.get("done", 0) + counts.get("failed", 0)
+    total = sum(counts.values())
     header_controls: list[ft.Control] = [
         icons.glyph(
             "inbox_active" if emphasized else "inbox",
@@ -148,87 +159,11 @@ def _inbox_list(
         )
     tabs = ft.Row(controls=filter_tabs, spacing=4, wrap=True)
 
-    items = controller.inbox_items()
-    cards: list[ft.Control] = []
-    for item in items:
-        icon_name, tone = _icon_for(item)
-        color = icons.tone_color(tokens, tone)
-        if item.kind == "approval":
-            heading = t("需要批准")
-        elif item.category == "failed":
-            heading = t("会话失败") if item.kind == "failed" else t("任务失败")
-        else:
-            heading = t("任务完成") if item.kind == "task" else t("已完成")
-        source = " / ".join(part for part in (item.project, item.session or "") if part)
-        preview_text = f"{item.tool}  {item.preview}" if item.tool else item.preview
-        card_rows: list[ft.Control] = [
-            ft.Row(
-                controls=[
-                    components.icon_badge(icon_name, tokens, tone=tone, size=22),
-                    ft.Text(
-                        heading,
-                        size=12,
-                        weight=ft.FontWeight.W_600,
-                        color=_text(tokens),
-                        expand=True,
-                    ),
-                    ft.Text(_stamp(item.created_at), size=10.5, color=_tertiary(tokens)),
-                ],
-                spacing=7,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            ft.Text(source or "session", size=11, color=_muted(tokens)),
-        ]
-        if item.tool:
-            card_rows.append(
-                ft.Container(
-                    content=ft.Text(
-                        preview_text,
-                        font_family=_MONO,
-                        size=11,
-                        color=_muted(tokens),
-                        max_lines=2,
-                        overflow=ft.TextOverflow.ELLIPSIS,
-                    ),
-                    bgcolor=tokens.bg_subtle,
-                    border=ft.Border.all(1, _line(tokens)),
-                    border_radius=4,
-                    padding=ft.Padding.symmetric(horizontal=6, vertical=4),
-                )
-            )
-        else:
-            card_rows.append(
-                ft.Text(
-                    preview_text,
-                    size=11.5,
-                    color=_muted(tokens),
-                    max_lines=2,
-                    overflow=ft.TextOverflow.ELLIPSIS,
-                )
-            )
-        card_rows.append(
-            ft.Row(
-                controls=[
-                    ft.Container(expand=True),
-                    widgets.flat_button(
-                        t("查看"),
-                        lambda item_id=item.id: controller.open_inbox_detail(item_id),
-                        tokens,
-                        compact=True,
-                    ),
-                ],
-                spacing=4,
-            )
-        )
-        cards.append(
-            components.card(
-                ft.Column(controls=card_rows, spacing=5, tight=True),
-                tokens,
-                padding=ft.Padding.only(left=11, right=10, top=9, bottom=9),
-                radius=10,
-                tone=tone,
-            )
-        )
+    keys = controller.action_keys
+    cards = [
+        _inbox_card(controller, item, tokens, keys)
+        for item in controller.inbox_views()
+    ]
     if not cards:
         cards.append(
             components.empty_state(
@@ -248,82 +183,32 @@ def _inbox_list(
 
 
 def _inbox_detail(controller: Any, tokens: Any, item_id: str) -> ft.Column:
-    item = controller.inbox_item(item_id)
+    item = controller.inbox_view(item_id)
     back = widgets.flat_button(t("← 返回"), controller.close_inbox_detail, tokens, compact=True)
     if item is None:
         return ft.Column(
-            controls=[back, ft.Text(t("该条目已处理或不再存在"), size=12, color=_muted(tokens))],
+            controls=[
+                back,
+                ft.Text(t("该条目已处理或不再存在"), size=12, color=_muted(tokens)),
+            ],
             spacing=8,
             expand=True,
         )
-    icon_name, _tone = _icon_for(item)
     rows: list[ft.Control] = [
         back,
-        ft.Row(
-            controls=[
-                components.icon_badge(icon_name, tokens, tone=_tone, size=22),
-                ft.Text(
-                    t("待决定")
-                    if item.kind == "approval"
-                    else (t("失败") if item.category == "failed" else t("完成")),
-                    size=13,
-                    weight=ft.FontWeight.W_600,
-                    color=_text(tokens),
-                ),
-                ft.Container(expand=True),
-                ft.Text(_stamp(item.created_at), size=10.5, color=_tertiary(tokens)),
-            ],
-            spacing=6,
-        ),
-        _meta_row(t("项目"), item.project or "-", tokens),
-        _meta_row(t("会话"), item.session or "-", tokens),
-        _meta_row(t("工作目录"), item.cwd or "-", tokens, mono=True),
-    ]
-    if item.tool:
-        rows.append(_meta_row(t("工具"), item.tool, tokens, mono=True))
-    rows.append(
-        ft.Container(
-            content=ft.Text(
-                item.preview or item.summary,
-                selectable=True,
-                font_family=_MONO,
-                size=11.5,
-                color=_text(tokens),
+        render_inbox(
+            item.view,
+            tokens=tokens,
+            keys=controller.action_keys,
+            on_action=lambda action, item=item: _submit_action(
+                controller, item, action
             ),
-            bgcolor=tokens.bg_subtle,
-            border=ft.Border.all(1, _line(tokens)),
-            border_radius=6,
-            padding=8,
-        )
-    )
-    if item.kind == "approval":
-        submitted = item.status == "submitted"
-        if submitted:
-            rows.append(
-                ft.Text(t("已提交, 等待会话确认"), size=11.5, color=tokens.warn)
-            )
-        action_row: list[ft.Control] = []
-        for decision, label, action in (
-            ("allow", t("允许"), "approve"),
-            ("deny", t("拒绝"), "refuse"),
-            ("always", t("始终"), "always"),
-        ):
-            chord = _action_chord(controller, action)
-            text = f"{label} ({chord})" if chord else label
-            action_row.append(
-                widgets.flat_button(
-                    text,
-                    lambda decision=decision, item_id=item.id, runtime=item.runtime: controller.spawn(
-                        controller.answer_approval(runtime, decision, item_id)
-                    ),
-                    tokens,
-                    primary=decision == "allow",
-                    danger=decision == "deny",
-                    disabled=submitted,
-                    compact=True,
-                )
-            )
-        action_row.append(
+            detail=True,
+            source=_source(controller, item),
+        ),
+    ]
+    if item.runtime in controller.views:
+        rows.append(
             widgets.flat_button(
                 t("在会话中打开 ↗"),
                 lambda runtime=item.runtime: controller.open_workbench(runtime),
@@ -331,37 +216,11 @@ def _inbox_detail(controller: Any, tokens: Any, item_id: str) -> ft.Column:
                 compact=True,
             )
         )
-        rows.append(ft.Row(controls=action_row, spacing=6, wrap=True))
-    else:
-        rows.append(ft.Text(item.summary, size=12, color=_muted(tokens), selectable=True))
-        if item.runtime in controller.views:
-            rows.append(
-                widgets.flat_button(
-                    t("打开会话"),
-                    lambda runtime=item.runtime: controller.open_workbench(runtime),
-                    tokens,
-                    compact=True,
-                )
-            )
     return ft.Column(controls=rows, spacing=8, expand=True, scroll=ft.ScrollMode.AUTO)
 
 
-def _meta_row(label: str, value: str, tokens: Any, *, mono: bool = False) -> ft.Row:
-    return ft.Row(
-        controls=[
-            ft.Text(label, size=11, color=_tertiary(tokens), width=64),
-            ft.Text(
-                value,
-                size=11.5,
-                color=_text(tokens),
-                font_family=_MONO if mono else None,
-                selectable=True,
-                expand=True,
-                overflow=ft.TextOverflow.ELLIPSIS,
-            ),
-        ],
-        spacing=6,
-    )
+def _kind_name(kind: str) -> str:
+    return kind.rsplit("/", 1)[-1]
 
 
 def build_inspector(
@@ -372,21 +231,23 @@ def build_inspector(
     dock_handle: ft.Control | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> ft.Control:
-    """The workbench context bar: Needs Decision + the Inspector tabs."""
+    """The context bar: inspector surface views aggregated across runtimes."""
     from coco.flet import theme
 
     tokens = tokens or theme.DARK
-    view = controller.views.get(runtime)
-    if view is None:
+    rid = runtime or controller.active_runtime or ""
+    view = controller.views.get(rid)
+    if view is None and not controller.inbox_views("all"):
         return ft.Column(
-            controls=[ft.Text("Inspector", size=13, color=_text(tokens)), ft.Text(t("无活动会话"), size=12, color=_muted(tokens))],
+            controls=[
+                ft.Text("Inspector", size=13, color=_text(tokens)),
+                ft.Text(t("无活动会话"), size=12, color=_muted(tokens)),
+            ],
             spacing=8,
             expand=True,
         )
-    state = view.state
-    entry = controller.project_for(runtime)
-    summary = controller.summary(runtime)
-    live = state.connected and summary.state not in ("exited", "failed")
+    summary = controller.summary(rid) if rid in controller.views else None
+    live = bool(view is not None and view.state.connected and summary is not None and summary.state not in ("exited", "failed"))
     header_controls: list[ft.Control] = [
         ft.Text("Inspector", size=13, weight=ft.FontWeight.W_600, color=_text(tokens)),
         ft.Container(expand=True),
@@ -412,9 +273,14 @@ def build_inspector(
             )
         )
     header = ft.Row(controls=header_controls, spacing=6)
-    title = t(summary.title) if summary.title == "当前会话" else summary.title
+    subtitle_text = ""
+    if summary is not None:
+        title = t(summary.title) if summary.title == "当前会话" else summary.title
+        entry = controller.project_for(rid)
+        project = entry.name if entry is not None else ""
+        subtitle_text = f"{title} · {project}" if project else title
     subtitle = ft.Text(
-        f"{title} · {entry.name if entry is not None else ''}",
+        subtitle_text,
         size=11,
         color=_muted(tokens),
         overflow=ft.TextOverflow.ELLIPSIS,
@@ -424,297 +290,63 @@ def build_inspector(
         padding=ft.Padding.only(bottom=8),
         border=ft.Border.only(bottom=ft.BorderSide(1, _line(tokens))),
     )
-    controls: list[ft.Control] = [
-        header_box,
-        _needs_decision(controller, runtime, tokens),
-    ]
 
-    tabs = [("changes", "Changes"), ("tasks", "Tasks"), ("files", "Files"), ("usage", "Usage")]
-    current_tab = controller.inspector_tab(runtime)
-    tab_controls: list[ft.Control] = []
-    for key, label in tabs:
-        active = key == current_tab
-        tab_controls.append(
-            ft.Container(
-                content=ft.Text(
-                    label,
-                    size=11.5,
-                    color=tokens.accent if active else _muted(tokens),
-                    weight=ft.FontWeight.W_600 if active else ft.FontWeight.W_400,
-                ),
-                padding=ft.Padding.only(left=8, right=8, top=6, bottom=6),
-                border=ft.Border.only(
-                    bottom=ft.BorderSide(2, tokens.accent if active else "#00000000")
-                ),
-                on_click=lambda _e, tab=key: controller.set_inspector_tab(runtime, tab),
-            )
-        )
-    controls.append(
-        ft.Container(
-            content=ft.Row(controls=tab_controls, spacing=2, scroll=ft.ScrollMode.AUTO),
-            border=ft.Border.only(bottom=ft.BorderSide(1, _line(tokens))),
+    views = list(controller.kernel.views(surface="inspector"))
+    # Group by projected kind, active runtime first, then runtime identity.
+    views.sort(
+        key=lambda item: (
+            item.runtime != rid,
+            item.runtime,
+            item.kind,
+            item.namespace,
+            item.name,
+            item.view.view,
         )
     )
-    if current_tab == "changes":
-        controls.append(_changes_tab(controller, runtime, state, tokens))
-    elif current_tab == "tasks":
-        controls.append(_tasks_tab(controller, runtime, state, tokens))
-    elif current_tab == "files":
-        controls.append(_files_tab(controller, runtime, state, tokens, entry))
-    else:
-        controls.append(_usage_tab(state, tokens))
-    return ft.Column(controls=controls, spacing=8, expand=True, scroll=ft.ScrollMode.AUTO)
-
-
-def _needs_decision(controller: Any, runtime: str, tokens: Any) -> ft.Column:
-    approvals = controller.pending_approvals()
-    rows: list[ft.Control] = [
-        ft.Row(
-            controls=[
-                ft.Text(
-                    t("需要决定 {count}", count=len(approvals)),
-                    size=11.5,
-                    weight=ft.FontWeight.W_600,
-                    color=_text(tokens),
-                ),
-            ],
-            spacing=6,
+    controls: list[ft.Control] = [header_box]
+    if not views:
+        controls.append(
+            ft.Text(t("暂无上下文"), size=11.5, color=_muted(tokens))
         )
-    ]
-    if not approvals:
-        rows.append(ft.Text(t("无待决定项"), size=11.5, color=_muted(tokens)))
-        return ft.Column(controls=rows, spacing=6, tight=True)
-    for notice, rid in approvals:
-        entry = controller.project_for(rid)
-        heading = f"{icons.symbol('warning')} {(entry.name if entry is not None else 'project')} / {notice.session or 'session'}"
-        card_rows: list[ft.Control] = [
-            ft.Text(heading, size=11.5, weight=ft.FontWeight.W_600, color=tokens.warn),
-            ft.Text(
-                f"{notice.tool}  {notice.preview}",
-                font_family=_MONO,
-                size=11,
-                color=_muted(tokens),
-                max_lines=3,
-                overflow=ft.TextOverflow.ELLIPSIS,
-            ),
-        ]
-        if rid == runtime:
-            if notice.submitted is not None:
-                card_rows.append(ft.Text(t("已提交, 等待会话确认"), size=11, color=tokens.warn))
-            buttons: list[ft.Control] = []
-            for decision, label, action in (
-                ("allow", t("允许"), "approve"),
-                ("deny", t("拒绝"), "refuse"),
-                ("always", t("始终"), "always"),
-            ):
-                chord = _action_chord(controller, action)
-                text = f"{label} ({chord})" if chord else label
-                buttons.append(
-                    widgets.flat_button(
-                        text,
-                        lambda rid=rid, decision=decision, notice=notice: controller.spawn(
-                            controller.answer_approval(rid, decision, notice.id)
-                        ),
+        return ft.Column(controls=controls, spacing=8, expand=True, scroll=ft.ScrollMode.AUTO)
+
+    current_kind: tuple[str, str] | None = None
+    group_rows: list[ft.Control] = []
+    for item in views:
+        group = (item.runtime, item.kind)
+        if group != current_kind:
+            if group_rows:
+                controls.append(
+                    components.card(
+                        ft.Column(controls=group_rows, spacing=6, tight=True),
                         tokens,
-                        primary=decision == "allow",
-                        danger=decision == "deny",
-                        disabled=notice.submitted is not None,
-                        compact=True,
+                        padding=10,
+                        radius=8,
                     )
                 )
-            card_rows.append(ft.Row(controls=buttons, spacing=4, wrap=True))
-        else:
-            card_rows.append(
-                widgets.flat_button(
-                    t("前往审批"),
-                    lambda rid=rid: controller.open_workbench(rid),
-                    tokens,
-                    compact=True,
-                )
-            )
-        rows.append(
-            components.card(
-                ft.Column(controls=card_rows, spacing=5, tight=True),
-                tokens,
-                padding=ft.Padding.only(left=10, right=9, top=8, bottom=8),
-                radius=8,
-                tone="warn",
-            )
-        )
-    return ft.Column(controls=rows, spacing=6, tight=True)
-
-
-def _changes_tab(controller: Any, runtime: str, state: Any, tokens: Any) -> ft.Control:
-    if not state.changes:
-        return ft.Text(t("本轮未改动文件"), size=11.5, color=_muted(tokens))
-    selected = state.selected_change
-    rows: list[ft.Control] = []
-    for index, card in enumerate(state.changes):
-        change = card.change
-        active = index == selected
-        rows.append(
-            ft.Container(
-                content=ft.Row(
+                group_rows = []
+            current_kind = group
+            project = controller.project_of_runtime(item.runtime)
+            prefix = " · ".join(part for part in (project, item.runtime, _kind_name(item.kind)) if part)
+            controls.append(
+                ft.Row(
                     controls=[
-                        ft.Text(
-                            change.verb,
-                            size=10.5,
-                            color=_muted(tokens),
-                            width=52,
-                        ),
-                        ft.Text(
-                            change.path,
-                            font_family=_MONO,
-                            size=11,
-                            color=_text(tokens),
-                            expand=True,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                        ),
-                        ft.Text(
-                            f"+{change.added} -{change.removed}",
-                            font_family=_MONO,
-                            size=10.5,
-                            color=_muted(tokens),
-                        ),
+                        components.section_label(prefix, tokens),
                     ],
                     spacing=4,
-                ),
-                padding=ft.Padding.symmetric(horizontal=6, vertical=4),
-                border_radius=4,
-                bgcolor=tokens.bg_subtle if active else None,
-                on_click=lambda _e, index=index: controller.select_change(runtime, index),
-            )
-        )
-    chosen = state.changes[min(selected, len(state.changes) - 1)] if state.changes else None
-    controls: list[ft.Control] = [*rows]
-    if chosen is not None:
-        controls.append(ChangeCard(chosen.change, expanded=True).control)
-    return ft.Column(controls=controls, spacing=6, tight=True)
-
-
-def _tasks_tab(controller: Any, runtime: str, state: Any, tokens: Any) -> ft.Control:
-    tasks = list(state.tasks.values())
-    if not tasks:
-        return ft.Text(t("暂无后台任务"), size=11.5, color=_muted(tokens))
-    rows: list[ft.Control] = []
-    for task in tasks:
-        duration = ""
-        if task.finished_at and task.started_at:
-            duration = f"{max(0.0, task.finished_at - task.started_at):.1f}s"
-        header_controls: list[ft.Control] = [
-            ft.Text(task.state, size=11, color=tokens.ok if task.state == "running" else _muted(tokens)),
-            ft.Text(
-                task.command,
-                font_family=_MONO,
-                size=11,
-                color=_text(tokens),
-                expand=True,
-                overflow=ft.TextOverflow.ELLIPSIS,
-            ),
-        ]
-        if task.state == "running":
-            header_controls.append(
-                widgets.flat_button(
-                    t("停止"),
-                    lambda task_id=task.id: controller.spawn(
-                        controller.stop_task(runtime, task_id)
-                    ),
-                    tokens,
-                    danger=True,
-                    compact=True,
                 )
             )
-        meta_parts = []
-        if task.exit_code is not None:
-            meta_parts.append(f"exit {task.exit_code}")
-        if duration:
-            meta_parts.append(duration)
-        if task.cwd:
-            meta_parts.append(task.cwd)
-        rows.append(
-            ft.Container(
-                content=ft.Column(
-                    controls=[
-                        ft.Row(controls=header_controls, spacing=6),
-                        ft.Text(" · ".join(meta_parts), size=10.5, color=_muted(tokens)),
-                    ],
-                    spacing=2,
-                    tight=True,
-                ),
-                bgcolor=tokens.bg_raised,
-                border=ft.Border.all(1, _line(tokens)),
-                border_radius=8,
-                padding=8,
+        group_rows.append(render_view(item.view, tokens=tokens))
+    if group_rows:
+        controls.append(
+            components.card(
+                ft.Column(controls=group_rows, spacing=6, tight=True),
+                tokens,
+                padding=10,
+                radius=8,
             )
         )
-    return ft.Column(controls=rows, spacing=6, tight=True)
-
-
-def _files_tab(controller: Any, runtime: str, state: Any, tokens: Any, entry: Any) -> ft.Control:
-    touched: list[str] = []
-    for card in state.changes:
-        path = card.change.path
-        if path not in touched:
-            touched.append(path)
-    rows: list[ft.Control] = []
-    if entry is not None:
-        rows.append(
-            ft.Row(
-                controls=[
-                    ft.Text("project", size=10.5, color=_muted(tokens), width=60),
-                    ft.Text(
-                        str(entry.root),
-                        font_family=_MONO,
-                        size=11,
-                        color=_muted(tokens),
-                        selectable=True,
-                        expand=True,
-                    ),
-                ],
-                spacing=6,
-            )
-        )
-    if not touched:
-        rows.append(ft.Text(t("本轮未触碰文件"), size=11.5, color=_muted(tokens)))
-    rows.extend(
-        ft.Container(
-            content=ft.Text(
-                path,
-                font_family=_MONO,
-                size=11,
-                color=_text(tokens),
-                selectable=True,
-                overflow=ft.TextOverflow.ELLIPSIS,
-            ),
-            padding=ft.Padding.symmetric(horizontal=6, vertical=4),
-            border_radius=4,
-            bgcolor=tokens.bg_subtle,
-        )
-        for path in touched
-    )
-    return ft.Column(controls=rows, spacing=6, tight=True)
-
-
-def _usage_tab(state: Any, tokens: Any) -> ft.Control:
-    if not state.usage_log:
-        return ft.Text(t("尚无用量记录"), size=11.5, color=_muted(tokens))
-    last_in = state.usage_log[-1][0]
-    total = sum(i + o for i, o in state.usage_log)
-    rows: list[ft.Control] = [
-        ft.Text(f"ctx {char_count(last_in)}", font_family=_MONO, size=11, color=_text(tokens)),
-        ft.Text(f"tok {char_count(total)}", font_family=_MONO, size=11, color=_text(tokens)),
-        ft.Text(t("每次调用"), size=11, color=_muted(tokens)),
-    ]
-    rows.extend(
-        ft.Text(
-            f"call {index}  in {char_count(i)}  out {char_count(o)}",
-            font_family=_MONO,
-            size=10.5,
-            color=_muted(tokens),
-        )
-        for index, (i, o) in enumerate(state.usage_log, 1)
-    )
-    return ft.Column(controls=rows, spacing=4, tight=True)
+    return ft.Column(controls=controls, spacing=8, expand=True, scroll=ft.ScrollMode.AUTO)
 
 
 __all__ = ["build_inbox", "build_inspector"]

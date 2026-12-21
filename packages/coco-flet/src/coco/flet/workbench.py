@@ -1,4 +1,4 @@
-"""Per-runtime workbench: session header, transcript, composer and approval bar."""
+"""Per-runtime workbench: transcript, composer and projected view surfaces."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import Any, cast
 
 import flet as ft
 from coco.agent import attachments
-from coco.flet import panels as panel_surfaces
 from coco.flet import components, icons, widgets
 from coco.flet.composer import (
     attachment_summary,
@@ -22,7 +21,7 @@ from coco.flet.composer import (
 )
 from coco.flet.editor import project_files
 from coco.flet.i18n import t
-from coco.flet.status import state_text
+from coco.flet.resource_views import render_bar, render_inline, render_list
 
 _MONO = "monospace"
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -65,6 +64,8 @@ class WorkbenchView:
         self._drop_active = False
         self._pending_paths: list[str] = []
         self._attach_label = ft.Text("", size=10.5, visible=False)
+        self._inline_signature: Any = None
+        self._inline_controls: list[ft.Control] = []
         self._build()
 
     @property
@@ -146,7 +147,7 @@ class WorkbenchView:
         )
         self._bar_box = ft.Container(visible=False)
         self._completion_box = ft.Container(visible=False)
-        self._model_menu_box = ft.Container(visible=False)
+        self._overlay_menu_box = ft.Container(visible=False)
         self._attachment_row = ft.Row(controls=[], spacing=8, wrap=True, visible=False)
         self._attachment_caption_row = ft.Row(controls=[], spacing=10, wrap=True, visible=False)
 
@@ -283,7 +284,7 @@ class WorkbenchView:
                 controls=[
                     self._attachment_row,
                     self._attachment_caption_row,
-                    self._model_menu_box,
+                    self._overlay_menu_box,
                     self._completion_box,
                     self.editor,
                     self._toolbar,
@@ -355,7 +356,7 @@ class WorkbenchView:
         compact = width < 620
 
         runtime_state = self.controller.runtime_state(self.runtime)
-        if state.approval is not None:
+        if runtime_state == "waiting":
             status_icon, status_tone = "warning", "warn"
         else:
             status_icon, status_tone = icons.state_glyph(runtime_state)
@@ -377,8 +378,6 @@ class WorkbenchView:
                     overflow=ft.TextOverflow.ELLIPSIS,
                 )
             )
-        if state.review and width >= 620:
-            header_controls.append(components.badge("auto-review", tokens, tone="muted", size=10.5))
         self._header_box.padding = ft.Padding.symmetric(horizontal=10 if compact else 16)
         self._header_box.content = ft.Row(
             controls=header_controls,
@@ -392,11 +391,12 @@ class WorkbenchView:
             top=10 if compact else 14,
             bottom=8 if compact else 10,
         )
-        desired_transcript: list[ft.Control] = (
-            [block.control for block in state.blocks]
-            if state.blocks
-            else [self._empty_state]
-        )
+        desired_transcript: list[ft.Control] = [
+            block.control for block in state.blocks
+        ]
+        desired_transcript.extend(self._inline_view_controls(tokens))
+        if not desired_transcript:
+            desired_transcript = [self._empty_state]
         current_transcript = list(self._transcript.controls or [])
         if len(current_transcript) != len(desired_transcript) or any(
             current is not desired
@@ -404,147 +404,90 @@ class WorkbenchView:
         ):
             self._transcript.controls = desired_transcript
         self._sync_bar(tokens, state)
-        self._sync_model_menu(tokens, state)
+        self._sync_overlay_menu(tokens, state)
         self._sync_composer(tokens, state, width)
         self._sync_attachments(tokens, state)
         self._sync_completion(tokens, state)
 
-    def _sync_bar(self, tokens: Any, state: Any) -> None:
-        if state.approval is not None:
-            notice = state.approval
-            if notice.submitted is None:
-                content = panel_surfaces.bar_card(
-                    notice.view,
-                    chords=self.controller.action_keys,
+    def _inline_view_controls(self, tokens: Any) -> list[ft.Control]:
+        views = self.controller.inline_views(self.runtime)
+        signature = (
+            id(tokens),
+            self.state.code_theme,
+            tuple(
+                (
+                    item.kind,
+                    item.view.view,
+                    item.view.namespace,
+                    item.view.name,
+                    repr(item.view.data),
+                )
+                for item in views
+            ),
+        )
+        if signature != self._inline_signature:
+            self._inline_signature = signature
+            self._inline_controls = [
+                render_inline(
+                    item.view,
                     tokens=tokens,
-                    on_action=lambda value: self.controller.spawn(
-                        self.controller.answer_approval(self.runtime, value, notice.id)
-                    ),
+                    code_theme=self.state.code_theme,
                 )
-            else:
-                content = ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            ft.Row(
-                                controls=[
-                                    icons.glyph("warning", size=11, tokens=tokens),
-                                    ft.Text(
-                                        "APPROVAL",
-                                        size=11,
-                                        weight=ft.FontWeight.W_600,
-                                        color=tokens.warn,
-                                    ),
-                                ],
-                                spacing=5,
-                            ),
-                            ft.Text(
-                                notice.preview,
-                                font_family=_MONO,
-                                size=12,
-                                color=tokens.text_primary,
-                                selectable=True,
-                            ),
-                            ft.Text(t("已提交, 等待会话确认"), size=11.5, color=tokens.warn),
-                        ],
-                        spacing=6,
-                        tight=True,
-                    ),
-                    bgcolor=tokens.bg_raised,
-                    border=ft.Border.all(1, tokens.warn),
-                    border_radius=8,
-                    padding=10,
-                )
-            self._bar_box.content = content
-            self._bar_box.visible = True
+                for item in views
+            ]
+        return self._inline_controls
+
+    def _sync_bar(self, tokens: Any, state: Any) -> None:
+        del state
+        bars = self.controller.bar_views(self.runtime)
+        if not bars:
+            self._bar_box.visible = False
+            self._bar_box.content = None
             return
-        if state.bar is not None:
-            name, view = state.bar
-            self._bar_box.content = panel_surfaces.bar_card(
-                view,
-                chords=self.controller.action_keys,
+        controls = [
+            render_bar(
+                item.view,
                 tokens=tokens,
-                on_action=lambda value, panel=name: self.controller.spawn(
-                    self.controller.submit_panel(self.runtime, panel, value)
+                keys=self.controller.action_keys,
+                on_action=lambda action, item=item: self.controller.trigger_action(
+                    self.runtime, item, action
                 ),
             )
-            self._bar_box.visible = True
-            return
-        self._bar_box.visible = False
-        self._bar_box.content = None
+            for item in bars
+        ]
+        self._bar_box.content = ft.Column(controls=controls, spacing=8, tight=True)
+        self._bar_box.visible = True
 
-    def _sync_model_menu(self, tokens: Any, state: Any) -> None:
-        panel = state.panel
-        if panel is None or getattr(panel[1], "kind", "") != "options":
-            self._model_menu_box.visible = False
-            self._model_menu_box.content = None
+    def _sync_overlay_menu(self, tokens: Any, state: Any) -> None:
+        overlay = state.overlay
+        if overlay is None or overlay.view.component != "list":
+            self._overlay_menu_box.visible = False
+            self._overlay_menu_box.content = None
             return
-        panel_name, view = panel
-        options = tuple(getattr(view, "options", ()))
-        rows: list[ft.Control] = []
-        row_heights: list[int] = []
-        for option in options:
-            current = bool(getattr(option, "current", False))
-            hint = getattr(option, "hint", "")
-            text_controls: list[ft.Control] = [
-                ft.Text(
-                    option.label,
-                    size=12,
-                    weight=ft.FontWeight.W_600 if current else ft.FontWeight.W_400,
-                    color=tokens.accent if current else tokens.text_primary,
-                    overflow=ft.TextOverflow.ELLIPSIS,
-                )
-            ]
-            if hint:
-                text_controls.append(
-                    ft.Text(
-                        hint,
-                        size=10.5,
-                        color=tokens.text_secondary,
-                        overflow=ft.TextOverflow.ELLIPSIS,
-                    )
-                )
-            row_heights.append(44 if hint else 32)
-            rows.append(
-                ft.Container(
-                    content=ft.Row(
-                        controls=[
-                            ft.Container(
-                                content=icons.glyph("success", size=11, tokens=tokens)
-                                if current
-                                else None,
-                                width=16,
-                                alignment=ft.Alignment.CENTER,
-                            ),
-                            ft.Column(controls=text_controls, spacing=1, tight=True, expand=True),
-                        ],
-                        spacing=6,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    padding=ft.Padding.symmetric(horizontal=8, vertical=6),
-                    border_radius=6,
-                    bgcolor=ft.Colors.with_opacity(0.12, tokens.accent) if current else None,
-                    on_click=lambda _e, panel=panel_name, value=option.value: self._choose_option(
-                        panel, value
-                    ),
-                )
-            )
-        header_title = (
-            t("选择模型")
-            if panel_name == "model"
-            else (getattr(view, "title", "") or panel_name)
+        body = render_list(
+            overlay.view,
+            tokens=tokens,
+            keys=self.controller.action_keys,
+            search=state.overlay_search,
+            selected=state.overlay_selected,
+            on_row=lambda row, overlay=overlay: self.controller.trigger_action(
+                self.runtime,
+                overlay,
+                overlay.view.data.get("row_action") or {},
+                namespace=str(row.get("namespace", "")),
+                name=str(row.get("name", "")),
+            ),
+            on_action=lambda action, _kind=False, overlay=overlay: self.controller.trigger_action(
+                self.runtime, overlay, action, kind_level=True
+            ),
+            on_search=lambda text: self.controller.set_overlay_search(self.runtime, text),
         )
         header = ft.Row(
             controls=[
-                ft.Text(
-                    header_title,
-                    size=11.5,
-                    weight=ft.FontWeight.W_600,
-                    color=tokens.text_primary,
-                ),
                 ft.Container(expand=True),
                 widgets.icon_button(
                     "close",
-                    self._close_model_menu,
+                    self._close_overlay_menu,
                     tokens,
                     tooltip=t("关闭"),
                     size=12,
@@ -552,59 +495,28 @@ class WorkbenchView:
             ],
             spacing=6,
         )
-        options_height = min(
-            max(1, sum(row_heights) + 2 * max(0, len(row_heights) - 1)),
-            240,
-        )
-        options_column = ft.Column(
-            controls=rows,
-            spacing=2,
-            tight=True,
-            scroll=ft.ScrollMode.AUTO,
-            height=options_height,
-        )
-        self._model_menu_box.bgcolor = tokens.bg_pane
-        self._model_menu_box.border = ft.Border.all(1, tokens.line_subtle)
-        self._model_menu_box.border_radius = 8
-        self._model_menu_box.padding = 7
-        self._model_menu_box.content = ft.Column(
-            controls=[
-                header,
-                ft.Container(height=1, bgcolor=tokens.line_subtle),
-                options_column,
-            ],
+        self._overlay_menu_box.bgcolor = tokens.bg_pane
+        self._overlay_menu_box.border = ft.Border.all(1, tokens.line_subtle)
+        self._overlay_menu_box.border_radius = 8
+        self._overlay_menu_box.padding = 7
+        self._overlay_menu_box.content = ft.Column(
+            controls=[body, header],
             spacing=6,
             tight=True,
         )
-        self._model_menu_box.visible = True
+        self._overlay_menu_box.visible = True
 
     def _toggle_model_menu(self, _event: Any = None) -> None:
         state = self.state
-        panel = state.panel
-        if (
-            panel is not None
-            and panel[0] == "model"
-            and getattr(panel[1], "kind", "") == "options"
-        ):
-            self._close_model_menu()
+        if self._logical_overlay(state):
+            self._close_overlay_menu()
             return
         if self._locked(state):
             return
-        self.controller.spawn(self.controller.run_command("model", self.runtime))
+        self.controller.open_kind_surface(self.runtime, "Model")
 
-    def _close_model_menu(self) -> None:
-        state = self.state
-        if self._logical_panel(state):
-            state.panel = None
-            self.controller.notify()
-
-    def _choose_model(self, value: str) -> None:
-        self._choose_option("model", value)
-
-    def _choose_option(self, panel_name: str, value: str) -> None:
-        self.controller.spawn(
-            self.controller.submit_panel(self.runtime, panel_name, value)
-        )
+    def _close_overlay_menu(self) -> None:
+        self.controller.close_overlay(self.runtime)
 
     def _sync_composer(self, tokens: Any, state: Any, width: int = 880) -> None:
         locked = self._locked(state)
@@ -623,7 +535,7 @@ class WorkbenchView:
             top=8 if compact else 12,
             bottom=8 if compact else 10,
         )
-        menu_open = self._logical_panel(state)
+        menu_open = self._logical_overlay(state)
         self.editor.visible = not menu_open
         self.editor.disabled = locked
         self.attach_button.disabled = locked
@@ -652,7 +564,7 @@ class WorkbenchView:
             self.send_button.icon = icons.material("arrow_up")
             self.send_button.tooltip = "send"
             self.send_button.on_click = self.submit
-        model = state.model_label()
+        model = self.controller.model_label(self.runtime)
         if model == "no model selected":
             model = t("选择模型")
         if len(model) > 28:
@@ -667,11 +579,10 @@ class WorkbenchView:
         self.model_selector.border = ft.Border.all(
             1, tokens.accent if menu_open else tokens.line_subtle
         )
-        usage = state.usage_log
-        last_in = usage[-1][0] if usage else 0
-        window = getattr(state, "context_window", None)
-        if usage and isinstance(window, int) and not isinstance(window, bool) and window > 0:
-            fraction = max(0.0, min(1.0, last_in / window))
+        ratio = self.controller.usage_ratio(self.runtime)
+        has_usage = bool(self.controller.usage_lines(self.runtime))
+        if ratio is not None:
+            fraction = ratio
             ring_color = (
                 tokens.error
                 if fraction >= 0.9
@@ -679,7 +590,7 @@ class WorkbenchView:
                 if fraction >= 0.7
                 else tokens.accent
             )
-        elif usage:
+        elif has_usage:
             fraction = 0.0
             ring_color = tokens.accent
         else:
@@ -704,7 +615,7 @@ class WorkbenchView:
         self._usage_ring.value = fraction
         self._usage_ring.color = ring_color
         self._usage_ring.bgcolor = tokens.line_subtle
-        self._usage_dot.bgcolor = tokens.accent if usage else ft.Colors.TRANSPARENT
+        self._usage_dot.bgcolor = tokens.accent if has_usage else ft.Colors.TRANSPARENT
         self._sync_meta(tokens, width)
         if width >= 680:
             hint = t("Enter 发送 · Shift+Enter 换行 · / 命令 · @ 文件")
@@ -746,20 +657,16 @@ class WorkbenchView:
                     )
         self._meta_left.controls = controls
 
-    def _logical_panel(self, state: Any) -> bool:
-        """Whether an option panel is open; every options panel is a menu."""
-        panel = state.panel
-        return panel is not None and getattr(panel[1], "kind", "") == "options"
+    def _logical_overlay(self, state: Any) -> bool:
+        """Whether a list overlay is open as the composer's inline menu."""
+        overlay = state.overlay
+        return overlay is not None and overlay.view.component == "list"
 
     def _locked(self, state: Any) -> bool:
-        if state.approval is not None or state.bar is not None:
+        if self.controller.bar_views(self.runtime):
             return True
-        panel = state.panel
-        if panel is not None:
-            _name, view = panel
-            if getattr(view, "kind", "") != "options":
-                return True
-        return False
+        overlay = state.overlay
+        return overlay is not None and overlay.view.component != "list"
 
     def _typed_paths(self) -> list[str]:
         text = self.editor.value or ""
@@ -972,7 +879,9 @@ class WorkbenchView:
         if self._locked(state):
             self._clear_completion()
             return
-        commands = completion_candidates(value, state.commands)
+        commands = completion_candidates(
+            value, self.controller.command_catalog(self.runtime)
+        )
         if commands:
             self._completion_mode = "command"
             self._completion = commands[:12]
@@ -1125,8 +1034,8 @@ class WorkbenchView:
         addition = (text or "").strip()
         if not addition or self._locked(self.state):
             return False
-        if self._logical_panel(self.state):
-            self.state.panel = None
+        if self._logical_overlay(self.state):
+            self.controller.close_overlay(self.runtime)
         current = (self.editor.value or self.state.draft or "").strip()
         combined = f"{current}\n\n{addition}" if current else addition
         self.state.draft = combined
@@ -1190,18 +1099,22 @@ class WorkbenchView:
                 else:
                     self.controller.spawn(self.controller.open_session(self.runtime, argument))
                 return
-        if stripped == "/model":
+        kind_hints = {
+            "model": "Model",
+            "profile": "Profile",
+            "sessions": "Session",
+            "commands": "Command",
+        }
+        if stripped.startswith("/") and stripped[1:] in kind_hints:
             self._clear_input()
-            self.controller.spawn(self.controller.open_panel(self.runtime, "model", state.selection))
+            self.controller.open_kind_surface(
+                self.runtime, kind_hints[stripped[1:]]
+            )
             return
         if stripped == "/changes":
             self._clear_input()
-            self.controller.spawn(self.controller.open_workbench(self.runtime))
+            self.controller.open_workbench(self.runtime)
             self.controller.focus_changes(self.runtime)
-            return
-        if stripped == "/profile":
-            self._clear_input()
-            self.controller.spawn(self.controller.open_panel(self.runtime, "profile"))
             return
         if stripped == "/export" or stripped.startswith("/export "):
             self._clear_input()
@@ -1220,7 +1133,7 @@ class WorkbenchView:
         if text.startswith("/"):
             self._clear_input()
             self._remember(text)
-            self.controller.spawn(self.controller.send_line(self.runtime, text))
+            self.controller.spawn(self._submit_slash(text))
             self.controller.notify()
             return
         final_text = self._combined_text(text)
@@ -1234,8 +1147,16 @@ class WorkbenchView:
         self.controller.spawn(self.controller.submit_prompt(self.runtime, final_text, images))
         self.controller.notify()
 
+    async def _submit_slash(self, text: str) -> None:
+        name, _, arguments = text[1:].partition(" ")
+        if await self.controller.submit_command(
+            self.runtime, name.strip(), arguments.strip()
+        ):
+            return
+        await self.controller.send_line(self.runtime, text)
+
     def _stop_turn(self, event: Any = None) -> None:
-        self.controller.cancel(self.runtime)
+        self.controller.spawn(self.controller.cancel_turn(self.runtime))
 
     def _attach_images(self, event: Any = None) -> None:
         if self.on_pick_image is not None:
@@ -1401,43 +1322,17 @@ class WorkbenchView:
         self.controller.notify()
 
     def usage_tip_text(self) -> str:
-        """The context-usage tip shown by the ring tooltip and Ctrl+U."""
-        state = self.state
-        usage = state.usage_log
-        if not usage:
+        """The context-usage tip built from projected status views."""
+        lines = self.controller.usage_lines(self.runtime)
+        if not lines:
             return t("上下文用量\n尚无调用记录")
-        last_in, last_out = usage[-1]
-        window = getattr(state, "context_window", None)
-        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
-            fraction = max(0.0, min(1.0, last_in / window))
-            percent = round(fraction * 100)
-            head = t("上下文用量 · {percent}%", percent=percent)
-            current = t(
-                "当前上下文 {last_in:,} / {window:,}",
-                last_in=last_in,
-                window=window,
-            )
-        else:
-            head = t("上下文用量")
-            current = t("当前上下文 {last_in:,}", last_in=last_in)
-        total_in = sum(i for i, _ in usage)
-        total_out = sum(o for _, o in usage)
-        return "\n".join(
-            (
-                head,
-                current,
-                t(
-                    "最近输出 {last_out:,} · 累计 {calls} 次调用",
-                    last_out=last_out,
-                    calls=len(usage),
-                ),
-                t(
-                    "累计输入 {total_in:,} · 输出 {total_out:,}",
-                    total_in=total_in,
-                    total_out=total_out,
-                ),
-            )
+        ratio = self.controller.usage_ratio(self.runtime)
+        head = (
+            t("上下文用量 · {percent}%", percent=round(ratio * 100))
+            if ratio is not None
+            else t("上下文用量")
         )
+        return "\n".join((head, *lines))
 
     def open_usage(self) -> None:
         tip = self.usage_tip_text()
@@ -1480,13 +1375,11 @@ class WorkbenchView:
 
 
 def _header_status(state: Any, runtime_state: str) -> str:
-    if state.approval is not None:
-        if state.approval.submitted is not None:
-            return t("已提交 {elapsed}", elapsed=state.elapsed()).strip()
+    if runtime_state == "waiting":
         return t("待批准 {elapsed}", elapsed=state.elapsed()).strip()
     if runtime_state == "running":
-        text = state_text("running", state.tool, state.elapsed())
-        return text or t("运行中")
+        elapsed = state.elapsed()
+        return f"{t('运行中')} {elapsed}".strip()
     if runtime_state == "failed":
         return t("失败")
     if runtime_state == "exited":

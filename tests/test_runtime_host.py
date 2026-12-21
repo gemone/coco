@@ -28,7 +28,7 @@ class CapturingView:
 
     def configure(self, snapshot: Any) -> None:
         self.configured = snapshot
-        self.calls.append(("configure", (snapshot.selection, snapshot.open_panel)))
+        self.calls.append(("configure", (snapshot.selection, len(snapshot.definitions))))
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
@@ -86,12 +86,13 @@ async def test_local_runtime_host_starts_and_reports_a_snapshot(tmp_path, coco_h
 
     host = LocalRuntimeHost(factory)
     port = await host.create(_request(tmp_path, "local-1"))
+    assert not hasattr(port, "panel")
     snapshot = await port.start()
     assert snapshot.ref is not None
     assert snapshot.ref.runtime == "local-1"
     assert snapshot.ref.project is not None
     assert snapshot.ref.project.root == tmp_path
-    assert snapshot.open_panel == "model"
+    assert snapshot.definitions
     assert views and views[0].configured is snapshot
     await port.close()
     await host.close()
@@ -192,10 +193,11 @@ async def test_process_runtime_host_starts_the_daemon(tmp_path, coco_home):
     host = ProcessRuntimeHost(factory)
     port = await host.create(_request(tmp_path, "process-1"))
     try:
+        assert not hasattr(port, "panel")
         snapshot = await port.start()
         assert snapshot.ref is not None
         assert snapshot.ref.runtime == "process-1"
-        assert snapshot.open_panel == "model"
+        assert snapshot.definitions
         assert views and views[0].configured is snapshot
         await port.send("/model local/fast")
         await anyio.sleep(0.1)

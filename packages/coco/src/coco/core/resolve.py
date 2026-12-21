@@ -24,6 +24,11 @@ from coco.api.errors import (
 from coco.core import sections
 from coco.core.config import plugin_tables
 from coco.core.discovery import Discovered
+from coco.core.resources.definitions import (
+    LoadedPluginResources,
+    builtin_definitions,
+    load_plugin_resources,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +46,9 @@ class Plan:
     root: Path = field(default_factory=Path.cwd)
     project: ProjectRef | None = None
     runtime_id: str | None = None
+    #: Resources declared by the assembled plugins, loaded and statically
+    #: validated at plan time; builtins are added by the resource runtime.
+    resources: tuple[LoadedPluginResources, ...] = ()
 
 
 def names(values: Mapping[str, object] | Iterable[str]) -> str:
@@ -258,4 +266,35 @@ def solve(
     # raise is the point: the converted instances are built again where they
     # are handed out, never carried on the plan.
     sections.configs(order, tables)
-    return Plan(order=tuple(order), selected=selected, profile=profile, plugin_config=dict(tables))
+    resources = _load_resources(order)
+    return Plan(
+        order=tuple(order),
+        selected=selected,
+        profile=profile,
+        plugin_config=dict(tables),
+        resources=resources,
+    )
+
+
+def _load_resources(order: list[Discovered]) -> tuple[LoadedPluginResources, ...]:
+    """Load and validate every plugin's resource definitions and migrations.
+
+    Validation is static and happens here, before any setup: bad YAML, unknown
+    keys, schema/field errors, illegal scope/retention pairs, unknown bindings,
+    bad actions, immutable paths, malformed migration directories and duplicate
+    fully-qualified resource types all fail the plan.
+    """
+    loaded: list[LoadedPluginResources] = []
+    seen: dict[str, str] = {item.type: "core" for item in builtin_definitions()}
+    for entry in order:
+        resources = load_plugin_resources(entry)
+        for definition in resources.definitions:
+            owner = seen.get(definition.type)
+            if owner is not None:
+                raise ContractViolation(
+                    f"duplicate resource type {definition.type!r}: declared by "
+                    f"{owner!r} and {resources.owner!r}"
+                )
+            seen[definition.type] = resources.owner
+        loaded.append(resources)
+    return tuple(loaded)

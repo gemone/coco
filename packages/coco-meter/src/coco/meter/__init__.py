@@ -22,6 +22,12 @@ own model -- is never counted.
 The tally is process-cumulative, not per turn or per session: ``Model.complete``
 carries no conversation or turn identity, so the facade cannot split it
 faithfully. Turn-scoped exact counts are the loop's ``TurnSnapshot``.
+
+Read-only access for resource projection: ``usage_summary()`` returns the
+cumulative tally as a frozen snapshot whose fields match the ``SessionUsage``
+status projection, and ``usage_calls()`` returns one frozen entry per measured
+call for ``UsageRecord`` projection. Neither changes the tool report, the
+cumulative counts or the headroom semantics.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from __future__ import annotations
 import contextvars
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 import msgspec
@@ -61,6 +68,44 @@ class MeterConfig(Section, frozen=True):
     )
 
 
+@dataclass(frozen=True, slots=True)
+class UsageCall:
+    """One measured model call's usage, read-only.
+
+    ``call`` is the facade's 1-based returned-call index at the moment this
+    call returned. ``ts`` is the Unix epoch time when it returned. Calls that
+    reported no usage still advance ``call`` but produce no entry: there are
+    no token counts to attribute and no measured model to name.
+    """
+
+    call: int
+    model: str
+    input_tokens: int
+    output_tokens: int
+    ts: float
+
+
+@dataclass(frozen=True, slots=True)
+class UsageSummary:
+    """A read-only snapshot of the cumulative tally.
+
+    The fields mirror the ``SessionUsage`` status projection (minus the
+    session identity, which ``Model.complete`` does not carry). ``model`` is
+    the most recent measured call's wire id; ``last_input_tokens``,
+    ``peak_input_tokens``, ``context_window`` and ``headroom_tokens`` are for
+    that model, with ``None`` meaning unknown.
+    """
+
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    last_input_tokens: int | None
+    peak_input_tokens: int | None
+    model: str
+    context_window: int | None
+    headroom_tokens: int | None
+
+
 class MeterModel(FacadePlugin):
     """``Model`` adapter: the real one, with a running token tally beside it.
 
@@ -84,6 +129,8 @@ class MeterModel(FacadePlugin):
         #: only comparable within one model.
         self._peaks: dict[str, int] = {}
         self._lasts: dict[str, int] = {}
+        #: The per-call ledger behind :meth:`usage_calls`, in call order.
+        self._ledger: list[UsageCall] = []
         #: Re-entry guard for a facade cycle (``meter -> meter`` or a loop
         #: between two facades). Per call chain, so concurrent calls in other
         #: tasks are unaffected.
@@ -152,22 +199,61 @@ class MeterModel(FacadePlugin):
         self._output_tokens += output_tokens
         self._lasts[spec.id] = input_tokens
         self._peaks[spec.id] = max(self._peaks.get(spec.id, 0), input_tokens)
+        self._ledger.append(
+            UsageCall(
+                call=self._calls,
+                model=spec.id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                ts=time.time(),
+            )
+        )
 
-    def report(self) -> str:
-        """The tally as one line per value, for the tool's result."""
+    def usage_summary(self) -> UsageSummary:
+        """Read-only snapshot of the cumulative tally, for resource projection.
+
+        It reports the same values as :meth:`report` without parsing text; the
+        cumulative counts and headroom semantics are identical.
+        """
         window = self._cfg.windows.get(self._model) if self._model else None
         peak = self._peaks.get(self._model)
         last = self._lasts.get(self._model)
         headroom = None if window is None or peak is None else window - peak
+        return UsageSummary(
+            calls=self._calls,
+            input_tokens=self._input_tokens,
+            output_tokens=self._output_tokens,
+            last_input_tokens=last,
+            peak_input_tokens=peak,
+            model=self._model,
+            context_window=window,
+            headroom_tokens=headroom,
+        )
+
+    def usage_calls(self) -> tuple[UsageCall, ...]:
+        """Read-only per-call ledger, in call order.
+
+        Useful for projecting one ``UsageRecord`` per measured call. Calls
+        without reported usage produce no entry; they still advance ``call``.
+        """
+        return tuple(self._ledger)
+
+    def report(self) -> str:
+        """The tally as one line per value, for the tool's result."""
+        summary = self.usage_summary()
+        last = summary.last_input_tokens
+        peak = summary.peak_input_tokens
+        window = summary.context_window
+        headroom = summary.headroom_tokens
         return "\n".join(
             [
-                f"calls: {self._calls}",
-                f"input_tokens: {self._input_tokens}",
-                f"output_tokens: {self._output_tokens}",
+                f"calls: {summary.calls}",
+                f"input_tokens: {summary.input_tokens}",
+                f"output_tokens: {summary.output_tokens}",
                 f"last_input_tokens: {'unknown' if last is None else last}",
                 f"peak_input_tokens: {'unknown' if peak is None else peak}",
                 f"elapsed_seconds: {time.monotonic() - self._started:.3f}",
-                f"model: {self._model or '(none)'}",
+                f"model: {summary.model or '(none)'}",
                 f"context_window: {'unknown' if window is None else window}",
                 f"headroom_tokens: {'unknown' if headroom is None else headroom}",
             ]

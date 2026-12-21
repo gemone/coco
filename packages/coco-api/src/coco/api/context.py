@@ -5,14 +5,28 @@ which owns the capability table, the hook registry and the ownership ledger.
 Runtime owns the task group and the setup / teardown sequence around it.
 """
 
+from __future__ import annotations
+
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, overload
 
 import pluggy
 from coco.api.assembly import ProjectRef
 from coco.api.config import Section
 from coco.api.models import Event
+
+if TYPE_CHECKING:
+    from coco.api.resources import (
+        IntentReply,
+        Resource,
+        ResourceApi,
+        ResourceController,
+        ResourceDefinition,
+        ResourceEvent,
+        ResourceIntent,
+        ResourceWatch,
+    )
 
 T = TypeVar("T")
 SectionT = TypeVar("SectionT", bound=Section)
@@ -249,4 +263,81 @@ class Context(Protocol):
         file raises ``ConfigError``; a file that exists but cannot be read
         raises the OS error -- coco cannot name that problem for you.
         """
+        ...
+
+    # --- resource layer ------------------------------------------------------
+
+    @property
+    def resources(self) -> ResourceApi:
+        """The core resource interface: definitions, list/watch, intents."""
+        ...
+
+    def register_resource_controller(self, kind: str, controller: ResourceController) -> None:
+        """Register the controller for a declared resource kind during setup.
+
+        ``kind`` is the local kind declared in one of this plugin's resource
+        files (or the fully qualified ``<plugin-key>/<Kind>``). Definitions and
+        controllers correspond one-to-one; registration is charged to the
+        plugin being set up and revoked on disposal.
+        """
+        ...
+
+    def resource_definitions(self) -> tuple[ResourceDefinition, ...]:
+        """Every active resource definition, in plan/owner order."""
+        ...
+
+    def resource_definition(self, kind: str) -> ResourceDefinition | None:
+        """One active definition by fully qualified type."""
+        ...
+
+    def list_resources(
+        self,
+        kind: str | None = None,
+        namespace: str = "",
+        since: int | None = None,
+    ) -> tuple[tuple[Resource, ...], int]:
+        """An instance snapshot and the current global resource version.
+
+        With ``since`` set, only instances changed after that version are
+        returned, so a reconnect can resume after a previous watch cursor.
+        """
+        ...
+
+    def request_resource_reconcile(
+        self, kind: str, namespace: str = "", name: str = ""
+    ) -> None:
+        """Request a reconcile for one existing resource without changing spec.
+
+        Used by domain-driven projection controllers to refresh status after
+        state changes outside the resource store. Generation and resourceVersion
+        stay unchanged and no event is emitted; unknown kinds/resources,
+        missing controllers and an unstarted or closed runtime are ignored.
+        """
+        ...
+
+    def watch_resources(
+        self,
+        handler: Callable[[ResourceEvent], None],
+        *,
+        since: int = 0,
+        kind: str | None = None,
+        namespace: str = "",
+    ) -> ResourceWatch:
+        """Stream committed resource deltas in resource-version order."""
+        ...
+
+    async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+        """Validate, route and answer one resource intent."""
+        ...
+
+    async def set_resource_session(self, namespace: str | None) -> None:
+        """Make ``namespace`` the active session for session-scoped resources.
+
+        Entering loads that session's persisted rows; leaving unloads them from
+        the active cache and watch stream. ``None`` leaves the session scope.
+        """
+        ...
+
+    async def purge_resource_namespace(self, namespace: str) -> None:
+        """Delete every session-retention row in ``namespace`` and broadcast it."""
         ...

@@ -23,6 +23,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import TurnSnapshot, TurnSpec, TurnVerdict, hookimpl
 from coco.api.plugin import Plugin
+from coco.api.resources import ResourceIntent
 
 #: One corrective message covers every trigger: the point is to change course,
 #: not to explain which counter crossed its line.
@@ -92,6 +93,46 @@ class WorkGuardConfig(Section, frozen=True):
     min_stop_rounds: Annotated[int, msgspec.Meta(ge=0)] = 12
 
 
+_STATUS_ID = "work-guard"
+
+
+async def _publish_status(ctx: Context, enabled: bool) -> None:
+    """Contribute the guard's status as a generic status item."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "id": _STATUS_ID,
+        "label": "work-guard",
+        "value": "on" if enabled else "off",
+        "tone": "accent" if enabled else "muted",
+        "slot": "badge",
+        "order": 11,
+    }
+    try:
+        reply = await apply(
+            ResourceIntent(
+                op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
+            )
+        )
+        if reply.ok:
+            return
+        api = getattr(ctx, "resources", None)
+        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
+        if current is not None and dict(current.spec) != spec:
+            await apply(
+                ResourceIntent(
+                    op="patch",
+                    kind="core/StatusItem",
+                    name=_STATUS_ID,
+                    spec=spec,
+                    resource_version=current.metadata.resource_version,
+                )
+            )
+    except Exception:
+        return
+
+
 class WorkGuard(Plugin):
     """Nudges a stalled turn once, then stops it if the stall persists.
 
@@ -115,6 +156,7 @@ class WorkGuard(Plugin):
         ctx.register_hookspecs(TurnSpec)
         ctx.register_hooks(self)
         self._cfg = ctx.config(WorkGuardConfig)
+        await _publish_status(ctx, self._cfg.enabled)
 
     @hookimpl
     def turn_guard(self, snapshot: TurnSnapshot) -> TurnVerdict | None:

@@ -1,0 +1,36 @@
+kind: ToolCall
+scope: session
+retention: ephemeral
+spec:
+  session: {type: text, default: ""}
+  call: {type: text, default: ""}
+  tool: {type: text, default: ""}
+  args: {type: mapping, default: {}}
+immutable: [session, call, tool]
+status:
+  phase:
+    type: enum
+    values: [running, succeeded, failed, denied, interrupted]
+    default: running
+  headline: {type: text, default: ""}
+  meta: {type: text, default: ""}
+  detail: {type: text, default: ""}
+  body: {type: nodes, default: []}
+  failed: {type: bool, default: false}
+  duration: {type: float, nullable: true, default: null}
+  syntax: {type: text, default: ""}
+views:
+  inline:
+    surface: inline
+    component: inline
+    role: tool
+    tone: neutral
+    headline: "{status.headline}"
+    meta: "{status.meta}"
+    detail: "{status.detail}"
+    body: "{status.body}"
+    format: nodes
+    failed: "{status.failed}"
+    duration: "{status.duration}"
+    syntax: "{status.syntax}"
+actions: {}

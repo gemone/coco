@@ -113,14 +113,27 @@ async def run_session(
                         await drive(ctx)
                     await bus.drain()
                 finally:
-                    for problem in await assembler.rollback():
+                    problems: list[str] = []
+                    try:
+                        problems.extend(await assembler.rollback())
+                    finally:
+                        try:
+                            problems.extend(await ctx.dispose("journal"))
+                        finally:
+                            # The resource runtime is not owned by any plugin:
+                            # its workers, poller and store close here, after
+                            # dispose broadcast its deletion events and before
+                            # the bus is closed so those events can settle.
+                            await ctx.shutdown_resources()
+                    for problem in problems:
                         print(f"coco: {problem}")
-                    await ctx.dispose("journal")
-                    # Backstop, not bookkeeping: rollback already cancels every
-                    # plugin's task scope, and nothing else may start tasks here --
-                    # this guarantees the group still unwinds if that invariant is
-                    # ever broken by a future change.
-                    tg.cancel_scope.cancel()
+            # Backstop, not bookkeeping: rollback already cancels every plugin's
+            # task scope and shutdown_resources stops the resource runtime, and
+            # nothing else may start tasks here -- this guarantees the group
+            # still unwinds if that invariant is ever broken by a future change.
+            # It runs after the bus context exits so an in-flight settle can
+            # complete without cancellation corrupting the bus's own task group.
+            tg.cancel_scope.cancel()
     except BaseExceptionGroup as group:
         # The nursery wraps everything; a CocoError from inside is the session
         # reporting its own failure, and the driver's except CocoError only

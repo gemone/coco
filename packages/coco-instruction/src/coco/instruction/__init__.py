@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
+import anyio
 import msgspec
 
 from coco.api.config import Section
@@ -36,6 +37,7 @@ from coco.api.hooks import RoundCall, SystemSpec, TurnNotesSpec, hookimpl
 from coco.api.models import Event, EventKind, Session
 from coco.api.plugin import Plugin
 from coco.api.provider import ModelSpec
+from coco.api.resources import ResourceIntent
 from coco.api.yaml import YAMLTextError, loads
 
 #: What precedes the files, so the model knows how to read them.
@@ -323,6 +325,64 @@ def _any(name: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
 
 
+#: The generic status item this plugin contributes.
+_STATUS_ID = "instruction"
+
+
+async def _settle(ctx: Context, kind: str, name: str) -> None:
+    """Wait for the builtin controller's status write to land before setup ends.
+
+    An assembly with a task group reconciles asynchronously; settling here
+    keeps status-item writes from racing a subscriber registered right after
+    setup.
+    """
+    api = getattr(ctx, "resources", None)
+    if api is None:
+        return
+    for _ in range(100):
+        resource = api.get(kind, "", name)
+        if resource is not None and dict(resource.status) == dict(resource.spec):
+            # Let the bus dispatch the resource events with no subscriber yet
+            # attached, so setup leaves no stray event for the first subscriber.
+            await anyio.sleep(0.01)
+            return
+        await anyio.sleep(0.005)
+
+
+async def _publish_status(ctx: Context) -> None:
+    """Contribute this plugin's status item through the resource API."""
+    apply = getattr(ctx, "apply_resource_intent", None)
+    if apply is None:
+        return
+    spec = {
+        "id": _STATUS_ID,
+        "label": "instruction",
+        "value": "on",
+        "tone": "accent",
+        "slot": "badge",
+        "order": 15,
+    }
+    reply = await apply(
+        ResourceIntent(
+            op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
+        )
+    )
+    if not reply.ok:
+        api = getattr(ctx, "resources", None)
+        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
+        if current is not None and dict(current.spec) != spec:
+            await apply(
+                ResourceIntent(
+                    op="patch",
+                    kind="core/StatusItem",
+                    name=_STATUS_ID,
+                    spec=spec,
+                    resource_version=current.metadata.resource_version,
+                )
+            )
+    await _settle(ctx, "core/StatusItem", _STATUS_ID)
+
+
 class Instructions(Plugin):
     """Collects the guidance files and injects them: standing, armed or once.
 
@@ -357,6 +417,7 @@ class Instructions(Plugin):
         self._cfg = ctx.config(InstructionConfig)
         self._ctx = ctx
         self._config_dir = ctx.config_home()
+        await _publish_status(ctx)
 
     @hookimpl
     def system_context(self, root: Path, session: Session, spec: ModelSpec) -> str | None:

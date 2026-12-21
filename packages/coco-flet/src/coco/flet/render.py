@@ -2,24 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import contextlib
 from typing import Any
 
 import flet as ft
-from coco.flet import icons
+from coco.agent.front_kernel import action_hint, node_fallback_text, tone_of
+from coco.flet import icons, widgets
 from coco.api.ui import (
-    PanelAction,
     UiCapabilities,
     UiCode,
     UiDiff,
     UiImage,
-    UiNode,
     UiText,
-    UiTone,
-    tool_view_nodes,
 )
-from coco.agent.present import action_label
 
 #: What the desktop front can render.
 GUI_CAPABILITIES = UiCapabilities(
@@ -29,7 +25,7 @@ GUI_CAPABILITIES = UiCapabilities(
     modal=True,
 )
 
-TONE_COLORS: dict[UiTone, Any] = {
+TONE_COLORS: dict[str, Any] = {
     "neutral": ft.Colors.ON_SURFACE,
     "accent": ft.Colors.PRIMARY,
     "success": ft.Colors.TERTIARY,
@@ -58,7 +54,7 @@ def _active_tokens(tokens: Any | None = None) -> Any:
     return theme.DARK
 
 
-def tone_color(tone: UiTone, fallback: Any = ft.Colors.ON_SURFACE) -> Any:
+def tone_color(tone: str, fallback: Any = ft.Colors.ON_SURFACE) -> Any:
     return TONE_COLORS.get(tone, fallback)
 
 
@@ -388,59 +384,49 @@ def image_block(path: str, alt: str = "", mime: str = "") -> ft.Control:
     )
 
 
-def node_control(node: UiNode, *, code_theme: str = "auto") -> ft.Control:
-    """One metadata node as a Flet control."""
+def node_control(node: Any, *, code_theme: str = "auto") -> ft.Control:
+    """One metadata node as a Flet control; unknown nodes degrade to plain text."""
     if isinstance(node, UiCode):
         return code_block(node.text, node.language, code_theme=code_theme)
     if isinstance(node, UiDiff):
         return diff_block(node.patch, node.path)
     if isinstance(node, UiImage):
         return image_block(node.path, node.alt, node.mime)
-    if node.format == "markdown":
-        return markdown(node.text, code_theme=code_theme)
+    if isinstance(node, UiText):
+        if node.format == "markdown":
+            return markdown(node.text, code_theme=code_theme)
+        return ft.Text(
+            node.text,
+            selectable=True,
+            color=tone_color(node.tone),
+        )
     return ft.Text(
-        node.text,
+        node_fallback_text(node),
         selectable=True,
-        color=tone_color(node.tone),
+        color=tone_color(tone_of(node)),
     )
 
 
-def tool_body_controls(
-    view: Any,
-    *,
-    code_theme: str = "auto",
-) -> list[ft.Control] | None:
-    """The expanded body controls for a ToolView with content nodes; None
-    means the view carried no content and the legacy body path applies."""
-    content = getattr(view, "content", ())
-    if not content:
-        return None
-    nodes = tool_view_nodes(view, GUI_CAPABILITIES)
-    if not nodes:
-        return None
-    return [node_control(node, code_theme=code_theme) for node in nodes]
-
-
 def action_button(
-    action: PanelAction,
+    action: Mapping[str, Any],
     *,
-    chords: dict[str, str],
-    on_click: Callable[[PanelAction], None],
+    chords: Mapping[str, str],
+    tokens: Any = None,
+    on_click: Callable[[Mapping[str, Any]], None],
+    compact: bool = True,
 ) -> ft.Control:
-    """A bar action button: label, key hint and semantic tone."""
-    color = tone_color(action.tone)
-    label = action_label(action, chords)
-    return ft.OutlinedButton(
-        content=ft.Text(label, color=color, size=11.5, weight=ft.FontWeight.W_500),
-        style=ft.ButtonStyle(
-            color=color,
-            side=ft.BorderSide(1, ft.Colors.with_opacity(0.35, color)),
-            shape=ft.RoundedRectangleBorder(radius=5),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-            elevation=0,
-            overlay_color=ft.Colors.with_opacity(0.10, color),
-        ),
-        on_click=lambda _e: on_click(action),
+    """A generic view action button: label, key hint and semantic tone."""
+    colors = tokens if tokens is not None else _active_tokens()
+    tone = str(action.get("tone") or "neutral")
+    color = tone_color(tone)
+    label = action_hint(action, chords)
+    return widgets.flat_button(
+        label,
+        lambda: on_click(action),
+        colors,
+        primary=tone in ("success", "accent"),
+        danger=tone == "error",
+        compact=compact,
     )
 
 
@@ -457,5 +443,4 @@ __all__ = [
     "set_theme_tokens",
     "style_markdown",
     "tone_color",
-    "tool_body_controls",
 ]

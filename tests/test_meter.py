@@ -16,7 +16,7 @@ from coco.api.errors import ConfigError, PluginSetupError
 from coco.api.models import Message, Session
 from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
-from coco.meter import MeterModel
+from coco.meter import MeterModel, UsageCall, UsageSummary
 
 from conftest import assembly, discovered, plan_from
 
@@ -242,3 +242,102 @@ async def test_the_facade_passes_the_resolved_spec_through_untouched():
         await model.complete([Message.human("hi")], spec=spec)
 
     assert FakeModel.specs == [spec]
+
+
+async def test_usage_summary_mirrors_the_report():
+    """The read-only summary carries the same values as the tool report, so a
+    resource projection never has to parse text."""
+    async with meter(
+        used(Message.agent("one"), input_tokens=40, output_tokens=2),
+        Message.agent("bare"),
+        used(Message.agent("two"), input_tokens=15, output_tokens=5),
+        windows={"m1": 100, "m2": 50},
+    ) as (ctx, model):
+        await model.complete([], spec=ModelSpec(id="m1"))
+        await model.complete([], spec=ModelSpec(id="m2"))
+        await model.complete([], spec=ModelSpec(id="m2"))
+        report = await tool(ctx).run({})
+        summary = model.usage_summary()
+
+    assert summary == UsageSummary(
+        calls=3,
+        input_tokens=55,
+        output_tokens=7,
+        last_input_tokens=15,
+        peak_input_tokens=15,
+        model="m2",
+        context_window=50,
+        headroom_tokens=35,
+    )
+    assert value(report, "calls") == str(summary.calls)
+    assert value(report, "input_tokens") == str(summary.input_tokens)
+    assert value(report, "output_tokens") == str(summary.output_tokens)
+    assert value(report, "last_input_tokens") == str(summary.last_input_tokens)
+    assert value(report, "peak_input_tokens") == str(summary.peak_input_tokens)
+    assert value(report, "model") == summary.model
+    assert value(report, "context_window") == str(summary.context_window)
+    assert value(report, "headroom_tokens") == str(summary.headroom_tokens)
+
+
+async def test_usage_summary_before_any_call_reports_unknown_values():
+    """An untouched meter projects an empty tally with unknown model values."""
+    async with meter() as (_ctx, model):
+        summary = model.usage_summary()
+        calls = model.usage_calls()
+
+    assert summary == UsageSummary(
+        calls=0,
+        input_tokens=0,
+        output_tokens=0,
+        last_input_tokens=None,
+        peak_input_tokens=None,
+        model="",
+        context_window=None,
+        headroom_tokens=None,
+    )
+    assert calls == ()
+
+
+async def test_usage_calls_keep_one_read_only_entry_per_measured_call():
+    """The per-call ledger keeps measured calls in order with their model,
+    counts and timestamp; usage-less calls advance the call index but add no
+    entry, and an earlier snapshot does not change when later calls arrive."""
+    async with meter(
+        used(Message.agent("one"), input_tokens=10, output_tokens=3),
+        Message.agent("bare"),
+        used(Message.agent("two"), input_tokens=25, output_tokens=7),
+    ) as (_ctx, model):
+        await model.complete([], spec=ModelSpec(id="m1"))
+        first = model.usage_calls()
+        await model.complete([], spec=ModelSpec(id="m2"))
+        await model.complete([], spec=ModelSpec(id="m2"))
+        calls = model.usage_calls()
+
+    assert len(first) == 1
+    assert isinstance(first[0], UsageCall)
+    assert first[0].call == 1
+    assert first[0].model == "m1"
+    assert first[0].input_tokens == 10
+    assert first[0].output_tokens == 3
+    assert first[0].ts > 0
+    assert [(entry.call, entry.model) for entry in calls] == [(1, "m1"), (3, "m2")]
+    assert [(entry.input_tokens, entry.output_tokens) for entry in calls] == [
+        (10, 3),
+        (25, 7),
+    ]
+    assert all(entry.ts > 0 for entry in calls)
+
+
+async def test_disabled_records_no_per_call_entries():
+    """``enabled: false`` records neither totals nor per-call ledger entries."""
+    async with meter(
+        used(Message.agent("one"), input_tokens=10, output_tokens=3),
+        enabled=False,
+    ) as (_ctx, model):
+        await model.complete([], spec=ModelSpec(id="m1"))
+        calls = model.usage_calls()
+        summary = model.usage_summary()
+
+    assert calls == ()
+    assert summary.calls == 0
+    assert summary.input_tokens == 0

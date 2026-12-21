@@ -16,7 +16,9 @@ from typing import Annotated, Any, Literal
 
 import anyio
 
-from coco.agent.capabilities import Gate, Loop, Toolset
+from coco.agent.capabilities import ApprovalSeat, Loop, ResourceFront, Toolset
+from coco.agent.resources import AgentProjection
+from coco.agent.resources.catalog import CatalogProjection
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
@@ -36,6 +38,7 @@ from coco.api.models import Event, EventKind, Message, Provenance, Session, Tool
 from coco.api.shells import SEPARATORS, TOKEN_BREAKS, family, invoked_views, shell_name
 from coco.api.plugin import Plugin
 from coco.api.provider import (
+    Delta,
     DeltaCoalescer,
     DeltaSink,
     Model,
@@ -1151,6 +1154,15 @@ def _check_registered(message: object) -> None:
         )
 
 
+def _parsed_arguments(call: ToolCall) -> dict[str, Any]:
+    """The call's arguments as a mapping, empty when they do not parse."""
+    try:
+        parsed = json.loads(call.arguments)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 class AgentLoop(Plugin, Loop):
     """Provides ``Loop`` as ``"simple"``: events, model calls, tool rounds.
 
@@ -1189,6 +1201,7 @@ class AgentLoop(Plugin, Loop):
 
     provides = ((Loop, "simple"), (Toolset, "simple"))
     config_spec = LoopConfig
+    resource_files = ("resources/*.yaml",)
 
     def __init__(self) -> None:
         self._max_rounds = 40
@@ -1208,6 +1221,13 @@ class AgentLoop(Plugin, Loop):
         self._call_timeout = 0.0
         self._call_timeout_retries = 0
         self._reply_tool_calls = _REPLY_TOOL_CAP
+        #: The resource projection registered for this assembly, if any.
+        self._projection: AgentProjection | None = None
+        #: The catalog resource projection (Model/Provider/Profile/Command).
+        self._catalog: CatalogProjection | None = None
+        #: Tools the operator approved with ``always`` in this process,
+        #: keyed by session and tool name.
+        self._always: set[tuple[str, str]] = set()
 
     async def setup(self, ctx: Context) -> None:
         ctx.provide(Loop, "simple", self)
@@ -1240,6 +1260,63 @@ class AgentLoop(Plugin, Loop):
         self._call_timeout = cfg.call_timeout_seconds
         self._call_timeout_retries = cfg.call_timeout_retries
         self._reply_tool_calls = cfg.reply_tool_calls
+        self._always = set()
+        owner = ctx.plugin or "agent-loop"
+        projection = AgentProjection(ctx, owner)
+        for kind, controller in projection.controllers().items():
+            ctx.register_resource_controller(kind, controller)
+        self._projection = projection
+        catalog = CatalogProjection(ctx, owner)
+        for kind, controller in catalog.controllers().items():
+            ctx.register_resource_controller(kind, controller)
+        self._catalog = catalog
+
+        async def clear_deleted_session(event: Event) -> None:
+            session_id = str((event.detail or {}).get("id", "") or "")
+            if session_id:
+                projection.reset_session(session_id)
+
+        async def clear_deleted_resource(event: Event) -> None:
+            detail = event.detail or {}
+            namespace = str(detail.get("namespace", "") or "")
+            kind = str(detail.get("kind", "") or "")
+            projected = {
+                projection.kind[name]
+                for name in (
+                    "Turn",
+                    "Approval",
+                    "ToolCall",
+                    "Change",
+                    "SessionUsage",
+                    "UsageRecord",
+                )
+            }
+            if namespace and kind in projected:
+                projection.reset_session(namespace)
+
+        with contextlib.suppress(Exception):
+            ctx.subscribe(
+                clear_deleted_session,
+                kinds=("sessions.deleted",),
+                name="agent-projection-cleanup",
+            )
+            ctx.subscribe(
+                clear_deleted_resource,
+                kinds=(EventKind.RESOURCE_DELETED,),
+                name="agent-projection-resource-cleanup",
+            )
+
+        async def project_catalog() -> None:
+            while ctx.try_select(ResourceFront, "ui") is None:
+                await anyio.sleep(0.02)
+            with contextlib.suppress(Exception):
+                await catalog.sync()
+
+        coro = project_catalog()
+        try:
+            ctx.task(coro)
+        except Exception:
+            coro.close()
 
     @property
     def finish_retries(self) -> int:
@@ -1271,8 +1348,73 @@ class AgentLoop(Plugin, Loop):
         """
         return self._command_verdict(command)
 
+    def set_usage_context(
+        self, session_id: str, context_window: int | None
+    ) -> None:
+        """Record the selected model's context window on the session usage.
+
+        The driver calls this when a model selection changes or a session is
+        activated; ``None``/0 means the model declares no window.
+        """
+        projection = self._projection
+        if projection is None:
+            return
+        window = 0 if context_window is None else max(0, int(context_window))
+        projection.set_usage_context(session_id, window)
+
+    def _usage_context_window(
+        self,
+        ctx: Context,
+        session: Session,
+        spec: ModelSpec,
+        explicit: int | None,
+    ) -> int:
+        """The context window for this turn: explicit argument, else the
+        projected ``Model`` resource's ``spec.meta.context_window``."""
+        if explicit is not None:
+            return max(0, int(explicit))
+        resources = getattr(ctx, "resources", None)
+        catalog = getattr(self, "_catalog", None)
+        if resources is None or catalog is None:
+            return 0
+        model_kind = catalog.kind.get("Model")
+        if not model_kind:
+            return 0
+        try:
+            rows, _ = resources.list(model_kind, namespace="")
+        except Exception:
+            return 0
+        candidate = None
+        if session.model:
+            candidate = next(
+                (row for row in rows if row.metadata.name == session.model), None
+            )
+        if candidate is None and spec.id:
+            matches = [
+                row
+                for row in rows
+                if str(row.spec.get("wire_id", "")) == spec.id
+            ]
+            if len(matches) == 1:
+                candidate = matches[0]
+        if candidate is None:
+            return 0
+        meta = candidate.spec.get("meta")
+        if not isinstance(meta, Mapping):
+            return 0
+        value = meta.get("context_window")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return 0
+
     async def run_turn(
-        self, ctx: Context, session: Session, *, model: Model, spec: ModelSpec
+        self,
+        ctx: Context,
+        session: Session,
+        *,
+        model: Model,
+        spec: ModelSpec,
+        context_window: int | None = None,
     ) -> None:
         """One turn: model calls and tool rounds until a plain reply.
 
@@ -1332,6 +1474,8 @@ class AgentLoop(Plugin, Loop):
         token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
         batch = _Batch()
         finished = False
+        projection = self._projection
+        pending_usage: list[tuple[str, int, int, float]] = []
         try:
             self._register_history(ctx, session, spec)
             spec = self._system(ctx, session, spec)
@@ -1341,6 +1485,13 @@ class AgentLoop(Plugin, Loop):
                     detail={"session": session.id, "model": spec.id},
                 )
             )
+            if projection is not None:
+                with contextlib.suppress(Exception):
+                    await projection.begin_turn(ctx, session, turn, spec.id)
+                projection.set_usage_context(
+                    session.id,
+                    self._usage_context_window(ctx, session, spec, context_window),
+                )
             rounds = 0
             # The incomplete-reply retries, bounded per attempt pair: every
             # committed round re-arms the budget, so one unusable reply late
@@ -1380,6 +1531,10 @@ class AgentLoop(Plugin, Loop):
             def count_model_call() -> None:
                 nonlocal model_calls
                 model_calls += 1
+                if projection is not None:
+                    projection.turn_state(
+                        session.id, counts=(rounds, model_calls, tool_calls)
+                    )
 
             def add_usage(message: Message) -> None:
                 """Sum one returned call's accounting; a call reporting none
@@ -1389,6 +1544,33 @@ class AgentLoop(Plugin, Loop):
                 if message.usage:
                     input_tokens += int(message.usage.get("input_tokens", 0))
                     output_tokens += int(message.usage.get("output_tokens", 0))
+                    pending_usage.append(
+                        (
+                            spec.id,
+                            int(message.usage.get("input_tokens", 0)),
+                            int(message.usage.get("output_tokens", 0)),
+                            time.time(),
+                        )
+                    )
+
+            async def flush_usage() -> None:
+                if projection is None:
+                    pending_usage.clear()
+                    return
+                while pending_usage:
+                    model_id, call_in, call_out, stamp = pending_usage.pop(0)
+                    with contextlib.suppress(Exception):
+                        await projection.record_usage(
+                            ctx, session, model_id, call_in, call_out, stamp
+                        )
+
+            def make_feed(target: DeltaCoalescer) -> DeltaSink:
+                def feed(delta: Delta) -> None:
+                    target.feed(delta)
+                    if projection is not None:
+                        projection.turn_state(session.id, state="streaming")
+
+                return feed
 
             while True:
                 tools = self._toolset(ctx, session, spec)
@@ -1414,10 +1596,11 @@ class AgentLoop(Plugin, Loop):
                         outgoing,
                         spec=spec,
                         tools=tools,
-                        on_delta=sink.feed,
+                        on_delta=make_feed(sink),
                         on_call=count_model_call,
                     )
                     add_usage(reply)
+                    await flush_usage()
                     pending_nudge = ""
                     sink.flush()
                     # The incomplete-reply guard: a tool-less reply that came
@@ -1458,6 +1641,13 @@ class AgentLoop(Plugin, Loop):
                                 detail={"reason": reason, "attempt": str(retries)},
                             )
                         )
+                        if projection is not None:
+                            projection.turn_state(
+                                session.id,
+                                state="retrying",
+                                retry_reason=reason,
+                                retry_attempt=retries,
+                            )
                         sink = DeltaCoalescer(ctx)
                         reply = await self._complete(
                             ctx,
@@ -1465,10 +1655,11 @@ class AgentLoop(Plugin, Loop):
                             [*base.messages, correction],
                             spec=spec,
                             tools=tools,
-                            on_delta=sink.feed,
+                            on_delta=make_feed(sink),
                             on_call=count_model_call,
                         )
                         add_usage(reply)
+                        await flush_usage()
                         sink.flush()
                         reason, reply = _classified(reply, sink.reasoning)
                     if reason is not None:
@@ -1517,6 +1708,13 @@ class AgentLoop(Plugin, Loop):
                                 detail={"reason": reason, "attempt": "1"},
                             )
                         )
+                        if projection is not None:
+                            projection.turn_state(
+                                session.id,
+                                state="retrying",
+                                retry_reason=reason,
+                                retry_attempt=1,
+                            )
                         base = session.fork()
                         retry_sink = DeltaCoalescer(ctx)
                         retry_reply = await self._complete(
@@ -1525,10 +1723,11 @@ class AgentLoop(Plugin, Loop):
                             [*base.messages, Message.human(_FINAL_ANSWER_NUDGE)],
                             spec=spec,
                             tools=tools,
-                            on_delta=retry_sink.feed,
+                            on_delta=make_feed(retry_sink),
                             on_call=count_model_call,
                         )
                         add_usage(retry_reply)
+                        await flush_usage()
                         retry_sink.flush()
                         if _incomplete(retry_reply, retry_sink.reasoning) is None:
                             reply = retry_reply
@@ -1560,6 +1759,13 @@ class AgentLoop(Plugin, Loop):
                                 detail={"reason": "finish_gate", "attempt": str(finish_used)},
                             )
                         )
+                        if projection is not None:
+                            projection.turn_state(
+                                session.id,
+                                state="retrying",
+                                retry_reason="finish_gate",
+                                retry_attempt=finish_used,
+                            )
                         pending_nudge = (
                             f"{pending_nudge}\n{correction}"
                             if pending_nudge
@@ -1593,6 +1799,8 @@ class AgentLoop(Plugin, Loop):
                     # explicit, never silent empty narration.
                     self._fill(session, _ROUND_LIMIT)
                     base = session.fork()
+                    if projection is not None:
+                        projection.turn_state(session.id, closing=True)
                     capilogue = await self._capilogue(
                         ctx,
                         session,
@@ -1602,12 +1810,21 @@ class AgentLoop(Plugin, Loop):
                         on_call=count_model_call,
                         on_reply=add_usage,
                     )
+                    await flush_usage()
                     break
+                if projection is not None:
+                    projection.turn_state(session.id, state="tool_running")
                 batch_calls = await self._run_batch(
                     ctx, session, reply.tool_calls, tools, batch, model, spec
                 )
                 rounds += 1
                 tool_calls += len(batch_calls)
+                if projection is not None:
+                    projection.turn_state(
+                        session.id,
+                        state="thinking",
+                        counts=(rounds, model_calls, tool_calls),
+                    )
                 last_round = tuple(RoundCall(call=c, result=r) for c, r in batch_calls)
                 if len(reply.tool_calls) > self._reply_tool_calls:
                     # A capped reply: the dropped calls already say so in the
@@ -1686,6 +1903,8 @@ class AgentLoop(Plugin, Loop):
                     # A stop gets the same closing call as the round limit,
                     # under its own reason: the ledger is already balanced
                     # here, so the capilogue is the whole of the close.
+                    if projection is not None:
+                        projection.turn_state(session.id, closing=True)
                     capilogue = await self._capilogue(
                         ctx,
                         session,
@@ -1696,6 +1915,7 @@ class AgentLoop(Plugin, Loop):
                         on_call=count_model_call,
                         on_reply=add_usage,
                     )
+                    await flush_usage()
                     break
                 if verdict is not None and verdict.action == "nudge" and not nudged:
                     assert snapshot is not None
@@ -1720,6 +1940,8 @@ class AgentLoop(Plugin, Loop):
                 (m.text for m in reversed(session.messages) if m.role == "assistant"), ""
             )
             ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
+            if projection is not None:
+                projection.turn_end(session.id, "done")
             finished = True
         except ProviderError as exc:
             # A provider failure aborts the turn. A rate limit was already
@@ -1749,6 +1971,13 @@ class AgentLoop(Plugin, Loop):
                         detail={"reply": "", "error": category},
                     )
                 )
+            if projection is not None:
+                projection.turn_end(
+                    session.id,
+                    "error",
+                    error_category=category,
+                    error_text=str(exc),
+                )
             finished = True
             raise
         finally:
@@ -1760,6 +1989,8 @@ class AgentLoop(Plugin, Loop):
                 # exception.
                 with contextlib.suppress(Exception):
                     ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": ""}))
+                if projection is not None:
+                    projection.turn_end(session.id, "stopped")
             tracing.pop(token)
 
     async def _complete(
@@ -2295,25 +2526,25 @@ class AgentLoop(Plugin, Loop):
                 continue
             else:
                 firsts[(call.name, call.arguments)] = call
-                resolved = await self._resolve(ctx, call, tools, model, spec)
+                resolved = await self._resolve(ctx, session, call, tools, model, spec)
             if isinstance(resolved, str):
                 # A refusal -- or a dropped call's marker -- is still an event
                 # the front must show: the call happened, and the operator saw
                 # (or caused) its answer.
-                self._settled(ctx, call, resolved)
+                await self._settled(ctx, session, call, resolved, "denied")
                 batch.results[call.id] = _ledger_result(resolved, self._tool_result_chars)
             else:
                 plans.append(resolved)
         if plans:
             async with anyio.create_task_group() as tg:
                 for plan in plans:
-                    tg.start_soon(self._run_one, ctx, plan, batch.results)
+                    tg.start_soon(self._run_one, ctx, session, plan, batch.results)
         for call, first in reuses:
             # The repeat's text is its original's result with the note
             # appended: what the model would have seen again, and why this is
             # a copy rather than a second run.
             reused = f"{batch.results[first.id]}\n{_DUPLICATE_NOTE.format(id=first.id)}"
-            self._settled(ctx, call, reused)
+            await self._settled(ctx, session, call, reused, "succeeded")
             batch.results[call.id] = reused
         for call in batch.calls:
             result = msgspec.structs.replace(
@@ -2325,7 +2556,9 @@ class AgentLoop(Plugin, Loop):
         batch.results = {}
         return landed
 
-    async def _run_one(self, ctx: Context, plan: _Plan, results: dict[str, str]) -> None:
+    async def _run_one(
+        self, ctx: Context, session: Session, plan: _Plan, results: dict[str, str]
+    ) -> None:
         """One approved call as a task-group child: its events, its run, its
         result. The tool's exception becomes the result text, never an escape.
         After the run returns there is no further checkpoint, so cancellation
@@ -2334,6 +2567,10 @@ class AgentLoop(Plugin, Loop):
         safe without locks."""
         call = plan.call
         started = time.monotonic()
+        projection = self._projection
+        if projection is not None:
+            with contextlib.suppress(Exception):
+                await projection.tool_started(ctx, session, call, plan.arguments)
         ctx.emit(
             Event(
                 kind=EventKind.TOOL_STARTED,
@@ -2342,9 +2579,14 @@ class AgentLoop(Plugin, Loop):
         )
         try:
             answer = await plan.tool.run(plan.arguments)
+        except anyio.get_cancelled_exc_class():
+            if projection is not None:
+                projection.mark_tool_interrupted(session.id, call.id, plan.arguments)
+            raise
         except Exception as exc:
             answer = f"(error: {exc})"
         result = str(answer)
+        duration = round(time.monotonic() - started, 3)
         ctx.emit(
             Event(
                 kind=EventKind.TOOL_FINISHED,
@@ -2352,13 +2594,21 @@ class AgentLoop(Plugin, Loop):
                     "call": call.id,
                     "tool": call.name,
                     "result": _clip(result, _RESULT_CLIP),
-                    "duration": round(time.monotonic() - started, 3),
+                    "duration": duration,
                 },
             )
         )
+        if projection is not None:
+            phase = "failed" if result.startswith("(error: ") else "succeeded"
+            with contextlib.suppress(Exception):
+                await projection.tool_finished(
+                    ctx, session, call, plan.arguments, result, duration, phase
+                )
         results[call.id] = _ledger_result(result, self._tool_result_chars)
 
-    def _settled(self, ctx: Context, call: ToolCall, result: str) -> None:
+    async def _settled(
+        self, ctx: Context, session: Session, call: ToolCall, result: str, phase: str
+    ) -> None:
         """One call answered without running -- a refusal, a dropped call, a
         duplicate's reused result -- still gets its started/finished pair: the
         call happened, and the operator must see its answer like any refusal's.
@@ -2375,9 +2625,22 @@ class AgentLoop(Plugin, Loop):
                 detail={"call": call.id, "tool": call.name, "result": _clip(result, _RESULT_CLIP)},
             )
         )
+        projection = self._projection
+        if projection is not None:
+            arguments = _parsed_arguments(call)
+            with contextlib.suppress(Exception):
+                await projection.tool_finished(
+                    ctx, session, call, arguments, result, None, phase
+                )
 
     async def _resolve(
-        self, ctx: Context, call: ToolCall, tools: Sequence[Tool], model: Model, spec: ModelSpec
+        self,
+        ctx: Context,
+        session: Session,
+        call: ToolCall,
+        tools: Sequence[Tool],
+        model: Model,
+        spec: ModelSpec,
     ) -> str | _Plan:
         """One call through policy, review and gate, without running anything
         -- the serial phase of a batch. Every refusal -- unknown name, bad,
@@ -2427,22 +2690,47 @@ class AgentLoop(Plugin, Loop):
         # approval path below; only the reviewer's own ask consults the gate
         # itself, carrying its reason.
         if not tool.read_only:
-            cleared = await self._review(ctx, call, tool, arguments, model, spec)
+            cleared = await self._review(ctx, session, call, tool, arguments, model, spec)
             if isinstance(cleared, str):
                 return cleared
             if cleared:
                 return _Plan(call=call, tool=tool, arguments=arguments)
         if policy == "ask":
-            gate = ctx.try_select(Gate)
-            if gate is None:
-                denial = f"(denied: {call.name} needs approval and no UI is attached)"
-                self._report_review(ctx, call, denial)
-                return denial
+            scope = (session.id, call.name)
+            if scope in self._always:
+                return _Plan(call=call, tool=tool, arguments=arguments)
             question = _approval_preview(call.name, arguments, call.arguments)
-            self._report_review(ctx, call, f"approval required: {question}")
-            if not await gate.ask(call.name, question):
+            seat = ctx.try_select(ApprovalSeat)
+            projection = self._projection
+            pending = None
+            if seat is None and projection is not None:
+                with contextlib.suppress(Exception):
+                    pending = await projection.request_approval(
+                        ctx,
+                        session,
+                        call,
+                        question,
+                        read_only=bool(tool.read_only),
+                    )
+            if seat is not None or pending is not None:
+                self._report_review(ctx, call, f"approval required: {question}")
+                if seat is not None:
+                    decision = "allowed" if await seat.ask(call.name, question) else "denied"
+                else:
+                    assert pending is not None and projection is not None
+                    projection.turn_state(session.id, state="waiting_approval")
+                    await pending.event.wait()
+                    projection.turn_state(session.id, state="thinking")
+                    decision = pending.decision
+                if decision in ("allowed", "always"):
+                    if decision == "always":
+                        self._always.add(scope)
+                    return _Plan(call=call, tool=tool, arguments=arguments)
                 self._report_review(ctx, call, "(denied by operator)")
                 return "(denied by operator)"
+            denial = f"(denied: {call.name} needs approval and no UI is attached)"
+            self._report_review(ctx, call, denial)
+            return denial
         return _Plan(call=call, tool=tool, arguments=arguments)
 
     def _command_verdict(self, command: str) -> tuple[str, str] | None:
@@ -2543,6 +2831,7 @@ class AgentLoop(Plugin, Loop):
     async def _review(
         self,
         ctx: Context,
+        session: Session,
         call: ToolCall,
         tool: Tool,
         arguments: dict[str, Any],
@@ -2603,26 +2892,49 @@ class AgentLoop(Plugin, Loop):
             return f"(auto-review denied: {verdict.reason or 'no reason given'})"
         if verdict.verdict == "ask":
             # The reviewer is suspicious but not certain: a human decides.
-            # Whatever approval path brought the call here, the gate asks
-            # again -- and an escalation with no UI must not silently pass.
-            gate = ctx.try_select(Gate)
-            if gate is None:
+            # Whatever approval path brought the call here, the approval
+            # surface asks again -- and an escalation with no UI must not
+            # silently pass.
+            seat = ctx.try_select(ApprovalSeat)
+            projection = self._projection
+            reason = _clip(verdict.reason or "reviewer wants a human confirm")
+            question = (
+                f"{_approval_preview(tool.name, arguments, call.arguments)}"
+                f" — auto-review: {reason}"
+            )
+            pending = None
+            if seat is None and projection is not None:
+                with contextlib.suppress(Exception):
+                    pending = await projection.request_approval(
+                        ctx,
+                        session,
+                        call,
+                        question,
+                        read_only=bool(tool.read_only),
+                    )
+            if seat is None and pending is None:
                 denial = f"(auto-review escalated: {tool.name} needs approval and no UI is attached)"
                 self._report_review(ctx, call, denial)
                 return denial
-            reason = _clip(verdict.reason or "reviewer wants a human confirm")
-            question = f"{_approval_preview(tool.name, arguments, call.arguments)} — auto-review: {reason}"
-            # The gate path leaves a trail too: the consultation carries the
-            # reviewer's reason, and a refusal lands its own line.
+            # The approval path leaves a trail too: the consultation carries
+            # the reviewer's reason, and a refusal lands its own line.
             self._report_review(
                 ctx,
                 call,
                 f"approval required: {verdict.reason or 'reviewer wants a human confirm'}",
             )
-            if not await gate.ask(tool.name, question):
+            if seat is not None:
+                allowed = await seat.ask(tool.name, question)
+            else:
+                assert pending is not None and projection is not None
+                projection.turn_state(session.id, state="waiting_approval")
+                await pending.event.wait()
+                projection.turn_state(session.id, state="thinking")
+                allowed = pending.decision in ("allowed", "always")
+            if not allowed:
                 self._report_review(ctx, call, "(denied by operator)")
                 return "(denied by operator)"
-            # The gate was consulted here; the caller must not ask again.
+            # The approval surface was consulted here; the caller must not ask again.
             return True
         # A pass is the approval: the call runs without the operator prompt.
         # One REVIEW line records it -- the pass leaves no other trace, so

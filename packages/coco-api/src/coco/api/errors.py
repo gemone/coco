@@ -54,6 +54,26 @@ class PluginSetupError(CocoError):
     """
 
 
+class ResourceNotFound(CocoError):
+    """A resource instance does not exist in the addressed kind/namespace."""
+
+
+class ResourceConflict(CocoError):
+    """An optimistic-concurrency check failed: the resource version moved."""
+
+
+class ResourceValidationError(CocoError):
+    """A resource spec, status, action argument or declaration is invalid."""
+
+
+class ActionRejected(CocoError):
+    """A controller refused an action; the message becomes IntentReply.error."""
+
+
+class MigrationError(CocoError):
+    """A resource migration could not be applied or validated."""
+
+
 class BusOverflow(CocoError):
     """A bus bound was hit: a mailbox filled, the intake filled, or a cascade ran on.
 

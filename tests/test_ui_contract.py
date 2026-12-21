@@ -1,185 +1,190 @@
-"""The display contracts: the tool-view relay, the panel registry.
+"""The display vocabulary: node primitives and capability negotiation.
 
-These pin the pluggy mechanics the contracts lean on: a contributor declares
-the spec it implements, the relay keeps registration order, ``None`` declines,
-the sync/async guard refuses a wrong-shaped view hook, and the views are
-frozen data. The plugins here are invented by the tests; the shipped
-contributors -- the tool views, the agent's panels -- have their own tests.
+The contract surface keeps only the shared node vocabulary (``UiRole``,
+``UiTone``, ``UiNode`` types) and the capability primitives fronts use to
+negotiate them. The old panel, tool-view, gate and console contracts have
+retired: plugins describe state as resources and fronts render projected
+views.
 """
 
-import inspect
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields
+from typing import get_args
 
+import coco.api as api
+import coco.api.front as front
+import coco.api.ui as ui
 import pytest
 from coco.api import (
-    Panel,
-    PanelAction,
-    PanelField,
-    PanelOption,
-    PanelPlugin,
-    PanelSpec,
-    PanelView,
-    ToolView,
-    UiPlugin,
-    UiSpec,
+    UiCapabilities,
+    UiCode,
+    UiDiff,
+    UiImage,
+    UiNode,
+    UiRole,
+    UiText,
+    UiTone,
+    adapt_nodes,
+    node_fallback,
+    node_kind,
 )
-from coco.api.errors import ContractViolation, PluginSetupError
-from coco.api.hooks import hookimpl
-from coco.api.plugin import Plugin
-from conftest import assembly, plan_of
-
-pytestmark = pytest.mark.anyio
 
 
-def view_plugin(name: str, headline: str | None) -> type[UiPlugin]:
-    """A tool-view contributor: one headline per call, ``None`` declines.
-
-    A distinct class per call, so two contributors can share one plan.
-    """
-
-    class P(UiPlugin):
-        @hookimpl
-        def tool_view(self, tool, arguments, result, duration):
-            return None if headline is None else ToolView(headline=headline)
-
-    P.__name__ = name
-    return P
+def test_node_kinds_name_the_capability_each_node_needs():
+    assert node_kind(UiText("plain")) == "text"
+    assert node_kind(UiText("rich", format="markdown")) == "markdown"
+    assert node_kind(UiCode("x = 1", "python")) == "code"
+    assert node_kind(UiDiff("+added")) == "diff"
+    assert node_kind(UiImage("diagram.png", "a diagram")) == "image"
+    assert node_kind(object()) == "unknown"
 
 
-class StubPanel:
-    """A minimal panel double: ``name`` is the address, ``open`` renders an
-    info view, ``submit`` is async -- the shape a real panel carries -- and
-    closes silently."""
+def test_every_node_carries_a_plain_text_fallback():
+    assert node_fallback(UiText("hello")) == "hello"
+    assert node_fallback(UiCode("print(1)")) == "print(1)"
+    assert node_fallback(UiDiff("+a\n-b")) == "+a\n-b"
+    assert node_fallback(UiDiff("", path="a.py")) == "a.py"
+    assert node_fallback(UiImage("a.png", "alt text")) == "alt text"
+    assert node_fallback(UiImage("a.png", "")) == "[image: a.png]"
+    assert node_fallback(42) == "42"
 
-    def __init__(self, name: str) -> None:
-        self.name = name
+    class Custom:
+        def fallback(self) -> str:
+            return "custom fallback"
 
-    def open(self, ctx, payload=None):
-        return PanelView(kind="info", title=self.name)
+    class Broken:
+        def fallback(self) -> str:
+            raise RuntimeError("broken")
 
-    async def submit(self, ctx, value, host):
-        return None
+        def __str__(self) -> str:
+            return "broken text"
 
-
-def panel_plugin(name: str, *panels: Panel) -> type[PanelPlugin]:
-    """A panel contributor carrying the panels it ships.
-
-    A distinct class per call, so two contributors can share one plan.
-    """
-
-    class P(PanelPlugin):
-        @hookimpl
-        def panels(self):
-            return panels
-
-    P.__name__ = name
-    return P
+    assert node_fallback(Custom()) == "custom fallback"
+    assert node_fallback(Broken()) == "broken text"
 
 
-class AsyncViewPlugin(UiPlugin):
-    """The wrong shape: an async view against the synchronous spec."""
-
-    @hookimpl
-    async def tool_view(self, tool, arguments, result, duration):
-        return None  # pragma: no cover - never called
-
-
-class Front(Plugin):
-    """The consuming side: declares the specs it resolves and renders, with
-    no contributors yet."""
-
-    async def setup(self, ctx):
-        ctx.register_hookspecs(UiSpec)
-        ctx.register_hookspecs(PanelSpec)
+def test_capabilities_default_to_text_only_and_negotiate_by_node_kind():
+    caps = UiCapabilities(front="tui")
+    assert caps.nodes == frozenset({"text"})
+    assert caps.mouse is False
+    assert caps.modal is False
+    assert caps.supports(UiText("plain"))
+    assert not caps.supports(UiText("rich", format="markdown"))
+    assert not caps.supports(UiCode("x"))
+    assert not caps.supports(UiDiff("+a"))
+    assert not caps.supports(UiImage("a.png", "alt"))
+    assert not caps.supports(object())
 
 
-async def test_the_relay_gathers_every_view_in_delivery_order():
-    """Two contributors each declare the spec they implement: the relay list
-    reflects both, in the order pluggy delivers them -- latest registered
-    first -- and the caller's first-non-``None`` walk picks one view from
-    this list."""
-    plan = plan_of(view_plugin("first", "first"), view_plugin("second", "second"))
-    async with assembly(plan) as (ctx, asm):
-        await asm.setup_all()
-
-        views = ctx.hook.tool_view(tool="read_file", arguments={}, result="the result", duration=None)
-        assert [v.headline for v in views] == ["second", "first"]
-
-
-async def test_none_declines_and_the_relay_skips_it():
-    """``None`` is a decline, not a view: it never rides the relay list, and
-    the caller's walk reaches the next contributor's view -- a decline never
-    renders as an empty view."""
-    plan = plan_of(view_plugin("first", None), view_plugin("second", "second"))
-    async with assembly(plan) as (ctx, asm):
-        await asm.setup_all()
-
-        views = ctx.hook.tool_view(tool="read_file", arguments={}, result="the result", duration=None)
-        assert views == [ToolView(headline="second")]
-
-
-async def test_a_spec_without_contributors_leaves_the_front_its_fallbacks():
-    """The front declares the specs it consumes and may have no contributors
-    yet: the tool relay returns an empty list -- render the generic rail --
-    and the panel registry is empty -- the front has no panels."""
-    plan = plan_of(Front)
-    async with assembly(plan) as (ctx, asm):
-        await asm.setup_all()
-
-        assert ctx.hook.tool_view(tool="read_file", arguments={}, result="x", duration=None) == []
-        assert ctx.hook.panels() == []
-
-
-async def test_panels_gathers_every_contributor_and_accepts_an_async_submit():
-    """The ``panels`` hook is synchronous and its ``@hookimpl`` must be too;
-    the panels it hands back are plain objects, so a panel whose ``submit``
-    is async registers against the synchronous spec without a complaint --
-    the guard shapes hook implementations, not what a hook returns."""
-    approval = StubPanel("approval")
-    sessions = StubPanel("sessions")
-    plan = plan_of(panel_plugin("first", approval), panel_plugin("second", sessions))
-    async with assembly(plan) as (ctx, asm):
-        await asm.setup_all()
-
-        gathered = [p for group in ctx.hook.panels() for p in group]
-        assert [p.name for p in gathered] == ["sessions", "approval"]
-        assert inspect.iscoroutinefunction(StubPanel.submit)
-
-
-async def test_an_async_view_hook_is_refused_at_registration():
-    """The guard's direction: an ``async def tool_view`` against the
-    synchronous spec would hand the renderer an awaitable nobody awaits, so
-    registration refuses it -- the surface error is the assembler's wrap, the
-    ContractViolation its cause."""
-    plan = plan_of(view_plugin("first", "first"), AsyncViewPlugin)
-    async with assembly(plan) as (_, asm):
-        with pytest.raises(PluginSetupError) as exc:
-            await asm.setup_all()
-        assert "sync/async shape" in str(exc.value)
-        assert "tool_view" in str(exc.value)
-        assert isinstance(exc.value.__cause__, ContractViolation)
-
-
-def test_the_views_are_frozen():
-    """Views are data the host renders; mutating one is a programming error
-    the dataclass contract makes loud. Pyright rejects the assignment
-    statically -- reaching the runtime check takes ``setattr`` under a name."""
-    view = ToolView(headline="read_file")
-    name = "headline"
-    with pytest.raises(FrozenInstanceError):
-        setattr(view, name, "other")
-    panel = PanelView(
-        kind="form",
-        title="add a model",
-        options=(PanelOption(label="p/m", value="p/m", hint="the current one", current=True),),
-        fields=(
-            PanelField(name="api_key", label="api key", placeholder="sk-...", secret=True),
-        ),
-        question="keep this approval?",
-        actions=(PanelAction(value="allow", label="allow (y)", key="y"),),
-        body="provider notes",
-        error="bad key format",
+def test_adapt_nodes_keeps_supported_nodes_and_degrades_the_rest():
+    caps = UiCapabilities(front="gui", nodes=frozenset({"text", "code", "diff"}), mouse=True)
+    unknown = object()
+    nodes = (
+        UiText("kept"),
+        UiText("rich text", format="markdown", tone="warning"),
+        UiCode("x = 1", "python"),
+        UiDiff("+added", "a.py"),
+        UiImage("a.png", "alt text"),
+        unknown,
     )
-    name = "title"
+    adapted = adapt_nodes(nodes, caps)
+    assert adapted == (
+        UiText("kept"),
+        UiText("rich text", tone="warning"),
+        UiCode("x = 1", "python"),
+        UiDiff("+added", "a.py"),
+        UiText("alt text"),
+        UiText(str(unknown)),
+    )
+    assert all(isinstance(node, (UiText, UiCode, UiDiff, UiImage)) for node in adapted)
+
+
+def test_adapt_nodes_uses_a_custom_fallback_and_drops_its_unknown_tone():
+    class Custom:
+        tone = "error"
+
+        def fallback(self) -> str:
+            return "plain text"
+
+    adapted = adapt_nodes((Custom(),), UiCapabilities(front="outsider"))
+    assert adapted == (UiText("plain text"),)
+
+
+def test_the_shared_vocabularies_are_closed_sets():
+    assert set(get_args(UiRole)) == {
+        "prompt",
+        "agent",
+        "thinking",
+        "tool",
+        "notice",
+        "error",
+        "change",
+        "review",
+        "status",
+        "approval",
+    }
+    assert set(get_args(UiTone)) == {
+        "neutral",
+        "accent",
+        "success",
+        "warning",
+        "error",
+        "muted",
+    }
+    assert get_args(UiNode) == (UiText, UiCode, UiDiff, UiImage)
+
+
+def test_the_nodes_and_capabilities_are_frozen():
+    node = UiText("hello")
+    name = "text"
     with pytest.raises(FrozenInstanceError):
-        setattr(panel, name, "other")
+        setattr(node, name, "other")
+    caps = UiCapabilities(front="tui")
+    name = "front"
+    with pytest.raises(FrozenInstanceError):
+        setattr(caps, name, "gui")
+
+
+def test_the_retired_presentation_contracts_are_gone():
+    retired = (
+        "Console",
+        "Gate",
+        "Panel",
+        "PanelAction",
+        "PanelField",
+        "PanelFront",
+        "PanelHost",
+        "PanelOption",
+        "PanelPlugin",
+        "PanelRequest",
+        "PanelSpec",
+        "PanelView",
+        "ToolView",
+        "UiPlugin",
+        "UiSpec",
+        "tool_view_nodes",
+    )
+    for name in retired:
+        assert not hasattr(api, name), f"coco.api still exports {name}"
+        assert not hasattr(ui, name), f"coco.api.ui still defines {name}"
+    assert not hasattr(front, "PanelRequest")
+    assert "open_panel" not in {field.name for field in fields(front.FrontSnapshot)}
+    assert "panel" not in {method for method in dir(front.RuntimePort) if not method.startswith("_")}
+    assert "panel" not in {method for method in dir(front.FrontPort) if not method.startswith("_")}
+
+
+def test_the_retained_display_primitives_are_exported():
+    retained = (
+        "UiCapabilities",
+        "UiCode",
+        "UiDiff",
+        "UiImage",
+        "UiNode",
+        "UiRole",
+        "UiText",
+        "UiTone",
+        "adapt_nodes",
+        "node_fallback",
+        "node_kind",
+    )
+    for name in retained:
+        assert getattr(api, name) is getattr(ui, name)

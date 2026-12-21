@@ -82,6 +82,12 @@ class Plugin:
     stores: ClassVar[tuple[StoreSlot, ...]] = ()
     requires: ClassVar[tuple[type, ...]] = ()
     wants: ClassVar[tuple[type, ...]] = ()
+    #: Glob patterns for YAML resource definitions inside this plugin's
+    #: package directory; loaded and validated at discovery/plan time.
+    resource_files: ClassVar[tuple[str, ...]] = ()
+    #: Migration root relative to the plugin package directory; a missing
+    #: directory means no migrations. ``None`` or ``""`` disables it.
+    migration_dir: ClassVar[str | None] = "migrations"
 
     async def setup(self, ctx: Context) -> None:
         """Wire up. Connections, discovery, and fetches all finish here and get cached."""
