@@ -40,3 +40,6 @@ htmlcov/
 .omc/
 .claude/
 .import_linter_cache/
+
+# Local implementation plans
+/IMPLEMENTATION-PLAN.md
