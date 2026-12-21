@@ -103,11 +103,8 @@ async def _publish_status(ctx: Context, enabled: bool) -> None:
         return
     spec = {
         "id": _STATUS_ID,
-        "label": "work-guard",
         "value": "on" if enabled else "off",
-        "tone": "accent" if enabled else "muted",
-        "slot": "badge",
-        "order": 11,
+        "active": enabled,
     }
     try:
         reply = await apply(

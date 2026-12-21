@@ -40,7 +40,7 @@ from coco.api.errors import ActionRejected
 from coco.api.hooks import SystemSpec, hookimpl
 from coco.api.models import Event, EventKind, Session
 from coco.api.plugin import Plugin
-from coco.api.resources import ReconcileApi, Resource, ResourceIntent, ViewRef
+from coco.api.resources import ActionResult, CommandResult, ReconcileApi, Resource, ResourceIntent, ResourceRef
 from coco.api.text import clip
 from coco.api.tools import ToolsSpec
 from coco.api.yaml import YAMLTextError, loads
@@ -396,7 +396,7 @@ class _SkillController:
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del api
         plugin = self._plugin
         if action == "load":
@@ -414,14 +414,23 @@ class _SkillController:
             arguments = args.get("arguments", "")
             if not isinstance(arguments, str):
                 arguments = ""
-            return plugin._queue_load(chosen, arguments)
+            text = plugin._queue_load(chosen, arguments)
+            return ActionResult(
+                result=CommandResult(level="info", text=text),
+                resources=(
+                    ResourceRef(
+                        kind=resource.kind,
+                        namespace=resource.metadata.namespace,
+                        name=resource.metadata.name,
+                    ),
+                ),
+            )
         if action == "check":
             root = plugin._action_root()
             skills = plugin._discover(root)
             await plugin._project(skills)
-            if not skills:
-                return "no skills found"
-            return plugin._check(skills)
+            text = "no skills found" if not skills else plugin._check(skills)
+            return ActionResult(result=CommandResult(level="info", text=text))
         raise ActionRejected(f"unknown action {action!r} for a Skill")
 
     async def on_deleted(self, resource: Resource) -> None:

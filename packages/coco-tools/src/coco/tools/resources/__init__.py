@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
 from coco.api.errors import ActionRejected, ResourceConflict
-from coco.api.resources import ReconcileApi, Resource, ResourceIntent, ViewRef
+from coco.api.resources import ActionResult, ReconcileApi, Resource, ResourceIntent, ResourceRef
 from coco.api.tasks import TaskInfo
 
 if TYPE_CHECKING:
@@ -117,7 +117,7 @@ class TaskController:
         action: str,
         args: Mapping[str, Any],
         api: ReconcileApi,
-    ) -> str | ViewRef | None:
+    ) -> ActionResult | None:
         del args
         if action != "stop":
             raise ActionRejected(f"unknown action {action!r} for a Task")
@@ -135,7 +135,16 @@ class TaskController:
             except ResourceConflict as exc:
                 raise ActionRejected(str(exc)) from None
         self._request(name)
-        return f"stopped task {name}"
+        return ActionResult(
+            result={"task": name, "stopped": True},
+            resources=(
+                ResourceRef(
+                    kind=resource.kind,
+                    namespace=resource.metadata.namespace,
+                    name=name,
+                ),
+            ),
+        )
 
     async def on_deleted(self, resource: Resource) -> None:
         name = resource.metadata.name

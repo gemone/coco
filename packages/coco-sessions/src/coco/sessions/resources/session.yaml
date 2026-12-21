@@ -16,25 +16,10 @@ status:
   cwd: {type: text, default: ""}
   model: {type: text, default: ""}
   compacting: {type: bool, default: false}
-views:
-  list:
-    surface: overlay
-    component: list
-    title: sessions
-    columns:
-      - {label: title, bind: "{status.title}", format: plain}
-      - {label: updated, bind: "{status.updated}", format: timestamp}
-      - {label: turns, bind: "{status.turns}", format: plain}
-      - {label: project, bind: "{status.project.name}", format: plain}
-    search: true
-    row_action: open
-    kind_actions: [new]
-    empty: no saved sessions
 actions:
-  open: {label: open}
-  new: {label: new, kind_level: true}
+  open: {}
+  new: {kind_level: true}
   rename:
-    label: rename
     input:
       title: {type: text, required: true, min_length: 1}
-  delete: {label: delete, tone: error}
+  delete: {}

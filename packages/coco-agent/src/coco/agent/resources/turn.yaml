@@ -24,23 +24,5 @@ status:
       category: {type: text, default: ""}
       text: {type: text, default: ""}
   closing: {type: bool, default: false}
-views:
-  status:
-    surface: status
-    component: status
-    label: state
-    value: "{status.state}"
-    tone: neutral
-    slot: segment
-    order: 3
-  inbox:
-    surface: inbox
-    component: inbox
-    when: {path: status.state, equals: error}
-    category: failed
-    title: turn failed
-    summary: "{status.error.category}"
-    detail: "{status.error.text}"
-    actions: []
 actions:
-  cancel: {label: cancel, tone: warning}
+  cancel: {}

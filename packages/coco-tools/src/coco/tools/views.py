@@ -21,7 +21,6 @@ from typing import Any
 
 from coco.api.hooks import hookimpl, hookspec
 from coco.api.text import clip
-from coco.api.ui import UiNode
 
 #: The neutral display data one tool call carries. Tool providers return it
 #: through ``tool_view``; the agent loop projects it into a ``ToolCall``
@@ -38,7 +37,6 @@ class ToolDisplay:
     detail: str = ""
     duration: float | None = None
     syntax: str = ""
-    content: tuple[UiNode, ...] = ()
 
 
 class ToolDisplaySpec:

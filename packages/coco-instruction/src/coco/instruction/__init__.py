@@ -356,11 +356,8 @@ async def _publish_status(ctx: Context) -> None:
         return
     spec = {
         "id": _STATUS_ID,
-        "label": "instruction",
         "value": "on",
-        "tone": "accent",
-        "slot": "badge",
-        "order": 15,
+        "active": True,
     }
     reply = await apply(
         ResourceIntent(

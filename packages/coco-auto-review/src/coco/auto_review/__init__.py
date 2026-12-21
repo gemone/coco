@@ -358,11 +358,8 @@ async def _publish_status(ctx: Context, enabled: bool) -> None:
         return
     spec = {
         "id": _STATUS_ID,
-        "label": "auto-review",
         "value": "on" if enabled else "off",
-        "tone": "accent" if enabled else "muted",
-        "slot": "badge",
-        "order": 10,
+        "active": enabled,
     }
     try:
         reply = await apply(
@@ -388,19 +385,16 @@ async def _publish_status(ctx: Context, enabled: bool) -> None:
         return
 
 
-async def _publish_notice(
-    ctx: Context, *, tone: str, text: str, placement: str = "inline"
-) -> None:
+async def _publish_notice(ctx: Context, *, level: str, text: str) -> None:
     """Publish one generic notice through the resource API, best effort."""
     apply = getattr(ctx, "apply_resource_intent", None)
     if apply is None:
         return
     spec = {
-        "tone": tone,
+        "level": level,
         "text": text,
         "source": "auto-review",
         "session": None,
-        "placement": placement,
         "dismissed": False,
     }
     try:
@@ -622,10 +616,10 @@ class AutoReview(Plugin):
         """Report a deny or ask as a generic notice, beside the verdict path."""
         if self._ctx is None or verdict.verdict not in ("deny", "ask"):
             return
-        tone = "error" if verdict.verdict == "deny" else "warning"
+        level = "error" if verdict.verdict == "deny" else "warning"
         reason = f": {verdict.reason}" if verdict.reason else ""
         text = f"auto-review {verdict.verdict} {tool_name}{reason}"
-        await _publish_notice(self._ctx, tone=tone, text=text)
+        await _publish_notice(self._ctx, level=level, text=text)
 
 
 def _review_spec(spec: ModelSpec, cfg: AutoReviewConfig) -> ModelSpec:

@@ -11,35 +11,4 @@ status:
   context_window: {type: int, default: 0}
   headroom: {type: int, default: 0}
   calls: {type: int, default: 0}
-views:
-  context:
-    surface: status
-    component: status
-    label: ctx
-    value: "{status.last_input_tokens}/{status.context_window}"
-    tone: neutral
-    slot: segment
-    order: 1
-  status:
-    surface: status
-    component: status
-    label: tok
-    value: "{status.input_tokens}/{status.output_tokens}"
-    tone: neutral
-    slot: segment
-    order: 2
-  inspector:
-    surface: inspector
-    component: detail
-    title: usage
-    sections:
-      - title: tokens
-        fields:
-          - {label: input, bind: "{status.input_tokens}", format: tokens}
-          - {label: output, bind: "{status.output_tokens}", format: tokens}
-          - {label: last input, bind: "{status.last_input_tokens}", format: tokens}
-          - {label: peak input, bind: "{status.peak_input_tokens}", format: tokens}
-          - {label: context window, bind: "{status.context_window}", format: tokens}
-          - {label: headroom, bind: "{status.headroom}", format: tokens}
-          - {label: calls, bind: "{status.calls}", format: plain}
 actions: {}

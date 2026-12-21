@@ -254,11 +254,8 @@ async def _publish_status(ctx: Context, enabled: bool) -> None:
         return
     spec = {
         "id": _STATUS_ID,
-        "label": "auto-learning",
         "value": "on" if enabled else "off",
-        "tone": "accent" if enabled else "muted",
-        "slot": "badge",
-        "order": 12,
+        "active": enabled,
     }
     try:
         reply = await apply(
@@ -284,19 +281,16 @@ async def _publish_status(ctx: Context, enabled: bool) -> None:
         return
 
 
-async def _publish_notice(
-    ctx: Context, *, tone: str, text: str, placement: str = "inline"
-) -> None:
+async def _publish_notice(ctx: Context, *, level: str, text: str) -> None:
     """Publish one generic notice through the resource API, best effort."""
     apply = getattr(ctx, "apply_resource_intent", None)
     if apply is None:
         return
     spec = {
-        "tone": tone,
+        "level": level,
         "text": text,
         "source": "auto-learning",
         "session": None,
-        "placement": placement,
         "dismissed": False,
     }
     try:
@@ -472,7 +466,7 @@ class AutoLearning(Plugin):
                 text = clip(redact(str(exc)), 500)
                 await _publish_notice(
                     self._ctx,
-                    tone="error",
+                    level="error",
                     text=f"auto-learning {stage} failed: {text}",
                 )
             return {"records": 0, "notes": 0, "problem": str(exc)}
@@ -580,7 +574,7 @@ class AutoLearning(Plugin):
         self._emit(SUMMARIZED, {"records": len(pending), "notes": added})
         await _publish_notice(
             self._ctx,
-            tone="info",
+            level="info",
             text=f"auto-learning distilled {added} notes from {len(pending)} records",
         )
         return added
