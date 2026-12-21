@@ -69,7 +69,7 @@ flowchart TD
 
 | 层 | 内容 | 可以 import |
 |:---|:---|:---|
-| `coco.api` | 契约面：数据模型、`Plugin`（含 `resource_files` / `migration_dir` 声明）、`Context` 协议（含资源接口）、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、系统提示词扩展点（`SystemSpec`）、一次性指导扩展点（`TurnNotesSpec`）、资源契约（`ResourceDefinition` / `Resource` / `ResourceIntent` / `ViewRef` / `IntentReply` / `ResourceEvent` / `ResourceController` / `ReconcileApi` / `ResourceWatch` / `ResourceApi`、`project`）、前端端口与资源通道帧（`coco.api.front`）、共享呈现节点词表（`UiRole` / `UiTone` / `UiNode` / `UiCapabilities`，仅节点与能力协商）、hookspec 标记、错误类型 | 无 coco 层 |
+| `coco.api` | 契约面：数据模型、`Plugin`（含 `resource_files` / `migration_dir` 声明）、`Context` 协议（含资源接口）、追踪上下文、provider 门面（`Model`）、会话存储契约（`Sessions`/`SessionInfo`）、工具契约（`Tool`）、命令扩展点（`Command`）、会话上下文扩展点（`SessionSpec`）、系统提示词扩展点（`SystemSpec`）、一次性指导扩展点（`TurnNotesSpec`）、资源契约（`ResourceDefinition` / `Resource` / `ResourceIntent` / `ViewRef` / `IntentReply` / `ResourceEvent` / `ResourceController` / `ReconcileApi` / `ResourceWatch` / `ResourceApi`、`project`）、前端端口与资源通道帧（`coco.api.front`）、共享呈现节点词表（`UiRole` / `UiTone` / `NodeFormat` / `UiNode` / `UiCapabilities`，仅节点与能力协商）、hookspec 标记、错误类型 | 无 coco 层 |
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、静态规划、Context、事件总线、资源定义加载与校验、资源存储、迁移执行、资源运行时 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主、事件日志宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
@@ -103,7 +103,7 @@ packages/
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
       history.py            # PromptHistory 协议（输入环契约：current / append）
       tools.py              # Tool 协议与工具扩展点（hookspec + ToolPlugin；ToolsSpec.tools(session, spec) 贡献本回合工具，background_jobs 报告仍在运行的后台任务数；ToolGuidanceSpec.tool_guidance(session, spec) 向系统提示词贡献工具使用说明）
-      ui.py                 # 共享呈现词表与能力原语：UiRole / UiTone / UiText / UiCode / UiDiff / UiImage / UiNode / UiCapabilities / adapt_nodes / node_fallback / node_kind
+      ui.py                 # 共享呈现词表与能力原语：UiRole / UiTone / NodeFormat / UiText / UiCode / UiDiff / UiImage / UiNode / UiCapabilities / adapt_nodes / node_fallback / node_kind
       __init__.py           # re-export 契约面
   coco/                     # 发行版 coco
     src/coco/
@@ -310,7 +310,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 ### 旧呈现契约已退场
 
-- `coco.api.ui` 只保留共享呈现节点词表与能力原语（`UiRole`、`UiTone`、`UiText` / `UiCode` / `UiDiff` / `UiImage`、`UiNode`、`UiCapabilities`、`adapt_nodes`、`node_fallback`、`node_kind`）；`ToolView`、`UiSpec`、`PanelView` / `PanelSpec`、`PanelHost`、`PanelFront`、`Gate`、`Console` 与旧面板请求已移除。
+- `coco.api.ui` 只保留共享呈现节点词表与能力原语（`UiRole`、`UiTone`、`NodeFormat`、`UiText` / `UiCode` / `UiDiff` / `UiImage`、`UiNode`、`UiCapabilities`、`adapt_nodes`、`node_fallback`、`node_kind`）；`ToolView`、`UiSpec`、`PanelView` / `PanelSpec`、`PanelHost`、`PanelFront`、`Gate`、`Console` 与旧面板请求已移除。
 - `coco-tools` 的逐工具呈现改为中性 `ToolDisplay` 数据与内部 `ToolDisplaySpec.tool_view` hook，由 agent 投影控制器写入 `ToolCall.status`；`agent-panels` 模块已移除，模型、会话、profile、命令选择器由 `Model` / `Session` / `Profile` / `Command` 资源的视图驱动。
 - `coco-agent` 内部以 `DriverChannel`（输入、取消、报告、状态）与 `ApprovalSeat`（行模式与无头装配的审批接缝）连接驱动：`DriverChannel` 由驱动按需 `try_select`，缺失时回退到 `ResourceFront`；`ChatUI` 在行模式提供 `ApprovalSeat` 与 `ResourceFront`。交互前端只提供 `ResourceFront`（`FrontHost` 的 `provides` 仅 `((ResourceFront, "ui"),)`），审批走 `Approval` 资源的 status 与动作。
 
@@ -506,7 +506,7 @@ TUI 的 `write_file`/`edit_file` 完成时把补丁记入本轮变更：右侧�
 ## 核心不含什么
 
 - 任何具体协议：`Loop` / `Toolset` / `ResourceFront` 与应用内部的 `DriverChannel` / `ApprovalSeat` 属于应用层（`coco.agent.capabilities`），`Tool` 与 `Sessions` 契约在 `coco.api`；资源运行时只承载定义、存储、watch、调谐、动作与迁移机制，不认识业务 kind；
-- 任何具体扩展点：`tools(session, spec)` 之类的 hookspec 由定义它的层注册；共享呈现词表（`UiRole` / `UiTone` / `UiNode` / `UiCapabilities`）住在 `coco.api.ui`，功能视图由插件 YAML 定义声明并由前端消费；
+- 任何具体扩展点：`tools(session, spec)` 之类的 hookspec 由定义它的层注册；共享呈现词表（`UiRole` / `UiTone` / `NodeFormat` / `UiNode` / `UiCapabilities`）住在 `coco.api.ui`，功能视图由插件 YAML 定义声明并由前端消费；
 - 模型调用、工具实现、Agent Loop、会话存储格式、权限规则、沙箱、UI 渲染；
 - 任何 `openai` / `docker` / `react` 这类业务名词；
 - 任何插件实现：内置的也没有，`default` Profile 就是空列表；

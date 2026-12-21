@@ -613,7 +613,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 | `PanelSpec` / `Panel` / `PanelView` 与 `agent-panels` | 已退场；面板契约由资源定义与视图取代，审批、会话、模型、profile 面板语义在对应资源控制器中，前端保留 surface 与组件渲染器 |
 | `UiSpec` / `ToolView` | 已退场；`coco-tools` 的呈现提供者改为中性 `ToolDisplay` 数据与内部 `ToolDisplaySpec.tool_view` hook，投影控制器向 `ToolCall` 资源填 status 字段，前端用统一的 `inline` 视图渲染轨行与折叠体 |
 | `Console` / `Gate` / `PanelHost` | 已退场；状态报告、审批与面板回程由资源 status、动作与 `IntentReply` 承接；`coco-agent` 内部以 `DriverChannel` / `ApprovalSeat` 连接驱动与无审批面前端，交互前端只提供 `ResourceFront` |
-| `coco.api.ui` | 只保留共享呈现词表与能力原语：`UiRole`、`UiTone`、`UiText` / `UiCode` / `UiDiff` / `UiImage`、`UiNode`、`UiCapabilities`、`adapt_nodes`、`node_fallback`、`node_kind` |
+| `coco.api.ui` | 只保留共享呈现词表与能力原语：`UiRole`、`UiTone`、`NodeFormat`、`UiText` / `UiCode` / `UiDiff` / `UiImage`、`UiNode`、`UiCapabilities`、`adapt_nodes`、`node_fallback`、`node_kind` |
 | 状态带（`statusbar`、`status.yaml`） | 布局配置留在前端；标准段值取自 `status` surface 视图与 `StatusItem` |
 | `RuntimeFrontHost` / `RuntimePort` / `FrontSnapshot` / `FrontEvent` | 保留事件与快照通道；补充定义帧、资源快照/事件帧、意图、回执与 `ViewRef` 通道，移除旧面板通道 |
 | 会话存储与 `Sessions` 能力（`coco-sessions`） | 仍是转录与会话元数据权威源；`Session` 资源是投影，动作调用存储与驱动 |
