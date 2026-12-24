@@ -344,10 +344,10 @@ class AutoLearning(Plugin):
         ctx.register_hookspecs(CommandsSpec)
         ctx.register_hooks(self)
         self._ctx = ctx
-        store = Store(
-            Path(self._cfg.root).expanduser().resolve(),
-            max_records=self._cfg.max_records,
-        )
+        root = Path(self._cfg.root).expanduser()
+        if not root.is_absolute():
+            root = ctx.root / root
+        store = Store(root.resolve(), max_records=self._cfg.max_records)
         self._state = store.load()
         self._memory = store.memory()
         self._store = store
@@ -535,7 +535,7 @@ class AutoLearning(Plugin):
         spec = self._spec(cfg)
         reply = await complete_with_policy(
             adapter,
-            [Message.human(_prompt(Path.cwd(), self._memory, pending))],
+            [Message.human(_prompt(self._ctx.root, self._memory, pending))],
             spec=spec,
             retries=cfg.retries,
             base_seconds=2.0,

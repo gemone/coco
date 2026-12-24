@@ -11,6 +11,7 @@ import json
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -239,7 +240,7 @@ class Audit(Plugin):
         ctx.subscribe(handler, name="audit")
 
 
-def section(root: Path, **overrides: Any) -> dict[str, Any]:
+def section(root: Path | str, **overrides: Any) -> dict[str, Any]:
     """An ``auto-learning`` section for a temporary root."""
     base: dict[str, Any] = {
         "root": str(root),
@@ -260,7 +261,7 @@ def section(root: Path, **overrides: Any) -> dict[str, Any]:
 
 @asynccontextmanager
 async def running(
-    root: Path, **overrides: Any
+    root: Path, *, ctx_root: Path | None = None, **overrides: Any
 ) -> AsyncGenerator[tuple[AutoLearning, Context, list[Event], EventBus]]:
     """Set the plugin up beside a fake model in a live task group.
 
@@ -277,6 +278,8 @@ async def running(
         "audit": entry("audit", Audit),
     }
     plan = solve(list(found), found, app, TEST_PROFILE)
+    if ctx_root is not None:
+        plan = replace(plan, root=ctx_root)
     Audit.events = []
     FakeModel.seen, FakeModel.specs, FakeModel.failure = [], [], None
     async with anyio.create_task_group() as tg:
@@ -344,6 +347,28 @@ async def test_a_distillation_merges_captured_records_and_advances_the_cursor(tm
         assert FakeModel.specs[0].id == "fake-1"
         assert FakeModel.specs[0].system and "## decisions" in FakeModel.specs[0].system
         assert any(event.kind == "auto-learning.summarized" for event in events)
+
+
+async def test_a_relative_root_resolves_against_the_assembly_root(tmp_path, monkeypatch):
+    """A relative configured root resolves against the assembly root, not the
+    process cwd, and the distillation prompt is labelled with the assembly root."""
+    work = tmp_path / "work"
+    project = tmp_path / "project"
+    work.mkdir()
+    project.mkdir()
+    monkeypatch.chdir(work)
+    async with running(Path(".agents/coco"), ctx_root=project) as (plugin, _, _, _):
+        store = store_of(plugin)
+        assert store.root == project / ".agents" / "coco"
+        store.append([_record("use uv")])
+        await plugin._run_once(force=True)
+
+        assert (project / ".agents" / "coco" / "memory.md").is_file()
+        assert not (work / ".agents").exists()
+        [messages] = FakeModel.seen
+        prompt = messages[-1].text
+        assert f"# Project\n{project}" in prompt
+        assert str(work) not in prompt
 
 
 async def test_an_effort_rides_the_summarizer_call(tmp_path):
