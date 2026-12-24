@@ -11,6 +11,7 @@ import json
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -260,7 +261,7 @@ def section(root: Path, **overrides: Any) -> dict[str, Any]:
 
 @asynccontextmanager
 async def running(
-    root: Path, **overrides: Any
+    root: Path, *, project_root: Path | None = None, **overrides: Any
 ) -> AsyncGenerator[tuple[AutoLearning, Context, list[Event], EventBus]]:
     """Set the plugin up beside a fake model in a live task group.
 
@@ -277,6 +278,8 @@ async def running(
         "audit": entry("audit", Audit),
     }
     plan = solve(list(found), found, app, TEST_PROFILE)
+    if project_root is not None:
+        plan = replace(plan, root=project_root)
     Audit.events = []
     FakeModel.seen, FakeModel.specs, FakeModel.failure = [], [], None
     async with anyio.create_task_group() as tg:
@@ -344,6 +347,48 @@ async def test_a_distillation_merges_captured_records_and_advances_the_cursor(tm
         assert FakeModel.specs[0].id == "fake-1"
         assert FakeModel.specs[0].system and "## decisions" in FakeModel.specs[0].system
         assert any(event.kind == "auto-learning.summarized" for event in events)
+
+
+async def test_a_relative_root_and_prompt_follow_the_assembly_root(
+    tmp_path, monkeypatch
+):
+    """A relative configured root resolves under the assembly root, not the
+    process cwd, and the distillation prompt is labelled with that root."""
+    work = tmp_path / "work"
+    project = tmp_path / "project"
+    work.mkdir()
+    project.mkdir()
+    monkeypatch.chdir(work)
+    expected = (project / ".agents" / "coco").resolve()
+
+    async with running(Path(".agents/coco"), project_root=project) as (
+        plugin,
+        _,
+        _,
+        _,
+    ):
+        store_of(plugin).append([_record("use uv")])
+        await plugin._run_once(force=True)
+
+        assert store_of(plugin).root == expected
+        assert (expected / "memory.md").read_text(encoding="utf-8").startswith(
+            "# learned memory"
+        )
+        assert not (work / ".agents").exists()
+        prompt = FakeModel.seen[0][0].text
+        assert f"# Project\n{project.resolve()}\n" in prompt
+        assert str(work.resolve()) not in prompt
+
+
+async def test_an_absolute_root_stays_as_written(tmp_path, monkeypatch):
+    """An absolute configured root is used as written even when the assembly
+    root is elsewhere."""
+    root = tmp_path / "coco"
+    project = tmp_path / "project"
+    project.mkdir()
+    async with running(root, project_root=project) as (plugin, _, _, _):
+        assert store_of(plugin).root == root.resolve()
+        assert not (project / ".agents").exists()
 
 
 async def test_an_effort_rides_the_summarizer_call(tmp_path):
