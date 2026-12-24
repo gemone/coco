@@ -479,6 +479,85 @@ async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch)
     assert flat(out) == f"exit 1 (in {tmp_path.resolve().as_posix()})\nstderr:\nerr\n"
 
 
+def track_output_sinks(monkeypatch: pytest.MonkeyPatch) -> list[builtin._OutputSink]:
+    """Record the bounded sinks ``run_command`` drains its streams into."""
+    seen: list[builtin._OutputSink] = []
+    original = builtin._OutputSink
+
+    class Tracked(original):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            seen.append(self)
+
+    monkeypatch.setattr(builtin, "_OutputSink", Tracked)
+    return seen
+
+
+def test_the_output_sink_keeps_a_bounded_prefix_and_marks_dropped_bytes():
+    """The sink keeps at most the byte cap, records the drop, and still has
+    enough bytes to decode the full character prefix."""
+    sink = builtin._OutputSink()
+    sink.extend("😀".encode() * 30_001)
+
+    assert len(sink.buffer) == builtin._OUTPUT_BYTE_LIMIT
+    assert sink.clipped is True
+    text = bytes(sink.buffer).decode("utf-8")
+    assert len(text) == builtin._OUTPUT_LIMIT
+    assert builtin._head(text, clipped=sink.clipped) == (
+        "😀" * builtin._OUTPUT_LIMIT + "…(clipped)"
+    )
+
+
+def test_the_output_sink_caps_a_stream_split_across_chunks():
+    sink = builtin._OutputSink(limit=7)
+    for chunk in (b"abc", b"def", b"ghij", b"kl"):
+        sink.extend(chunk)
+
+    assert bytes(sink.buffer) == b"abcdefg"
+    assert sink.clipped is True
+
+
+async def test_run_command_clips_huge_streams_and_bounds_the_drains(tmp_path, monkeypatch):
+    """Far more than the cap on both streams returns the same head-clipped
+    text while the drain buffers stay at the cap."""
+    monkeypatch.chdir(tmp_path)
+    seen = track_output_sinks(monkeypatch)
+
+    out = await builtin.RunCommand().run(
+        {
+            "command": (
+                "yes x | tr -d '\\r\\n' | head -c 400000; "
+                "yes y | tr -d '\\r\\n' | head -c 400000 >&2"
+            )
+        }
+    )
+
+    assert flat(out) == (
+        f"exit 0 (in {tmp_path.resolve().as_posix()})\n"
+        "stdout:\n" + "x" * 30000 + "…(clipped)\n"
+        "stderr:\n" + "y" * 30000 + "…(clipped)"
+    )
+    assert len(seen) == 2
+    assert all(len(sink.buffer) <= builtin._OUTPUT_BYTE_LIMIT for sink in seen)
+    assert all(sink.clipped for sink in seen)
+
+
+async def test_run_command_keeps_the_bounded_prefix_on_timeout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    seen = track_output_sinks(monkeypatch)
+
+    out = await builtin.RunCommand().run(
+        {
+            "command": "yes x | tr -d '\\r\\n' | head -c 400000; sleep 30",
+            "timeout": 1.0,
+        }
+    )
+
+    assert "stdout:\n" + "x" * 30000 + "…(clipped)" in flat(out)
+    assert "(timed out after 1s;" in out
+    assert all(len(sink.buffer) <= builtin._OUTPUT_BYTE_LIMIT for sink in seen)
+
+
 async def test_run_command_refuses_a_cwd_that_is_no_directory(tmp_path, monkeypatch):
     """``cwd`` has to be an existing directory: a missing path and a
     file are refused before any shell starts, the refusal naming the path."""
