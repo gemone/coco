@@ -156,6 +156,29 @@ class FailureTier(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fiel
     seconds: float = 0.0
 
 
+class CachePolicy(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Prompt-cache policy for one model call.
+
+    Disabled by default. ``ttl`` selects the cache lifetime where the wire
+    supports one (Anthropic: ``"5m"`` or ``"1h"``); ``retention`` selects the
+    provider's retention mode where supported (OpenAI: ``"in_memory"`` or
+    ``"24h"``); ``key`` is an optional stable routing key (OpenAI's
+    ``prompt_cache_key``). Empty option strings leave the provider default.
+    """
+
+    enabled: bool = False
+    ttl: str = ""
+    retention: str = ""
+    key: str = ""
+
+
+#: Request keys the adapters manage for prompt caching; ``params`` may not set
+#: them.
+CACHE_RESERVED_PARAMS = frozenset(
+    {"cache_control", "prompt_cache_key", "prompt_cache_retention"}
+)
+
+
 class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """One fully resolved model call.
 
@@ -169,7 +192,8 @@ class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     slot (Anthropic's top-level ``system``, a leading system message on Chat
     Completions, ``instructions`` on the Responses API). Empty means the
     request carries none. ``failure_tiers`` declares automatic failures for
-    fault injection; an empty tuple injects none.
+    fault injection; an empty tuple injects none. ``cache`` selects prompt
+    caching; ``None`` means off and leaves request bodies unchanged.
     """
 
     id: str
@@ -181,6 +205,7 @@ class ModelSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     params: dict[str, Any] = {}
     system: str = ""
     failure_tiers: tuple[FailureTier, ...] = ()
+    cache: CachePolicy | None = None
 
 
 class Model(Protocol):

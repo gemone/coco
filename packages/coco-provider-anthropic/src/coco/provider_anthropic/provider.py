@@ -19,11 +19,12 @@ lazy import anthropic
 from coco.api.context import Context
 from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message
-from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
+from coco.api.provider import CACHE_RESERVED_PARAMS, DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
 from coco.provider_anthropic.convert import (
     MessagesStreamAccumulator,
+    cache_control,
     from_messages_response,
     to_messages,
     to_tools,
@@ -34,7 +35,20 @@ DEFAULT_MAX_TOKENS = 1024
 DEFAULT_TIMEOUT = 120.0
 
 #: Request keys the adapter builds itself; a spec's ``params`` may not set them.
-_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream", "system", "instructions"})
+_RESERVED_PARAMS = frozenset(
+    {
+        "model",
+        "messages",
+        "input",
+        "tools",
+        "timeout",
+        "extra_body",
+        "stream",
+        "system",
+        "instructions",
+        *CACHE_RESERVED_PARAMS,
+    }
+)
 
 #: The SDK requires a key, but a local endpoint speaks no auth.
 _NO_CREDENTIAL = "not-needed"
@@ -190,12 +204,19 @@ class AnthropicModel(FacadePlugin, Model):
         kwargs: dict[str, Any] = dict(spec.params)
         kwargs["model"] = spec.id
         kwargs.setdefault("max_tokens", DEFAULT_MAX_TOKENS)
-        kwargs["messages"] = to_messages(messages)
+        caching = spec.cache if spec.cache is not None and spec.cache.enabled else None
+        marker = cache_control(caching) if caching is not None else None
+        kwargs["messages"] = to_messages(messages, cache_control=marker)
         kwargs["timeout"] = spec.timeout or DEFAULT_TIMEOUT
         if spec.system:
-            kwargs["system"] = spec.system
+            if marker is None:
+                kwargs["system"] = spec.system
+            else:
+                kwargs["system"] = [
+                    {"type": "text", "text": spec.system, "cache_control": dict(marker)}
+                ]
         if tools:
-            kwargs["tools"] = to_tools(tools)
+            kwargs["tools"] = to_tools(tools, cache_control=marker)
         if spec.extra_body:
             kwargs["extra_body"] = spec.extra_body
         client = self._client_for(spec)

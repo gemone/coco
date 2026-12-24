@@ -34,7 +34,20 @@ from coco.api.hooks import (
     TurnSpec,
     TurnVerdict,
 )
-from coco.api.models import Event, EventKind, Message, Provenance, Session, ToolCall
+from coco.api.models import (
+    CACHE_CREATION_INPUT_TOKENS,
+    CACHE_READ_INPUT_TOKENS,
+    CACHED_INPUT_TOKENS,
+    Event,
+    EventKind,
+    Message,
+    Provenance,
+    Session,
+    ToolCall,
+    usage_cache_creation_tokens,
+    usage_cache_read_tokens,
+    usage_prompt_tokens,
+)
 from coco.api.shells import SEPARATORS, TOKEN_BREAKS, family, invoked_views, shell_name
 from coco.api.plugin import Plugin
 from coco.api.provider import (
@@ -873,7 +886,7 @@ def _final_answer_problem(text: str) -> str | None:
 
 def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, Any]:
     """The GUARD event's detail: the applied verdict and the snapshot's counts."""
-    return {
+    detail: dict[str, Any] = {
         "action": verdict.action,
         "reason": verdict.reason,
         "rounds": snapshot.rounds,
@@ -885,6 +898,10 @@ def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, 
         "input_tokens": snapshot.input_tokens,
         "output_tokens": snapshot.output_tokens,
     }
+    if snapshot.cache_read_input_tokens or snapshot.cache_creation_input_tokens:
+        detail["cache_read_input_tokens"] = snapshot.cache_read_input_tokens
+        detail["cache_creation_input_tokens"] = snapshot.cache_creation_input_tokens
+    return detail
 
 
 def _finished_detail(reply: Message, spec: ModelSpec) -> dict[str, Any]:
@@ -892,9 +909,28 @@ def _finished_detail(reply: Message, spec: ModelSpec) -> dict[str, Any]:
     plus its token accounting when the provider reported any."""
     detail: dict[str, Any] = {"reply": reply.text, "model": spec.id}
     if reply.usage:
-        detail["input_tokens"] = int(reply.usage.get("input_tokens", 0))
+        detail["input_tokens"] = usage_prompt_tokens(reply.usage)
         detail["output_tokens"] = int(reply.usage.get("output_tokens", 0))
+        read = reply.usage.get(
+            CACHE_READ_INPUT_TOKENS, reply.usage.get(CACHED_INPUT_TOKENS)
+        )
+        if read is not None:
+            detail["cache_read_input_tokens"] = int(read)
+        creation = reply.usage.get(CACHE_CREATION_INPUT_TOKENS)
+        if creation is not None:
+            detail["cache_creation_input_tokens"] = int(creation)
     return detail
+
+
+def _cache_keyed_spec(session: Session, spec: ModelSpec) -> ModelSpec:
+    """Give an enabled prompt-cache policy the session's stable cache key when
+    it has none, so every call in one session routes to the same cache."""
+    policy = spec.cache
+    if policy is None or not policy.enabled or policy.key:
+        return spec
+    return msgspec.structs.replace(
+        spec, cache=msgspec.structs.replace(policy, key=session.id)
+    )
 
 
 def _incomplete(reply: Message, reasoning: str) -> str | None:
@@ -1491,8 +1527,9 @@ class AgentLoop(Plugin, Loop):
         batch = _Batch()
         finished = False
         projection = self._projection
-        pending_usage: list[tuple[str, int, int, float]] = []
+        pending_usage: list[tuple[str, int, int, int, int, float]] = []
         try:
+            spec = _cache_keyed_spec(session, spec)
             self._register_history(ctx, session, spec)
             spec = self._system(ctx, session, spec)
             ctx.emit(
@@ -1529,6 +1566,8 @@ class AgentLoop(Plugin, Loop):
             tool_calls = 0
             input_tokens = 0
             output_tokens = 0
+            cache_read_tokens = 0
+            cache_creation_tokens = 0
             # The previous round's executed calls, for the notes hooks: empty
             # before the first call, so a trigger on the spec alone fires there.
             last_round: tuple[RoundCall, ...] = ()
@@ -1556,15 +1595,23 @@ class AgentLoop(Plugin, Loop):
                 """Sum one returned call's accounting; a call reporting none
                 contributes zero. Runs right after every ``_complete`` return,
                 so discarded attempts count too."""
-                nonlocal input_tokens, output_tokens
+                nonlocal input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens
                 if message.usage:
-                    input_tokens += int(message.usage.get("input_tokens", 0))
-                    output_tokens += int(message.usage.get("output_tokens", 0))
+                    prompt_tokens = usage_prompt_tokens(message.usage)
+                    call_out = int(message.usage.get("output_tokens", 0))
+                    call_read = usage_cache_read_tokens(message.usage)
+                    call_creation = usage_cache_creation_tokens(message.usage)
+                    input_tokens += prompt_tokens
+                    output_tokens += call_out
+                    cache_read_tokens += call_read
+                    cache_creation_tokens += call_creation
                     pending_usage.append(
                         (
                             spec.id,
-                            int(message.usage.get("input_tokens", 0)),
-                            int(message.usage.get("output_tokens", 0)),
+                            prompt_tokens,
+                            call_out,
+                            call_read,
+                            call_creation,
                             time.time(),
                         )
                     )
@@ -1574,10 +1621,24 @@ class AgentLoop(Plugin, Loop):
                     pending_usage.clear()
                     return
                 while pending_usage:
-                    model_id, call_in, call_out, stamp = pending_usage.pop(0)
+                    (
+                        model_id,
+                        call_in,
+                        call_out,
+                        call_read,
+                        call_creation,
+                        stamp,
+                    ) = pending_usage.pop(0)
                     with contextlib.suppress(Exception):
                         await projection.record_usage(
-                            ctx, session, model_id, call_in, call_out, stamp
+                            ctx,
+                            session,
+                            model_id,
+                            call_in,
+                            call_out,
+                            stamp,
+                            cache_read_input_tokens=call_read,
+                            cache_creation_input_tokens=call_creation,
                         )
 
             def make_feed(target: DeltaCoalescer) -> DeltaSink:
@@ -1904,6 +1965,8 @@ class AgentLoop(Plugin, Loop):
                         observations=tuple(batch_observations),
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
+                        cache_read_input_tokens=cache_read_tokens,
+                        cache_creation_input_tokens=cache_creation_tokens,
                     )
                     verdict = self._consult_guard(ctx, snapshot)
                 else:

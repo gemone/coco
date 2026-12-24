@@ -18,9 +18,13 @@ Setup:
 2. Configure a provider instance per endpoint under `provider` in
    `config.yaml`. `type` names the adapter; `secret` names a credential, not
    the key itself. A provider holds any number of models, each keyed by model
-   name and carrying exactly `id`, `params` and `meta`: `id` is the wire model
-   id, `params` is the request-parameter table, and `meta` is free-form
-   metadata that is never sent to the API:
+   name and carrying `id`, `params`, optional `meta` and an optional `cache`
+   policy: `id` is the wire model id, `params` is the request-parameter table,
+   `meta` is free-form metadata that is never sent to the API, and `cache`
+   enables prompt caching (`enabled`, optional `key` sent as
+   `prompt_cache_key`, optional `retention` of `in_memory` or `24h` sent as
+   `prompt_cache_retention`; off by default so request bodies stay unchanged
+   when disabled):
 
    ```yaml
    provider:
@@ -52,7 +56,8 @@ Setup:
    key and a model entry without `id` fail when the catalogue is read. The
    adapter refuses request parameters that collide with the keys it builds
    itself (`model`, `messages`, `input`, `tools`, `timeout`, `extra_body`,
-   `stream`).
+   `stream`, `stream_options`, `system`, `instructions`, `cache_control`,
+   `prompt_cache_key`, `prompt_cache_retention`).
 
    The Responses adapter uses the same shape with
    `type: openai-responses`:
@@ -90,6 +95,13 @@ The add-model form writes this configuration and asks only for the credential
 name; the value is stored separately with `coco secret set`. Every call carries
 its own `ModelSpec` (`id`, `url`, `secret`, `headers`, `timeout`, `extra_body`,
 `params`), so a model configured after assembly is callable without a restart.
+With caching enabled, the adapter forwards `prompt_cache_key` and
+`prompt_cache_retention` when configured; with caching disabled the request
+body is unchanged. Both wire families parse cached-prompt counts
+(`prompt_tokens_details.cached_tokens` on Chat Completions and
+`input_tokens_details.cached_tokens` on Responses) into
+`Message.usage["cache_read_input_tokens"]` in streaming and non-streaming
+modes. The cached count is a subset of `input_tokens`.
 A missing credential raises `coco.api.errors.ProviderError` naming
 `coco secret set`; the adapter reads no configuration at setup. Streaming is
 caller-driven: passing `on_delta` makes the adapter send a streaming request

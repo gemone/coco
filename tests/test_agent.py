@@ -57,6 +57,7 @@ from coco.api.hooks import (
 from coco.api.models import Event, EventKind, ImagePart, Message, Provenance, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import (
+    CachePolicy,
     Delta,
     DeltaCoalescer,
     DeltaKind,
@@ -6115,3 +6116,64 @@ def test_a_failing_history_write_keeps_the_submitted_line_in_the_ring():
     app._remember("still here")
 
     assert app._ring() == ["still here"]
+
+
+async def test_cache_usage_rides_finish_detail_snapshot_and_guard():
+    """Anthropic-style additive cache accounting sums to the full prompt in
+    ASSISTANT_FINISHED, the turn snapshot and GUARD detail; the cache portions
+    stay visible beside the total."""
+    cached_usage = {
+        "input_tokens": 10,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 100,
+        "cache_creation_input_tokens": 20,
+    }
+
+    class Stopping(RecordingGuard):
+        verdicts: ClassVar[list[TurnVerdict | None]] = [
+            TurnVerdict("stop", "progress", "enough")
+        ]
+
+    outcome = await scripted_turn(
+        replace(
+            Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+            usage=cached_usage,
+        ),
+        Message.agent("done"),
+        guard=Stopping,
+        loop_config={"max_rounds": 5},
+    )
+
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes[0].detail == {
+        "reply": "",
+        "model": "scripted",
+        "input_tokens": 130,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 100,
+        "cache_creation_input_tokens": 20,
+    }
+    [snapshot] = Stopping.snapshots
+    assert snapshot.input_tokens == 130
+    assert snapshot.output_tokens == 2
+    assert snapshot.cache_read_input_tokens == 100
+    assert snapshot.cache_creation_input_tokens == 20
+    guards = [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert guards[0].detail is not None
+    assert guards[0].detail["input_tokens"] == 130
+    assert guards[0].detail["cache_read_input_tokens"] == 100
+    assert guards[0].detail["cache_creation_input_tokens"] == 20
+
+
+async def test_a_session_cache_policy_gets_the_session_id_as_its_cache_key():
+    from coco.agent.loop import _cache_keyed_spec
+
+    session = Session(id="session-9")
+    spec = ModelSpec(id="m", cache=CachePolicy(enabled=True))
+    keyed = _cache_keyed_spec(session, spec)
+    assert keyed.cache is not None and keyed.cache.key == "session-9"
+    explicit = ModelSpec(id="m", cache=CachePolicy(enabled=True, key="fixed"))
+    fixed = _cache_keyed_spec(session, explicit).cache
+    assert fixed is not None and fixed.key == "fixed"
+    disabled = ModelSpec(id="m", cache=CachePolicy(enabled=False))
+    assert _cache_keyed_spec(session, disabled) is disabled

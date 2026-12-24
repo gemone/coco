@@ -11,10 +11,13 @@ the assembly has spent.
 `meter` takes no arguments and answers one `key: value` line per value:
 
 - `calls` -- returned calls the facade has seen;
-- `input_tokens`, `output_tokens` -- cumulative totals;
+- `input_tokens`, `output_tokens` -- cumulative totals; `input_tokens` counts
+  the full prompt (uncached input plus prompt-cache reads and writes);
+- `cache_read_input_tokens`, `cache_creation_input_tokens` -- cumulative prompt
+  cache portions included in `input_tokens`;
 - `last_input_tokens`, `peak_input_tokens` -- the latest and largest input
   counts for the most recent measured model (calls without usage do not
-  change them);
+  change them); both count the full prompt size;
 - `elapsed_seconds` -- since the assembly set the plugin up;
 - `model` -- the most recent measured call's wire id;
 - `context_window`, `headroom_tokens` -- the configured window for that model
@@ -45,10 +48,12 @@ money needs the deployment's own price table.
 
 `MeterModel.usage_summary()` returns a frozen `UsageSummary` whose fields
 mirror the `SessionUsage` status projection (`calls`, `input_tokens`,
-`output_tokens`, `last_input_tokens`, `peak_input_tokens`, `model`,
-`context_window`, `headroom_tokens`). `MeterModel.usage_calls()` returns a
+`output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`,
+`last_input_tokens`, `peak_input_tokens`, `model`, `context_window`,
+`headroom_tokens`). `MeterModel.usage_calls()` returns a
 frozen tuple of `UsageCall` entries (`call`, `model`, `input_tokens`,
-`output_tokens`, `ts`) in call order, one per measured call, for `UsageRecord`
+`output_tokens`, `ts`, `cache_read_input_tokens`, `cache_creation_input_tokens`)
+in call order, one per measured call, for `UsageRecord`
 projection; calls without reported usage advance the call index but add no
 entry. Both accessors are read-only and leave the tool report, cumulative
 counts and headroom semantics unchanged. Session identities stay with the

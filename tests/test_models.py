@@ -16,6 +16,9 @@ from coco.api.models import (
     Session,
     TextPart,
     ToolCall,
+    usage_cache_creation_tokens,
+    usage_cache_read_tokens,
+    usage_prompt_tokens,
 )
 
 
@@ -117,3 +120,31 @@ def test_a_part_tuple_round_trips_through_strict_false_conversion():
 
     assert restored == message
     assert restored.content == (TextPart(text="look"), image)
+
+
+def test_usage_prompt_tokens_handles_both_cache_accounting_shapes():
+    """Anthropic reports cache read/write beside input_tokens; OpenAI reports
+    cached tokens inside input_tokens. The helper returns the full prompt size
+    under either shape, and a payload without cache keys is unchanged."""
+    assert usage_prompt_tokens({"input_tokens": 12, "output_tokens": 4}) == 12
+    assert usage_prompt_tokens(None) == 0
+    anthropic = {
+        "input_tokens": 10,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 100,
+        "cache_creation_input_tokens": 20,
+    }
+    assert usage_prompt_tokens(anthropic) == 130
+    assert usage_cache_read_tokens(anthropic) == 100
+    assert usage_cache_creation_tokens(anthropic) == 20
+    openai_chat = {
+        "input_tokens": 100,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 80,
+    }
+    assert usage_prompt_tokens(openai_chat) == 100
+    assert usage_cache_read_tokens(openai_chat) == 80
+    assert usage_cache_creation_tokens(openai_chat) == 0
+    alias = {"input_tokens": 50, "output_tokens": 1, "cached_input_tokens": 30}
+    assert usage_prompt_tokens(alias) == 50
+    assert usage_cache_read_tokens(alias) == 30

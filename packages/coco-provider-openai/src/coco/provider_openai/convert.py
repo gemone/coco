@@ -7,8 +7,10 @@ Audit contract: every mapped reply carries the call's ``finish_reason`` and
 ``usage`` when the wire reported them. ``finish_reason`` is already an
 openai-style token ("stop", "length", "tool_calls", ...) and passes through
 as-is; ``usage`` renames ``prompt_tokens``/``completion_tokens`` into the
-normalized ``input_tokens``/``output_tokens``. A reply without either keeps
-the fields ``None`` -- the audit is additive, never a reply failure.
+normalized ``input_tokens``/``output_tokens`` and maps
+``prompt_tokens_details.cached_tokens`` to ``cache_read_input_tokens`` (a
+subset of ``input_tokens``). A reply without either keeps the fields ``None``
+-- the audit is additive, never a reply failure.
 """
 
 from collections.abc import Sequence
@@ -16,7 +18,7 @@ from typing import Any
 
 import msgspec
 from coco.api.errors import ProviderError
-from coco.api.models import ContentPart, ImagePart, Message, ToolCall
+from coco.api.models import CACHE_READ_INPUT_TOKENS, ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
 
@@ -108,19 +110,42 @@ def from_chat_completion(response: dict[str, Any]) -> Message:
     )
 
 
+def _cached_tokens(raw: dict[str, Any], *detail_keys: str) -> int | None:
+    """The cached-input count nested under one of the token-detail tables."""
+    for key in detail_keys:
+        details = raw.get(key)
+        if not isinstance(details, dict):
+            continue
+        cached = details.get("cached_tokens")
+        if cached is None:
+            continue
+        try:
+            return int(cached)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def _usage(raw: Any) -> dict[str, int] | None:
     """The wire usage, normalized: ``prompt_tokens``/``completion_tokens``
-    rename into ``input_tokens``/``output_tokens``. Absent or malformed input
-    answers ``None`` -- the audit rides on the reply, it never fails one."""
+    rename into ``input_tokens``/``output_tokens``. OpenAI reports cached
+    tokens as a subset of ``prompt_tokens``; when
+    ``prompt_tokens_details.cached_tokens`` is present it lands under
+    ``cache_read_input_tokens``. Absent or malformed input answers ``None`` --
+    the audit rides on the reply, it never fails one."""
     if not isinstance(raw, dict):
         return None
     try:
-        return {
+        usage = {
             "input_tokens": int(raw["prompt_tokens"]),
             "output_tokens": int(raw["completion_tokens"]),
         }
     except (KeyError, TypeError, ValueError):
         return None
+    cached = _cached_tokens(raw, "prompt_tokens_details", "input_tokens_details")
+    if cached is not None:
+        usage[CACHE_READ_INPUT_TOKENS] = cached
+    return usage
 
 
 class ChatStreamAccumulator:
@@ -220,8 +245,12 @@ class ChatStreamAccumulator:
         if self._usage is not None:
             # The captured usage rides back in its wire shape, so
             # from_chat_completion maps it exactly once like everything else.
-            completion["usage"] = {
+            wire_usage: dict[str, Any] = {
                 "prompt_tokens": self._usage["input_tokens"],
                 "completion_tokens": self._usage["output_tokens"],
             }
+            cached = self._usage.get(CACHE_READ_INPUT_TOKENS)
+            if cached is not None:
+                wire_usage["prompt_tokens_details"] = {"cached_tokens": cached}
+            completion["usage"] = wire_usage
         return from_chat_completion(completion)

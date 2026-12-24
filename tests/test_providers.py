@@ -21,7 +21,7 @@ from coco.api.config import AppConfig
 from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.models import ImagePart, Message, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import Delta, DeltaKind, Model, ModelSpec
+from coco.api.provider import CachePolicy, Delta, DeltaKind, Model, ModelSpec
 from coco.core.config import load
 from coco.core.context import RealContext
 from coco.core.plan import plan_for
@@ -1400,3 +1400,261 @@ def test_the_provider_profiles_pair_the_loop_with_their_model(coco_home):
             Toolset: "simple",
             BackgroundTasks: "builtin",
         }
+
+
+# --- prompt caching -----------------------------------------------------------------
+
+
+async def test_anthropic_marks_stable_boundaries_when_caching_is_enabled(
+    coco_home, monkeypatch
+):
+    """The system prompt, last tool definition and trailing conversation block
+    each carry an ephemeral cache breakpoint; earlier tool definitions stay
+    unmarked."""
+    _, model, captured = await set_up(AnthropicModel, monkeypatch)
+    session = [
+        Message.human("find it"),
+        Message.agent("", tool_calls=(ToolCall(id="c1", name="find", arguments="{}"),)),
+        Message.tool("c1", "found"),
+    ]
+    await model.complete(
+        session,
+        spec=ModelSpec(
+            id="claude",
+            system="be brief",
+            cache=CachePolicy(enabled=True, ttl="1h"),
+        ),
+        tools=[StubTool(name="find"), StubTool(name="peek")],
+    )
+
+    call = captured["calls"][-1]
+    marker = {"type": "ephemeral", "ttl": "1h"}
+    assert call["system"] == [{"type": "text", "text": "be brief", "cache_control": marker}]
+    assert "cache_control" not in call["tools"][0]
+    assert call["tools"][1]["cache_control"] == marker
+    assert call["messages"][-1]["content"][-1]["cache_control"] == marker
+    assert "cache_control" not in call["messages"][0]
+
+
+async def test_anthropic_disabled_cache_leaves_the_request_body_unchanged(
+    coco_home, monkeypatch
+):
+    _, model, captured = await set_up(AnthropicModel, monkeypatch)
+    spec = ModelSpec(id="claude", system="be brief", cache=CachePolicy(enabled=False))
+
+    await model.complete(
+        [Message.human("hi")],
+        spec=spec,
+        tools=[StubTool()],
+    )
+
+    call = captured["calls"][-1]
+    assert call["system"] == "be brief"
+    assert call["messages"] == [{"role": "user", "content": "hi"}]
+    assert call["tools"] == [{"name": "find", "description": "Find it", "input_schema": {}}]
+
+
+async def test_anthropic_nonstreaming_reply_keeps_cache_usage(coco_home, monkeypatch):
+    response = {
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_creation_input_tokens": 20,
+            "cache_read_input_tokens": 100,
+        },
+    }
+    _, model, _ = await set_up(AnthropicModel, monkeypatch, response)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="claude"))
+
+    assert reply.usage == {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_creation_input_tokens": 20,
+        "cache_read_input_tokens": 100,
+    }
+
+
+async def test_anthropic_streaming_reply_keeps_cache_usage(coco_home, monkeypatch):
+    events = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "content": [],
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 1,
+                    "cache_creation_input_tokens": 20,
+                    "cache_read_input_tokens": 100,
+                },
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}},
+    ]
+    _, model, _ = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="claude"), on_delta=_sink
+    )
+
+    assert reply.usage == {
+        "input_tokens": 10,
+        "output_tokens": 7,
+        "cache_creation_input_tokens": 20,
+        "cache_read_input_tokens": 100,
+    }
+
+
+async def test_openai_chat_parses_cached_tokens_nonstreaming(coco_home, monkeypatch):
+    response = {
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 80},
+        },
+    }
+    _, model, _ = await set_up(OpenAIModel, monkeypatch, response)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert reply.usage == {
+        "input_tokens": 100,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 80,
+    }
+
+
+async def test_openai_chat_parses_cached_tokens_streaming(coco_home, monkeypatch):
+    chunks = [
+        {"choices": [{"delta": {"content": "ok"}}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 80},
+            },
+        },
+    ]
+    _, model, _ = await set_up(OpenAIModel, monkeypatch, stream_items=chunks)
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink
+    )
+
+    assert reply.usage == {
+        "input_tokens": 100,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 80,
+    }
+
+
+async def test_openai_responses_parses_cached_tokens_nonstreaming(coco_home, monkeypatch):
+    response = {
+        "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
+        ],
+        "status": "completed",
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 80},
+        },
+    }
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch, response)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert reply.usage == {
+        "input_tokens": 100,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 80,
+    }
+
+
+async def test_openai_responses_parses_cached_tokens_streaming(coco_home, monkeypatch):
+    events = [
+        {"type": "response.output_text.delta", "delta": "ok"},
+        {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
+                ],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 5,
+                    "input_tokens_details": {"cached_tokens": 80},
+                },
+            },
+        },
+    ]
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink
+    )
+
+    assert reply.usage == {
+        "input_tokens": 100,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 80,
+    }
+
+
+@pytest.mark.parametrize("plugin_cls", (OpenAIModel, OpenAIResponsesModel))
+async def test_openai_adapters_forward_prompt_cache_key_and_retention(
+    plugin_cls, coco_home, monkeypatch
+):
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    spec = ModelSpec(
+        id="m", cache=CachePolicy(enabled=True, key="session-1", retention="24h")
+    )
+
+    await model.complete([Message.human("hi")], spec=spec)
+
+    call = captured["calls"][-1]
+    assert call["prompt_cache_key"] == "session-1"
+    assert call["prompt_cache_retention"] == "24h"
+
+
+@pytest.mark.parametrize("plugin_cls", (OpenAIModel, OpenAIResponsesModel))
+async def test_openai_disabled_cache_leaves_the_request_body_unchanged(
+    plugin_cls, coco_home, monkeypatch
+):
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    spec = ModelSpec(
+        id="m",
+        cache=CachePolicy(enabled=False, key="session-1", retention="24h"),
+    )
+
+    await model.complete([Message.human("hi")], spec=spec)
+
+    call = captured["calls"][-1]
+    assert "prompt_cache_key" not in call
+    assert "prompt_cache_retention" not in call
+
+
+@pytest.mark.parametrize(
+    "key", ["cache_control", "prompt_cache_key", "prompt_cache_retention"]
+)
+async def test_reserved_cache_params_are_refused_by_name(
+    key, coco_home, monkeypatch
+):
+    for plugin_cls in (AnthropicModel, OpenAIModel, OpenAIResponsesModel):
+        _, model, captured = await set_up(plugin_cls, monkeypatch)
+        spec = ModelSpec(id="m", params={key: "x"})
+
+        with pytest.raises(ProviderError) as exc:
+            await model.complete([Message.human("hi")], spec=spec)
+
+        assert key in str(exc.value)
+        assert captured["calls"] == []

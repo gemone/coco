@@ -10,8 +10,10 @@ terminal status into the openai-style tokens -- ``completed`` becomes
 ``stop`` (or ``tool_calls`` when the reply carries calls), an
 ``incomplete`` reply with ``incomplete_details.reason``
 ``max_output_tokens`` becomes ``length``; ``usage`` keeps its
-``input_tokens``/``output_tokens`` keys. A reply without either keeps the
-fields ``None`` -- the audit is additive, never a reply failure.
+``input_tokens``/``output_tokens`` keys and maps
+``input_tokens_details.cached_tokens`` to ``cache_read_input_tokens`` (a
+subset of ``input_tokens``). A reply without either keeps the fields ``None``
+-- the audit is additive, never a reply failure.
 """
 
 import json
@@ -20,7 +22,7 @@ from typing import Any
 
 import msgspec
 from coco.api.errors import ProviderError
-from coco.api.models import ContentPart, ImagePart, Message, ToolCall
+from coco.api.models import CACHE_READ_INPUT_TOKENS, ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
 
@@ -122,18 +124,33 @@ def from_responses_response(response: dict[str, Any]) -> Message:
 
 
 def _usage(raw: Any) -> dict[str, int] | None:
-    """The wire usage, kept under its ``input_tokens``/``output_tokens``
-    keys. Absent or malformed input answers ``None`` -- the audit rides on
-    the reply, it never fails one."""
+    """The wire usage, kept under its ``input_tokens``/``output_tokens`` keys
+    plus ``cache_read_input_tokens`` when
+    ``input_tokens_details.cached_tokens`` reports the cached subset. Absent or
+    malformed input answers ``None`` -- the audit rides on the reply, it never
+    fails one."""
     if not isinstance(raw, dict):
         return None
     try:
-        return {
+        usage = {
             "input_tokens": int(raw["input_tokens"]),
             "output_tokens": int(raw["output_tokens"]),
         }
     except (KeyError, TypeError, ValueError):
         return None
+    for key in ("input_tokens_details", "prompt_tokens_details"):
+        details = raw.get(key)
+        if not isinstance(details, dict):
+            continue
+        cached = details.get("cached_tokens")
+        if cached is None:
+            continue
+        try:
+            usage[CACHE_READ_INPUT_TOKENS] = int(cached)
+            break
+        except (TypeError, ValueError):
+            continue
+    return usage
 
 
 def _finish_reason(response: dict[str, Any], calls: bool) -> str | None:
