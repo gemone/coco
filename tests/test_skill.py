@@ -11,6 +11,7 @@ content, guaranteeing a new stat.
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
 from coco.api.models import Event, EventKind, Session
 from coco.api.provider import ModelSpec
+from coco.api.resources import ResourceIntent
 from coco.core.bus import EventBus
 from coco.core.context import RealContext
 from coco.skill import Skills, _warnings
@@ -79,10 +81,15 @@ def global_skills(coco_home: Path) -> Path:
 
 
 @asynccontextmanager
-async def plugin(*, bus: EventBus | None = None, **section: object) -> AsyncIterator[RealContext]:
+async def plugin(
+    *, bus: EventBus | None = None, root: Path | None = None, **section: object
+) -> AsyncIterator[RealContext]:
     """The real plugin set up over one ``skill`` section; its hooks are on the context."""
     app = AppConfig(plugin_config={"Skills": dict(section)})
-    async with assembly(plan_of(Skills, config=app), config=app, bus=bus) as (ctx, asm):
+    plan = plan_of(Skills, config=app)
+    if root is not None:
+        plan = replace(plan, root=root)
+    async with assembly(plan, config=app, bus=bus) as (ctx, asm):
         await asm.setup_all()
         yield ctx
 
@@ -956,3 +963,56 @@ async def test_an_assembly_without_the_plugin_has_none_of_the_hooks():
         assert getattr(ctx.hook, "system_context", None) is None
         assert getattr(ctx.hook, "tools", None) is None
         assert getattr(ctx.hook, "commands", None) is None
+
+
+# --- the assembly root -------------------------------------------------------
+
+
+async def test_tool_commands_and_resource_actions_use_the_assembly_root(
+    tmp_path, monkeypatch, coco_home
+):
+    """An assembly rooted away from the process cwd agrees across the catalogue,
+    the tool, both commands and the Skill resource action, and a tool call
+    leaves the action root on the assembly root."""
+    work = tmp_path / "work"
+    project = tmp_path / "project"
+    work.mkdir()
+    skill(project_skills(work), "decoy", skill_md("DECOY"))
+    path = skill(
+        project_skills(project), "rooted", skill_md("ROOTED", body="RUN $ARGUMENTS")
+    )
+    monkeypatch.chdir(work)
+
+    async with plugin(root=project) as ctx:
+        result = await call(ctx, {"name": "rooted"})
+        assert result == (
+            f"# skill: rooted\nbase: {path.parent.resolve()}\n\nRUN $ARGUMENTS"
+        )
+
+        loaded = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="Skills/Skill",
+                action="load",
+                name="rooted",
+                args={"arguments": "from-action"},
+            )
+        )
+        assert loaded.ok is True
+        assert "rooted" in loaded.result.text
+
+        catalogue = fragment(ctx, project)
+        assert catalogue is not None
+        assert "- rooted: ROOTED" in catalogue
+        assert "decoy" not in catalogue
+
+        listing = await command(ctx, "skills")
+        assert listing == f"- rooted: ROOTED ({path.resolve()})"
+
+        queued = await command(ctx, "skill", "rooted --fast")
+        assert queued == "skill rooted queued; it loads with your next message"
+
+        turn = fragment(ctx, project)
+        assert turn is not None
+        note = f"[skill rooted]\nbase: {path.parent.resolve()}\n\nRUN --fast"
+        assert note in turn
