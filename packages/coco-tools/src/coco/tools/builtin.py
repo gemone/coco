@@ -1516,6 +1516,7 @@ class EditFile:
                 "path": {"type": "string", "description": "file path relative to the working tree"},
                 "old_string": {
                     "type": "string",
+                    "minLength": 1,
                     "description": (
                         "exact text to replace, copied byte for byte from "
                         "read_file's output; must occur exactly once unless "
@@ -1542,6 +1543,8 @@ class EditFile:
         path = root / _input_path(arguments["path"])
         shown = _display(path, root)
         old = normalize_lf(arguments["old_string"])
+        if not old:
+            raise ValueError("old_string must not be empty")
         new = normalize_lf(arguments["new_string"])
         replace_all = arguments.get("replace_all", False)
         if not isinstance(replace_all, bool):
