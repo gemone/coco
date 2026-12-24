@@ -143,6 +143,59 @@ def test_appended_record_bytes_are_lf_only(tmp_path):
     assert data.count(b"\n") == 2
 
 
+def test_a_failed_append_leaves_the_store_state_consistent_and_retries(tmp_path):
+    store = Store(tmp_path)
+    store.load()
+    store.append([_record("first")])
+    saved = store.records_path.read_bytes()
+    store.records_path.unlink()
+    store.records_path.mkdir()
+    ids, seq, count = set(store._ids), store._seq, store._count
+
+    with pytest.raises(OSError):
+        store.append([_record("second")])
+
+    assert store._ids == ids
+    assert store._seq == seq
+    assert store._count == count
+    assert store.pending(max_chars=10_000) == []
+
+    store.records_path.rmdir()
+    store.records_path.write_bytes(saved)
+    assert store.append([_record("second")]) == 1
+    assert [(number, record.text) for number, record in store.pending(max_chars=10_000)] == [
+        (1, "first"),
+        (2, "second"),
+    ]
+    assert store._seq == 3
+    assert store._count == 2
+
+
+def test_a_failed_fold_write_leaves_the_store_state_consistent(tmp_path, monkeypatch):
+    store = Store(tmp_path, max_records=1)
+    store.load()
+    store.append([_record("first")])
+    ids, seq, count = set(store._ids), store._seq, store._count
+
+    def fail(path: Path, data: bytes) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("coco.auto_learning.store.atomic_write_bytes", fail)
+    with pytest.raises(OSError):
+        store.append([_record("second")])
+
+    assert store._ids == ids
+    assert store._seq == seq
+    assert store._count == count
+    assert [line["text"] for line in store._lines()] == ["first"]
+
+    monkeypatch.undo()
+    assert store.append([_record("second")]) == 1
+    assert [(number, record.text) for number, record in store.pending(max_chars=10_000)] == [
+        (seq, "second"),
+    ]
+
+
 # --- memory ---------------------------------------------------------------------
 
 
@@ -519,6 +572,38 @@ async def test_capture_records_only_human_messages(tmp_path):
         assert len(store_of(plugin).pending(max_chars=10_000)) == 1, (
             "the same message is not captured twice"
         )
+
+
+async def test_capture_retries_a_failed_append_on_the_next_turn(tmp_path, monkeypatch):
+    root = tmp_path / "coco"
+    async with running(root, capture_session=True) as (plugin, _, events, bus):
+        store = store_of(plugin)
+        original = store.append
+        calls: list[list[Record]] = []
+
+        def flaky(records: list[Record]) -> int:
+            calls.append(list(records))
+            if len(calls) == 1:
+                raise OSError("disk full")
+            return original(records)
+
+        monkeypatch.setattr(store, "append", flaky)
+        session = Session(id="s1", messages=[Message.human("use uv")])
+
+        plugin.history_messages(session)
+        await bus.drain()
+
+        assert len(calls) == 1
+        assert plugin._seen_users == set()
+        assert store.pending(max_chars=10_000) == []
+        assert any(event.kind == "auto-learning.failed" for event in events)
+
+        plugin.history_messages(session)
+        await bus.drain()
+
+        assert len(calls) == 2
+        assert [record.text for _, record in store.pending(max_chars=10_000)] == ["use uv"]
+        assert len(plugin._seen_users) == 1
 
 
 async def test_capture_runs_even_when_registration_is_off(tmp_path):

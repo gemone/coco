@@ -293,24 +293,27 @@ class Store:
         record -- the common case costs the new records, not the log. Crossing
         the cap folds the file once, keeping the newest ``max_records`` lines.
         The in-memory id set makes both the live process and a restart
-        idempotent.
+        idempotent. Dedupe state advances only after the write succeeds, so a
+        failed write can be retried.
         """
         if not records:
             return 0
         fresh: list[tuple[str, Record]] = []
+        batch: set[str] = set()
         for record in records:
             ident = _ident(record)
-            if ident in self._ids:
+            if ident in self._ids or ident in batch:
                 continue
-            self._ids.add(ident)
+            batch.add(ident)
             fresh.append((ident, record))
         if not fresh:
             return 0
         new: list[dict[str, Any]] = []
+        seq = self._seq
         for ident, record in fresh:
             new.append(
                 {
-                    "seq": self._seq,
+                    "seq": seq,
                     "id": ident,
                     "ts": record.ts,
                     "source": record.source,
@@ -320,8 +323,9 @@ class Store:
                     "decision": record.decision,
                 }
             )
-            self._seq += 1
-        if self.max_records and self._count + len(new) > self.max_records:
+            seq += 1
+        count = self._count
+        if self.max_records and count + len(new) > self.max_records:
             lines = (self._lines() + new)[-self.max_records :]
             atomic_write_bytes(
                 self.records_path,
@@ -329,12 +333,15 @@ class Store:
                     "utf-8"
                 ),
             )
-            self._count = len(lines)
+            count = len(lines)
         else:
             self._append_raw(
                 "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in new)
             )
-            self._count += len(new)
+            count += len(new)
+        self._ids.update(batch)
+        self._seq = seq
+        self._count = count
         return len(fresh)
 
     def _append_raw(self, payload: str) -> None:
