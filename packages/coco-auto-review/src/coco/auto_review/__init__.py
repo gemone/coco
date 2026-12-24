@@ -631,11 +631,16 @@ def _review_spec(spec: ModelSpec, cfg: AutoReviewConfig) -> ModelSpec:
     plus a short reason needs a fraction of the main call's budget, and the
     reasoning-heavy default only adds latency; the verdict reads the same at
     temperature zero, so the call pins it. The prompt stays the caller's.
+
+    The budget caps whichever output-cap key the turn spec carries
+    (``max_tokens`` or ``max_output_tokens``); with neither, the Chat
+    Completions default is used.
     """
     params = dict(spec.params)
-    limit = params.get("max_tokens")
+    key = "max_output_tokens" if "max_output_tokens" in params else "max_tokens"
+    limit = params.get(key)
     if not isinstance(limit, int) or isinstance(limit, bool) or limit > _REVIEW_MAX_TOKENS:
-        params["max_tokens"] = _REVIEW_MAX_TOKENS
+        params[key] = _REVIEW_MAX_TOKENS
     params["temperature"] = 0
     return msgspec.structs.replace(
         spec,

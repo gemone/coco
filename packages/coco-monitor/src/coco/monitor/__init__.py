@@ -291,11 +291,17 @@ class MonitorModel(FacadePlugin):
         return self._ctx.select(Model, self._cfg.inner)
 
     def _spec(self, spec: ModelSpec) -> ModelSpec:
-        """The monitor's call: another role, another model if configured."""
+        """The monitor's call: another role, another model if configured.
+
+        The answer budget caps whichever output-cap key the merged parameters
+        carry (``max_tokens`` or ``max_output_tokens``); with neither, the
+        Chat Completions default is used.
+        """
         params = {**spec.params, **self._cfg.params}
-        current = params.get("max_tokens")
+        key = "max_output_tokens" if "max_output_tokens" in params else "max_tokens"
+        current = params.get(key)
         cap = self._cfg.max_tokens
-        params["max_tokens"] = min(current, cap) if isinstance(current, int) else cap
+        params[key] = min(current, cap) if isinstance(current, int) else cap
         return replace(
             spec,
             id=self._cfg.model or spec.id,

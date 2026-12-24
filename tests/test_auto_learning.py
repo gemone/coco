@@ -453,6 +453,44 @@ async def test_an_effort_rides_the_summarizer_call(tmp_path):
         assert FakeModel.specs[0].params["reasoning_effort"] == "high"
 
 
+async def test_summarizer_params_carry_either_output_cap_key(tmp_path):
+    """``summarize.params`` naming ``max_output_tokens`` is capped under that
+    key with no ``max_tokens`` added; ``max_tokens`` and the default stay."""
+    async with running(
+        tmp_path / "r1", summarize={"params": {"max_output_tokens": 16384}}
+    ) as (plugin, _, _, _):
+        store_of(plugin).append([_record("use uv")])
+        await plugin._run_once(force=True)
+
+        assert FakeModel.specs[0].params["max_output_tokens"] == 2_400
+        assert "max_tokens" not in FakeModel.specs[0].params
+
+    async with running(
+        tmp_path / "r2", summarize={"params": {"max_output_tokens": 1024}}
+    ) as (plugin, _, _, _):
+        store_of(plugin).append([_record("use uv")])
+        await plugin._run_once(force=True)
+
+        assert FakeModel.specs[0].params["max_output_tokens"] == 1024
+        assert "max_tokens" not in FakeModel.specs[0].params
+
+    async with running(
+        tmp_path / "r3", summarize={"params": {"max_tokens": 16384}}
+    ) as (plugin, _, _, _):
+        store_of(plugin).append([_record("use uv")])
+        await plugin._run_once(force=True)
+
+        assert FakeModel.specs[0].params["max_tokens"] == 2_400
+        assert "max_output_tokens" not in FakeModel.specs[0].params
+
+    async with running(tmp_path / "r4") as (plugin, _, _, _):
+        store_of(plugin).append([_record("use uv")])
+        await plugin._run_once(force=True)
+
+        assert FakeModel.specs[0].params["max_tokens"] == 2_400
+        assert "max_output_tokens" not in FakeModel.specs[0].params
+
+
 async def test_a_failed_distillation_keeps_the_records_pending(tmp_path):
     root = tmp_path / "coco"
     async with running(root) as (plugin, _, events, bus):

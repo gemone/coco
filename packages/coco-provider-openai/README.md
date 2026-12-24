@@ -57,7 +57,11 @@ Setup:
    adapter refuses request parameters that collide with the keys it builds
    itself (`model`, `messages`, `input`, `tools`, `timeout`, `extra_body`,
    `stream`, `stream_options`, `system`, `instructions`, `cache_control`,
-   `prompt_cache_key`, `prompt_cache_retention`).
+   `prompt_cache_key`, `prompt_cache_retention`). The Responses adapter
+   normalizes the output-cap name instead: a spec's `max_tokens` translates
+   to `max_output_tokens` when `max_output_tokens` is absent, an explicit
+   `max_output_tokens` passes through unchanged, and a spec carrying both
+   keys is refused.
 
    The Responses adapter uses the same shape with
    `type: openai-responses`:

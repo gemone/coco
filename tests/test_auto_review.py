@@ -374,6 +374,41 @@ async def test_the_verdict_call_uses_a_fraction_of_the_generation_budget():
     assert model.specs[0].params["max_tokens"] == 128
 
 
+async def test_the_verdict_call_caps_an_inherited_max_output_tokens():
+    """A Responses turn spec carries ``max_output_tokens``; the budget caps
+    that key and adds no ``max_tokens`` beside it. With neither key, the
+    Chat Completions default stays."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    await review(
+        model,
+        tool=WriteTool(),
+        spec=ModelSpec(id="wire", params={"max_output_tokens": 16384}),
+    )
+
+    assert model.specs[0].params["max_output_tokens"] == 256
+    assert "max_tokens" not in model.specs[0].params
+    assert model.specs[0].params["temperature"] == 0
+
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    await review(
+        model,
+        tool=WriteTool(),
+        spec=ModelSpec(id="wire", params={"max_output_tokens": 128}),
+    )
+
+    assert model.specs[0].params["max_output_tokens"] == 128
+    assert "max_tokens" not in model.specs[0].params
+
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    await review(model, tool=WriteTool())
+
+    assert model.specs[0].params["max_tokens"] == 256
+    assert "max_output_tokens" not in model.specs[0].params
+
+
 async def test_the_judge_inherits_the_turn_model_by_default():
     """With no judge model configured, the verdict call keeps the turn's wire
     model, endpoint, credential and request parameters."""

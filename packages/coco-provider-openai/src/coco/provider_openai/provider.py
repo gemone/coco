@@ -280,6 +280,24 @@ class OpenAIResponsesModel(_SharedModel):
 
     provides = ((Model, "openai-responses"),)
 
+    def _request(self, spec: ModelSpec) -> dict[str, Any]:
+        """The shared request mapping, with the Responses output-cap name.
+
+        A wire-agnostic caller may carry the Chat Completions key
+        ``max_tokens`` in the spec; it translates to ``max_output_tokens``
+        when the spec does not already name that key. Both names together are
+        ambiguous and refused, as a reserved key would be.
+        """
+        kwargs = super()._request(spec)
+        if "max_tokens" in kwargs and "max_output_tokens" in kwargs:
+            raise ProviderError(
+                f"{self._label}: params may not set both max_tokens and max_output_tokens; "
+                "the Responses API uses max_output_tokens"
+            )
+        if "max_tokens" in kwargs:
+            kwargs["max_output_tokens"] = kwargs.pop("max_tokens")
+        return kwargs
+
     async def complete(
         self,
         messages: list[Message],

@@ -158,6 +158,46 @@ async def set_up(
     return ctx, ctx.select(Model), captured
 
 
+def responses_only_client(monkeypatch) -> dict[str, Any]:
+    """A Responses client whose ``create`` takes only real Responses parameter
+    names -- no ``**kwargs`` -- so a stray Chat Completions key fails the way
+    the SDK does."""
+    captured: dict[str, Any] = {"calls": []}
+
+    async def create(
+        *,
+        model: str,
+        input: Any,
+        timeout: float,
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        instructions: str | None = None,
+        tools: Any = None,
+    ) -> Any:
+        captured["calls"].append(
+            {
+                "model": model,
+                "input": input,
+                "timeout": timeout,
+                "max_output_tokens": max_output_tokens,
+                "temperature": temperature,
+                "instructions": instructions,
+                "tools": tools,
+            }
+        )
+        return sdk_item(
+            {
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
+                ]
+            }
+        )
+
+    client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(OpenAIResponsesModel, "_client_for", lambda self, spec: client)
+    return captured
+
+
 # --- the openai chat wire mapping ------------------------------------------------
 
 
@@ -609,6 +649,56 @@ async def test_responses_complete_builds_input_items(coco_home, monkeypatch):
     ]
     assert call["timeout"] == 120.0
     assert "tools" not in call
+
+
+async def test_responses_translates_max_tokens_to_max_output_tokens(coco_home, monkeypatch):
+    """A wire-agnostic spec carrying the Chat Completions key reaches the
+    Responses API under its own output-cap name."""
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch)
+    captured = responses_only_client(monkeypatch)
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m", params={"max_tokens": 512})
+    )
+
+    assert reply == Message.agent("ok")
+    call = captured["calls"][-1]
+    assert call["model"] == "m"
+    assert call["max_output_tokens"] == 512
+
+
+async def test_responses_keeps_max_output_tokens_as_written(coco_home, monkeypatch):
+    """The Responses key passes through untouched, beside the other params."""
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch)
+    captured = responses_only_client(monkeypatch)
+
+    reply = await model.complete(
+        [Message.human("hi")],
+        spec=ModelSpec(id="m", params={"max_output_tokens": 512, "temperature": 0}),
+    )
+
+    assert reply == Message.agent("ok")
+    call = captured["calls"][-1]
+    assert call["max_output_tokens"] == 512
+    assert call["temperature"] == 0
+
+
+async def test_responses_refuses_both_output_cap_keys(coco_home, monkeypatch):
+    """Both wire names together are ambiguous; the spec is refused before any
+    call, naming both keys."""
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch)
+    captured = responses_only_client(monkeypatch)
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete(
+            [Message.human("hi")],
+            spec=ModelSpec(id="m", params={"max_tokens": 512, "max_output_tokens": 256}),
+        )
+
+    message = str(exc.value)
+    assert "openai-responses" in message
+    assert "max_tokens" in message and "max_output_tokens" in message
+    assert captured["calls"] == []
 
 
 async def test_anthropic_complete_defaults_max_tokens(coco_home, monkeypatch):
