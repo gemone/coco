@@ -32,8 +32,9 @@ The answer follows one of two shapes, read from its first line:
 The monitor is a supervisor, never a blocker. Any failure in the review path
 -- the call raises, the answer is unusable -- releases the original reply and
 leaves a `guard` event naming the failure. Consecutive reviews stop at
-`monitor.max_retries`, and a reply carrying tool calls -- the agent made
-progress -- resets the count, so a long turn keeps its budget.
+`monitor.max_retries` per turn; each turn starts with a fresh count, and a
+reply carrying tool calls -- the agent made progress -- resets it, so a long
+turn keeps its budget.
 
 ## Configuration
 

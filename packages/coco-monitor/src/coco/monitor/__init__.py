@@ -21,8 +21,9 @@ is worth having from a second model.
 
 Every failure in the monitor path is swallowed: a broken or slow supervisor
 must never cost the agent the reply it already has. The budget is bounded both
-ways -- consecutive reviews per turn stop at ``monitor.max_retries``, and a
-reply carrying tool calls (the agent made progress) resets the count.
+ways -- every turn starts with a fresh count of consecutive reviews, stopping
+at ``monitor.max_retries``, and a reply carrying tool calls (the agent made
+progress) resets the count within the turn.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from typing import Annotated, Any
 import msgspec
 from msgspec.structs import replace
 
+from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message
@@ -238,10 +240,10 @@ class MonitorConfig(Section, frozen=True):
     endpoint, the secret a ``credentials.yaml`` name (both default "").
     ``params`` is a free mapping of extra request parameters for the review
     (default empty), passed to the adapter as written. ``max_retries`` bounds
-    the consecutive reviews one turn gets (at least 0; default 2); a reply
-    carrying tool calls resets the count. ``lookback`` is how many tool
-    lines the review sees (at least 1; default 12) and ``max_tokens`` its
-    answer budget (at least 1; default 512).
+    the consecutive reviews one turn gets (at least 0; default 2); every turn
+    starts with a fresh count, and a reply carrying tool calls resets it.
+    ``lookback`` is how many tool lines the review sees (at least 1; default
+    12) and ``max_tokens`` its answer budget (at least 1; default 512).
     """
 
     enabled: bool = True
@@ -269,9 +271,11 @@ class MonitorModel(FacadePlugin):
     def __init__(self) -> None:
         self._ctx: Context | None = None
         self._cfg = MonitorConfig()
-        #: Consecutive reviews with no progress between them; reset by any
-        #: reply that carries tool calls.
+        #: Consecutive reviews with no progress between them; reset at a new
+        #: turn and by any reply that carries tool calls.
         self._reviews = 0
+        #: The trace of the current turn; a different trace starts a new turn.
+        self._turn: tracing.Trace | None = None
 
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
@@ -317,6 +321,12 @@ class MonitorModel(FacadePlugin):
         tools: Sequence[Any] | None = None,
         on_delta: Any = None,
     ) -> Message:
+        turn = tracing.current()
+        if turn != self._turn:
+            # A new turn gets a fresh budget. The loop binds one trace per
+            # turn, and its call-time corrective messages run under it too.
+            self._turn = turn
+            self._reviews = 0
         reply = await self._inner().complete(
             messages, spec=spec, tools=tools, on_delta=on_delta
         )
