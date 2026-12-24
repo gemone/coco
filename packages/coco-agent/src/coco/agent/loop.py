@@ -380,8 +380,9 @@ def _subcommands(command: str, separators: tuple[str, ...] | None = None, shell:
 
 
 def _bash_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
-    """The bash-family splitter: backslash escapes, ``$()``/backtick bodies
-    opaque, comments and the row's separators."""
+    """The bash-family splitter: backslash escapes, ``$'...'`` ANSI-C
+    quoting, ``$()``/backtick bodies opaque, comments and the row's
+    separators."""
     subs: list[str] = []
     current: list[str] = []
     index, size = 0, len(command)
@@ -398,6 +399,21 @@ def _bash_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
         if char == "\\" and index + 1 < size:
             current.append(command[index : index + 2])
             index += 2
+            at_token_start = False
+            continue
+        if char == "$" and index + 1 < size and command[index + 1] == "'":
+            current.append(command[index : index + 2])
+            index += 2
+            while index < size:
+                if command[index] == "\\" and index + 1 < size:
+                    current.append(command[index : index + 2])
+                    index += 2
+                    continue
+                here = command[index]
+                current.append(here)
+                index += 1
+                if here == "'":
+                    break
             at_token_start = False
             continue
         if char in _QUOTES:
