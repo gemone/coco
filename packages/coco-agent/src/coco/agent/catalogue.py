@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from coco.api.provider import FailureMode, FailureTier, ModelSpec
+from coco.api.provider import CACHE_RESERVED_PARAMS, CachePolicy, FailureMode, FailureTier, ModelSpec
 from coco.core.paths import config_file, project_config_file
 from coco.core.yaml import read_yaml, write_yaml
 
@@ -47,9 +47,9 @@ _PROVIDER_KEYS = frozenset(
 )
 
 #: The keys a model entry may carry: its wire id, per-model endpoint overrides,
-#: request params, free-form metadata and fault-injection tiers. Request params
-#: never mix with metadata; an endpoint key present here replaces the
-#: provider-level value, and an absent one inherits it.
+#: request params, free-form metadata, fault-injection tiers and prompt-cache
+#: policy. Request params never mix with metadata; an endpoint key present here
+#: replaces the provider-level value, and an absent one inherits it.
 _MODEL_KEYS = frozenset(
     {
         "id",
@@ -61,11 +61,19 @@ _MODEL_KEYS = frozenset(
         "params",
         "meta",
         "failure_tiers",
+        "cache",
     }
 )
 
 #: The keys one ``failure_tiers`` entry may carry.
 _FAILURE_KEYS = frozenset({"mode", "after", "every", "count", "status", "seconds"})
+
+#: The keys a model's prompt-cache policy table may carry.
+_CACHE_KEYS = frozenset({"enabled", "ttl", "retention", "key"})
+
+#: Accepted cache lifetimes and retention modes for the wire adapters.
+_CACHE_TTLS = frozenset({"", "5m", "1h"})
+_CACHE_RETENTIONS = frozenset({"", "in_memory", "24h"})
 
 
 class CatalogueError(ValueError):
@@ -99,6 +107,7 @@ class ModelInfo:
     timeout: float | None = None
     extra_body: dict[str, Any] | None = None
     failure_tiers: tuple[FailureTier, ...] = ()
+    cache: CachePolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +193,7 @@ def choices(plugin_config: Mapping[str, Any]) -> tuple[ModelChoice, ...]:
                 extra_body=dict(model.extra_body if model.extra_body is not None else provider.extra_body),
                 params=dict(model.params),
                 failure_tiers=model.failure_tiers,
+                cache=model.cache,
             ),
             meta=dict(model.meta),
         )
@@ -212,6 +222,8 @@ def parse_params(text: str) -> dict[str, Any]:
             raise ValueError(f"params: expected key=value, got {segment!r}")
         if key == "id":
             raise ValueError("params: 'id' is set by the model id field")
+        if key in CACHE_RESERVED_PARAMS:
+            raise ValueError(f"params: {key!r} is managed by the prompt-cache policy")
         params[key] = _parse_param_value(value.strip())
     return params
 
@@ -401,11 +413,17 @@ def _models(raw: Any, path: str) -> tuple[ModelInfo, ...]:
         unknown = sorted(set(entry) - _MODEL_KEYS)
         if unknown:
             raise CatalogueError(f"{model_path}: unknown keys: {', '.join(unknown)}")
+        params = _table(entry.get("params"), f"{model_path}.params")
+        reserved = sorted(CACHE_RESERVED_PARAMS.intersection(params))
+        if reserved:
+            raise CatalogueError(
+                f"{model_path}.params: reserved cache keys: {', '.join(reserved)}"
+            )
         found.append(
             ModelInfo(
                 name=str(name),
                 id=_str(entry, "id", model_path, required=True),
-                params=_table(entry.get("params"), f"{model_path}.params"),
+                params=params,
                 meta=_table(entry.get("meta"), f"{model_path}.meta"),
                 url=_override_str(entry, "url", model_path),
                 secret=_override_str(entry, "secret", model_path),
@@ -413,9 +431,41 @@ def _models(raw: Any, path: str) -> tuple[ModelInfo, ...]:
                 timeout=_override_timeout(entry.get("timeout"), model_path),
                 extra_body=_override_table(entry.get("extra_body"), f"{model_path}.extra_body"),
                 failure_tiers=_failure_tiers(entry.get("failure_tiers"), f"{model_path}.failure_tiers"),
+                cache=_cache_policy(entry.get("cache"), f"{model_path}.cache"),
             )
         )
     return tuple(found)
+
+
+def _cache_policy(raw: Any, path: str) -> CachePolicy | None:
+    """Parse one model's prompt-cache policy; absent means off."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise CatalogueError(f"{path}: must be a table")
+    unknown = sorted(set(raw) - _CACHE_KEYS)
+    if unknown:
+        raise CatalogueError(f"{path}: unknown keys: {', '.join(unknown)}")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise CatalogueError(f"{path}.enabled: must be a boolean")
+    ttl = _cache_choice(raw, "ttl", path, _CACHE_TTLS, "5m, 1h")
+    retention = _cache_choice(raw, "retention", path, _CACHE_RETENTIONS, "in_memory, 24h")
+    key = raw.get("key", "")
+    if not isinstance(key, str):
+        raise CatalogueError(f"{path}.key: must be a string")
+    return CachePolicy(enabled=enabled, ttl=ttl, retention=retention, key=key)
+
+
+def _cache_choice(
+    raw: Mapping[str, Any], field: str, path: str, allowed: frozenset[str], names: str
+) -> str:
+    value = raw.get(field, "")
+    if not isinstance(value, str):
+        raise CatalogueError(f"{path}.{field}: must be a string")
+    if value not in allowed:
+        raise CatalogueError(f"{path}.{field}: must be one of {names}")
+    return value
 
 
 def _override_str(entry: Mapping[str, Any], key: str, path: str) -> str | None:

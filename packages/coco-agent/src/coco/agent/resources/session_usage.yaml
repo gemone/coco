@@ -6,6 +6,8 @@ status:
   session: {type: text, default: ""}
   input_tokens: {type: int, default: 0}
   output_tokens: {type: int, default: 0}
+  cache_read_input_tokens: {type: int, default: 0}
+  cache_creation_input_tokens: {type: int, default: 0}
   last_input_tokens: {type: int, default: 0}
   peak_input_tokens: {type: int, default: 0}
   context_window: {type: int, default: 0}

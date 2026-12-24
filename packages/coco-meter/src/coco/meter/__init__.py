@@ -44,7 +44,12 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.errors import ConfigError, ProviderError
 from coco.api.hooks import hookimpl
-from coco.api.models import Message
+from coco.api.models import (
+    Message,
+    usage_cache_creation_tokens,
+    usage_cache_read_tokens,
+    usage_prompt_tokens,
+)
 from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool, ToolsSpec
 
@@ -83,6 +88,8 @@ class UsageCall:
     input_tokens: int
     output_tokens: int
     ts: float
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +111,8 @@ class UsageSummary:
     model: str
     context_window: int | None
     headroom_tokens: int | None
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
 
 
 class MeterModel(FacadePlugin):
@@ -124,6 +133,8 @@ class MeterModel(FacadePlugin):
         self._calls = 0
         self._input_tokens = 0
         self._output_tokens = 0
+        self._cache_read_tokens = 0
+        self._cache_creation_tokens = 0
         self._model = ""
         #: Peak and last input counts per model: a window and its spend are
         #: only comparable within one model.
@@ -192,11 +203,15 @@ class MeterModel(FacadePlugin):
         self._calls += 1
         if not reply.usage:
             return
-        input_tokens = int(reply.usage.get("input_tokens", 0))
+        input_tokens = usage_prompt_tokens(reply.usage)
         output_tokens = int(reply.usage.get("output_tokens", 0))
+        cache_read = usage_cache_read_tokens(reply.usage)
+        cache_creation = usage_cache_creation_tokens(reply.usage)
         self._model = spec.id
         self._input_tokens += input_tokens
         self._output_tokens += output_tokens
+        self._cache_read_tokens += cache_read
+        self._cache_creation_tokens += cache_creation
         self._lasts[spec.id] = input_tokens
         self._peaks[spec.id] = max(self._peaks.get(spec.id, 0), input_tokens)
         self._ledger.append(
@@ -206,6 +221,8 @@ class MeterModel(FacadePlugin):
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 ts=time.time(),
+                cache_read_input_tokens=cache_read,
+                cache_creation_input_tokens=cache_creation,
             )
         )
 
@@ -228,6 +245,8 @@ class MeterModel(FacadePlugin):
             model=self._model,
             context_window=window,
             headroom_tokens=headroom,
+            cache_read_input_tokens=self._cache_read_tokens,
+            cache_creation_input_tokens=self._cache_creation_tokens,
         )
 
     def usage_calls(self) -> tuple[UsageCall, ...]:
@@ -250,6 +269,8 @@ class MeterModel(FacadePlugin):
                 f"calls: {summary.calls}",
                 f"input_tokens: {summary.input_tokens}",
                 f"output_tokens: {summary.output_tokens}",
+                f"cache_read_input_tokens: {summary.cache_read_input_tokens}",
+                f"cache_creation_input_tokens: {summary.cache_creation_input_tokens}",
                 f"last_input_tokens: {'unknown' if last is None else last}",
                 f"peak_input_tokens: {'unknown' if peak is None else peak}",
                 f"elapsed_seconds: {time.monotonic() - self._started:.3f}",
@@ -266,8 +287,9 @@ class _MeterTool:
     name = "meter"
     description = (
         "Report the token usage this assembly has seen: cumulative input and "
-        "output tokens, the latest and peak input counts, the elapsed time, "
-        "and the context-window headroom when one is configured."
+        "output tokens (including prompt-cache reads and writes), the latest "
+        "and peak input counts, the elapsed time, and the context-window "
+        "headroom when one is configured."
     )
     parameters: Mapping[str, Any] = {
         "type": "object",

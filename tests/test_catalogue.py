@@ -8,10 +8,11 @@ from coco.agent.catalogue import (
     CatalogueError,
     SelectionError,
     choices,
+    parse_params,
     providers,
     resolve,
 )
-from coco.api.provider import FailureMode, FailureTier, ModelSpec
+from coco.api.provider import CachePolicy, FailureMode, FailureTier, ModelSpec
 
 
 def catalogue() -> dict[str, Any]:
@@ -315,3 +316,84 @@ def test_a_broken_catalogue_is_not_a_selection_error():
 def test_an_empty_provider_section_is_an_empty_catalogue():
     assert choices({}) == ()
     assert providers({}) == ()
+
+
+def test_a_model_cache_policy_parses_into_the_call_spec():
+    config = {
+        "provider": {
+            "local": {
+                "type": "anthropic",
+                "model": {
+                    "m": {
+                        "id": "wire",
+                        "cache": {
+                            "enabled": True,
+                            "ttl": "1h",
+                            "retention": "24h",
+                            "key": "session-key",
+                        },
+                    }
+                },
+            }
+        }
+    }
+    (choice,) = choices(config)
+    assert choice.spec.cache == CachePolicy(
+        enabled=True, ttl="1h", retention="24h", key="session-key"
+    )
+
+
+def test_absent_cache_policy_defaults_to_off():
+    choice, _ = choices(catalogue())
+    assert choice.spec.cache is None
+    assert ModelSpec(id="wire").cache is None
+
+
+@pytest.mark.parametrize(
+    "cache",
+    [
+        [],
+        "on",
+        {"enabled": "yes"},
+        {"ttl": "10m"},
+        {"ttl": 5},
+        {"retention": "forever"},
+        {"key": 3},
+        {"unknown": True},
+    ],
+)
+def test_a_malformed_cache_policy_is_a_catalogue_error(cache):
+    config = {
+        "provider": {
+            "local": {
+                "type": "openai",
+                "model": {"m": {"id": "wire", "cache": cache}},
+            }
+        }
+    }
+    with pytest.raises(CatalogueError) as exc:
+        choices(config)
+    assert "cache" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "key", ["cache_control", "prompt_cache_key", "prompt_cache_retention"]
+)
+def test_reserved_cache_params_are_rejected_by_the_catalogue(key):
+    config = {
+        "provider": {
+            "local": {
+                "type": "openai",
+                "model": {"m": {"id": "wire", "params": {key: "x"}}},
+            }
+        }
+    }
+    with pytest.raises(CatalogueError) as exc:
+        choices(config)
+    assert key in str(exc.value)
+
+
+def test_the_model_form_rejects_reserved_cache_params():
+    with pytest.raises(ValueError) as exc:
+        parse_params("prompt_cache_key=session")
+    assert "prompt_cache_key" in str(exc.value)

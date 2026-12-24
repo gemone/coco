@@ -8,9 +8,10 @@ Audit contract: every mapped reply carries the call's ``finish_reason`` and
 Messages API's ``stop_reason`` into the openai-style tokens --
 ``max_tokens`` to ``length``, ``end_turn`` to ``stop``, ``tool_use`` to
 ``tool_calls`` -- and an unknown reason passes through as reported;
-``usage`` keeps its ``input_tokens``/``output_tokens`` keys. A reply
-without either keeps the fields ``None`` -- the audit is additive, never a
-reply failure.
+``usage`` keeps its ``input_tokens``/``output_tokens`` keys and adds
+``cache_read_input_tokens``/``cache_creation_input_tokens`` when reported.
+A reply without either keeps the fields ``None`` -- the audit is additive,
+never a reply failure.
 """
 
 import contextlib
@@ -20,9 +21,42 @@ from typing import Any
 
 import msgspec
 from coco.api.errors import ProviderError
-from coco.api.models import ContentPart, ImagePart, Message, ToolCall
-from coco.api.provider import Delta, DeltaKind
+from coco.api.models import (
+    CACHE_CREATION_INPUT_TOKENS,
+    CACHE_READ_INPUT_TOKENS,
+    ContentPart,
+    ImagePart,
+    Message,
+    ToolCall,
+)
+from coco.api.provider import CachePolicy, Delta, DeltaKind
 from coco.api.tools import Tool
+
+
+def cache_control(policy: CachePolicy) -> dict[str, Any]:
+    """The wire ``cache_control`` marker for one prompt-cache policy."""
+    control: dict[str, Any] = {"type": "ephemeral"}
+    if policy.ttl:
+        control["ttl"] = policy.ttl
+    return control
+
+
+def _mark_last_block(blocks: list[dict[str, Any]], control: dict[str, Any]) -> None:
+    """Attach a cache breakpoint to the last content block in place."""
+    if blocks:
+        blocks[-1] = {**blocks[-1], "cache_control": dict(control)}
+
+
+def _mark_message_content(message: dict[str, Any], control: dict[str, Any]) -> None:
+    """Attach a cache breakpoint to a message's trailing content block."""
+    content = message.get("content")
+    if isinstance(content, str):
+        if content:
+            message["content"] = [
+                {"type": "text", "text": content, "cache_control": dict(control)}
+            ]
+    elif isinstance(content, list):
+        _mark_last_block(content, control)
 
 
 def _content(content: str | tuple[ContentPart, ...], role: str) -> str | list[dict[str, Any]]:
@@ -48,14 +82,17 @@ def _content(content: str | tuple[ContentPart, ...], role: str) -> str | list[di
     return blocks
 
 
-def to_messages(messages: list[Message]) -> list[dict[str, Any]]:
+def to_messages(
+    messages: list[Message], *, cache_control: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """Wire mapping. The API wants strict user/assistant alternation: an assistant
     turn's tool requests ride as ``tool_use`` blocks, consecutive tool results
     merge into one user message of ``tool_result`` blocks, and consecutive user
     turns merge into one user message -- the ledger's corrective prompts (the
     loop's round-budget capilogue, the truncated-reply nudge) may follow a user
     turn or a tool result directly, and two ``user`` messages in a row would
-    fail the call."""
+    fail the call. When ``cache_control`` is given, the trailing block of the
+    final message carries the cache breakpoint."""
     out: list[dict[str, Any]] = []
     buffered: list[dict[str, Any]] = []
     for message in messages:
@@ -93,6 +130,8 @@ def to_messages(messages: list[Message]) -> list[dict[str, Any]]:
         out.append({"role": message.role, "content": mapped})
     if buffered:
         out.append({"role": "user", "content": buffered})
+    if cache_control is not None and out:
+        _mark_message_content(out[-1], cache_control)
     return out
 
 
@@ -111,12 +150,18 @@ def _merged(
     return _text_blocks(left) + _text_blocks(right)
 
 
-def to_tools(tools: Sequence[Tool]) -> list[dict[str, Any]]:
-    """Tools to the Messages API's schema shape."""
-    return [
+def to_tools(
+    tools: Sequence[Tool], *, cache_control: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """Tools to the Messages API's schema shape; with ``cache_control`` the
+    last definition carries the cache breakpoint."""
+    mapped = [
         {"name": t.name, "description": t.description, "input_schema": t.parameters}
         for t in tools
     ]
+    if cache_control is not None and mapped:
+        mapped[-1] = {**mapped[-1], "cache_control": dict(cache_control)}
+    return mapped
 
 
 def from_messages_response(response: dict[str, Any]) -> Message:
@@ -164,19 +209,41 @@ def _finish_reason(stop_reason: Any) -> str | None:
     return _STOP_REASONS.get(stop_reason, stop_reason)
 
 
+def _cache_fields(raw: dict[str, Any]) -> dict[str, int]:
+    """The cache-accounting fields a wire usage dict carries, if any.
+
+    ``cache_creation_input_tokens`` and ``cache_read_input_tokens`` are kept
+    separately from ``input_tokens`` (Anthropic's additive accounting); a
+    missing or malformed field is skipped rather than failing the reply.
+    """
+    fields: dict[str, int] = {}
+    for key in (CACHE_READ_INPUT_TOKENS, CACHE_CREATION_INPUT_TOKENS):
+        value = raw.get(key)
+        if value is None:
+            continue
+        try:
+            fields[key] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return fields
+
+
 def _usage(raw: Any) -> dict[str, int] | None:
-    """The wire usage, kept under its ``input_tokens``/``output_tokens``
-    keys. Absent or malformed input answers ``None`` -- the audit rides on
-    the reply, it never fails one."""
+    """The wire usage, kept under its ``input_tokens``/``output_tokens`` keys
+    plus the cache read/write keys when the wire reported them. Absent or
+    malformed base input answers ``None`` -- the audit rides on the reply, it
+    never fails one."""
     if not isinstance(raw, dict):
         return None
     try:
-        return {
+        usage = {
             "input_tokens": int(raw["input_tokens"]),
             "output_tokens": int(raw["output_tokens"]),
         }
     except (KeyError, TypeError, ValueError):
         return None
+    usage.update(_cache_fields(raw))
+    return usage
 
 
 class MessagesStreamAccumulator:
@@ -202,6 +269,7 @@ class MessagesStreamAccumulator:
         self._stop_reason: str | None = None
         self._input_tokens: int | None = None
         self._output_tokens: int | None = None
+        self._cache_usage: dict[str, int] = {}
 
     def feed(self, event: dict[str, Any]) -> tuple[Delta, ...]:
         """Accumulate one event; return the fragments it carried."""
@@ -217,14 +285,19 @@ class MessagesStreamAccumulator:
         return ()
 
     def _tokens_in(self, event: dict[str, Any]) -> None:
-        """``message_start``'s usage: the input-token half of the audit. A
-        missing or malformed usage costs the field, never the reply."""
+        """``message_start``'s usage: the input-token and cache halves of the
+        audit. A missing or malformed usage costs the field, never the reply."""
         try:
             usage = event["message"]["usage"]
         except (KeyError, TypeError):
             return
+        if not isinstance(usage, dict):
+            return
         with contextlib.suppress(KeyError, TypeError, ValueError):
             self._input_tokens = int(usage["input_tokens"])
+        with contextlib.suppress(KeyError, TypeError, ValueError):
+            self._output_tokens = int(usage["output_tokens"])
+        self._cache_usage.update(_cache_fields(usage))
 
     def _finish(self, event: dict[str, Any]) -> None:
         """``message_delta``'s halves: the stop reason and the output-token
@@ -241,6 +314,7 @@ class MessagesStreamAccumulator:
         if isinstance(usage, dict):
             with contextlib.suppress(KeyError, TypeError, ValueError):
                 self._output_tokens = int(usage["output_tokens"])
+            self._cache_usage.update(_cache_fields(usage))
 
     def _start(self, event: dict[str, Any]) -> None:
         try:
@@ -311,5 +385,7 @@ class MessagesStreamAccumulator:
         if self._stop_reason is not None:
             response["stop_reason"] = self._stop_reason
         if self._input_tokens is not None and self._output_tokens is not None:
-            response["usage"] = {"input_tokens": self._input_tokens, "output_tokens": self._output_tokens}
+            usage = {"input_tokens": self._input_tokens, "output_tokens": self._output_tokens}
+            usage.update(self._cache_usage)
+            response["usage"] = usage
         return from_messages_response(response)

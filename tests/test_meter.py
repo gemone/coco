@@ -341,3 +341,51 @@ async def test_disabled_records_no_per_call_entries():
     assert calls == ()
     assert summary.calls == 0
     assert summary.input_tokens == 0
+
+
+async def test_cached_prompt_tokens_count_toward_totals_headroom_and_ledger():
+    """The facade totals the full prompt (cache included) under both provider
+    shapes, reports cache totals and computes headroom from the full peak."""
+    anthropic = msgspec.structs.replace(
+        Message.agent("one"),
+        usage={
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20,
+        },
+    )
+    openai = msgspec.structs.replace(
+        Message.agent("two"),
+        usage={
+            "input_tokens": 200,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 150,
+        },
+    )
+    async with meter(
+        anthropic,
+        openai,
+        windows={"m1": 150, "m2": 300},
+    ) as (ctx, model):
+        await model.complete([], spec=ModelSpec(id="m1"))
+        await model.complete([], spec=ModelSpec(id="m2"))
+        report = await tool(ctx).run({})
+        summary = model.usage_summary()
+        calls = model.usage_calls()
+
+    assert value(report, "input_tokens") == "330"
+    assert value(report, "output_tokens") == "7"
+    assert value(report, "last_input_tokens") == "200"
+    assert value(report, "peak_input_tokens") == "200"
+    assert value(report, "headroom_tokens") == "100"
+    assert value(report, "cache_read_input_tokens") == "250"
+    assert value(report, "cache_creation_input_tokens") == "20"
+    assert summary.input_tokens == 330
+    assert summary.cache_read_input_tokens == 250
+    assert summary.cache_creation_input_tokens == 20
+    assert summary.headroom_tokens == 100
+    assert [(call.input_tokens, call.cache_read_input_tokens, call.cache_creation_input_tokens) for call in calls] == [
+        (130, 100, 20),
+        (200, 150, 0),
+    ]

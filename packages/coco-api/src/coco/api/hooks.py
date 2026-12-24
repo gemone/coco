@@ -394,7 +394,10 @@ class TurnSnapshot:
     ``observations`` -- the latest round's executed and refused calls, in
     execution order; ``input_tokens`` and ``output_tokens`` -- the token
     accounting every model call up to this snapshot reported, summed,
-    including discarded attempts. The capilogue runs after the last snapshot
+    including discarded attempts. ``input_tokens`` counts the full prompt size
+    (uncached input plus cache reads and writes); ``cache_read_input_tokens``
+    and ``cache_creation_input_tokens`` are the cache portions included in it.
+    The capilogue runs after the last snapshot
     and contributes to none; its own accounting rides its commit's
     ``ASSISTANT_FINISHED``. A call that reported no usage contributes zero.
     """
@@ -411,6 +414,8 @@ class TurnSnapshot:
     observations: tuple[ToolObservation, ...]
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
 
 
 @dataclass(frozen=True)

@@ -108,6 +108,9 @@ from coco.api.tasks import (
     TaskState,
 )
 from coco.api.models import (
+    CACHE_CREATION_INPUT_TOKENS,
+    CACHE_READ_INPUT_TOKENS,
+    CACHED_INPUT_TOKENS,
     ContentPart,
     Event,
     EventKind,
@@ -119,9 +122,14 @@ from coco.api.models import (
     Session,
     TextPart,
     ToolCall,
+    usage_cache_creation_tokens,
+    usage_cache_read_tokens,
+    usage_prompt_tokens,
 )
 from coco.api.plugin import Plugin, StoreSlot
 from coco.api.provider import (
+    CACHE_RESERVED_PARAMS,
+    CachePolicy,
     Delta,
     DeltaCoalescer,
     DeltaKind,
@@ -137,6 +145,10 @@ __all__ = [
     "APPROVAL_RESOLVED_EVENT",
     "AUTH",
     "BILLING",
+    "CACHED_INPUT_TOKENS",
+    "CACHE_CREATION_INPUT_TOKENS",
+    "CACHE_READ_INPUT_TOKENS",
+    "CACHE_RESERVED_PARAMS",
     "FIELD_TYPES",
     "MISSING",
     "PLUGGY_PROJECT",
@@ -159,6 +171,7 @@ __all__ = [
     "BackgroundTasks",
     "BusClosed",
     "BusOverflow",
+    "CachePolicy",
     "CapabilityNotFound",
     "CocoError",
     "Command",
@@ -255,6 +268,9 @@ __all__ = [
     "normalize_field",
     "normalize_schema_fields",
     "schema_hash",
+    "usage_cache_creation_tokens",
+    "usage_cache_read_tokens",
+    "usage_prompt_tokens",
     "validate_action_args",
     "validate_fields",
     "validate_resource_value",

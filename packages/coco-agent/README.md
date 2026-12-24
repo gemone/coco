@@ -209,11 +209,14 @@ the core never imports.
   through `coco secret set <name>`; the form records only the name.
 - A model entry in `config.yaml` carries `id`, the optional endpoint overrides
   `url`, `secret`, `headers`, `timeout` and `extra_body`, the request table
-  `params`, free-form `meta`, and optional `failure_tiers`. A set override
+  `params`, free-form `meta`, optional `failure_tiers`, and an optional `cache`
+  policy (`enabled`, `ttl`, `retention`, `key`; absent or disabled keeps
+  request bodies unchanged). A set override
   replaces the provider-level value; an absent one inherits it. `params` is the
   only request-parameter table: adapters forward it under the wire names and
   reject the keys they build themselves (`model`, `messages`, `input`, `tools`,
-  `timeout`, `extra_body`, `stream`). `meta` is free-form metadata, never sent
+  `timeout`, `extra_body`, `stream`, plus the cache-managed `cache_control`,
+  `prompt_cache_key` and `prompt_cache_retention`). `meta` is free-form metadata, never sent
   to an adapter; `ModelChoice.meta` carries it. `failure_tiers` declares
   automatic faults (`mode`, `after`, `every`, `count`, `status`, `seconds`) for
   fault injection; an empty or absent list injects none. An unknown entry key

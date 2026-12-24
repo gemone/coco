@@ -18,6 +18,56 @@ from msgspec import Meta
 
 NonEmptyStr = Annotated[str, Meta(min_length=1)]
 
+#: Normalized ``Message.usage`` keys for prompt-cache accounting.
+CACHE_READ_INPUT_TOKENS = "cache_read_input_tokens"
+CACHE_CREATION_INPUT_TOKENS = "cache_creation_input_tokens"
+#: Optional inclusive alias some providers report; treated as cache reads.
+CACHED_INPUT_TOKENS = "cached_input_tokens"
+
+
+def _cache_read_tokens(usage: Mapping[str, int]) -> int:
+    """Cache-read tokens from either the normalized key or its alias."""
+    if CACHE_READ_INPUT_TOKENS in usage:
+        return int(usage[CACHE_READ_INPUT_TOKENS])
+    if CACHED_INPUT_TOKENS in usage:
+        return int(usage[CACHED_INPUT_TOKENS])
+    return 0
+
+
+def usage_cache_read_tokens(usage: Mapping[str, int] | None) -> int:
+    """Input tokens a call served from prompt cache."""
+    return _cache_read_tokens(usage) if usage else 0
+
+
+def usage_cache_creation_tokens(usage: Mapping[str, int] | None) -> int:
+    """Input tokens a call wrote to the prompt cache."""
+    if not usage:
+        return 0
+    return int(usage.get(CACHE_CREATION_INPUT_TOKENS, 0))
+
+
+def usage_prompt_tokens(usage: Mapping[str, int] | None) -> int:
+    """The call's full prompt size, cache included.
+
+    Two provider accounting shapes normalize onto ``Message.usage``:
+    Anthropic reports cache writes and reads separately from ``input_tokens``
+    (the additive shape, marked by the presence of
+    ``cache_creation_input_tokens``), while OpenAI reports cached tokens as a
+    subset of ``input_tokens`` and carries no cache-creation key. The additive
+    shape returns ``input_tokens + cache_read + cache_creation``; the subset
+    shape returns ``input_tokens`` unchanged. A cache-read count larger than
+    ``input_tokens`` is necessarily additive even when the producer omitted a
+    zero cache-creation key.
+    """
+    if not usage:
+        return 0
+    input_tokens = int(usage.get("input_tokens", 0))
+    cache_read = _cache_read_tokens(usage)
+    cache_creation = int(usage.get(CACHE_CREATION_INPUT_TOKENS, 0))
+    if CACHE_CREATION_INPUT_TOKENS in usage or cache_read > input_tokens:
+        return input_tokens + cache_read + cache_creation
+    return input_tokens
+
 
 class Provenance(StrEnum):
     """Where content came from.
@@ -107,8 +157,15 @@ class Message(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defa
     #: Audit-only: nothing in the core reads it, but the transcript can answer
     #: why a call ended (the loop reads it for its truncated-reply guard).
     finish_reason: str | None = None
-    #: The call's token accounting, normalized to the keys ``input_tokens``
-    #: and ``output_tokens``; None when the provider reported no usage.
+    #: The call's token accounting, normalized to ``input_tokens`` and
+    #: ``output_tokens`` plus optional prompt-cache keys;
+    #: None when the provider reported no usage. ``cache_read_input_tokens``
+    #: and ``cache_creation_input_tokens`` carry tokens served from and written
+    #: to the prompt cache. Anthropic reports them separately from
+    #: ``input_tokens`` (additive), while OpenAI reports cached tokens as a
+    #: subset of ``input_tokens`` and omits cache creation; use
+    #: :func:`usage_prompt_tokens` for the full prompt size under either
+    #: shape. Payloads without cache keys keep the two-key shape unchanged.
     #: Audit-only: the ledger keeps the accounting the provider named for the
     #: call.
     usage: dict[str, int] | None = None
@@ -215,7 +272,8 @@ class EventKind(StrEnum):
     ``ASSISTANT_REASONING`` carries ``{text}``,
     one streamed fragment of the model's thinking; ``ASSISTANT_DELTA``
     ``{text}``, one streamed fragment of the reply body; ``ASSISTANT_FINISHED``
-    ``{reply[, model, input_tokens, output_tokens]}``, the authoritative reply
+    ``{reply[, model, input_tokens, output_tokens, cache_read_input_tokens,
+    cache_creation_input_tokens]}``, the authoritative reply
     of a committed model call, one per committed reply -- a committed reply
     names its model and carries the call's token counts when the provider
     reported them, while a finish that closes a discarded attempt -- a
@@ -257,7 +315,8 @@ class EventKind(StrEnum):
 
     ``GUARD`` ``{action, reason, rounds, model_calls, tool_calls,
     elapsed_seconds, no_progress_streak, max_repeat, input_tokens,
-    output_tokens}``, emitted when a turn
+    output_tokens[, cache_read_input_tokens, cache_creation_input_tokens]}``,
+    emitted when a turn
     guard nudges or stops a turn: ``action`` is the applied verdict
     (``"nudge"`` or ``"stop"``), ``reason`` the rule that produced it, and the
     remaining fields are the snapshot's counts and token totals at that

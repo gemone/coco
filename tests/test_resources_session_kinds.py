@@ -1373,3 +1373,87 @@ async def test_task_controller_stop_success_and_unknown_action():
         await controller.on_action(resource, "stop", {}, api)
     with pytest.raises(ActionRejected, match="unknown action"):
         await controller.on_action(resource, "explode", {}, api)
+
+
+async def test_cached_prompt_tokens_count_toward_session_usage_and_headroom(homes):
+    """Cached tokens are part of the full prompt: SessionUsage totals, peak,
+    headroom and per-call UsageRecord rows all include cache reads/writes."""
+    plan, app = await _agent_assembly(("tools-stub", PeekTools))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        created = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="create",
+                kind="agent-loop/Model",
+                name="local/cached",
+                spec={
+                    "provider": "local",
+                    "name": "cached",
+                    "wire_id": "wire-cached",
+                    "type": "echo",
+                    "params": {},
+                    "meta": {"context_window": 200},
+                },
+            )
+        )
+        assert created.ok, created.error
+        loop = ctx.select(Loop)
+        session = Session(id="usage-cache", model="local/cached")
+        session.append(Message.human("look"))
+        await ctx.set_resource_session(session.id)
+        call = ToolCall(id="c1", name="peek", arguments='{"path": "a.txt"}')
+        first = msgspec.structs.replace(
+            _assistant_with_usage("", 10, 2, (call,)),
+            usage={
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 20,
+            },
+        )
+        second = msgspec.structs.replace(
+            _assistant_with_usage("done", 5, 1),
+            usage={
+                "input_tokens": 5,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 150,
+                "cache_creation_input_tokens": 0,
+            },
+        )
+        await loop.run_turn(
+            ctx,
+            session,
+            model=ScriptedModel([first, second]),
+            spec=ModelSpec(id="wire-cached"),
+        )
+        await bus.drain()
+        usage = await wait_until(
+            lambda: (
+                lambda items: items[0]
+                if items
+                and items[0].status["calls"] == 2
+                and items[0].status["context_window"] == 200
+                else None
+            )(ctx.resources.list("agent-loop/SessionUsage", session.id)[0])
+        )
+        assert usage.status["input_tokens"] == 285
+        assert usage.status["output_tokens"] == 3
+        assert usage.status["last_input_tokens"] == 155
+        assert usage.status["peak_input_tokens"] == 155
+        assert usage.status["cache_read_input_tokens"] == 250
+        assert usage.status["cache_creation_input_tokens"] == 20
+        assert usage.status["headroom"] == 45
+        records = await wait_until(
+            lambda: (
+                lambda items: items if len(items) == 2 else None
+            )(ctx.resources.list("agent-loop/UsageRecord", session.id)[0])
+        )
+        assert [record.spec["input_tokens"] for record in records] == [130, 155]
+        assert [
+            (
+                record.spec["cache_read_input_tokens"],
+                record.spec["cache_creation_input_tokens"],
+            )
+            for record in records
+        ] == [(100, 20), (150, 0)]

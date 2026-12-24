@@ -154,6 +154,8 @@ def _empty_usage_status(session: str) -> dict[str, Any]:
         "session": session,
         "input_tokens": 0,
         "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
         "last_input_tokens": 0,
         "peak_input_tokens": 0,
         "context_window": 0,
@@ -677,6 +679,9 @@ class AgentProjection:
         input_tokens: int,
         output_tokens: int,
         ts: float,
+        *,
+        cache_read_input_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
     ) -> None:
         if not self._active.get(session.id):
             return
@@ -684,6 +689,8 @@ class AgentProjection:
         acc = self._usage.setdefault(namespace, _empty_usage_status(namespace))
         acc["input_tokens"] += input_tokens
         acc["output_tokens"] += output_tokens
+        acc["cache_read_input_tokens"] += cache_read_input_tokens
+        acc["cache_creation_input_tokens"] += cache_creation_input_tokens
         acc["last_input_tokens"] = input_tokens
         acc["peak_input_tokens"] = max(
             int(acc["peak_input_tokens"]), input_tokens
@@ -716,6 +723,8 @@ class AgentProjection:
             "model": model_id,
             "input_tokens": int(input_tokens),
             "output_tokens": int(output_tokens),
+            "cache_read_input_tokens": int(cache_read_input_tokens),
+            "cache_creation_input_tokens": int(cache_creation_input_tokens),
             "ts": float(ts),
         }
         with contextlib.suppress(Exception):

@@ -19,7 +19,7 @@ lazy import openai
 from coco.api.context import Context
 from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message
-from coco.api.provider import DeltaSink, FacadePlugin, Model, ModelSpec
+from coco.api.provider import CACHE_RESERVED_PARAMS, DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
 from coco.provider_openai.convert import (
@@ -41,7 +41,21 @@ DEFAULT_TIMEOUT = 120.0
 #: Request keys the adapter builds itself; a spec's ``params`` may not set them.
 #: ``stream_options`` is the audit's: the adapter pins ``include_usage`` so
 #: the streamed call's token accounting reaches the ledger.
-_RESERVED_PARAMS = frozenset({"model", "messages", "input", "tools", "timeout", "extra_body", "stream", "stream_options", "system", "instructions"})
+_RESERVED_PARAMS = frozenset(
+    {
+        "model",
+        "messages",
+        "input",
+        "tools",
+        "timeout",
+        "extra_body",
+        "stream",
+        "stream_options",
+        "system",
+        "instructions",
+        *CACHE_RESERVED_PARAMS,
+    }
+)
 
 #: The SDK requires a key, but a local endpoint speaks no auth.
 _NO_CREDENTIAL = "not-needed"
@@ -211,6 +225,11 @@ class _SharedModel(FacadePlugin):
         kwargs["timeout"] = spec.timeout or DEFAULT_TIMEOUT
         if spec.extra_body:
             kwargs["extra_body"] = spec.extra_body
+        if spec.cache is not None and spec.cache.enabled:
+            if spec.cache.key:
+                kwargs["prompt_cache_key"] = spec.cache.key
+            if spec.cache.retention:
+                kwargs["prompt_cache_retention"] = spec.cache.retention
         return kwargs
 
 
