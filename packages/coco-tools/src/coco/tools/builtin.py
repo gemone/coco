@@ -78,6 +78,10 @@ from coco.tools.web import WebFetchTool
 
 #: ``run_command`` head-clips each output stream to this many characters.
 _OUTPUT_LIMIT = 30_000
+#: Bytes ``run_command`` keeps per output stream while draining: worst-case
+#: UTF-8 for ``_OUTPUT_LIMIT`` characters (4 bytes each). Everything past the
+#: cap is still consumed and dropped so the child never blocks on a full pipe.
+_OUTPUT_BYTES = 4 * _OUTPUT_LIMIT
 #: ``read_file`` keeps at most this many lines and this many bytes per call.
 _READ_LINES = 2_000
 _READ_BYTES = 256 * 1024
@@ -851,6 +855,35 @@ def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "…(clipped)"
+
+
+class _OutputSink:
+    """One ``run_command`` stream drained into a bounded byte buffer.
+
+    ``cap`` bytes cover ``_OUTPUT_LIMIT`` worst-case UTF-8 characters, so the
+    decoded prefix can always fill the character clip. Everything past the cap
+    is consumed and dropped; ``clipped`` records that a tail was dropped so the
+    ``…(clipped)`` marker still appears when the decoded prefix is exactly at
+    the limit.
+    """
+
+    def __init__(self, cap: int) -> None:
+        self.cap = cap
+        self.data = bytearray()
+        self.clipped = False
+
+    def feed(self, chunk: bytes) -> None:
+        room = max(0, self.cap - len(self.data))
+        if room:
+            self.data.extend(chunk[:room])
+        if len(chunk) > room:
+            self.clipped = True
+
+    def text(self) -> str:
+        text = bytes(self.data).decode("utf-8", errors="replace")
+        if len(text) > _OUTPUT_LIMIT:
+            return _head(text)
+        return text + "…(clipped)" if self.clipped else text
 
 
 def _display(path: Path, root: Path) -> str:
@@ -2254,15 +2287,15 @@ class RunCommand:
         )
         # The pid is the session leader and therefore the process-group id.
         _remember_group(proc.pid)
-        out = bytearray()
-        err = bytearray()
+        out = _OutputSink(_OUTPUT_BYTES)
+        err = _OutputSink(_OUTPUT_BYTES)
         pending = 2
         drained = anyio.Event()
 
-        async def drain(stream: Any, sink: bytearray) -> None:
+        async def drain(stream: Any, sink: _OutputSink) -> None:
             nonlocal pending
             async for chunk in stream:
-                sink.extend(chunk)
+                sink.feed(chunk)
             pending -= 1
             if pending == 0:
                 drained.set()
@@ -2292,8 +2325,8 @@ class RunCommand:
         finally:
             with contextlib.suppress(Exception):
                 await proc.aclose()
-        out_text = bytes(out).decode("utf-8", errors="replace")
-        err_text = bytes(err).decode("utf-8", errors="replace")
+        out_text = out.text()
+        err_text = err.text()
         # Where it ran rides the head line: the model can always confirm its
         # location, and a kill that left no exit code still names it.
         where = f"(in {cwd.as_posix()})"

@@ -13,6 +13,8 @@ checked against what was asked for. No model, no loop.
 
 import hashlib
 import os
+import shlex
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -477,6 +479,85 @@ async def test_run_command_shows_stderr_only_when_present(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "echo err 1>&2; false"})
     assert flat(out) == f"exit 1 (in {tmp_path.resolve().as_posix()})\nstderr:\nerr\n"
+
+
+def _loud_command(
+    tmp_path: Path, out_bytes: int, err_bytes: int, sleep: float = 0.0
+) -> str:
+    """A command writing ``out_bytes`` of ``o`` to stdout and ``err_bytes`` of
+    ``e`` to stderr, then optionally sleeping."""
+    script = tmp_path / "loud.py"
+    lines = [
+        "import sys, time",
+        f"sys.stdout.write('o' * {out_bytes})",
+        "sys.stdout.flush()",
+        f"sys.stderr.write('e' * {err_bytes})",
+        "sys.stderr.flush()",
+    ]
+    if sleep:
+        lines.append(f"time.sleep({sleep})")
+    script.write_text("\n".join(lines) + "\n", newline="\n")
+    python = shlex.quote(Path(sys.executable).as_posix())
+    return f"{python} {shlex.quote(script.as_posix())}"
+
+
+def _record_sinks(monkeypatch: pytest.MonkeyPatch) -> list[builtin._OutputSink]:
+    """Keep every ``run_command`` output sink the call creates."""
+    sinks: list[builtin._OutputSink] = []
+
+    class RecordingSink(builtin._OutputSink):
+        def __init__(self, cap: int) -> None:
+            super().__init__(cap)
+            sinks.append(self)
+
+    monkeypatch.setattr(builtin, "_OutputSink", RecordingSink)
+    return sinks
+
+
+def test_run_command_output_sink_marks_a_dropped_tail_at_the_limit():
+    limit = "😀" * builtin._OUTPUT_LIMIT
+    sink = builtin._OutputSink(builtin._OUTPUT_BYTES)
+    sink.feed(limit.encode("utf-8"))
+    assert not sink.clipped
+    assert sink.text() == limit
+    sink.feed(b"x")
+    assert sink.clipped
+    assert len(sink.data) == builtin._OUTPUT_BYTES
+    assert sink.text() == limit + "…(clipped)"
+
+
+async def test_run_command_bounds_the_drain_buffers_on_large_output(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    sinks = _record_sinks(monkeypatch)
+    command = _loud_command(tmp_path, 1_000_000, 1_000_000)
+    out = await builtin.RunCommand().run({"command": command})
+    head, _, rest = flat(out).partition("stdout:\n")
+    stdout, _, stderr = rest.partition("\nstderr:\n")
+    assert head.startswith("exit 0 ")
+    assert stdout == "o" * builtin._OUTPUT_LIMIT + "…(clipped)"
+    assert stderr == "e" * builtin._OUTPUT_LIMIT + "…(clipped)"
+    assert len(sinks) == 2
+    for sink in sinks:
+        assert len(sink.data) == builtin._OUTPUT_BYTES
+        assert sink.clipped
+
+
+async def test_run_command_bounds_the_drain_buffers_before_a_timeout(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    sinks = _record_sinks(monkeypatch)
+    command = _loud_command(tmp_path, 1_000_000, 1_000_000, sleep=10)
+    out = await builtin.RunCommand().run({"command": command, "timeout": 1})
+    assert "(timed out after 1s;" in out
+    assert "stdout:\n" + "o" * builtin._OUTPUT_LIMIT + "…(clipped)" in flat(out)
+    assert "stderr:\n" + "e" * builtin._OUTPUT_LIMIT + "…(clipped)" in flat(out)
+    assert len(sinks) == 2
+    for sink in sinks:
+        assert len(sink.data) <= builtin._OUTPUT_BYTES
+        assert sink.clipped
 
 
 async def test_run_command_refuses_a_cwd_that_is_no_directory(tmp_path, monkeypatch):
