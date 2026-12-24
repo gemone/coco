@@ -18,9 +18,10 @@ from coco.api.config import AppConfig
 from coco.api.context import Context
 from coco.api.errors import ActionRejected
 from coco.api.hooks import hookimpl
-from coco.api.models import Event, EventKind, Message, Session, ToolCall
+from coco.api.models import Event, EventKind, Message, Provenance, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, ModelSpec
+from coco.compaction import Compaction
 from coco.agent.presentation import ProjectionContext, project
 from coco.agent.tui_presentation import TUI_MANIFEST
 from coco.flet.presentation import FLET_MANIFEST
@@ -1086,6 +1087,190 @@ async def test_write_tool_change_is_projected_with_nodes(homes):
             lambda: ctx.resources.list("agent-loop/Change", session.id)[0][0].status["turn"] == "2"
         )
         assert ctx.resources.list("agent-loop/Change", session.id)[0][0].status["turn"] == "2"
+
+
+async def test_turn_names_survive_a_compaction_fold(homes):
+    """A fold drops old human turns; the next turn still gets a fresh Turn name."""
+    plan, app = await _agent_assembly(
+        ("tools-stub", PeekTools), ("compaction", Compaction)
+    )
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(Loop)
+        session = Session(id="folded")
+        await ctx.set_resource_session(session.id)
+
+        async def run_tool_turn(index: int, input_tokens: int, output_tokens: int) -> None:
+            session.append(Message.human(f"turn {index}"))
+            call = ToolCall(
+                id=f"c{index}", name="peek", arguments=f'{{"path": "f{index}.txt"}}'
+            )
+            model = ScriptedModel(
+                [
+                    _assistant_with_usage(
+                        "", input_tokens, output_tokens, (call,)
+                    ),
+                    _assistant_with_usage("done", input_tokens, output_tokens),
+                ]
+            )
+            await loop.run_turn(
+                ctx, session, model=model, spec=ModelSpec(id="fake-model")
+            )
+            await bus.drain()
+            await wait_until(
+                lambda: (
+                    lambda turns: len(turns) == index
+                    and all(item.status["state"] == "done" for item in turns)
+                )(ctx.resources.list("agent-loop/Turn", session.id)[0])
+            )
+
+        for turn in (1, 2, 3):
+            await run_tool_turn(turn, turn * 10, 1)
+
+        before = {
+            resource.metadata.name: (
+                resource.metadata.resource_version,
+                dict(resource.status),
+            )
+            for resource in ctx.resources.list("agent-loop/Turn", session.id)[0]
+        }
+        assert len(before) == 3
+
+        fold_model = ScriptedModel([Message.agent("summary of the earlier turns")])
+        folded = None
+        for answer in ctx.hook.session_context(
+            messages=list(session.messages),
+            model=fold_model,
+            spec=ModelSpec(id="fake-model"),
+        ):
+            folded = await answer
+            if folded is not None:
+                break
+        assert folded is not None
+        assert (
+            sum(
+                1
+                for message in folded
+                if message.role == "user"
+                and message.provenance is Provenance.HUMAN
+            )
+            == 2
+        )
+        session.messages[:] = folded
+        await bus.drain()
+
+        await run_tool_turn(4, 999, 9)
+
+        turns = ctx.resources.list("agent-loop/Turn", session.id)[0]
+        await wait_until(
+            lambda: len(ctx.resources.list("agent-loop/ToolCall", session.id)[0]) == 4
+        )
+        await wait_until(
+            lambda: len(ctx.resources.list("agent-loop/UsageRecord", session.id)[0]) == 8
+        )
+        await wait_until(
+            lambda: ctx.resources.list("agent-loop/SessionUsage", session.id)[0][0].status[
+                "calls"
+            ]
+            == 8
+        )
+
+        after = {
+            resource.metadata.name: (
+                resource.metadata.resource_version,
+                dict(resource.status),
+            )
+            for resource in turns
+        }
+        assert len(after) == 4
+        new_names = set(after) - set(before)
+        assert len(new_names) == 1
+        for name, snapshot in before.items():
+            assert after[name] == snapshot
+        new_turn = ctx.resources.get("agent-loop/Turn", session.id, new_names.pop())
+        assert new_turn is not None
+        assert new_turn.status["state"] == "done"
+        assert new_turn.status["model_calls"] == 2
+        assert new_turn.status["tool_calls"] == 1
+
+        tools = ctx.resources.list("agent-loop/ToolCall", session.id)[0]
+        assert {tool.spec["call"] for tool in tools} == {"c1", "c2", "c3", "c4"}
+        fourth_tool = next(tool for tool in tools if tool.spec["call"] == "c4")
+        assert fourth_tool.status["phase"] == "succeeded"
+
+        usage = ctx.resources.list("agent-loop/SessionUsage", session.id)[0][0]
+        assert usage.status["calls"] == 8
+        assert usage.status["input_tokens"] == 2118
+        assert usage.status["output_tokens"] == 24
+        assert usage.status["last_input_tokens"] == 999
+        records = ctx.resources.list("agent-loop/UsageRecord", session.id)[0]
+        assert [record.spec["call"] for record in records] == list(range(1, 9))
+        assert [record.spec["input_tokens"] for record in records[-2:]] == [999, 999]
+        assert [record.spec["output_tokens"] for record in records[-2:]] == [9, 9]
+
+
+async def test_turn_name_advances_past_an_existing_resource(homes):
+    """An occupied turn name is skipped instead of disabling projection."""
+    plan, app = await _agent_assembly(("tools-stub", PeekTools))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(Loop)
+        session = Session(id="collision")
+        await ctx.set_resource_session(session.id)
+        occupied = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="create",
+                kind="agent-loop/Turn",
+                name="turn-2",
+                spec={},
+            )
+        )
+        assert occupied.ok
+
+        session.append(Message.human("first"))
+        call = ToolCall(id="c1", name="peek", arguments='{"path": "a.txt"}')
+        model = ScriptedModel(
+            [
+                _assistant_with_usage("", 10, 2, (call,)),
+                _assistant_with_usage("done", 20, 4),
+            ]
+        )
+        await loop.run_turn(
+            ctx, session, model=model, spec=ModelSpec(id="fake-model")
+        )
+        await bus.drain()
+        await wait_until(
+            lambda: (
+                lambda turns: any(
+                    turn.metadata.name != "turn-2"
+                    and turn.status["state"] == "done"
+                    for turn in turns
+                )
+            )(ctx.resources.list("agent-loop/Turn", session.id)[0])
+        )
+
+        turns = ctx.resources.list("agent-loop/Turn", session.id)[0]
+        assert len(turns) == 2
+        new_turn = next(turn for turn in turns if turn.metadata.name != "turn-2")
+        assert new_turn.metadata.name == "turn-3"
+        assert new_turn.status["tool_calls"] == 1
+
+        await wait_until(
+            lambda: (
+                lambda tools: len(tools) == 1
+                and tools[0].status["phase"] == "succeeded"
+            )(ctx.resources.list("agent-loop/ToolCall", session.id)[0])
+        )
+        await wait_until(
+            lambda: ctx.resources.list("agent-loop/SessionUsage", session.id)[0][0].status[
+                "calls"
+            ]
+            == 2
+        )
+        records = ctx.resources.list("agent-loop/UsageRecord", session.id)[0]
+        assert [record.spec["call"] for record in records] == [1, 2]
 
 
 async def test_approval_resource_waits_for_action_and_records_decision(homes):
