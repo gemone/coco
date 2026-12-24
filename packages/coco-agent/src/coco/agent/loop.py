@@ -353,12 +353,13 @@ _BUILTIN_ALLOWS: Mapping[str, tuple[CommandRule, ...]] = {
 }
 
 #: Redirects that only move a stream out of the way, one row per shell family:
-#: they write nothing the rule could not see. Stripped from the line before the
-#: split -- the splitter would otherwise cut ``2>&1`` at its ``&`` -- so the
-#: strip edits only the matching view; every other redirect, an input
-#: redirection or a substitution still disqualifies the allow match. PowerShell
-#: reads ``2>&1``/``*>&1`` and any redirect onto ``$null`` (``2>$null``,
-#: ``>$null``, its NUL) as the same harmless stream move.
+#: they write nothing the rule could not see. The splitter skips them while
+#: scanning at unquoted, unescaped positions -- it would otherwise cut
+#: ``2>&1`` at its ``&`` -- so only the rules' view changes; a redirect inside
+#: quotes or an escape is text, and every other redirect, an input
+#: redirection or a substitution still disqualifies the allow match.
+#: PowerShell reads ``2>&1``/``*>&1`` and any redirect onto ``$null``
+#: (``2>$null``, ``>$null``, its NUL) as the same harmless stream move.
 _HARMLESS_REDIRECTS: Mapping[str, re.Pattern[str]] = {
     "bash": re.compile(
         r"(?:2>&1|2>[ \t]?/dev/null|&>[ \t]?/dev/null|>[ \t]?/dev/null)(?=\s|[;|&)]|$)"
@@ -479,6 +480,11 @@ def _bash_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
             index = size if end == -1 else end
             at_token_start = True
             continue
+        redirect = _HARMLESS_REDIRECTS["bash"].match(command, index)
+        if redirect is not None:
+            index = redirect.end()
+            at_token_start = False
+            continue
         separator = next((s for s in separators if command.startswith(s, index)), None)
         if separator is not None:
             flush()
@@ -557,6 +563,11 @@ def _powershell_subcommands(command: str, separators: tuple[str, ...]) -> list[s
             end = command.find("\n", index)
             index = size if end == -1 else end
             at_token_start = True
+            continue
+        redirect = _HARMLESS_REDIRECTS["powershell"].match(command, index)
+        if redirect is not None:
+            index = redirect.end()
+            at_token_start = False
             continue
         separator = next((s for s in separators if command.startswith(s, index)), None)
         if separator is not None:
@@ -2875,23 +2886,29 @@ class AgentLoop(Plugin, Loop):
         case-sensitively under bash. Only the rules' view changes, the command
         that runs and the rule hooks keep what the model wrote. The harmless
         stream moves (``2>&1``, ``>/dev/null`` and friends; under PowerShell
-        ``2>&1`` and ``2>$null``) are stripped from the line before the split
-        -- the splitter would cut ``2>&1`` at its ``&`` -- so they no longer
-        disqualify an allow match; a redirect that writes a file, an input
-        redirection or a substitution still does: process substitution
-        ``<(...)`` runs a command. ``None`` falls through to the rule hooks,
-        review and the gate."""
+        ``2>&1`` and ``2>$null``) are skipped by the splitter at unquoted,
+        unescaped positions -- it would otherwise cut ``2>&1`` at its ``&`` --
+        so they no longer disqualify an allow match; a redirect that writes a
+        file, an input redirection or a substitution still does: process
+        substitution ``<(...)`` runs a command. Deny rules run over every
+        subcommand before an allow match or a disqualifying redirect can stop
+        the walk. ``None`` falls through to the rule hooks, review and the
+        gate."""
         name = self._shell or shell_name()
         caseless = name == "powershell"
-        subs = _subcommands(_HARMLESS_REDIRECTS[name].sub("", command), shell=name)
+        subs = _subcommands(command, shell=name)
         home = (
             Path(root)
             if root is not None
             else (self._root if self._root is not None else Path.cwd())
         )
+        located: list[tuple[str, Path | None]] = []
         walk: Path | None = Path(cwd)
-        first = ""
         for sub in subs:
+            located.append((sub, walk))
+            walk = _walk_dirs(sub, walk, caseless=caseless)
+        forms_by_sub: list[tuple[str, Path | None, tuple[str, ...]]] = []
+        for sub, here in located:
             views: list[str] = []
             for base in invoked_views(sub, shell=name):
                 if base not in views:
@@ -2900,19 +2917,21 @@ class AgentLoop(Plugin, Loop):
                 module = _module_form(base)
                 if module not in views:
                     views.append(module)
-            forms = tuple(views)
+            forms_by_sub.append((sub, here, tuple(views)))
+        for _, here, forms in forms_by_sub:
             for rule in self._denies:
-                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, walk, home):
+                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, here, home):
                     return "deny", rule.command
+        first = ""
+        for sub, here, forms in forms_by_sub:
             if ">" in sub or "<" in sub or "$(" in sub or "`" in sub:
                 return None
             for rule in (*self._allows, *(_BUILTIN_ALLOWS[name] if self._builtin_rules else ())):
-                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, walk, home):
+                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, here, home):
                     first = first or rule.command
                     break
             else:
                 return None
-            walk = _walk_dirs(sub, walk, caseless=caseless)
         return ("allow", first) if first else None
 
     async def _command_hook(self, ctx: Context, call: ToolCall, tool: Tool, arguments: dict[str, Any], command: str) -> str | _Plan | None:

@@ -3998,7 +3998,13 @@ async def test_a_redirection_never_matches_an_allow_rule(monkeypatch: pytest.Mon
 
 @pytest.mark.parametrize(
     "command",
-    ["ls -la 2>&1", "cat foo > /dev/null", "cat foo >/dev/null 2>&1", "cat foo 2>/dev/null"],
+    [
+        "ls -la 2>&1",
+        "cat foo > /dev/null",
+        "cat foo >/dev/null 2>&1",
+        "cat foo 2>/dev/null",
+        "cat foo &>/dev/null",
+    ],
 )
 async def test_a_harmless_redirect_keeps_the_allow_match(monkeypatch: pytest.MonkeyPatch, command: str) -> None:
     """``2>&1``, ``>/dev/null`` and friends only move a stream out of the
@@ -4214,6 +4220,46 @@ def test_ansi_c_quoting_does_not_hide_a_chained_command(
     assert loop._command_verdict("echo $'\\''; rm -rf /", cwd=Path.cwd()) is None
     assert loop._command_verdict("echo $'\\''", cwd=Path.cwd()) == ("allow", "echo:*")
     assert loop._command_verdict("echo $'it\\'s; x'", cwd=Path.cwd()) == ("allow", "echo:*")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"echo \2>&1; rm -rf /",
+        r"echo \2>/dev/null; rm -rf /tmp/x",
+        r"echo \&>/dev/null; rm -rf /tmp/x",
+        r"echo \>/dev/null; rm -rf /tmp/x",
+    ],
+)
+def test_an_escaped_harmless_redirect_does_not_hide_a_chained_command(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """An escaped redirect is shell text, not a stream move: the splitter
+    keeps the shell's escape state, so the semicolon still starts a new
+    subcommand, the hidden ``rm`` matches the deny rule, and the visible
+    ``echo`` never approves the line."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    loop = AgentLoop()
+    loop._shell = "bash"
+    loop._allows = ()
+    loop._denies = (CommandRule(command="rm:*"),)
+    assert loop._command_verdict(command, cwd=Path.cwd()) == ("deny", "rm:*")
+    loop._denies = ()
+    assert loop._command_verdict(command, cwd=Path.cwd()) is None
+
+
+def test_a_quoted_redirect_is_text_not_a_stream_move(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A redirect inside quotes or behind an escape is ordinary text: it is
+    not skipped by the scanner, so the disqualifying operator stays visible."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    loop = AgentLoop()
+    loop._shell = "bash"
+    loop._allows = ()
+    loop._denies = ()
+    assert loop._command_verdict('echo "2>&1"', cwd=Path.cwd()) is None
+    assert loop._command_verdict("echo '>/dev/null'", cwd=Path.cwd()) is None
+    assert loop._command_verdict(r"echo \>&1", cwd=Path.cwd()) is None
+    assert loop._command_verdict("cat foo 2>&1", cwd=Path.cwd()) == ("allow", "cat:*")
 
 
 def _loop_plan(loop_config: Mapping[str, Any]) -> Any:
