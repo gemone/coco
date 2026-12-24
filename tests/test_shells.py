@@ -249,6 +249,64 @@ def test_a_quoted_separator_is_text() -> None:
     assert tuple(s.text for s in segments("echo 'a; b'")) == ("echo 'a; b'",)
 
 
+def test_ansi_c_quoting_holds_the_span_and_lets_a_chain_split() -> None:
+    """bash's ``$'...'`` is a quoted span with backslash escapes: ``\\'``
+    stays inside it, the closing quote ends it, and the separator after cuts
+    the line instead of the span swallowing the rest."""
+    command = "echo $'\\''; rm -rf /"
+    assert [s.text for s in segments(command)] == ["echo $'\\''", "rm -rf /"]
+    assert blanked(command) == "echo " + " " * len("$'\\''") + "; rm -rf /"
+    assert shell_text(command) == command
+    assert _subcommands(command) == ["echo $'\\''", "rm -rf /"]
+
+
+def test_ansi_c_quoting_consumes_escaped_backslashes_and_quotes() -> None:
+    """Inside ``$'...'`` a backslash takes the next character with it, so
+    ``\\\\`` is an escaped backslash and the quote after it closes the span."""
+    command = "echo $'\\\\'; rm -rf /"
+    assert [s.text for s in segments(command)] == ["echo $'\\\\'", "rm -rf /"]
+    assert _subcommands(command) == ["echo $'\\\\'", "rm -rf /"]
+
+
+def test_ansi_c_quoting_needs_an_unescaped_dollar() -> None:
+    """``\\$'...'`` is a literal dollar followed by a plain single-quoted
+    span: backslash is ordinary in a plain span, so its quote still closes
+    it and the chain splits."""
+    command = "echo \\$'a\\'; rm -rf /"
+    assert [s.text for s in segments(command)] == ["echo \\$'a\\'", "rm -rf /"]
+    assert blanked(command) == "echo \\$    ; rm -rf /"
+    assert shell_text(command) == command
+    assert _subcommands(command) == ["echo \\$'a\\'", "rm -rf /"]
+
+
+def test_plain_single_quotes_keep_no_backslash_escapes() -> None:
+    """A plain ``'...'`` span has no backslash escaping: the quote after a
+    backslash still closes it, unlike ANSI-C quoting."""
+    command = "echo 'a\\'; rm -rf /"
+    assert [s.text for s in segments(command)] == ["echo 'a\\'", "rm -rf /"]
+    assert blanked(command) == "echo " + " " * len("'a\\'") + "; rm -rf /"
+    assert shell_text(command) == command
+
+
+def test_blanked_reads_ansi_c_quoting_by_the_single_quote_option() -> None:
+    """``$'...'`` is blanked only when ``'`` is in ``quotes``; otherwise the
+    span stays in place as one quoted unit."""
+    command = "echo $'a && b'; rm"
+    blanked_span = "echo " + " " * len("$'a && b'") + "; rm"
+    assert blanked(command) == blanked_span
+    assert blanked(command, "'") == blanked_span
+    assert blanked(command, '"') == command
+
+
+def test_powershell_does_not_read_ansi_c_quoting() -> None:
+    """ANSI-C quoting is bash's: PowerShell keeps backslash ordinary in its
+    single-quoted span and reads the following quotes as doubled text, not
+    an escaped quote."""
+    command = "echo $'\\''; rm -rf /"
+    assert [s.text for s in segments(command, shell="bash")] == ["echo $'\\''", "rm -rf /"]
+    assert [s.text for s in segments(command, shell="powershell")] == [command]
+
+
 def test_every_bash_separator_cuts_the_line() -> None:
     """``;``, ``&&``, ``||``, ``|&``, ``|`` and a newline each start a new
     segment."""

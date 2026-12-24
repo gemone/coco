@@ -23,7 +23,7 @@ from coco.agent.bridge import Bridge
 from coco.agent.capabilities import ApprovalSeat, DriverChannel, Loop, Toolset
 from coco.agent.cli import register
 from coco.agent.commands import BuiltinCommands
-from coco.agent.loop import AgentLoop, _approval_preview
+from coco.agent.loop import AgentLoop, CommandRule, _approval_preview
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.agent.chatui import LineUI
@@ -4178,6 +4178,25 @@ async def test_builtin_rules_false_keeps_the_configured_allow():
     assert CommandTool.ran_with == [{"command": "cat foo"}]
     reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
     assert reviews == [{"call": "t1", "text": "allowed by rule cat:*"}]
+
+
+def test_ansi_c_quoting_does_not_hide_a_chained_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``$'...'`` is one quoted word: the chain after its closing quote
+    splits, so the visible ``echo`` head never auto-allows the line, and a
+    deny rule on the hidden ``rm`` segment refuses it. When the ANSI-C word
+    is the whole command, its allow head still matches."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    loop = AgentLoop()
+    loop._shell = "bash"
+    loop._allows = ()
+    loop._denies = (CommandRule(command="rm:*"),)
+    assert loop._command_verdict("echo $'\\''; rm -rf /") == ("deny", "rm:*")
+    loop._denies = ()
+    assert loop._command_verdict("echo $'\\''; rm -rf /") is None
+    assert loop._command_verdict("echo $'\\''") == ("allow", "echo:*")
+    assert loop._command_verdict("echo $'it\\'s; x'") == ("allow", "echo:*")
 
 
 def _loop_plan(loop_config: Mapping[str, Any]) -> Any:

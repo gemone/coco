@@ -242,11 +242,13 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     character such as ``;``, ``|`` or ``&``) begins a comment to the end of
     its line; ``echo a#b`` keeps its ``#`` as text.
 
-    ``shell`` selects the family's lexing: bash reads ``\\`` as the escape
-    and a double-quoted ``\\"`` as an escaped quote; PowerShell reads a
-    backtick as the escape, ``''``/``""`` inside a single/double-quoted span
-    as a literal quote, and leaves ``\\`` an ordinary character (the default
-    is bash, keeping existing callers on the POSIX rules).
+    ``shell`` selects the family's lexing: bash reads ``\\`` as the escape,
+    a double-quoted ``\\"`` as an escaped quote, and a ``$'...'`` ANSI-C
+    quoted span with backslash escapes to its closing unescaped ``'``;
+    PowerShell reads a backtick as the escape, ``''``/``""`` inside a
+    single/double-quoted span as a literal quote, and leaves ``\\`` an
+    ordinary character (the default is bash, keeping existing callers on the
+    POSIX rules).
     """
     if family(shell) == "powershell":
         return _blanked_powershell(command, quotes)
@@ -261,6 +263,21 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
         char = command[index]
         if char == "\\" and index + 1 < size:
             index += 2
+            at_token_start = False
+            continue
+        if char == "$" and index + 1 < size and command[index + 1] == "'":
+            end = index + 2
+            while end < size:
+                here = command[end]
+                end += 1
+                if here == "\\" and end < size:
+                    end += 1
+                    continue
+                if here == "'":
+                    break
+            if "'" in quotes:
+                blank(index, end)
+            index = end
             at_token_start = False
             continue
         if char in "'\"":
