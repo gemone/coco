@@ -8,6 +8,8 @@ bus -- and the tests pin that the wiring holds end to end.
 import base64
 import gc
 import json
+from pathlib import Path
+import tempfile
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -2789,6 +2791,7 @@ async def scripted_turn(
     finish_plugins: Sequence[type[Plugin]] = (),
     history_seed: Sequence[Message] = (),
     bus: EventBus | None = None,
+    session_cwd: str = "",
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
     ``tool_plugin`` swaps the stub toolset for a custom one, ``review`` joins
@@ -2796,8 +2799,9 @@ async def scripted_turn(
     (their snapshots reset, their verdicts left as the test scripted them),
     ``system_plugins`` and ``history_plugins`` join prompt and ledger
     contributors, ``finish_plugins`` join final-answer gate contributors,
-    ``history_seed`` preloads the ledger after the request,
-    ``plugin_config`` adds sections for the assembled plugins (a system plugin
+    ``history_seed`` preloads the ledger after the request, ``session_cwd``
+    sets the session's working directory, ``plugin_config`` adds sections for
+    the assembled plugins (a system plugin
     is keyed ``system-<index>``), and ``bus`` swaps the event bus. The model is
     not assembled: the driver hands the loop an adapter per turn, so a bare
     instance proves the loop holds none. The knobs reset per call, so the
@@ -2853,7 +2857,7 @@ async def scripted_turn(
         plugin_config={"agent-loop": dict(loop_config or {}), **(plugin_config or {})}
     )
     plan = solve(list(found), found, app, "p")
-    outcome = TurnOutcome(Session(id="t"), events, None)
+    outcome = TurnOutcome(Session(id="t", cwd=session_cwd), events, None)
     outcome.session.append(Message.human("hi"))
     outcome.session.messages.extend(history_seed)
     bus = bus if bus is not None else EventBus()
@@ -4205,11 +4209,11 @@ def test_ansi_c_quoting_does_not_hide_a_chained_command(
     loop._shell = "bash"
     loop._allows = ()
     loop._denies = (CommandRule(command="rm:*"),)
-    assert loop._command_verdict("echo $'\\''; rm -rf /") == ("deny", "rm:*")
+    assert loop._command_verdict("echo $'\\''; rm -rf /", cwd=Path.cwd()) == ("deny", "rm:*")
     loop._denies = ()
-    assert loop._command_verdict("echo $'\\''; rm -rf /") is None
-    assert loop._command_verdict("echo $'\\''") == ("allow", "echo:*")
-    assert loop._command_verdict("echo $'it\\'s; x'") == ("allow", "echo:*")
+    assert loop._command_verdict("echo $'\\''; rm -rf /", cwd=Path.cwd()) is None
+    assert loop._command_verdict("echo $'\\''", cwd=Path.cwd()) == ("allow", "echo:*")
+    assert loop._command_verdict("echo $'it\\'s; x'", cwd=Path.cwd()) == ("allow", "echo:*")
 
 
 def _loop_plan(loop_config: Mapping[str, Any]) -> Any:
@@ -4324,6 +4328,96 @@ async def test_a_relative_scope_walks_from_the_project():
     )
 
     assert CommandTool.ran_with == [{"command": "cd src && rm x"}]
+
+
+async def test_a_declared_cwd_outside_the_relative_scope_is_not_auto_allowed(
+    tmp_path, monkeypatch
+):
+    """A ``.``-scoped allow rule covers the project subtree only: a call that
+    declares a ``cwd`` under the system temp directory is out of scope and
+    falls through to the gate instead of running unasked."""
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    monkeypatch.chdir(project)
+    elsewhere = Path(tempfile.mkdtemp(prefix="coco-cwd-scope-")).resolve()
+    try:
+        outcome = await scripted_turn(
+            Message.agent(
+                "",
+                tool_calls=(
+                    ToolCall(
+                        id="t1",
+                        name="run_command",
+                        arguments=json.dumps({"command": "make", "cwd": str(elsewhere)}),
+                    ),
+                ),
+            ),
+            Message.agent("done"),
+            loop_config={"allow": [{"command": "make:*", "path": "."}]},
+            tool_plugin=CommandTools,
+            session_cwd=str(project),
+            gate=True,
+            gate_answer=False,
+        )
+    finally:
+        elsewhere.rmdir()
+
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
+    reviews = [e.detail or {} for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert not any("allowed by rule" in str(entry.get("text", "")) for entry in reviews)
+
+
+async def test_command_rules_resolve_scopes_from_the_session_root(
+    tmp_path, monkeypatch
+):
+    """The process cwd may differ from ``session.cwd``: absolute and relative
+    ``path`` scopes resolve against the session root, and the walk starts
+    there too."""
+    project = tmp_path / "project"
+    launcher = tmp_path / "launcher"
+    (project / "src").mkdir(parents=True)
+    launcher.mkdir()
+    monkeypatch.chdir(launcher)
+    for rule, command, expected in (
+        ({"command": "make:*", "path": str(project)}, "make", [{"command": "make"}]),
+        ({"command": "make:*", "path": "."}, "make", [{"command": "make"}]),
+        (
+            {"command": "make:*", "path": "."},
+            "cd src && make",
+            [{"command": "cd src && make"}],
+        ),
+        ({"command": "make:*", "path": str(project / "src")}, "cd src && make", [{"command": "cd src && make"}]),
+    ):
+        outcome = await scripted_turn(
+            Message.agent(
+                "",
+                tool_calls=(ToolCall(id="t1", name="run_command", arguments=json.dumps({"command": command})),),
+            ),
+            Message.agent("done"),
+            loop_config={"allow": [rule]},
+            tool_plugin=CommandTools,
+            session_cwd=str(project),
+            gate=True,
+            gate_answer=False,
+        )
+        assert CommandTool.ran_with == expected, (rule, command)
+        assert outcome.session.messages[-1].content == "done", (rule, command)
+
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "cd .. && make"}'),),
+        ),
+        Message.agent("done"),
+        loop_config={"allow": [{"command": "make:*", "path": "."}]},
+        tool_plugin=CommandTools,
+        session_cwd=str(project),
+        gate=True,
+        gate_answer=False,
+    )
+    assert CommandTool.ran_with == []
+    assert outcome.session.messages[2].content == "(denied by operator)"
 
 
 async def test_a_rule_hook_answers_between_the_rules_and_the_review():

@@ -59,6 +59,7 @@ from coco.api.hooks import (
 from coco.api.models import Event, Message, Provenance, Session, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Model, ModelSpec, complete_with_policy
+from coco.api.shells import work_dir, working_root
 from coco.api.tools import Tool
 from coco.api.yaml import YAMLTextError, dumps, loads
 
@@ -1987,7 +1988,8 @@ class PlanLoop(Plugin):
                 status="unknown",
             )
         verdict_of = getattr(self._loop, "command_verdict", None)
-        verdict = verdict_of(command) if verdict_of is not None else None
+        base = self._command_base(session)
+        verdict = verdict_of(command, cwd=base) if verdict_of is not None else None
         if verdict is None or verdict[0] == "deny":
             return _Check(
                 id=check_id,
@@ -2260,7 +2262,15 @@ class PlanLoop(Plugin):
         )
         return text
 
-    def _review_denial(self, tool: Tool, arguments: Mapping[str, Any]) -> str | None:
+    def _command_base(self, session: Session) -> Path:
+        """The directory a plan check runs in: the session's ``cwd`` when set,
+        else the assembly root, else the process working directory."""
+        root = self._ctx.root if self._ctx is not None else None
+        return working_root(session.cwd, root)
+
+    def _review_denial(
+        self, session: Session, tool: Tool, arguments: Mapping[str, Any]
+    ) -> str | None:
         """Why the reviewer may not run this call, or ``None`` when it may.
 
         The reviewer runs only read-only tools and shell commands the loop's
@@ -2286,7 +2296,12 @@ class PlanLoop(Plugin):
         verdict_of = getattr(self._loop, "command_verdict", None)
         if verdict_of is None:
             return f"(denied: {tool.name} has no static rule the review can consult)"
-        verdict = verdict_of(command)
+        base = self._command_base(session)
+        try:
+            directory = work_dir(arguments, base)
+        except ValueError:
+            directory = base
+        verdict = verdict_of(command, cwd=directory, root=base)
         if verdict is None:
             return f"(denied: {tool.name} has no static allow rule)"
         action, rule = verdict
@@ -2332,7 +2347,7 @@ class PlanLoop(Plugin):
                         )
                         reason = "invalid arguments"
                     else:
-                        denial = self._review_denial(tool, arguments)
+                        denial = self._review_denial(session, tool, arguments)
                         if denial is not None:
                             result = denial
                             reason = denial

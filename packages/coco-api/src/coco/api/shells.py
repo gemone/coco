@@ -3,13 +3,13 @@ and how a command line's text is read.
 
 ``run_command`` executes a command line and the agent loop's command rules
 parse the same line; both read the shell from this one module, so the
-invocation, the separator rows and the rules can never disagree about who
-speaks. The choice is the platform's -- bash on POSIX, PowerShell on Windows
--- unless ``COCO_SHELL`` names the session's shell: a family name (``bash``,
-``zsh``, ``sh``, ``powershell``/``pwsh``) or the path to that executable.
-The same variable is what lets a session running under pwsh say so, since
-the platform cannot tell: an agent started from pwsh in a POSIX box is
-still POSIX to ``os.name``.
+invocation, the separator rows, the working-directory resolution and the rules
+can never disagree about who speaks or where the command runs. The choice is
+the platform's -- bash on POSIX, PowerShell on Windows -- unless ``COCO_SHELL``
+names the session's shell: a family name (``bash``, ``zsh``, ``sh``,
+``powershell``/``pwsh``) or the path to that executable. The same variable is
+what lets a session running under pwsh say so, since the platform cannot tell:
+an agent started from pwsh in a POSIX box is still POSIX to ``os.name``.
 
 This module is also the one implementation of the shell text vocabulary: the
 command policy and the reviewer read the same blanking and splitting view
@@ -20,9 +20,11 @@ separator, a comment or a stream redirect reads alike in both.
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 #: The host path flavour, bound at import so a test patching ``os.name`` to
 #: exercise Windows branches on POSIX still stats the host's own paths.
@@ -198,6 +200,56 @@ def invocation(name: str, command: str, executable: str | None = None) -> list[s
     if name == "powershell" and not command.startswith(_POWERSHELL_UTF8):
         command = _POWERSHELL_UTF8 + command
     return [*argv, command]
+
+
+def working_root(session_cwd: str = "", assembly_root: Path | None = None) -> Path:
+    """The working tree a command runs in when the call declares no ``cwd``:
+    the session's ``cwd`` when set, else the assembly root, else the process
+    working directory. Resolved, so a symlinked root and its paths compare as
+    one tree."""
+    if session_cwd:
+        return Path(session_cwd).resolve()
+    if assembly_root is not None:
+        return Path(assembly_root).resolve()
+    return Path.cwd().resolve()
+
+
+def work_dir(arguments: Mapping[str, Any], root: Path | None = None) -> Path:
+    """``run_command``'s resolved working directory: ``cwd`` stripped, with
+    ``~`` expanded and symlinks resolved -- ``root`` itself when empty or
+    blank. A relative path is joined to ``root`` (the session/assembly root,
+    the process working directory when absent), so ``cwd="src"`` is
+    ``<root>/src``. The path has to be an existing directory inside ``root``
+    or the platform temp directory: the result names where the command ran,
+    so the place is one the session already owns. A path that is no directory
+    -- a ``~user`` the machine has no user for too -- or outside both, is
+    refused; a ``cwd`` of another type is refused too."""
+    base = Path(root if root is not None else Path.cwd()).resolve()
+    raw = arguments.get("cwd", "")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return base
+    if not isinstance(raw, str):
+        raise ValueError("cwd must be a directory path")
+    shown = raw.strip()
+    if os.name == "nt":
+        shown = shown.replace("\\", "/")
+    try:
+        path = Path(shown).expanduser()
+        if not path.is_absolute():
+            path = base / path
+        path = path.resolve()
+    except RuntimeError as exc:
+        # ``~nosuchuser``: no home directory to expand to.
+        raise ValueError(f"cwd {shown!r} does not exist or is not a directory") from exc
+    if not path.is_dir():
+        raise ValueError(f"cwd {shown!r} does not exist or is not a directory")
+    temp = Path(tempfile.gettempdir()).resolve()
+    if not (path.is_relative_to(base) or path.is_relative_to(temp)):
+        raise ValueError(
+            f"cwd {shown!r} is outside the working tree {base.as_posix()} "
+            f"and the temp directory {temp.as_posix()}"
+        )
+    return path
 
 
 #: What the shell spells in more ways than one, read alike (``shell_syntax``):
