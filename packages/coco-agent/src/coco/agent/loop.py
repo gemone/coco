@@ -48,7 +48,15 @@ from coco.api.models import (
     usage_cache_read_tokens,
     usage_prompt_tokens,
 )
-from coco.api.shells import SEPARATORS, TOKEN_BREAKS, family, invoked_views, shell_name
+from coco.api.shells import (
+    SEPARATORS,
+    TOKEN_BREAKS,
+    family,
+    invoked_views,
+    shell_name,
+    work_dir,
+    working_root,
+)
 from coco.api.plugin import Plugin
 from coco.api.provider import (
     Delta,
@@ -1260,6 +1268,7 @@ class AgentLoop(Plugin, Loop):
         self._tools_exclude: frozenset[str] = frozenset()
         self._tool_guidance = True
         self._permissions: dict[str, str] = {}
+        self._root: Path | None = None
         self._shell: str | None = None
         self._allows: tuple[CommandRule, ...] = ()
         self._denies: tuple[CommandRule, ...] = ()
@@ -1299,6 +1308,8 @@ class AgentLoop(Plugin, Loop):
         self._tools_exclude = frozenset(cfg.tools_exclude)
         self._tool_guidance = cfg.tool_guidance
         self._permissions = dict(cfg.permissions)
+        root = getattr(ctx, "root", None)
+        self._root = Path(root) if root is not None else None
         self._shell = shell_name()
         self._allows = _rules(cfg.allow)
         self._denies = _rules(cfg.deny)
@@ -1391,14 +1402,29 @@ class AgentLoop(Plugin, Loop):
         policy = self._permissions.get(name)
         return policy if policy is not None else ("allow" if tool.read_only else "ask")
 
-    def command_verdict(self, command: str) -> tuple[str, str] | None:
+    def command_verdict(
+        self, command: str, cwd: Path | None = None, *, root: Path | None = None
+    ) -> tuple[str, str] | None:
         """Public read-only view of the static shell-command rules.
 
         A scenario plugin's reviewer consults the same rules the loop applies
         to a tool call, so a check command is approved -- or refused -- by the
-        deployment's table, not by the reviewer's own reading.
+        deployment's table, not by the reviewer's own reading. ``cwd`` is the
+        directory the command runs in and ``root`` the project base a relative
+        ``path`` scope resolves against; both default to the assembly root,
+        then the process working directory.
         """
-        return self._command_verdict(command)
+        base = (
+            Path(root)
+            if root is not None
+            else (
+                Path(cwd)
+                if cwd is not None
+                else (self._root if self._root is not None else Path.cwd())
+            )
+        )
+        directory = Path(cwd) if cwd is not None else base
+        return self._command_verdict(command, cwd=directory, root=base)
 
     def set_usage_context(
         self, session_id: str, context_window: int | None
@@ -2753,7 +2779,12 @@ class AgentLoop(Plugin, Loop):
             return f"(denied: {call.name})"
         command = arguments.get("command")
         if isinstance(command, str):
-            verdict = self._command_verdict(command)
+            root = working_root(session.cwd, getattr(ctx, "root", None))
+            try:
+                command_dir = work_dir(arguments, root)
+            except ValueError:
+                command_dir = root
+            verdict = self._command_verdict(command, cwd=command_dir, root=root)
             if verdict is not None:
                 action, rule = verdict
                 if action == "deny":
@@ -2812,25 +2843,30 @@ class AgentLoop(Plugin, Loop):
             return denial
         return _Plan(call=call, tool=tool, arguments=arguments)
 
-    def _command_verdict(self, command: str) -> tuple[str, str] | None:
+    def _command_verdict(
+        self, command: str, *, cwd: Path, root: Path | None = None
+    ) -> tuple[str, str] | None:
         """The command rules' verdict on one command string, or ``None`` when
         no rule speaks: deny when any subcommand matches a deny rule in its
         directory, allow when every subcommand matches an allow rule in its
-        own. The walk tracks ``cd`` -- ``cd /tmp && rm x`` evaluates ``rm``
-        under /tmp -- and an unresolvable directory matches nothing scoped.
-        Each subcommand matches the rules in its views: the raw form,
-        ``python -m``'s module form -- ``python -m pytest`` matches the
-        ``pytest:*`` heads as ``pytest`` and still matches ``python:*`` raw
-        -- and, under PowerShell, the invoked form that strips a leading
-        call or dot-source operator and the first token's quotes (``&
-        Remove-Item ...``, ``& 'Remove-Item' ...``, ``. cmd``), deny and
-        allow alike. Rules match case-insensitively under PowerShell, whose
-        cmdlets and parameters are caseless, and case-sensitively under
-        bash. Only the rules' view changes, the command that runs and the
-        rule hooks keep what the model wrote. The harmless stream moves
-        (``2>&1``, ``>/dev/null`` and friends; under PowerShell ``2>&1`` and
-        ``2>$null``) are stripped from the line before the split -- the
-        splitter would cut ``2>&1`` at its ``&`` -- so they no longer
+        own. ``cwd`` is the directory the command runs in -- the walk starts
+        there and tracks ``cd`` -- and ``root`` is the project base relative
+        ``path`` scopes resolve against; a missing ``root`` falls back to the
+        assembly root, then the process working directory. The walk tracks
+        ``cd`` -- ``cd /tmp && rm x`` evaluates ``rm`` under /tmp -- and an
+        unresolvable directory matches nothing scoped. Each subcommand matches
+        the rules in its views: the raw form, ``python -m``'s module form --
+        ``python -m pytest`` matches the ``pytest:*`` heads as ``pytest`` and
+        still matches ``python:*`` raw -- and, under PowerShell, the invoked
+        form that strips a leading call or dot-source operator and the first
+        token's quotes (``& Remove-Item ...``, ``& 'Remove-Item' ...``,
+        ``. cmd``), deny and allow alike. Rules match case-insensitively under
+        PowerShell, whose cmdlets and parameters are caseless, and
+        case-sensitively under bash. Only the rules' view changes, the command
+        that runs and the rule hooks keep what the model wrote. The harmless
+        stream moves (``2>&1``, ``>/dev/null`` and friends; under PowerShell
+        ``2>&1`` and ``2>$null``) are stripped from the line before the split
+        -- the splitter would cut ``2>&1`` at its ``&`` -- so they no longer
         disqualify an allow match; a redirect that writes a file, an input
         redirection or a substitution still does: process substitution
         ``<(...)`` runs a command. ``None`` falls through to the rule hooks,
@@ -2838,8 +2874,12 @@ class AgentLoop(Plugin, Loop):
         name = self._shell or shell_name()
         caseless = name == "powershell"
         subs = _subcommands(_HARMLESS_REDIRECTS[name].sub("", command), shell=name)
-        home = Path.cwd()
-        cwd: Path | None = home
+        home = (
+            Path(root)
+            if root is not None
+            else (self._root if self._root is not None else Path.cwd())
+        )
+        walk: Path | None = Path(cwd)
         first = ""
         for sub in subs:
             views: list[str] = []
@@ -2852,17 +2892,17 @@ class AgentLoop(Plugin, Loop):
                     views.append(module)
             forms = tuple(views)
             for rule in self._denies:
-                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, cwd, home):
+                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, walk, home):
                     return "deny", rule.command
             if ">" in sub or "<" in sub or "$(" in sub or "`" in sub:
                 return None
             for rule in (*self._allows, *(_BUILTIN_ALLOWS[name] if self._builtin_rules else ())):
-                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, cwd, home):
+                if any(_rule_matches(rule.command, form, caseless=caseless) for form in forms) and _in_scope(rule.path or None, walk, home):
                     first = first or rule.command
                     break
             else:
                 return None
-            cwd = _walk_dirs(sub, cwd, caseless=caseless)
+            walk = _walk_dirs(sub, walk, caseless=caseless)
         return ("allow", first) if first else None
 
     async def _command_hook(self, ctx: Context, call: ToolCall, tool: Tool, arguments: dict[str, Any], command: str) -> str | _Plan | None:

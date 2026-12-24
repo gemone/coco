@@ -62,6 +62,8 @@ from coco.api.shells import (
     shell_name,
     shell_syntax,
     shell_text,
+    work_dir,
+    working_root,
 )
 from coco.tools.ignore import walk_files
 from coco.tools.resources import TaskController
@@ -2022,39 +2024,6 @@ def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
     return float(raw_timeout), background
 
 
-def _work_dir(arguments: Mapping[str, Any], root: Path | None = None) -> Path:
-    """``run_command``'s resolved working directory: ``cwd`` stripped,
-    with ``~`` expanded and symlinks resolved -- the working tree itself when
-    empty or blank. The path has to be an existing directory inside the
-    working tree or the platform temp directory: the result names where the
-    command ran, so the place is one the session already owns. A path that
-    is no directory -- a ``~user`` the machine has no user for too -- or
-    outside both, is refused; a ``cwd`` of another type is refused
-    too.
-    """
-    root = (root if root is not None else Path.cwd()).resolve()
-    raw = arguments.get("cwd", "")
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return root
-    if not isinstance(raw, str):
-        raise ValueError("cwd must be a directory path")
-    shown = _input_path(raw.strip())
-    try:
-        path = Path(shown).expanduser().resolve()
-    except RuntimeError as exc:
-        # ``~nosuchuser``: no home directory to expand to.
-        raise ValueError(f"cwd {shown!r} does not exist or is not a directory") from exc
-    if not path.is_dir():
-        raise ValueError(f"cwd {shown!r} does not exist or is not a directory")
-    temp = Path(tempfile.gettempdir()).resolve()
-    if not (path.is_relative_to(root) or path.is_relative_to(temp)):
-        raise ValueError(
-            f"cwd {shown!r} is outside the working tree {root.as_posix()} "
-            f"and the temp directory {temp.as_posix()}"
-        )
-    return path
-
-
 #: What ``run_command``'s description says about one shell family: how the
 #: family is named, the common commands the dedicated tools answer, how a
 #: directory change reads there, and how to look a command up. Keyed by
@@ -2153,7 +2122,7 @@ class RunCommand:
 
     ``cwd`` is the directory the command runs in: an existing directory
     inside the working tree or the platform temp directory, ``~`` expanded;
-    empty is the working tree itself (``_work_dir``). Every result names the
+    empty is the working tree itself (``coco.api.shells.work_dir``). Every result names the
     directory it ran in -- ``(in <path>)`` closes the head line -- and the
     policy refuses ``cd``, ``pushd`` and ``popd``: a change inside the line
     would move the shell somewhere the declaration never named, so work
@@ -2236,7 +2205,7 @@ class RunCommand:
         self.read_only = False
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        cwd = _work_dir(arguments, self._root)
+        cwd = work_dir(arguments, self._root)
         verdict = self._policy(arguments["command"], cwd) if self._policy is not None else None
         if verdict is not None and verdict.action == "deny":
             raise ValueError(verdict.reason)
@@ -2764,6 +2733,9 @@ class CodingTools(ToolPlugin):
         self._task_controller: TaskController | None = None
         self._policy: Callable[[str, Path], CommandVerdict | None] | None = None
         self._after_write: AfterWrite | None = None
+        #: The assembly root: the working tree for a session with no ``cwd``
+        #: of its own, resolved once in setup.
+        self._assembly_root: Path | None = None
         #: Per session, the changed files already reported to the model:
         #: path -> (verb, added, removed). ``turn_notes`` speaks only when a
         #: round's numbers differ from what this map holds.
@@ -2858,6 +2830,8 @@ class CodingTools(ToolPlugin):
         # an implementation, so the getattr guard is what keeps it optional.
         self._after_write = getattr(ctx.hook, "after_write", None)
         self._shell_help_pages = ctx.config(ToolsConfig).shell_help_pages
+        root = getattr(ctx, "root", None)
+        self._assembly_root = Path(root) if root is not None else None
         self._tools_by_session = {}
 
     @hookimpl
@@ -2884,12 +2858,11 @@ class CodingTools(ToolPlugin):
 
     @hookimpl
     def tools(self, session: Session) -> Iterable[Tool]:
-        raw_root = session.cwd or None
-        key = (raw_root or "", session.id)
+        root = working_root(session.cwd, self._assembly_root)
+        key = (root.as_posix(), session.id)
         cached = self._tools_by_session.get(key)
         if cached is not None:
             return cached
-        root = Path(raw_root) if raw_root else None
         read = ReadFile(root=root)
         glob = Glob(root=root)
         fetch = WebFetchTool()

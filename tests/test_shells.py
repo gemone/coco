@@ -9,6 +9,8 @@ PowerShell splitter behavior, since the rows are facts the loop and the tool
 must agree on.
 """
 
+from pathlib import Path
+
 import pytest
 from coco.agent.loop import AgentLoop, CommandRule, _BUILTIN_ALLOWS, _module_form, _subcommands
 from coco.api.shells import (
@@ -214,8 +216,8 @@ async def test_a_powershell_command_walks_the_ps_builtins(monkeypatch: pytest.Mo
     loop._denies = ()
     assert _BUILTIN_ALLOWS["powershell"]
 
-    assert loop._command_verdict("Get-Content notes.txt") == ("allow", "Get-Content:*")
-    assert loop._command_verdict("Remove-Item notes.txt") is None
+    assert loop._command_verdict("Get-Content notes.txt", cwd=Path.cwd()) == ("allow", "Get-Content:*")
+    assert loop._command_verdict("Remove-Item notes.txt", cwd=Path.cwd()) is None
 
 
 def test_the_type_checkers_sit_in_the_powershell_row() -> None:
@@ -405,16 +407,16 @@ async def test_a_multiline_comment_keeps_the_next_line_in_the_rules(
     loop._shell = "bash"
     loop._allows = ()
     loop._denies = (CommandRule(command="rm:*"),)
-    assert loop._command_verdict("echo ok # c\nrm x") == ("deny", "rm:*")
-    assert loop._command_verdict("echo ok # rm x\npwd") == ("allow", "echo:*")
+    assert loop._command_verdict("echo ok # c\nrm x", cwd=Path.cwd()) == ("deny", "rm:*")
+    assert loop._command_verdict("echo ok # rm x\npwd", cwd=Path.cwd()) == ("allow", "echo:*")
 
     monkeypatch.setenv("COCO_SHELL", "powershell")
     ps = AgentLoop()
     ps._shell = "powershell"
     ps._allows = ()
     ps._denies = (CommandRule(command="Remove-Item:*"),)
-    assert ps._command_verdict("Get-Content a # c\nRemove-Item x") == ("deny", "Remove-Item:*")
-    assert ps._command_verdict("Get-Content a # Remove-Item x\nGet-Location") == (
+    assert ps._command_verdict("Get-Content a # c\nRemove-Item x", cwd=Path.cwd()) == ("deny", "Remove-Item:*")
+    assert ps._command_verdict("Get-Content a # Remove-Item x\nGet-Location", cwd=Path.cwd()) == (
         "allow",
         "Get-Content:*",
     )
@@ -442,20 +444,20 @@ async def test_powershell_rules_match_invoked_views_and_case_insensitively(
         "& git push --force",
     ):
         expected = "git push:*" if "git push" in command else "Remove-Item:*"
-        assert loop._command_verdict(command) == ("deny", expected), command
+        assert loop._command_verdict(command, cwd=Path.cwd()) == ("deny", expected), command
 
     loop._denies = ()
-    assert loop._command_verdict("get-content x") == ("allow", "Get-Content:*")
-    assert loop._command_verdict("GET-CONTENT x") == ("allow", "Get-Content:*")
-    assert loop._command_verdict("& Get-Location") == ("allow", "Get-Location")
-    assert loop._command_verdict("& 'Get-Location'") == ("allow", "Get-Location")
+    assert loop._command_verdict("get-content x", cwd=Path.cwd()) == ("allow", "Get-Content:*")
+    assert loop._command_verdict("GET-CONTENT x", cwd=Path.cwd()) == ("allow", "Get-Content:*")
+    assert loop._command_verdict("& Get-Location", cwd=Path.cwd()) == ("allow", "Get-Location")
+    assert loop._command_verdict("& 'Get-Location'", cwd=Path.cwd()) == ("allow", "Get-Location")
 
     monkeypatch.setenv("COCO_SHELL", "bash")
     bash = AgentLoop()
     bash._shell = "bash"
     bash._allows = (CommandRule(command="echo:*"),)
     bash._denies = ()
-    assert bash._command_verdict("ECHO hi") is None
+    assert bash._command_verdict("ECHO hi", cwd=Path.cwd()) is None
 
 
 def test_the_look_alikes_blank_whole() -> None:
@@ -565,9 +567,9 @@ async def test_a_powershell_harmless_null_redirect_keeps_an_allow_match(monkeypa
     loop._shell = "powershell"
     loop._allows = ()
     loop._denies = ()
-    assert loop._command_verdict("Get-Content notes.txt 2>$null") == ("allow", "Get-Content:*")
-    assert loop._command_verdict("Get-Content notes.txt >$null") == ("allow", "Get-Content:*")
-    assert loop._command_verdict("Get-Content notes.txt > out.txt") is None
+    assert loop._command_verdict("Get-Content notes.txt 2>$null", cwd=Path.cwd()) == ("allow", "Get-Content:*")
+    assert loop._command_verdict("Get-Content notes.txt >$null", cwd=Path.cwd()) == ("allow", "Get-Content:*")
+    assert loop._command_verdict("Get-Content notes.txt > out.txt", cwd=Path.cwd()) is None
     # PowerShell backtick escaping reaches the loop splitter too.
     assert _subcommands("echo a`;b; echo c", shell="powershell") == ["echo a`;b", "echo c"]
 
