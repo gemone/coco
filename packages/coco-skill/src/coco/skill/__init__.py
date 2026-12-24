@@ -313,7 +313,7 @@ class _SkillTool:
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
         """The named skill's body, or a ``ValueError`` naming what is available."""
-        skills = self._plugin._discover(Path.cwd())
+        skills = self._plugin._discover(self._plugin._action_root())
         await self._plugin._project(skills)
         name = arguments.get("name")
         skill = skills.get(name) if isinstance(name, str) else None
@@ -336,7 +336,7 @@ class _SkillsCommand:
         self._plugin = plugin
 
     async def run(self, ctx: Context, arguments: str) -> str | None:
-        skills = self._plugin._discover(Path.cwd())
+        skills = self._plugin._discover(ctx.root)
         await self._plugin._project(skills)
         if not skills:
             return "no skills found"
@@ -364,7 +364,7 @@ class _SkillCommand:
         parts = arguments.strip().split(maxsplit=1)
         name = parts[0] if parts else ""
         extra = parts[1] if len(parts) > 1 else ""
-        skills = self._plugin._discover(Path.cwd())
+        skills = self._plugin._discover(ctx.root)
         await self._plugin._project(skills)
         skill = skills.get(name)
         if skill is None:
@@ -500,6 +500,7 @@ class Skills(Plugin):
         contributing a preamble alone.
         """
         skills = self._discover(root)
+        self._last_root = root
         parts: list[str] = []
         rendered = self._catalogue(skills.values())
         if rendered is not None:
@@ -524,7 +525,8 @@ class Skills(Plugin):
 
     def _action_root(self) -> Path:
         """The root actions read skills from: the last turn's root, else setup's."""
-        return self._last_root or self._root or Path.cwd()
+        assert self._root is not None, "setup captures the assembly root"
+        return self._last_root or self._root
 
     def _queue_load(self, skill: _Skill, arguments: str) -> str:
         """Queue one skill's body for the next turn, as ``/skill`` does."""
@@ -699,7 +701,6 @@ class Skills(Plugin):
                 parsed = self._load(path)
                 if parsed is not None and parsed.skill is not None:
                     found[parsed.skill.name] = parsed.skill
-        self._last_root = root
         return found
 
     def _roots(self, root: Path) -> list[Path]:

@@ -11,6 +11,7 @@ content, guaranteeing a new stat.
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
 from coco.api.models import Event, EventKind, Session
 from coco.api.provider import ModelSpec
+from coco.api.resources import ResourceIntent
 from coco.core.bus import EventBus
 from coco.core.context import RealContext
 from coco.skill import Skills, _warnings
@@ -79,10 +81,15 @@ def global_skills(coco_home: Path) -> Path:
 
 
 @asynccontextmanager
-async def plugin(*, bus: EventBus | None = None, **section: object) -> AsyncIterator[RealContext]:
+async def plugin(
+    *, bus: EventBus | None = None, root: Path | None = None, **section: object
+) -> AsyncIterator[RealContext]:
     """The real plugin set up over one ``skill`` section; its hooks are on the context."""
     app = AppConfig(plugin_config={"Skills": dict(section)})
-    async with assembly(plan_of(Skills, config=app), config=app, bus=bus) as (ctx, asm):
+    plan = plan_of(Skills, config=app)
+    if root is not None:
+        plan = replace(plan, root=root)
+    async with assembly(plan, config=app, bus=bus) as (ctx, asm):
         await asm.setup_all()
         yield ctx
 
@@ -242,6 +249,55 @@ async def test_a_project_root_resolves_against_the_turn_root(tmp_path, monkeypat
     assert here is None
     assert elsewhere is not None
     assert "- rooted: FROM ROOT" in elsewhere
+
+
+async def test_every_entry_point_uses_the_assembly_root(tmp_path, monkeypatch):
+    """When the assembly root differs from the process cwd, the system prompt,
+    the tool, both commands and the Skill resource action all read the same
+    project skills, and a tool call does not move the action root."""
+    work = tmp_path / "work"
+    project = tmp_path / "project"
+    work.mkdir()
+    path = skill(
+        project_skills(project), "rooted", skill_md("ROOTED SKILL", body="ROOTED BODY")
+    )
+    monkeypatch.chdir(work)
+
+    async with plugin(root=project) as ctx:
+        found = fragment(ctx, project)
+        assert found is not None
+        assert "- rooted: ROOTED SKILL" in found
+
+        loaded = await call(ctx, {"name": "rooted"})
+        assert loaded == (
+            f"# skill: rooted\nbase: {path.parent.resolve()}\n\nROOTED BODY"
+        )
+
+        with pytest.raises(ValueError):
+            await call(ctx, {"name": "missing"})
+
+        listing = await command(ctx, "skills")
+        assert listing == f"- rooted: ROOTED SKILL ({path})"
+
+        queued = await command(ctx, "skill", "rooted")
+        assert queued == "skill rooted queued; it loads with your next message"
+        next_turn = fragment(ctx, project)
+        assert next_turn is not None
+        assert "ROOTED BODY" in next_turn
+
+        kind = next(
+            definition.type
+            for definition in ctx.resource_definitions()
+            if definition.kind == "Skill"
+        )
+        reply = await ctx.apply_resource_intent(
+            ResourceIntent(op="action", kind=kind, action="load", name="rooted")
+        )
+        assert reply.ok is True
+        assert "rooted" in reply.result.text
+        after_action = fragment(ctx, project)
+        assert after_action is not None
+        assert "ROOTED BODY" in after_action
 
 
 async def test_a_symlinked_skill_keeps_the_link_name(tmp_path, monkeypatch):
