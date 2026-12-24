@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -933,6 +934,15 @@ def _cache_keyed_spec(session: Session, spec: ModelSpec) -> ModelSpec:
     )
 
 
+def _turn_trace(session: Session, turn: int) -> tracing.Trace:
+    """The causal chain for one turn: the session, its turn number and a
+    fresh token, so a fresh session at the same turn count -- or a later turn
+    whose label repeats after compaction -- never reuses the trace id."""
+    return tracing.Trace(
+        f"{session.id}:turn-{turn}:{uuid.uuid4().hex}", "agent.loop"
+    )
+
+
 def _incomplete(reply: Message, reasoning: str) -> str | None:
     """Why ``reply`` cannot end the turn, or ``None`` when it can.
 
@@ -1523,7 +1533,7 @@ class AgentLoop(Plugin, Loop):
             )
             + 1
         )
-        token = tracing.push(tracing.Trace(f"turn-{turn}", "agent.loop"))
+        token = tracing.push(_turn_trace(session, turn))
         batch = _Batch()
         finished = False
         projection = self._projection

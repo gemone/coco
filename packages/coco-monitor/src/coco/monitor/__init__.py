@@ -23,7 +23,8 @@ Every failure in the monitor path is swallowed: a broken or slow supervisor
 must never cost the agent the reply it already has. The budget is bounded both
 ways -- every turn starts with a fresh count of consecutive reviews, stopping
 at ``monitor.max_retries``, and a reply carrying tool calls (the agent made
-progress) resets the count within the turn.
+progress) resets the count within the turn. Each turn's count is keyed by its
+trace identity, so another turn or another session never spends or resets it.
 """
 
 from __future__ import annotations
@@ -99,6 +100,10 @@ _DIRECTION_FRAME = (
     "Do not restate the problem or repeat what you already reported; take "
     "the step with the tools."
 )
+#: How many recent turn budgets the adapter keeps. A turn gets a fresh count
+#: from its trace identity; retaining every turn would grow the map for the
+#: assembly's lifetime.
+_BUDGET_TURNS = 256
 
 
 def _is_give_up(reply: Message) -> bool:
@@ -271,11 +276,9 @@ class MonitorModel(FacadePlugin):
     def __init__(self) -> None:
         self._ctx: Context | None = None
         self._cfg = MonitorConfig()
-        #: Consecutive reviews with no progress between them; reset at a new
-        #: turn and by any reply that carries tool calls.
-        self._reviews = 0
-        #: The trace of the current turn; a different trace starts a new turn.
-        self._turn: tracing.Trace | None = None
+        #: Consecutive reviews with no progress between them, per turn trace;
+        #: reset by any reply that carries tool calls.
+        self._reviews_by_turn: dict[tracing.Trace | None, int] = {}
 
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
@@ -313,6 +316,16 @@ class MonitorModel(FacadePlugin):
         if self._ctx is not None:
             await _publish_notice(self._ctx, level=level, text=text)
 
+    def _set_reviews(self, turn: tracing.Trace | None, count: int) -> None:
+        """Record one turn's review count, keeping the map bounded."""
+        if count <= 0:
+            self._reviews_by_turn.pop(turn, None)
+            return
+        self._reviews_by_turn.pop(turn, None)
+        self._reviews_by_turn[turn] = count
+        while len(self._reviews_by_turn) > _BUDGET_TURNS:
+            self._reviews_by_turn.pop(next(iter(self._reviews_by_turn)))
+
     async def complete(
         self,
         messages: list[Message],
@@ -322,17 +335,13 @@ class MonitorModel(FacadePlugin):
         on_delta: Any = None,
     ) -> Message:
         turn = tracing.current()
-        if turn != self._turn:
-            # A new turn gets a fresh budget. The loop binds one trace per
-            # turn, and its call-time corrective messages run under it too.
-            self._turn = turn
-            self._reviews = 0
+        reviews = self._reviews_by_turn.get(turn, 0)
         reply = await self._inner().complete(
             messages, spec=spec, tools=tools, on_delta=on_delta
         )
         if reply.tool_calls:
             # Progress: the next give-up gets a fresh budget.
-            self._reviews = 0
+            self._set_reviews(turn, 0)
             return reply
         if not tools:
             # The turn's closing round runs without tools: a direction there
@@ -340,11 +349,12 @@ class MonitorModel(FacadePlugin):
             return reply
         if (
             not self._cfg.enabled
-            or self._reviews >= self._cfg.max_retries
+            or reviews >= self._cfg.max_retries
             or not _is_give_up(reply)
         ):
             return reply
-        self._reviews += 1
+        reviews += 1
+        self._set_reviews(turn, reviews)
         try:
             answer = await complete_with_policy(
                 self._inner(),
@@ -357,20 +367,20 @@ class MonitorModel(FacadePlugin):
         except Exception:  # the monitor must never cost the agent its reply
             self._emit(
                 EventKind.GUARD,
-                {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
+                {"action": "monitor", "reason": "failed", "attempt": str(reviews)},
             )
             await self._notice(level="warning", text="monitor review failed")
             return reply
         if direction is None:
             self._emit(
                 EventKind.GUARD,
-                {"action": "monitor", "reason": "accepted", "attempt": str(self._reviews)},
+                {"action": "monitor", "reason": "accepted", "attempt": str(reviews)},
             )
             return reply
         if _TEMPLATE.search(direction):
             self._emit(
                 EventKind.GUARD,
-                {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
+                {"action": "monitor", "reason": "failed", "attempt": str(reviews)},
             )
             await self._notice(
                 level="warning", text="monitor discarded an invalid direction"
@@ -382,7 +392,7 @@ class MonitorModel(FacadePlugin):
                 "action": "monitor",
                 "reason": "continue",
                 "direction": direction,
-                "attempt": str(self._reviews),
+                "attempt": str(reviews),
             },
         )
         self._emit(
