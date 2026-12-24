@@ -233,6 +233,48 @@ async def test_a_failed_edit_leaves_bytes_and_directory_untouched(tmp_path, monk
     assert list(tmp_path.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("replace_all", [False, True])
+async def test_an_empty_old_string_is_refused_and_leaves_the_file(
+    tmp_path, monkeypatch, replace_all
+):
+    monkeypatch.chdir(tmp_path)
+    source = b"abc\n"
+    path = tmp_path / "f.txt"
+    path.write_bytes(source)
+
+    with pytest.raises(ValueError, match="old_string must not be empty"):
+        await builtin.EditFile().run(
+            {
+                "path": "f.txt",
+                "old_string": "",
+                "new_string": "X",
+                "replace_all": replace_all,
+            }
+        )
+
+    assert path.read_bytes() == source
+    assert list(tmp_path.iterdir()) == [path]
+
+
+async def test_an_empty_old_string_is_refused_on_an_empty_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "empty.txt"
+    path.write_bytes(b"")
+
+    with pytest.raises(ValueError, match="old_string must not be empty"):
+        await builtin.EditFile().run(
+            {"path": "empty.txt", "old_string": "", "new_string": "X"}
+        )
+
+    assert path.read_bytes() == b""
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_edit_file_schema_requires_a_non_empty_old_string():
+    schema = builtin.EditFile().parameters
+    assert schema["properties"]["old_string"]["minLength"] == 1
+
+
 async def test_grep_skips_binary_files_and_counts_them(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "ok.txt").write_text("needle\n")
