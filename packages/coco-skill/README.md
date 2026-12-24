@@ -70,9 +70,9 @@ session store.
 Every successful load emits one `skill.loaded` event (a plugin event, not a
 core kind): `{name, path}`, plus `session` when a turn's tool made the call.
 `/skill` is the operator's door and carries no session. Emitted inside a
-turn, the event inherits that turn's `turn-N` trace, so a consumer can join
-`(trace_id, session)` to `TURN_FINISHED` and `GUARD`. The event is
-best-effort: a bus that refuses never costs the load.
+turn, the event inherits that turn's trace (`<session>:turn-N:<token>`), so a
+consumer can join `(trace_id, session)` to `TURN_FINISHED` and `GUARD`. The
+event is best-effort: a bus that refuses never costs the load.
 
 ## Quality check
 

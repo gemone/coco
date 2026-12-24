@@ -23,7 +23,7 @@ from coco.agent.bridge import Bridge
 from coco.agent.capabilities import ApprovalSeat, DriverChannel, Loop, Toolset
 from coco.agent.cli import register
 from coco.agent.commands import BuiltinCommands
-from coco.agent.loop import AgentLoop, CommandRule, _approval_preview
+from coco.agent.loop import AgentLoop, CommandRule, _approval_preview, _turn_trace
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.agent.chatui import LineUI
@@ -292,6 +292,18 @@ async def test_one_turn_calls_the_model_and_appends_the_reply(coco_home):
         (EventKind.TURN_FINISHED, {"reply": "echo: hi"}),
     ]
     assert len({e.trace_id for e in events}) == 1, "the turn is one causal chain"
+
+
+def test_each_turn_gets_a_distinct_trace_identity():
+    """Two sessions at the same turn count, and repeated runs of one session's
+    turn label, never share a trace id: per-turn state keyed by it stays
+    isolated."""
+    first = _turn_trace(Session(id="session-a"), 1)
+    other_session = _turn_trace(Session(id="session-b"), 1)
+    repeated = _turn_trace(Session(id="session-a"), 1)
+
+    assert first.stream == "agent.loop"
+    assert len({first.trace_id, other_session.trace_id, repeated.trace_id}) == 3
 
 
 async def test_a_usage_reporting_reply_rides_the_finished_detail():

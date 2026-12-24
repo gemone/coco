@@ -21,8 +21,10 @@ is worth having from a second model.
 
 Every failure in the monitor path is swallowed: a broken or slow supervisor
 must never cost the agent the reply it already has. The budget is bounded both
-ways -- consecutive reviews per turn stop at ``monitor.max_retries``, and a
-reply carrying tool calls (the agent made progress) resets the count.
+ways -- every turn starts with a fresh count of consecutive reviews, stopping
+at ``monitor.max_retries``, and a reply carrying tool calls (the agent made
+progress) resets the count within the turn. Each turn's count is keyed by its
+trace identity, so another turn or another session never spends or resets it.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from typing import Annotated, Any
 import msgspec
 from msgspec.structs import replace
 
+from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message
@@ -97,6 +100,10 @@ _DIRECTION_FRAME = (
     "Do not restate the problem or repeat what you already reported; take "
     "the step with the tools."
 )
+#: How many recent turn budgets the adapter keeps. A turn gets a fresh count
+#: from its trace identity; retaining every turn would grow the map for the
+#: assembly's lifetime.
+_BUDGET_TURNS = 256
 
 
 def _is_give_up(reply: Message) -> bool:
@@ -238,10 +245,10 @@ class MonitorConfig(Section, frozen=True):
     endpoint, the secret a ``credentials.yaml`` name (both default "").
     ``params`` is a free mapping of extra request parameters for the review
     (default empty), passed to the adapter as written. ``max_retries`` bounds
-    the consecutive reviews one turn gets (at least 0; default 2); a reply
-    carrying tool calls resets the count. ``lookback`` is how many tool
-    lines the review sees (at least 1; default 12) and ``max_tokens`` its
-    answer budget (at least 1; default 512).
+    the consecutive reviews one turn gets (at least 0; default 2); every turn
+    starts with a fresh count, and a reply carrying tool calls resets it.
+    ``lookback`` is how many tool lines the review sees (at least 1; default
+    12) and ``max_tokens`` its answer budget (at least 1; default 512).
     """
 
     enabled: bool = True
@@ -269,9 +276,9 @@ class MonitorModel(FacadePlugin):
     def __init__(self) -> None:
         self._ctx: Context | None = None
         self._cfg = MonitorConfig()
-        #: Consecutive reviews with no progress between them; reset by any
-        #: reply that carries tool calls.
-        self._reviews = 0
+        #: Consecutive reviews with no progress between them, per turn trace;
+        #: reset by any reply that carries tool calls.
+        self._reviews_by_turn: dict[tracing.Trace | None, int] = {}
 
     async def setup(self, ctx: Context) -> None:
         await super().setup(ctx)
@@ -309,6 +316,16 @@ class MonitorModel(FacadePlugin):
         if self._ctx is not None:
             await _publish_notice(self._ctx, level=level, text=text)
 
+    def _set_reviews(self, turn: tracing.Trace | None, count: int) -> None:
+        """Record one turn's review count, keeping the map bounded."""
+        if count <= 0:
+            self._reviews_by_turn.pop(turn, None)
+            return
+        self._reviews_by_turn.pop(turn, None)
+        self._reviews_by_turn[turn] = count
+        while len(self._reviews_by_turn) > _BUDGET_TURNS:
+            self._reviews_by_turn.pop(next(iter(self._reviews_by_turn)))
+
     async def complete(
         self,
         messages: list[Message],
@@ -317,12 +334,14 @@ class MonitorModel(FacadePlugin):
         tools: Sequence[Any] | None = None,
         on_delta: Any = None,
     ) -> Message:
+        turn = tracing.current()
+        reviews = self._reviews_by_turn.get(turn, 0)
         reply = await self._inner().complete(
             messages, spec=spec, tools=tools, on_delta=on_delta
         )
         if reply.tool_calls:
             # Progress: the next give-up gets a fresh budget.
-            self._reviews = 0
+            self._set_reviews(turn, 0)
             return reply
         if not tools:
             # The turn's closing round runs without tools: a direction there
@@ -330,11 +349,12 @@ class MonitorModel(FacadePlugin):
             return reply
         if (
             not self._cfg.enabled
-            or self._reviews >= self._cfg.max_retries
+            or reviews >= self._cfg.max_retries
             or not _is_give_up(reply)
         ):
             return reply
-        self._reviews += 1
+        reviews += 1
+        self._set_reviews(turn, reviews)
         try:
             answer = await complete_with_policy(
                 self._inner(),
@@ -347,20 +367,20 @@ class MonitorModel(FacadePlugin):
         except Exception:  # the monitor must never cost the agent its reply
             self._emit(
                 EventKind.GUARD,
-                {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
+                {"action": "monitor", "reason": "failed", "attempt": str(reviews)},
             )
             await self._notice(level="warning", text="monitor review failed")
             return reply
         if direction is None:
             self._emit(
                 EventKind.GUARD,
-                {"action": "monitor", "reason": "accepted", "attempt": str(self._reviews)},
+                {"action": "monitor", "reason": "accepted", "attempt": str(reviews)},
             )
             return reply
         if _TEMPLATE.search(direction):
             self._emit(
                 EventKind.GUARD,
-                {"action": "monitor", "reason": "failed", "attempt": str(self._reviews)},
+                {"action": "monitor", "reason": "failed", "attempt": str(reviews)},
             )
             await self._notice(
                 level="warning", text="monitor discarded an invalid direction"
@@ -372,7 +392,7 @@ class MonitorModel(FacadePlugin):
                 "action": "monitor",
                 "reason": "continue",
                 "direction": direction,
-                "attempt": str(self._reviews),
+                "attempt": str(reviews),
             },
         )
         self._emit(

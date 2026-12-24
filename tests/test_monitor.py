@@ -10,10 +10,12 @@ from typing import Any, cast
 
 import pytest
 import msgspec
+from coco.agent.loop import _turn_trace
+from coco.api import tracing
 from coco.api.config import AppConfig, Section
 from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
-from coco.api.models import Event, EventKind, Message, ToolCall
+from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.provider import ModelSpec
 from coco.monitor import MonitorConfig, MonitorModel, _GIVE_UP, _is_give_up, _verdict
 
@@ -211,6 +213,102 @@ async def test_the_review_budget_is_bounded_and_resets_on_progress():
     await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
 
     assert len(inner.calls) == 6, "the review ran again after progress"
+
+
+async def test_the_review_budget_starts_fresh_in_a_new_session():
+    """Two fresh sessions reach the same turn count; their trace identities
+    are distinct, so the first session's exhausted budget does not cover the
+    next session's first give-up."""
+    inner = ScriptedInner(
+        give_up(), monitor_says("CONTINUE: read /app/x"), give_up("still not complete"),
+        give_up("not complete again"), monitor_says("ACCEPT"),
+    )
+    plugin, _ = await monitor(inner, {"max_retries": 1})
+
+    first_trace = _turn_trace(Session(id="session-a"), 1)
+    second_trace = _turn_trace(Session(id="session-b"), 1)
+    assert first_trace.trace_id != second_trace.trace_id
+
+    token = tracing.push(first_trace)
+    try:
+        first = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+    finally:
+        tracing.pop(token)
+    assert first.text == "still not complete"
+    assert len(inner.calls) == 3, "the first session spent its one review"
+
+    token = tracing.push(second_trace)
+    try:
+        second = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+    finally:
+        tracing.pop(token)
+    assert second.text == "not complete again"
+    assert len(inner.calls) == 5, "the next session's first give-up got its own review"
+
+
+async def test_a_corrective_message_within_a_turn_does_not_reset_the_budget():
+    """The loop's call-time corrective prompts are user messages too, but they
+    run under the same turn trace: they spend the same turn's budget."""
+    inner = ScriptedInner(
+        give_up(), monitor_says("CONTINUE: read /app/x"), give_up("still not complete"),
+        give_up("not complete again"),
+    )
+    plugin, _ = await monitor(inner, {"max_retries": 1})
+
+    token = tracing.push(_turn_trace(Session(id="session-a"), 2))
+    try:
+        first = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+        corrective = await plugin.complete(
+            [Message.human("go"), Message.human("fix the reply")],
+            spec=spec(),
+            tools=_TOOLS,
+        )
+    finally:
+        tracing.pop(token)
+
+    assert first.text == "still not complete"
+    assert corrective.text == "not complete again"
+    assert len(inner.calls) == 4, "the corrective call got no fresh review budget"
+
+
+async def test_another_trace_on_the_same_adapter_keeps_the_turn_budget():
+    """A concurrent call under another trace -- compaction, say -- neither
+    spends nor resets a live turn's budget."""
+    inner = ScriptedInner(
+        give_up(), monitor_says("CONTINUE: read /app/x"), give_up("still not complete"),
+        give_up("compaction summary"),
+        give_up("not complete again"),
+    )
+    plugin, _ = await monitor(inner, {"max_retries": 1})
+    turn_trace = _turn_trace(Session(id="session-a"), 2)
+
+    token = tracing.push(turn_trace)
+    try:
+        first = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+    finally:
+        tracing.pop(token)
+    assert first.text == "still not complete"
+    assert len(inner.calls) == 3, "the turn spent its one review"
+
+    token = tracing.push(tracing.Trace("compact", "agent.compaction"))
+    try:
+        summary = await plugin.complete([Message.human("summarize")], spec=spec(), tools=())
+    finally:
+        tracing.pop(token)
+    assert summary.text == "compaction summary"
+    assert len(inner.calls) == 4, "a tool-less call is never reviewed"
+
+    token = tracing.push(turn_trace)
+    try:
+        corrective = await plugin.complete(
+            [Message.human("go"), Message.human("fix the reply")],
+            spec=spec(),
+            tools=_TOOLS,
+        )
+    finally:
+        tracing.pop(token)
+    assert corrective.text == "not complete again"
+    assert len(inner.calls) == 5, "the other trace did not reset the turn's spent budget"
 
 
 async def test_the_review_routes_to_its_own_model_and_caps_tokens():
