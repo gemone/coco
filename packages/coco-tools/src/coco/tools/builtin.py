@@ -846,11 +846,47 @@ def _command_policy(command: str, base: Path | None = None) -> CommandVerdict | 
     return _chain(parts, base)
 
 
-def _head(text: str, limit: int = _OUTPUT_LIMIT) -> str:
+def _head(text: str, limit: int | None = None) -> str:
     """``text``, head-clipped for tool output when it runs long."""
+    if limit is None:
+        limit = _OUTPUT_LIMIT
     if len(text) <= limit:
         return text
     return text[:limit] + "…(clipped)"
+
+
+class _DrainBuffer:
+    """One output stream's drain buffer, bounded to the bytes ``_head`` can
+    return.
+
+    Four bytes per character covers the longest UTF-8 encoding, so the cap
+    holds at least ``_OUTPUT_LIMIT`` decoded characters. The drain keeps
+    consuming chunks past the cap so the child never blocks on a full pipe;
+    surplus bytes are dropped. ``clipped`` records that more arrived, so a
+    prefix of exactly ``_OUTPUT_LIMIT`` characters still gains the marker.
+    """
+
+    __slots__ = ("clipped", "data")
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.clipped = False
+
+    def feed(self, chunk: bytes) -> None:
+        room = 4 * _OUTPUT_LIMIT - len(self.data)
+        if room > 0:
+            kept = chunk[:room]
+            self.data.extend(kept)
+            if len(kept) < len(chunk):
+                self.clipped = True
+        elif chunk:
+            self.clipped = True
+
+    def text(self) -> str:
+        text = bytes(self.data).decode("utf-8", errors="replace")
+        if self.clipped and len(text) <= _OUTPUT_LIMIT:
+            return text + "…(clipped)"
+        return _head(text)
 
 
 def _display(path: Path, root: Path) -> str:
@@ -2254,15 +2290,15 @@ class RunCommand:
         )
         # The pid is the session leader and therefore the process-group id.
         _remember_group(proc.pid)
-        out = bytearray()
-        err = bytearray()
+        out = _DrainBuffer()
+        err = _DrainBuffer()
         pending = 2
         drained = anyio.Event()
 
-        async def drain(stream: Any, sink: bytearray) -> None:
+        async def drain(stream: Any, sink: _DrainBuffer) -> None:
             nonlocal pending
             async for chunk in stream:
-                sink.extend(chunk)
+                sink.feed(chunk)
             pending -= 1
             if pending == 0:
                 drained.set()
@@ -2292,8 +2328,8 @@ class RunCommand:
         finally:
             with contextlib.suppress(Exception):
                 await proc.aclose()
-        out_text = bytes(out).decode("utf-8", errors="replace")
-        err_text = bytes(err).decode("utf-8", errors="replace")
+        out_text = out.text()
+        err_text = err.text()
         # Where it ran rides the head line: the model can always confirm its
         # location, and a kill that left no exit code still names it.
         where = f"(in {cwd.as_posix()})"
@@ -2302,9 +2338,9 @@ class RunCommand:
             sections.append(notice)
         sections.append(f"exit {proc.returncode} {where}" if proc.returncode is not None else where)
         if out_text:
-            sections += ["stdout:", _head(out_text)]
+            sections += ["stdout:", out_text]
         if err_text:
-            sections += ["stderr:", _head(err_text)]
+            sections += ["stderr:", err_text]
         if timed_out:
             sections.append(
                 f"(timed out after {timeout:g}s; partial output above; "

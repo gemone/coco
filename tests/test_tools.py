@@ -415,6 +415,77 @@ async def test_run_command_times_out_and_returns_the_note(tmp_path, monkeypatch)
     ) in out
 
 
+def _stream_prefix(letter: str) -> str:
+    """The ``_OUTPUT_LIMIT``-character prefix of ``yes <letter>`` output."""
+    limit = builtin._OUTPUT_LIMIT
+    return (f"{letter}\n" * ((limit + 1) // 2))[:limit]
+
+
+async def test_run_command_bounds_each_stream_buffer_while_draining(
+    tmp_path, monkeypatch
+):
+    """Output over the drain cap keeps the exact ``_head`` prefix, the drains
+    keep consuming so the child never blocks, and neither buffer grows past
+    four bytes per ``_OUTPUT_LIMIT`` character."""
+    monkeypatch.chdir(tmp_path)
+    buffers: list[builtin._DrainBuffer] = []
+
+    class RecordingBuffer(builtin._DrainBuffer):
+        def __init__(self) -> None:
+            super().__init__()
+            buffers.append(self)
+
+    monkeypatch.setattr(builtin, "_DrainBuffer", RecordingBuffer)
+    size = 5 * 4 * builtin._OUTPUT_LIMIT
+    out = await builtin.RunCommand().run(
+        {"command": f"yes a | head -c {size}; yes e | head -c {size} >&2"}
+    )
+
+    assert flat(out) == (
+        f"exit 0 (in {tmp_path.resolve().as_posix()})\n"
+        f"stdout:\n{_stream_prefix('a')}…(clipped)\n"
+        f"stderr:\n{_stream_prefix('e')}…(clipped)"
+    )
+    assert len(buffers) == 2
+    cap = 4 * builtin._OUTPUT_LIMIT
+    assert all(0 < len(buffer.data) <= cap for buffer in buffers)
+    assert all(buffer.clipped for buffer in buffers)
+
+
+def test_drain_buffer_keeps_the_head_of_a_four_byte_utf8_stream(monkeypatch):
+    """The byte cap still decodes to ``_OUTPUT_LIMIT`` characters when every
+    character is four bytes long, and marks the clip even at the boundary."""
+    monkeypatch.setattr(builtin, "_OUTPUT_LIMIT", 8)
+    full = "😀" * 12 + "tail"
+    buffer = builtin._DrainBuffer()
+    raw = full.encode()
+    for start in range(0, len(raw), 5):
+        buffer.feed(raw[start : start + 5])
+
+    assert buffer.clipped
+    assert len(buffer.data) <= 4 * builtin._OUTPUT_LIMIT
+    assert buffer.text() == builtin._head(full)
+
+    short = builtin._DrainBuffer()
+    short.feed(b"abcdefghijkl")
+    assert not short.clipped
+    assert short.text() == "abcdefgh…(clipped)"
+
+
+async def test_run_command_keeps_the_bounded_prefix_on_timeout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    size = 5 * 4 * builtin._OUTPUT_LIMIT
+    out = await builtin.RunCommand().run(
+        {"command": f"yes a | head -c {size}; sleep 30", "timeout": 1.0}
+    )
+
+    assert flat(out).endswith(
+        f"stdout:\n{_stream_prefix('a')}…(clipped)\n"
+        "(timed out after 1s; partial output above; "
+        "re-run with background=true for longer work)"
+    )
+
+
 @pytest.mark.parametrize("bad", [0, -1, "abc", True])
 async def test_run_command_rejects_an_invalid_timeout(tmp_path, monkeypatch, bad):
     monkeypatch.chdir(tmp_path)
