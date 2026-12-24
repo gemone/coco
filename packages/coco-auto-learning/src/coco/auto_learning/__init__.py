@@ -416,12 +416,14 @@ class AutoLearning(Plugin):
         conversation would still be walked every turn -- costs nothing and
         never duplicates. Only human provenance is captured: the plugin's own
         registered messages are agent-provenance by construction. A write
-        failure is an event, not a failed turn: the conversation goes on.
+        failure is an event, not a failed turn: the conversation goes on and
+        the messages stay unseen for the next turn's retry.
         """
         assert self._store is not None
         if not self._cfg.capture_session:
             return
-        fresh: list[Record] = []
+        fresh: list[tuple[str, Record]] = []
+        batch: set[str] = set()
         for message in session.messages:
             if message.role != "user" or message.provenance is not Provenance.HUMAN:
                 continue
@@ -429,27 +431,32 @@ class AutoLearning(Plugin):
             if not text:
                 continue
             ident = digest(f"{session.id}\0{message.timestamp}\0{text}", length=16)
-            if ident in self._seen_users:
+            if ident in self._seen_users or ident in batch:
                 continue
-            if len(self._seen_users) > 20_000:
-                self._seen_users.clear()
-            self._seen_users.add(ident)
+            batch.add(ident)
             fresh.append(
-                Record(
-                    source="session",
-                    session=session.id,
-                    role="user",
-                    text=clip(redact(text), USER_CHARS),
-                    ts=message.timestamp or 0.0,
-                    decision=records.decision_shaped(text),
+                (
+                    ident,
+                    Record(
+                        source="session",
+                        session=session.id,
+                        role="user",
+                        text=clip(redact(text), USER_CHARS),
+                        ts=message.timestamp or 0.0,
+                        decision=records.decision_shaped(text),
+                    ),
                 )
             )
         if not fresh:
             return
         try:
-            self._store.append(fresh)
+            self._store.append([record for _, record in fresh])
         except OSError as exc:
             self._failed("capture", exc)
+            return
+        if len(self._seen_users) > 20_000:
+            self._seen_users.clear()
+        self._seen_users.update(batch)
 
     @hookimpl
     def commands(self) -> tuple[_LearnCommand, _MemoryCommand]:
