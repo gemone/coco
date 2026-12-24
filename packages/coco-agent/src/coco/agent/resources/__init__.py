@@ -194,6 +194,7 @@ class AgentProjection:
         }
         self._active: dict[str, bool] = {}
         self._turns: dict[str, _TurnSnapshot] = {}
+        self._turn_seq: dict[str, int] = {}
         self._turn_status: dict[tuple[str, str], dict[str, Any]] = {}
         self._tool_status: dict[tuple[str, str], dict[str, Any]] = {}
         self._tool_names: dict[tuple[str, str], str] = {}
@@ -266,6 +267,7 @@ class AgentProjection:
         for key in [key for key in self._usage_created if key[0] == namespace]:
             self._usage_created.discard(key)
         self._call_seq.pop(namespace, None)
+        self._turn_seq.pop(namespace, None)
 
     def _namespace_stale(self, ctx: Context, namespace: str) -> bool:
         """Whether cached projection state no longer has its resources.
@@ -324,33 +326,46 @@ class AgentProjection:
 
     # -- turn lifecycle ------------------------------------------------------
 
-    async def begin_turn(
-        self, ctx: Context, session: Session, number: int, model_id: str
-    ) -> None:
+    async def begin_turn(self, ctx: Context, session: Session, model_id: str) -> None:
         """Create the ephemeral ``Turn`` resource and its initial snapshot.
 
         The create carries no namespace: a session-scoped write succeeds only
         when the driver activated this session, which is also what keeps a
         context without a resource front free of resource traffic.
+
+        Names advance monotonically per session and skip any ``turn-N`` that
+        already exists, so a fold in the conversation ledger cannot steer the
+        next turn onto a live resource name and disable projection.
         """
         if self._namespace_stale(ctx, session.id):
             self.reset_session(session.id)
-        name = f"turn-{number}"
+        # The first turn has always been turn-2; keep that number and advance
+        # from the per-session counter instead of the conversation ledger.
+        seq = self._turn_seq.get(session.id, 1)
+        ok = False
+        while True:
+            seq += 1
+            name = f"turn-{seq}"
+            conflict = False
+            with contextlib.suppress(Exception):
+                reply = await ctx.apply_resource_intent(
+                    ResourceIntent(op="create", kind=self.kind["Turn"], name=name, spec={})
+                )
+                ok = reply.ok
+                conflict = not reply.ok and reply.error_code == "conflict"
+            if ok or not conflict:
+                break
+        self._active[session.id] = ok
+        if not ok:
+            return
+        self._turn_seq[session.id] = seq
         status = _empty_turn_status(session.id, model_id)
         status["state"] = "thinking"
         status["started_at"] = time.time()
         snapshot = _TurnSnapshot(session=session.id, name=name, status=status)
         self._turns[session.id] = snapshot
         self._turn_status[(session.id, name)] = status
-        ok = False
-        with contextlib.suppress(Exception):
-            reply = await ctx.apply_resource_intent(
-                ResourceIntent(op="create", kind=self.kind["Turn"], name=name, spec={})
-            )
-            ok = reply.ok
-        self._active[session.id] = ok
-        if ok:
-            _request(ctx, self.kind["Turn"], session.id, name)
+        _request(ctx, self.kind["Turn"], session.id, name)
 
     def _update_turn(self, session_id: str, **changes: Any) -> None:
         snapshot = self._turns.get(session_id)

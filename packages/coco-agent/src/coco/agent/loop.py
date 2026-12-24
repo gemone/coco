@@ -1587,7 +1587,7 @@ class AgentLoop(Plugin, Loop):
             )
             if projection is not None:
                 with contextlib.suppress(Exception):
-                    await projection.begin_turn(ctx, session, turn, spec.id)
+                    await projection.begin_turn(ctx, session, spec.id)
                 projection.set_usage_context(
                     session.id,
                     self._usage_context_window(ctx, session, spec, context_window),
