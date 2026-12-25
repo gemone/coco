@@ -323,7 +323,12 @@ class Context(Protocol):
         kind: str | None = None,
         namespace: str = "",
     ) -> ResourceWatch:
-        """Stream committed resource deltas in resource-version order."""
+        """Stream committed resource deltas in resource-version order.
+
+        ``since`` replays committed events after that version. A cursor older
+        than the retained history window is rebuilt from the live resource
+        snapshot for still-live resources.
+        """
         ...
 
     async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:

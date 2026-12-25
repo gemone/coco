@@ -596,6 +596,131 @@ async def test_list_watch_filters_since_and_replay(tmp_path):
     failing.cancel()
 
 
+async def test_history_is_bounded_and_replays_within_retained_window(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(constants, "RESOURCE_HISTORY_LIMIT", 4)
+    runtime, controllers = make_runtime(tmp_path)
+    controllers["p/Doc"].status_fn = None
+    await create(runtime, "p/Doc", "d", {"title": "0"})
+    for index in range(1, 9):
+        assert (await patch(runtime, "p/Doc", "d", {"title": str(index)})).ok
+
+    retained = list(runtime._history)
+    assert len(retained) == 4
+    versions = [event.resource_version for event in retained]
+    assert versions == sorted(versions) and versions[0] > 1
+    assert versions == list(range(versions[0], versions[0] + 4))
+
+    cursor = retained[0].resource_version
+    replayed: list[Any] = []
+    watch = runtime.watch(lambda event: replayed.append(event), since=cursor)
+    assert [event.resource_version for event in replayed] == versions[1:]
+    assert all(event.op == "modified" for event in replayed)
+    watch.cancel()
+
+    later_cursor = retained[2].resource_version
+    replayed.clear()
+    watch = runtime.watch(lambda event: replayed.append(event), since=later_cursor)
+    assert [event.resource_version for event in replayed] == versions[3:]
+    watch.cancel()
+    await runtime.shutdown()
+
+
+async def test_watch_replays_evicted_cursor_from_live_resources(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(constants, "RESOURCE_HISTORY_LIMIT", 3)
+    runtime, controllers = make_runtime(tmp_path)
+    controllers["p/Doc"].status_fn = None
+    controllers["p/Task"].status_fn = None
+    await create(runtime, "p/Doc", "keep", {"title": "one"})
+    await patch(runtime, "p/Doc", "keep", {"title": "two"})
+    await create(runtime, "p/Task", "gone", {"label": "x"})
+    await patch(runtime, "p/Task", "gone", {"label": "y"})
+    assert (await delete(runtime, "p/Task", "gone")).ok
+
+    # The retained window starts after "keep" changed; "keep" is rebuilt from
+    # the live cache while retained added/modified/deleted history replays.
+    replayed: list[Any] = []
+    watch = runtime.watch(lambda event: replayed.append(event), since=1)
+    assert [
+        (event.resource_version, event.op, event.resource.metadata.name)
+        for event in replayed
+    ] == [
+        (2, "added", "keep"),
+        (3, "added", "gone"),
+        (4, "modified", "gone"),
+        (5, "deleted", "gone"),
+    ]
+    watch.cancel()
+
+    docs: list[Any] = []
+    doc_watch = runtime.watch(lambda event: docs.append(event), since=1, kind="p/Doc")
+    assert [
+        (event.resource_version, event.op, event.resource.metadata.name)
+        for event in docs
+    ] == [(2, "added", "keep")]
+    doc_watch.cancel()
+    await runtime.shutdown()
+
+
+async def test_history_pruned_on_leave_purge_and_cleared_on_shutdown(tmp_path):
+    runtime, controllers = make_runtime(tmp_path)
+    controllers["p/Doc"].status_fn = None
+    controllers["p/Draft"].status_fn = None
+    controllers["p/Note"].status_fn = None
+    await create(runtime, "p/Doc", "doc", {"title": "keep"})
+    await runtime.set_session("s1")
+    await create(runtime, "p/Note", "n1", {"text": "one"})
+    await patch(runtime, "p/Note", "n1", {"text": "two"})
+    await create(runtime, "p/Draft", "d1", {"text": "draft"})
+    assert any(
+        event.resource.metadata.namespace == "s1" for event in runtime._history
+    )
+
+    await runtime.leave_session("s1")
+    assert [event.resource_version for event in runtime._history] == [1]
+
+    await runtime.set_session("s1")
+    await patch(runtime, "p/Draft", "d1", {"text": "again"})
+    assert any(
+        event.resource.metadata.namespace == "s1" for event in runtime._history
+    )
+    await runtime.purge_namespace("s1")
+    assert [event.resource_version for event in runtime._history] == [1]
+
+    # A cursor older than the pruned events does not resurrect purged rows.
+    replayed: list[Any] = []
+    watch = runtime.watch(lambda event: replayed.append(event), since=1)
+    assert replayed == []
+    watch.cancel()
+
+    await runtime.shutdown()
+    assert runtime._history == []
+
+
+async def test_restarted_runtime_rebuilds_evicted_cursor_from_loaded_rows(tmp_path):
+    path = tmp_path / "resources.db"
+    store = SQLiteStore(path)
+    runtime, controllers = make_runtime(tmp_path, store=store)
+    controllers["p/Doc"].status_fn = None
+    await create(runtime, "p/Doc", "d", {"title": "one"})
+    await patch(runtime, "p/Doc", "d", {"title": "two"})
+    await runtime.shutdown()
+
+    runtime2, controllers2 = make_runtime(tmp_path, store=SQLiteStore(path))
+    controllers2["p/Doc"].status_fn = None
+    replayed: list[Any] = []
+    watch = runtime2.watch(lambda event: replayed.append(event), since=1)
+    assert [
+        (event.op, event.resource.metadata.name, event.resource_version)
+        for event in replayed
+    ] == [("added", "d", 2)]
+    watch.cancel()
+    await runtime2.shutdown()
+
+
 async def test_session_scope_activation_unload_purge_and_restart(tmp_path):
     path = tmp_path / "resources.db"
     store = SQLiteStore(path)

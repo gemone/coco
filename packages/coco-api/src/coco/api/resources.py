@@ -375,7 +375,13 @@ class ResourceApi(Protocol):
         since: int = 0,
         kind: str | None = None,
         namespace: str = "",
-    ) -> ResourceWatch: ...
+    ) -> ResourceWatch:
+        """Stream committed resource deltas, replaying after ``since``.
+
+        A cursor older than the retained history window is rebuilt from the
+        live resource snapshot for still-live resources.
+        """
+        ...
 
     async def apply(self, intent: ResourceIntent) -> IntentReply: ...
 

@@ -316,6 +316,10 @@ class ResourceRuntime(ResourceApi):
         self._active_session: str | None = None
         self._watchers: list[_WatchEntry] = []
         self._history: list[ResourceEvent] = []
+        # Highest resource version that may be absent from _history: events
+        # at or below it were evicted or pruned, or predate this runtime's
+        # history. A cursor below it is rebuilt from the live cache.
+        self._history_floor = 0
         self._data_version = 0
         self._quarantine_pending: list[Resource] = []
         self._reported_migration_errors: set[tuple[str, str, str, str]] = set()
@@ -432,12 +436,9 @@ class ResourceRuntime(ResourceApi):
                 return watch
             self._watchers.append(entry)
             if since > 0:
-                replay = [
-                    event
-                    for event in self._history
-                    if event.resource_version > since
-                    and self._matches(event, kind=kind, namespace=namespace)
-                ]
+                replay = self._replay_history_locked(
+                    since=since, kind=kind, namespace=namespace
+                )
         for event in sorted(replay, key=lambda item: item.resource_version):
             if entry.cancelled:
                 break
@@ -656,6 +657,11 @@ class ResourceRuntime(ResourceApi):
             self._record_event(event)
             self._notify(event)
             self._emit_bus(event)
+        with self._lock:
+            self._prune_history_locked(
+                lambda item: item.resource.metadata.namespace == namespace
+                and item.resource.kind in session_kinds
+            )
 
     async def set_session(self, namespace: str | None) -> None:
         self._capture_async_context()
@@ -890,6 +896,8 @@ class ResourceRuntime(ResourceApi):
             store = self._store
             self._store = None
             self._cache.clear()
+            self._history.clear()
+            self._history_floor = 0
             self._workers.clear()
         if store is not None:
             store.close()
@@ -1562,6 +1570,63 @@ class ResourceRuntime(ResourceApi):
     def _record_event(self, event: ResourceEvent) -> None:
         with self._lock:
             self._history.append(event)
+            overflow = len(self._history) - constants.RESOURCE_HISTORY_LIMIT
+            if overflow > 0:
+                dropped = self._history[:overflow]
+                del self._history[:overflow]
+                self._history_floor = max(
+                    self._history_floor,
+                    max(item.resource_version for item in dropped),
+                )
+
+    def _prune_history_locked(
+        self, predicate: Callable[[ResourceEvent], bool]
+    ) -> None:
+        removed = [event for event in self._history if predicate(event)]
+        if not removed:
+            return
+        kept = [event for event in self._history if not predicate(event)]
+        self._history.clear()
+        self._history.extend(kept)
+        self._history_floor = max(
+            self._history_floor,
+            max(event.resource_version for event in removed),
+        )
+
+    def _replay_history_locked(
+        self, *, since: int, kind: str | None, namespace: str
+    ) -> list[ResourceEvent]:
+        """Events after ``since``; an expired cursor is rebuilt from cache.
+
+        A cursor below ``_history_floor`` predates events no longer retained.
+        Retained events still replay in version order; live resources whose
+        latest version is newer than the cursor and not covered by a retained
+        event are delivered as current-state ``added`` deltas so the
+        subscriber converges instead of seeing a partial replay.
+        """
+        replay = [
+            event
+            for event in self._history
+            if event.resource_version > since
+            and self._matches(event, kind=kind, namespace=namespace)
+        ]
+        if since >= self._history_floor:
+            return replay
+        covered = {
+            (self._key_of(event.resource), event.resource_version)
+            for event in replay
+            if event.op != "deleted"
+        }
+        for resource in self._cache.values():
+            version = resource.metadata.resource_version
+            if version <= since or (self._key_of(resource), version) in covered:
+                continue
+            event = ResourceEvent(
+                op="added", resource=resource, resource_version=version
+            )
+            if self._matches(event, kind=kind, namespace=namespace):
+                replay.append(event)
+        return replay
 
     def _notify(self, event: ResourceEvent) -> None:
         with self._lock:
@@ -1756,6 +1821,9 @@ class ResourceRuntime(ResourceApi):
             self._register_loaded_locked(loaded, seen=seen)
         assert self._store is not None
         self._data_version = self._store.data_version()
+        self._history_floor = max(
+            self._history_floor, self._store.current_version()
+        )
         if isinstance(self._store, SQLiteStore):
             if self._task_group is not None:
                 with contextlib.suppress(Exception):
@@ -2327,6 +2395,11 @@ class ResourceRuntime(ResourceApi):
         )
 
     def _leave_session_locked(self, namespace: str) -> None:
+        session_kinds = {
+            kind
+            for kind, definition in self._definitions.items()
+            if definition.scope == "session"
+        }
         for key in list(self._cache):
             kind, ns, _ = key
             if ns != namespace:
@@ -2339,6 +2412,10 @@ class ResourceRuntime(ResourceApi):
                 self._cancel_worker_locked(key)
         if self._active_session == namespace:
             self._active_session = None
+        self._prune_history_locked(
+            lambda event: event.resource.metadata.namespace == namespace
+            and event.resource.kind in session_kinds
+        )
 
     async def _poll_loop(self) -> None:
         scope = anyio.CancelScope()

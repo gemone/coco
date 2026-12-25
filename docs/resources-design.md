@@ -338,8 +338,8 @@ class ResourceApi(Protocol):
 
 ### 事件与 watch
 
-- `list(kind, namespace, since?)` 返回实例快照与当前 `resource_version`，按 `(kind, namespace, name)` 排序；`since` 只返回 `resource_version > since` 的实例。`watch(handler, *, since=0, kind=None, namespace="")` 注册回调并重放版本大于 `since` 的历史事件，返回带 `cancel()` 的 `ResourceWatch`。断开重连先 list 再续 watch。
-- 资源变更记录内存事件历史并通知本地 watchers（回调异常被隔离，不中断其他订阅）；`since` 游标随送达推进。资源变更发总线事件留痕；watch 通道直接送 `Resource` 对象。两路分离避免大对象在总线重复复制。
+- `list(kind, namespace, since?)` 返回实例快照与当前 `resource_version`，按 `(kind, namespace, name)` 排序；`since` 只返回 `resource_version > since` 的实例。`watch(handler, *, since=0, kind=None, namespace="")` 注册回调并重放版本大于 `since` 的历史事件，返回带 `cancel()` 的 `ResourceWatch`。断开重连先 list 再续 watch。历史只保留最近 `RESOURCE_HISTORY_LIMIT` 条；游标早于保留窗口时，保留的历史事件仍按版本重放，缓存中版本大于 `since` 且未被覆盖的存活资源以当前状态合成为 `added` 增量补放。
+- 资源变更记录有界内存事件历史（最近 `RESOURCE_HISTORY_LIMIT` 条；`purge_namespace` 与离开会话清理对应条目，`shutdown` 清空）并通知本地 watchers（回调异常被隔离，不中断其他订阅）；`since` 游标随送达推进。资源变更发总线事件留痕；watch 通道直接送 `Resource` 对象。两路分离避免大对象在总线重复复制。
 - 进程外提交由 `PRAGMA data_version` 检测，读路径与轮询循环（间隔 `RESOURCE_POLL_INTERVAL`）触发重新 list 并 diff 出 added / modified / deleted 事件送给本地 watchers；本进程 watcher 的实时推送只保证进程内。
 - 前端重启或重连拿到完整快照（`FrontSnapshot.definitions` + list + watch）；定义变化（reload / profile 切换）时前端重新取定义帧与快照。
 
