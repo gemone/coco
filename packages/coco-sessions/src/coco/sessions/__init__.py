@@ -554,12 +554,15 @@ class SessionStore(Plugin):
         self._live_map: dict[str, _Live] = {}
         #: The ``Session`` resource controller once setup registered it.
         self._resources: SessionController | None = None
-        #: Picker lines, memoized against each file's size and mtime. The
-        #: listing runs on every landing (the retention pass) as well as in
-        #: the picker, and a fold costs the file's bytes; the one file that
-        #: changes per turn is excluded from the pass, so unchanged sessions
-        #: are never folded twice.
+        #: Picker lines, memoized against each file's size and mtime. A landing
+        #: updates its own entry in place from the session it already holds, so
+        #: the resource sync that follows costs no fold; unchanged sessions are
+        #: never folded twice, and a changed signature still re-folds.
         self._summaries: dict[str, tuple[tuple[int, int], SessionInfo | None]] = {}
+        #: Title overrides landed by ``rename`` or folded from a ``title`` line:
+        #: carried in memory so an incremental landing summary keeps the chosen
+        #: name without re-reading the file.
+        self._titles: dict[str, str] = {}
 
     async def setup(self, ctx: Context) -> None:
         """Resolve the store's directory and retention from its config section."""
@@ -664,6 +667,7 @@ class SessionStore(Plugin):
         live = self._live_map.get(session_id)
         if live is not None:
             live.lines += 1
+        self._titles[session_id] = cleaned
         self._summaries.pop(session_id, None)
         self._notify_resources()
 
@@ -741,11 +745,37 @@ class SessionStore(Plugin):
         # append must leave the next turn carrying what this one lost. The
         # images are already written by ``_raw``: a dangling ref is impossible,
         # an unreferenced asset is harmless.
-        _append(self._dir / f"{session.id}.jsonl", line)
+        path = self._dir / f"{session.id}.jsonl"
+        cached = self._summaries.get(session.id)
+        drifted = False
+        if cached is not None:
+            try:
+                drifted = self._signature(path) != cached[0]
+            except OSError:
+                drifted = True
+        _append(path, line)
         live.messages = len(session.messages)
         live.lines += 1
         self._prune(exclude=session.id)
-        self._summaries.pop(session.id, None)
+        if drifted:
+            # An external edit changed the file since the cache was built: do
+            # not paper over it with an incremental summary; the next listing
+            # folds the file again.
+            self._summaries.pop(session.id, None)
+            self._titles.pop(session.id, None)
+        else:
+            self._summaries[session.id] = (
+                self._signature(path),
+                SessionInfo(
+                    id=session.id,
+                    title=self._titles.get(session.id) or _title(session.messages),
+                    updated=now,
+                    turns=sum(1 for message in session.messages if message.role == "user"),
+                    project=session.project,
+                    cwd=session.cwd,
+                    model=session.model,
+                ),
+            )
         self._notify_resources()
 
     def fork(self, source: Session) -> Session:
@@ -798,6 +828,7 @@ class SessionStore(Plugin):
         shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
         self._live_map.pop(session_id, None)
         self._summaries.pop(session_id, None)
+        self._titles.pop(session_id, None)
         self._notify_resources()
 
     def list_sessions(self) -> tuple[SessionInfo, ...]:
@@ -838,20 +869,34 @@ class SessionStore(Plugin):
         infos.sort(key=lambda i: (i.updated, i.id), reverse=True)
         return tuple(infos)
 
+    @staticmethod
+    def _signature(entry: Path) -> tuple[int, int]:
+        """The file signature a cached summary is valid for."""
+        stamp = entry.stat()
+        return (stamp.st_mtime_ns, stamp.st_size)
+
+    def _remember_title(self, session_id: str, title: str) -> None:
+        """Track a folded title override, or forget it once the file has none."""
+        if title:
+            self._titles[session_id] = title
+        else:
+            self._titles.pop(session_id, None)
+
     def _summary(self, entry: Path) -> SessionInfo | None:
         """One file's picker line, or ``None`` when it is not a transcript: no
         turn/compact line, so no ``updated`` stamp.
 
         Memoized on the file's size and mtime: folding is proportional to the
-        session's bytes, and the listing runs on every landing. A changed
-        file (a new landing) misses the signature and folds again.
+        session's bytes, and a landing writes its own updated entry in place.
+        A changed file (an external edit or a fresh process) misses the
+        signature and folds again.
         """
-        stamp = entry.stat()
-        signature = (stamp.st_mtime_ns, stamp.st_size)
+        signature = self._signature(entry)
         cached = self._summaries.get(entry.stem)
         if cached is not None and cached[0] == signature:
             return cached[1]
         fold = _fold(entry)
+        self._remember_title(entry.stem, fold.title)
         info = None
         if fold.updated is not None:
             info = SessionInfo(
@@ -920,6 +965,7 @@ class SessionStore(Plugin):
             except msgspec.ValidationError:
                 live = _Live(messages=0, lines=0)
             else:
+                self._remember_title(session_id, fold.title)
                 live = _Live(messages=len(fold.messages), lines=fold.lines)
             self._live_map[session_id] = live
         return live
@@ -934,6 +980,7 @@ class SessionStore(Plugin):
             fold = _fold(self._dir / f"{session_id}.jsonl", resolve_assets=True)
         except (OSError, msgspec.ValidationError) as exc:
             raise ValueError(f"session {session_id!r} is unreadable: {exc}") from None
+        self._remember_title(session_id, fold.title)
         self._live_map[session_id] = _Live(messages=len(fold.messages), lines=fold.lines)
         return Session(
             id=session_id,
@@ -963,4 +1010,5 @@ class SessionStore(Plugin):
                 (self._dir / f"{session_id}.reasoning.jsonl").unlink()
             shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
             self._summaries.pop(session_id, None)
+            self._titles.pop(session_id, None)
             self._live_map.pop(session_id, None)
