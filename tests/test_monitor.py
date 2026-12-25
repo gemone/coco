@@ -327,6 +327,59 @@ async def test_the_review_routes_to_its_own_model_and_caps_tokens():
     assert inner.calls[2]["spec"].id == "wire", "the agent keeps its own model"
 
 
+async def test_the_review_caps_an_inherited_max_output_tokens():
+    """A Responses turn spec carries ``max_output_tokens``; the review caps
+    that key and adds no ``max_tokens`` beside it."""
+    inner = ScriptedInner(give_up(), monitor_says("CONTINUE: read /app/x"), working())
+    plugin, _ = await monitor(inner, {"max_tokens": 256})
+
+    await plugin.complete(
+        [Message.human("go")],
+        spec=ModelSpec(id="wire", params={"max_output_tokens": 16384}),
+        tools=_TOOLS,
+    )
+
+    review_spec = inner.calls[1]["spec"]
+    assert review_spec.params["max_output_tokens"] == 256
+    assert "max_tokens" not in review_spec.params
+
+    inner = ScriptedInner(give_up(), monitor_says("CONTINUE: read /app/x"), working())
+    plugin, _ = await monitor(inner, {"max_tokens": 256})
+
+    await plugin.complete(
+        [Message.human("go")],
+        spec=ModelSpec(id="wire", params={"max_output_tokens": 128}),
+        tools=_TOOLS,
+    )
+
+    review_spec = inner.calls[1]["spec"]
+    assert review_spec.params["max_output_tokens"] == 128
+    assert "max_tokens" not in review_spec.params
+
+
+async def test_the_review_caps_a_configured_max_output_tokens():
+    """``monitor.params`` carrying the Responses key is capped the same way,
+    and the default with neither key stays ``max_tokens``."""
+    inner = ScriptedInner(give_up(), monitor_says("CONTINUE: read /app/x"), working())
+    plugin, _ = await monitor(
+        inner, {"max_tokens": 256, "params": {"max_output_tokens": 16384}}
+    )
+
+    await plugin.complete([Message.human("go")], spec=ModelSpec(id="wire"), tools=_TOOLS)
+
+    review_spec = inner.calls[1]["spec"]
+    assert review_spec.params["max_output_tokens"] == 256
+    assert "max_tokens" not in review_spec.params
+
+    inner = ScriptedInner(give_up(), monitor_says("CONTINUE: read /app/x"), working())
+    plugin, _ = await monitor(inner, {"max_tokens": 256})
+
+    await plugin.complete([Message.human("go")], spec=ModelSpec(id="wire"), tools=_TOOLS)
+
+    assert inner.calls[1]["spec"].params["max_tokens"] == 256
+    assert "max_output_tokens" not in inner.calls[1]["spec"].params
+
+
 async def test_a_disabled_monitor_is_pure_passthrough():
     original = give_up()
     inner = ScriptedInner(original)

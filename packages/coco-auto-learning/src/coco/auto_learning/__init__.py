@@ -591,12 +591,18 @@ class AutoLearning(Plugin):
 
     def _spec(self, cfg: SummarizeConfig) -> ModelSpec:
         """The distillation's resolved call: its own endpoint, model and
-        budget."""
+        budget.
+
+        The answer budget caps whichever output-cap key the configured
+        parameters carry (``max_tokens`` or ``max_output_tokens``); with
+        neither, the Chat Completions default is used.
+        """
         params = dict(cfg.params)
         if cfg.effort:
             params["reasoning_effort"] = cfg.effort
-        current = params.get("max_tokens")
-        params["max_tokens"] = (
+        key = "max_output_tokens" if "max_output_tokens" in params else "max_tokens"
+        current = params.get(key)
+        params[key] = (
             min(current, cfg.max_output_tokens)
             if isinstance(current, int)
             else cfg.max_output_tokens
