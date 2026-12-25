@@ -340,15 +340,13 @@ def _provider_plugins(
     adapter must be assembled before any is chosen. A provider the profile
     lists is skipped: joining the same key twice fails the plan's
     duplicate-name check. ``profile_files`` and ``sources`` come from an
-    external host's ``AssemblyRequest``; without them the default profile map
-    and entry-point discovery apply.
+    external host's ``AssemblyRequest``; without them the profile map built
+    from ``config`` (including ``core.profile_paths``) and entry-point
+    discovery apply.
     """
     profile_name = profile or config.core.profile
-    listed = set(
-        registry.plugin_names(profile_name)
-        if profile_files is None
-        else registry.plugin_names(profile_name, profile_files)
-    )
+    files = registry.profile_files(config) if profile_files is None else profile_files
+    listed = set(registry.plugin_names(profile_name, files))
     found = discovery.plugins() if sources is None else sources
     return {
         key: source
@@ -613,12 +611,13 @@ async def _drive(
                 _set_usage_context(loop, session.id, choice)
                 continue
             if name == "profile":
+                files = registry.profile_files(_context_config(ctx))
                 if not args:
-                    found = ", ".join(sorted(registry.profile_files())) or "(none)"
+                    found = ", ".join(sorted(files)) or "(none)"
                     console.report(f"profiles: {found}")
                     continue
                 try:
-                    registry.profile(args)
+                    registry.profile(args, files)
                 except CocoError as exc:
                     console.report(f"({exc})")
                     continue
