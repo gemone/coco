@@ -426,19 +426,24 @@ class Instructions(Plugin):
         ``spec`` is the model the turn will run with; an instruction whose
         only trigger is ``model`` is answered here, so model-scoped guidance
         is in force from the first call -- re-checked every turn, so a model
-        switch drops it, and a ``once`` one is spent by its first fragment.
+        switch drops it. A ``once`` one is spent only when its section
+        actually appears in the rendered fragment; a section the budget drops
+        or leaves unrendered stays unspent for a later turn.
 
         ``None`` when nothing was found -- or when the budget leaves nothing
         to render: the plugin declines rather than contributing a preamble
         alone. The round-trigger files found are kept for the session's next
         ``turn_notes``.
         """
-        sections = self._collect(root, session, spec)
+        sections, pending = self._collect(root, session, spec)
         if not sections:
             return None
-        rendered = self._render(sections)
+        rendered, shown = self._render(sections)
         if not rendered:
             return None
+        now = pending & shown
+        if now:
+            self._spent.setdefault(session.id, set()).update(str(path) for path in now)
         return f"{_PREAMBLE}\n\n{rendered}"
 
     @hookimpl
@@ -469,16 +474,21 @@ class Instructions(Plugin):
         self._spent.setdefault(session.id, set()).update(str(item.path) for item in notes)
         return "\n\n".join(_note(item) for item in notes)
 
-    def _collect(self, root: Path, session: Session, spec: ModelSpec) -> list[_Section]:
+    def _collect(
+        self, root: Path, session: Session, spec: ModelSpec
+    ) -> tuple[list[_Section], set[Path]]:
         """Every entry of this turn's fragment, in reading order, with the
-        round-trigger files recorded for the session's ``turn_notes``.
+        round-trigger files recorded for the session's ``turn_notes`` and the
+        paths of the matched model-scoped ``once`` instructions.
 
         Global files first, then the project files from the outermost
         directory down to ``root``, then the instruction directories -- the
         global one, the project's -- then the instructions armed for the
         session, and last the model-scoped ones ``spec`` matches, so what
         became relevant most recently sits nearest the conversation. A path
-        already read is never read twice.
+        already read is never read twice. Model-scoped ``once`` instructions
+        are not marked spent here: the caller spends the ones whose section
+        the render keeps, so a dropped or unrendered one stays unspent.
         """
         sections: list[_Section] = []
         seen: set[Path] = set()
@@ -516,9 +526,9 @@ class Instructions(Plugin):
             if item.triggers is not None and str(item.path) in armed:
                 add(item)
         # A pure-model trigger is answered here, where the turn's model is
-        # known: in force from the first call, re-checked every turn, and a
-        # ``once`` one spent by its first fragment.
-        spent = self._spent.setdefault(session.id, set())
+        # known: in force from the first call and re-checked every turn. A
+        # ``once`` one is spent after rendering, only when its section shows.
+        spent = self._spent.get(session.id, set())
         scoped = [
             item
             for item in instructions
@@ -527,10 +537,12 @@ class Instructions(Plugin):
             and item.triggers.matches(spec, ())
             and not (item.once and str(item.path) in spent)
         ]
+        pending: set[Path] = set()
         for item in scoped:
             add(item)
-        spent.update(str(item.path) for item in scoped if item.once)
-        return sections
+            if item.once:
+                pending.add(item.path)
+        return sections, pending
 
     @staticmethod
     def _append(sections: list[_Section], seen: set[Path], section: _Section | None) -> None:
@@ -616,8 +628,9 @@ class Instructions(Plugin):
                 )
             )
 
-    def _render(self, sections: list[_Section]) -> str:
-        """The sections joined, clipped to the configured budget.
+    def _render(self, sections: list[_Section]) -> tuple[str, set[Path]]:
+        """The sections joined, clipped to the configured budget, with the
+        paths of the sections that appear -- the clipped one included.
 
         The budget is spent in order -- the blank-line separators count as
         spent -- and the section that crosses it is cut, its clip note inside
@@ -626,6 +639,7 @@ class Instructions(Plugin):
         nothing to contribute.
         """
         rendered: list[str] = []
+        shown: set[Path] = set()
         used = 0
         for section in sections:
             text = _wrap(section)
@@ -637,10 +651,12 @@ class Instructions(Plugin):
                 if len(text) > room:
                     if room >= len(_CLIPPED):
                         rendered.append(text[: room - len(_CLIPPED)] + _CLIPPED)
+                        shown.add(section.path)
                     break
                 used += lead + len(text)
             rendered.append(text)
-        return "\n\n".join(rendered)
+            shown.add(section.path)
+        return "\n\n".join(rendered), shown
 
     def _home(self) -> Path:
         """The configuration home read in setup."""

@@ -22,9 +22,9 @@ from coco.api.models import Event, EventKind, Session, ToolCall
 from coco.api.provider import ModelSpec
 from coco.core.bus import EventBus
 from coco.core.context import RealContext
-from coco.instruction import Instructions
+from coco.instruction import InstructionConfig, Instructions
 
-from conftest import assembly, plan_of, real_ctx
+from conftest import assembly, plan_of, real_ctx, set_up
 
 pytestmark = pytest.mark.anyio
 
@@ -401,6 +401,45 @@ async def test_a_model_scoped_instruction_stands_while_the_model_matches(tmp_pat
 
         back = fragment(ctx, tmp_path, spec=ModelSpec(id="glm-4.5"))
         assert back is not None and "MODEL" in back
+
+
+async def test_a_model_scoped_once_instruction_dropped_by_the_budget_stays_unspent(tmp_path):
+    """A standing file that fills the budget drops the model-scoped ``once``
+    section after it; the instruction stays unspent, so once the standing file
+    is gone a later turn delivers it once and only then spends it."""
+    standing = write(tmp_path / "AGENTS.md", "x" * 1000)
+    write(directory(tmp_path) / "t.md", frontmatter("on:\n  model: glm\nonce: true", "MODEL"))
+    glm = ModelSpec(id="glm-4")
+
+    async with plugin(project_files=["AGENTS.md"], max_chars=500) as ctx:
+        clipped = fragment(ctx, tmp_path, spec=glm)
+        assert clipped is not None
+        assert "…(clipped)" in clipped
+        assert "MODEL" not in clipped, "the model-scoped section sits after the clipped one"
+
+        standing.unlink()
+        delivered = fragment(ctx, tmp_path, spec=glm)
+        assert delivered is not None and "MODEL" in delivered
+
+        assert fragment(ctx, tmp_path, spec=glm) is None, "once: spent once delivered"
+
+
+async def test_a_model_scoped_once_instruction_is_unspent_when_the_render_is_empty(tmp_path):
+    """A budget smaller than the clip note renders nothing; the model-scoped
+    ``once`` instruction is not spent, and a later turn with room delivers it
+    once."""
+    write(directory(tmp_path) / "t.md", frontmatter("on:\n  model: glm\nonce: true", "MODEL"))
+    glm = ModelSpec(id="glm-4")
+    instructions = Instructions()
+    config = AppConfig(plugin_config={"Instructions": {"max_chars": 5}})
+    await set_up(instructions, "Instructions", config=config)
+
+    assert instructions.system_context(root=tmp_path, session=SESSION, spec=glm) is None
+
+    instructions._cfg = InstructionConfig()
+    delivered = instructions.system_context(root=tmp_path, session=SESSION, spec=glm)
+    assert delivered is not None and "MODEL" in delivered
+    assert instructions.system_context(root=tmp_path, session=SESSION, spec=glm) is None
 
 
 async def test_a_mixed_trigger_with_a_model_key_rides_the_round(tmp_path):
