@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, cast
 
+import anyio
 import pytest
 from coco.agent.bridge import Bridge
 from coco.agent.chatui import LineUI
@@ -201,6 +202,60 @@ async def test_serve_reports_a_failing_intent_and_continues():
     bridge.close()
     await host._serve(cast(Context, FakeCtx()), bridge, App())
     assert reports and "boom" in reports[0]
+
+
+async def test_serve_resolves_a_failing_resource_call():
+    host = Host()
+    bridge = Bridge()
+    await bridge.start()
+    host._bridge = bridge
+    reports: list[str] = []
+    host.report = reports.append  # type: ignore[method-assign]
+
+    class FakeCtx:
+        async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+            raise CocoError("boom")
+
+    call = bridge.call_resource(
+        ResourceIntent(op="action", kind="p/K", action="x", request_id="r1")
+    )
+    bridge.close()
+    await host._serve(cast(Context, FakeCtx()), bridge, App())
+    assert call.done.is_set()
+    assert call.reply is not None
+    assert call.reply.request_id == "r1"
+    assert call.reply.ok is False
+    assert call.reply.error_code == "internal"
+    assert "boom" in call.reply.error
+    assert reports and "boom" in reports[0]
+
+
+async def test_serve_resolves_a_resource_call_when_cancelled_while_serving():
+    host = Host()
+    bridge = Bridge()
+    await bridge.start()
+    host._bridge = bridge
+    entered = anyio.Event()
+
+    class SlowCtx:
+        async def apply_resource_intent(self, intent: ResourceIntent) -> IntentReply:
+            entered.set()
+            await anyio.sleep_forever()
+            raise AssertionError("unreachable")
+
+    call = bridge.call_resource(
+        ResourceIntent(op="action", kind="p/K", action="x", request_id="r2")
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(host._serve, cast(Context, SlowCtx()), bridge, App())
+        await entered.wait()
+        tg.cancel_scope.cancel()
+    assert call.done.is_set()
+    assert call.reply is not None
+    assert call.reply.request_id == "r2"
+    assert call.reply.ok is False
+    assert call.reply.error_code == "cancelled"
+    assert "cancel" in call.reply.error
 
 
 async def test_line_ui_streams_the_reply_and_keeps_stdout_clean(capsys):
