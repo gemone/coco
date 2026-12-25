@@ -278,16 +278,31 @@ class FrontHost(Plugin):
                 return
             try:
                 if isinstance(request, ResourceCall):
-                    reply = await ctx.apply_resource_intent(request.intent)
-                    request.reply = reply
-                    request.done.set()
+                    request.reply = await ctx.apply_resource_intent(request.intent)
                 else:
                     reply = await ctx.apply_resource_intent(request)
                     self._deliver_reply(request, reply, target)
             except Exception as exc:
+                if isinstance(request, ResourceCall):
+                    request.reply = IntentReply(
+                        request_id=request.intent.request_id,
+                        ok=False,
+                        error=str(exc),
+                        error_code="internal",
+                    )
                 self.report(f"(resource intent failed: {exc})")
                 if target is not None and hasattr(target, "close_surface"):
                     self._deliver(target, target.close_surface)
+            finally:
+                if isinstance(request, ResourceCall):
+                    if request.reply is None:
+                        request.reply = IntentReply(
+                            request_id=request.intent.request_id,
+                            ok=False,
+                            error="the resource intent was cancelled",
+                            error_code="cancelled",
+                        )
+                    request.done.set()
 
     def _deliver_reply(
         self, intent: ResourceIntent, reply: IntentReply, target: Any
