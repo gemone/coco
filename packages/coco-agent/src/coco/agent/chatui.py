@@ -33,7 +33,7 @@ from coco.agent.front import (
 )
 from coco.api import PromptHistory
 from coco.api.context import Context
-from coco.api.errors import CocoError
+from coco.api.errors import CocoError, ResourceCursorExpired
 from coco.api.models import Event, EventKind
 from coco.api.resources import ResourceEvent
 
@@ -170,7 +170,13 @@ class ChatUI(FrontHost):
         )
         self._bridge = bridge
         self._app = app
-        ctx.watch_resources(self._on_resource_event, since=version)
+        while True:
+            try:
+                ctx.watch_resources(self._on_resource_event, since=version)
+                break
+            except ResourceCursorExpired:
+                resources, version = ctx.list_resources()
+                app.load_resources(resources, version)
         ctx.task(self._serve(ctx, bridge, app))
         self._thread = threading.Thread(
             target=self._run_app, args=(app, bridge), daemon=True, name="coco-tui"

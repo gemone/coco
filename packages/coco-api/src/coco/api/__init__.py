@@ -31,6 +31,7 @@ from coco.api.errors import (
     AUTH,
     SERVER,
     ResourceConflict,
+    ResourceCursorExpired,
     ResourceNotFound,
     ResourceValidationError,
 )
@@ -226,6 +227,7 @@ __all__ = [
     "ResourceApi",
     "ResourceConflict",
     "ResourceController",
+    "ResourceCursorExpired",
     "ResourceDefinition",
     "ResourceEvent",
     "ResourceEventFrame",

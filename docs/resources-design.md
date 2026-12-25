@@ -270,7 +270,7 @@ class ResourceApi(Protocol):
 - `on_action` 返回领域结果（`ActionResult`、`CommandResult`、映射、字符串）或 `None`；校验失败抛 `ActionRejected`，错误成为 `IntentReply.error` 并带 `error_code="rejected"`；其他异常记 `ERROR {category: "resource"}` 并回错误回执。`kind_level: true` 的动作不要求目标实例存在，按 kind 级键串行执行。
 - `on_deleted` 在删除提交后异步通知，用于取消在途工作与释放外部资源。删除一次完成，不设终结器与 `deletionTimestamp`。
 - 控制器可实现可选 `migrate(resource, api)`；返回 `{"spec": ..., "status": ...}` 时核心按当前 schema 校验并写回重盖章；返回 `None` 保留隔离行；删除可用 `api.apply` 发删除意图。没有该方法的控制器不处理隔离行。
-- 契约层错误类型：`ResourceNotFound`、`ResourceConflict`、`ResourceValidationError`、`ActionRejected`、`MigrationError`；定义、控制器与迁移文件的坏声明沿用 `ContractViolation`。
+- 契约层错误类型：`ResourceNotFound`、`ResourceConflict`、`ResourceValidationError`、`ResourceCursorExpired`、`ActionRejected`、`MigrationError`；定义、控制器与迁移文件的坏声明沿用 `ContractViolation`。
 
 ## 资源目录
 
@@ -338,8 +338,8 @@ class ResourceApi(Protocol):
 
 ### 事件与 watch
 
-- `list(kind, namespace, since?)` 返回实例快照与当前 `resource_version`，按 `(kind, namespace, name)` 排序；`since` 只返回 `resource_version > since` 的实例。`watch(handler, *, since=0, kind=None, namespace="")` 注册回调并重放版本大于 `since` 的历史事件，返回带 `cancel()` 的 `ResourceWatch`。断开重连先 list 再续 watch。历史只保留最近 `RESOURCE_HISTORY_LIMIT` 条；游标早于保留窗口时，保留的历史事件仍按版本重放，缓存中版本大于 `since` 且未被覆盖的存活资源以当前状态合成为 `added` 增量补放。
-- 资源变更记录有界内存事件历史（最近 `RESOURCE_HISTORY_LIMIT` 条；`purge_namespace` 与离开会话清理对应条目，`shutdown` 清空）并通知本地 watchers（回调异常被隔离，不中断其他订阅）；`since` 游标随送达推进。资源变更发总线事件留痕；watch 通道直接送 `Resource` 对象。两路分离避免大对象在总线重复复制。
+- `list(kind, namespace, since?)` 返回实例快照与当前 `resource_version`，按 `(kind, namespace, name)` 排序；`since` 只返回 `resource_version > since` 的实例。`watch(handler, *, since=0, kind=None, namespace="")` 注册回调并重放版本大于 `since` 的历史事件，返回带 `cancel()` 的 `ResourceWatch`。断开重连先 list 再续 watch。历史只保留最近 `RESOURCE_HISTORY_LIMIT` 条；`since` 小于保留窗口下界时抛 `ResourceCursorExpired`，调用方须重新 `list` 全量快照并以新版本续订。
+- 资源变更记录有界内存事件历史（最近 `RESOURCE_HISTORY_LIMIT` 条；`purge_namespace` 清理该命名空间会话资源的旧条目但保留本次删除事件，离开会话清理对应条目，`shutdown` 清空）并通知本地 watchers（回调异常被隔离，不中断其他订阅）；`since` 游标随送达推进。资源变更发总线事件留痕；watch 通道直接送 `Resource` 对象。两路分离避免大对象在总线重复复制。
 - 进程外提交由 `PRAGMA data_version` 检测，读路径与轮询循环（间隔 `RESOURCE_POLL_INTERVAL`）触发重新 list 并 diff 出 added / modified / deleted 事件送给本地 watchers；本进程 watcher 的实时推送只保证进程内。
 - 前端重启或重连拿到完整快照（`FrontSnapshot.definitions` + list + watch）；定义变化（reload / profile 切换）时前端重新取定义帧与快照。
 
@@ -523,7 +523,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 - TUI（`coco.agent.tui` + `tui_render`）与 Flet（`coco.flet`）各自持有 `FrontKernel(manifest)`：按 runtime 保存定义帧、list 快照、watch 增量与上下文，`views` / `aggregate` / `items` 本地投影出带 runtime 前缀身份的视图，`action_form` 从动作输入 schema 生成通用表单。搜索文本、选中行、草稿、折叠、滚动与打开的浮层等状态留在 UI 进程。
 - 资源只经运行时协议进入 UI：定义（字段与动作输入 schema）、资源快照、list/watch 增量、意图、动作结果、对话事件、审批与 runtime 身份。`coco.api.front` 定义 `RuntimeRef`、`FrontEvent`、`ApprovalRequest`、`FrontSnapshot`（仅含身份、任务、上下文窗口与字段级定义）、`RuntimePort` / `RuntimeHost` / `FrontPort`，以及 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame`。`RuntimePort` 暴露 `resources`、`resource_definitions()`、`list_resources()`、`watch_resources()`、`apply_resource_intent()`。
 - 进程运行时（`coco.agent.runtime.daemon` + `ProcessRuntimeHost`）经换行分隔 JSON 与 UI 进程通信，wire 版本在每帧 `wire` 字段声明；帧只携带字段级定义、普通资源 metadata/spec/status、意图与动作结果。runtime 不知道附着 UI 的工具包、布局或能力；多个 UI 可各自消费同一 runtime 的资源通道独立呈现。
-- 断线重连按资源版本游标恢复：先以 `list(kind, namespace, since)` 取回游标之后变更的实例，再以 `watch(..., since=cursor)` 续订增量；进程端口对游标之前缺失的事件从当前快照合成增量补放。资源实例以 `resource_version` 全局单调递增。
+- 断线重连按资源版本游标恢复：先以 `list(kind, namespace, since)` 取回游标之后变更的实例，再以 `watch(..., since=cursor)` 续订增量；核心运行时对早于保留窗口的游标抛 `ResourceCursorExpired`，调用方重新取全量快照并以新版本续订；进程端口对游标之前缺失的事件从当前快照合成增量补放。资源实例以 `resource_version` 全局单调递增。
 - 跨 runtime 聚合（收件箱、Inspector、状态条）由各 UI 自己的清单投影后按 runtime 前缀身份汇总，不设专用聚合资源。
 
 ### 归属边界

@@ -26,6 +26,7 @@ from coco.api.errors import (
     ContractViolation,
     MigrationError,
     ResourceConflict,
+    ResourceCursorExpired,
     ResourceNotFound,
     ResourceValidationError,
 )
@@ -434,11 +435,20 @@ class ResourceRuntime(ResourceApi):
                 watch.cancelled = True
                 entry.cancelled = True
                 return watch
+            if since > 0 and since < self._history_floor:
+                raise ResourceCursorExpired(
+                    f"watch cursor {since} predates retained resource history "
+                    f"(floor {self._history_floor}); re-list the resource "
+                    "snapshot and resume from its version"
+                )
             self._watchers.append(entry)
             if since > 0:
-                replay = self._replay_history_locked(
-                    since=since, kind=kind, namespace=namespace
-                )
+                replay = [
+                    event
+                    for event in self._history
+                    if event.resource_version > since
+                    and self._matches(event, kind=kind, namespace=namespace)
+                ]
         for event in sorted(replay, key=lambda item: item.resource_version):
             if entry.cancelled:
                 break
@@ -653,15 +663,20 @@ class ResourceRuntime(ResourceApi):
             for key in list(self._workers):
                 if key[0] in session_kinds and key[1] == namespace:
                     self._cancel_worker_locked(key)
-        for event in sorted(events, key=lambda item: item.resource_version):
-            self._record_event(event)
-            self._notify(event)
-            self._emit_bus(event)
-        with self._lock:
+            # Drop earlier churn for the purged resources, keeping the deletion
+            # events emitted just below so in-window cursors can replay them.
             self._prune_history_locked(
                 lambda item: item.resource.metadata.namespace == namespace
                 and item.resource.kind in session_kinds
             )
+            ordered_events = sorted(
+                events, key=lambda item: item.resource_version
+            )
+            for event in ordered_events:
+                self._record_event(event)
+        for event in ordered_events:
+            self._notify(event)
+            self._emit_bus(event)
 
     async def set_session(self, namespace: str | None) -> None:
         self._capture_async_context()
@@ -1592,41 +1607,6 @@ class ResourceRuntime(ResourceApi):
             self._history_floor,
             max(event.resource_version for event in removed),
         )
-
-    def _replay_history_locked(
-        self, *, since: int, kind: str | None, namespace: str
-    ) -> list[ResourceEvent]:
-        """Events after ``since``; an expired cursor is rebuilt from cache.
-
-        A cursor below ``_history_floor`` predates events no longer retained.
-        Retained events still replay in version order; live resources whose
-        latest version is newer than the cursor and not covered by a retained
-        event are delivered as current-state ``added`` deltas so the
-        subscriber converges instead of seeing a partial replay.
-        """
-        replay = [
-            event
-            for event in self._history
-            if event.resource_version > since
-            and self._matches(event, kind=kind, namespace=namespace)
-        ]
-        if since >= self._history_floor:
-            return replay
-        covered = {
-            (self._key_of(event.resource), event.resource_version)
-            for event in replay
-            if event.op != "deleted"
-        }
-        for resource in self._cache.values():
-            version = resource.metadata.resource_version
-            if version <= since or (self._key_of(resource), version) in covered:
-                continue
-            event = ResourceEvent(
-                op="added", resource=resource, resource_version=version
-            )
-            if self._matches(event, kind=kind, namespace=namespace):
-                replay.append(event)
-        return replay
 
     def _notify(self, event: ResourceEvent) -> None:
         with self._lock:

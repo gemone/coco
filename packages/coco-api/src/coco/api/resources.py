@@ -378,8 +378,9 @@ class ResourceApi(Protocol):
     ) -> ResourceWatch:
         """Stream committed resource deltas, replaying after ``since``.
 
-        A cursor older than the retained history window is rebuilt from the
-        live resource snapshot for still-live resources.
+        A cursor older than the retained history window raises
+        ``ResourceCursorExpired``; re-list the resource snapshot and resume
+        from its current version.
         """
         ...
 

@@ -14,7 +14,12 @@ import pytest
 
 import coco.core.constants as constants
 from coco.api.config import AppConfig
-from coco.api.errors import ContractViolation, ResourceConflict, ResourceValidationError
+from coco.api.errors import (
+    ContractViolation,
+    ResourceConflict,
+    ResourceCursorExpired,
+    ResourceValidationError,
+)
 from coco.api.models import Event, EventKind
 from coco.api.resources import (
     ActionResult,
@@ -619,49 +624,89 @@ async def test_history_is_bounded_and_replays_within_retained_window(
     assert all(event.op == "modified" for event in replayed)
     watch.cancel()
 
-    later_cursor = retained[2].resource_version
-    replayed.clear()
-    watch = runtime.watch(lambda event: replayed.append(event), since=later_cursor)
-    assert [event.resource_version for event in replayed] == versions[3:]
+    boundary: list[Any] = []
+    watch = runtime.watch(
+        lambda event: boundary.append(event), since=versions[0] - 1
+    )
+    assert [event.resource_version for event in boundary] == versions
+    watch.cancel()
+
+    with pytest.raises(ResourceCursorExpired, match="re-list the resource snapshot"):
+        runtime.watch(lambda event: None, since=versions[0] - 2)
+    await runtime.shutdown()
+
+
+async def test_in_window_replay_delivers_retained_deletion(tmp_path, monkeypatch):
+    monkeypatch.setattr(constants, "RESOURCE_HISTORY_LIMIT", 6)
+    runtime, controllers = make_runtime(tmp_path)
+    controllers["p/Doc"].status_fn = None
+    controllers["p/Task"].status_fn = None
+    await create(runtime, "p/Doc", "a", {"title": "one"})
+    await create(runtime, "p/Task", "b", {"label": "x"})
+    await patch(runtime, "p/Task", "b", {"label": "y"})
+    assert (await delete(runtime, "p/Doc", "a")).ok
+    for index in range(5):
+        assert (
+            await patch(runtime, "p/Task", "b", {"label": f"y{index}"})
+        ).ok
+
+    # Versions 1..3 were evicted; a deletion at 4 and changes 5..9 remain.
+    replayed: list[Any] = []
+    watch = runtime.watch(lambda event: replayed.append(event), since=3)
+    assert [event.resource_version for event in replayed] == [4, 5, 6, 7, 8, 9]
+    assert [
+        (event.op, event.resource.metadata.name) for event in replayed
+    ] == [
+        ("deleted", "a"),
+        ("modified", "b"),
+        ("modified", "b"),
+        ("modified", "b"),
+        ("modified", "b"),
+        ("modified", "b"),
+    ]
     watch.cancel()
     await runtime.shutdown()
 
 
-async def test_watch_replays_evicted_cursor_from_live_resources(
+async def test_watch_rejects_expired_cursor_instead_of_partial_replay(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(constants, "RESOURCE_HISTORY_LIMIT", 3)
     runtime, controllers = make_runtime(tmp_path)
     controllers["p/Doc"].status_fn = None
     controllers["p/Task"].status_fn = None
-    await create(runtime, "p/Doc", "keep", {"title": "one"})
-    await patch(runtime, "p/Doc", "keep", {"title": "two"})
-    await create(runtime, "p/Task", "gone", {"label": "x"})
-    await patch(runtime, "p/Task", "gone", {"label": "y"})
-    assert (await delete(runtime, "p/Task", "gone")).ok
+    await create(runtime, "p/Doc", "a", {"title": "one"})
+    await create(runtime, "p/Task", "b", {"label": "x"})
+    await patch(runtime, "p/Task", "b", {"label": "y"})
+    assert (await delete(runtime, "p/Doc", "a")).ok
+    for index in range(5):
+        assert (
+            await patch(runtime, "p/Task", "b", {"label": f"y{index}"})
+        ).ok
 
-    # The retained window starts after "keep" changed; "keep" is rebuilt from
-    # the live cache while retained added/modified/deleted history replays.
+    # History retains 7..9; creation of b (2) and deletion of a (4) are gone,
+    # so replaying from 1 would leave a phantom and never register b.
+    events: list[Any] = []
+    with pytest.raises(ResourceCursorExpired, match="floor 6"):
+        runtime.watch(events.append, since=1)
+    assert events == []
+
     replayed: list[Any] = []
-    watch = runtime.watch(lambda event: replayed.append(event), since=1)
-    assert [
-        (event.resource_version, event.op, event.resource.metadata.name)
-        for event in replayed
-    ] == [
-        (2, "added", "keep"),
-        (3, "added", "gone"),
-        (4, "modified", "gone"),
-        (5, "deleted", "gone"),
-    ]
+    watch = runtime.watch(lambda event: replayed.append(event), since=6)
+    assert [event.resource_version for event in replayed] == [7, 8, 9]
+    assert all(event.op == "modified" for event in replayed)
     watch.cancel()
 
-    docs: list[Any] = []
-    doc_watch = runtime.watch(lambda event: docs.append(event), since=1, kind="p/Doc")
-    assert [
-        (event.resource_version, event.op, event.resource.metadata.name)
-        for event in docs
-    ] == [(2, "added", "keep")]
-    doc_watch.cancel()
+    rows, version = runtime.list()
+    assert version == 9
+    assert [row.metadata.resource_version for row in rows] == [9]
+    resumed: list[Any] = []
+    watch = runtime.watch(lambda event: resumed.append(event), since=version)
+    assert resumed == []
+    watch.cancel()
+
+    assert (await patch(runtime, "p/Task", "b", {"label": "after"})).ok
+    assert events == []
     await runtime.shutdown()
 
 
@@ -681,6 +726,8 @@ async def test_history_pruned_on_leave_purge_and_cleared_on_shutdown(tmp_path):
 
     await runtime.leave_session("s1")
     assert [event.resource_version for event in runtime._history] == [1]
+    with pytest.raises(ResourceCursorExpired):
+        runtime.watch(lambda event: None, since=3)
 
     await runtime.set_session("s1")
     await patch(runtime, "p/Draft", "d1", {"text": "again"})
@@ -688,19 +735,28 @@ async def test_history_pruned_on_leave_purge_and_cleared_on_shutdown(tmp_path):
         event.resource.metadata.namespace == "s1" for event in runtime._history
     )
     await runtime.purge_namespace("s1")
-    assert [event.resource_version for event in runtime._history] == [1]
+    history = list(runtime._history)
+    assert [event.resource_version for event in history] == [1, 6]
+    assert history[-1].op == "deleted"
+    assert history[-1].resource.metadata.name == "d1"
 
-    # A cursor older than the pruned events does not resurrect purged rows.
+    # A cursor at the last pre-purge version replays the purge deletion; an
+    # older cursor must re-list because prior session churn was pruned.
     replayed: list[Any] = []
-    watch = runtime.watch(lambda event: replayed.append(event), since=1)
-    assert replayed == []
+    watch = runtime.watch(lambda event: replayed.append(event), since=5)
+    assert [
+        (event.resource_version, event.op, event.resource.metadata.name)
+        for event in replayed
+    ] == [(6, "deleted", "d1")]
     watch.cancel()
+    with pytest.raises(ResourceCursorExpired):
+        runtime.watch(lambda event: None, since=1)
 
     await runtime.shutdown()
     assert runtime._history == []
 
 
-async def test_restarted_runtime_rebuilds_evicted_cursor_from_loaded_rows(tmp_path):
+async def test_restarted_runtime_rejects_cursor_older_than_loaded_history(tmp_path):
     path = tmp_path / "resources.db"
     store = SQLiteStore(path)
     runtime, controllers = make_runtime(tmp_path, store=store)
@@ -711,12 +767,11 @@ async def test_restarted_runtime_rebuilds_evicted_cursor_from_loaded_rows(tmp_pa
 
     runtime2, controllers2 = make_runtime(tmp_path, store=SQLiteStore(path))
     controllers2["p/Doc"].status_fn = None
+    with pytest.raises(ResourceCursorExpired):
+        runtime2.watch(lambda event: None, since=1)
     replayed: list[Any] = []
-    watch = runtime2.watch(lambda event: replayed.append(event), since=1)
-    assert [
-        (event.op, event.resource.metadata.name, event.resource_version)
-        for event in replayed
-    ] == [("added", "d", 2)]
+    watch = runtime2.watch(lambda event: replayed.append(event), since=2)
+    assert replayed == []
     watch.cancel()
     await runtime2.shutdown()
 

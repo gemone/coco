@@ -23,7 +23,7 @@ from coco.agent.runtime.local import LocalRuntimeHost, LocalRuntimePort
 from coco.agent.runtime import wire
 from coco.api.assembly import AssemblyRequest, ProjectRef
 from coco.api.config import AppConfig
-from coco.api.errors import CocoError
+from coco.api.errors import CocoError, ResourceCursorExpired
 from coco.api.front import RuntimeRef
 from coco.api.resources import IntentReply
 
@@ -122,7 +122,20 @@ async def _main() -> None:
                 event=wire.encode_resource_event(event),
             )
 
-        api.watch(forward_resource, since=version)
+        while True:
+            try:
+                api.watch(forward_resource, since=version)
+                return
+            except ResourceCursorExpired:
+                # The cursor fell out of history before the watch attached;
+                # resend the snapshot and resume from its version.
+                resources, version = api.list()
+                send_frame(
+                    "resource_snapshot",
+                    runtime=rid,
+                    resources=[wire.encode_resource(item) for item in resources],
+                    resource_version=version,
+                )
 
     async def handle(frame: dict[str, Any]) -> bool:
         kind = frame.get("type")

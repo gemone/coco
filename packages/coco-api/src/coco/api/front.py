@@ -204,7 +204,11 @@ class RuntimePort(Protocol):
         kind: str | None = None,
         namespace: str = "",
     ) -> ResourceWatch | None:
-        """Subscribe to resource deltas; ``None`` when no channel exists."""
+        """Subscribe to resource deltas; ``None`` when no channel exists.
+
+        Raises ``ResourceCursorExpired`` when ``since`` predates the retained
+        history; re-list the snapshot and resume from its version.
+        """
         api = self.resources
         if api is None:
             return None
