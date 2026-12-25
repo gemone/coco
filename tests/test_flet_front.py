@@ -8,8 +8,10 @@ display or desktop runtime is required.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -760,6 +762,441 @@ async def test_sidebar_file_tree_opens_edits_diffs_and_saves_files(tmp_path):
     assert controller.active_file is None
     assert controller.workspace.code_pane() is None
     assert app._code_pane_container.visible is False
+
+
+_FAKE_LSP_SERVER_SOURCE = '''\
+import json, os, sys
+
+log_path, counter_path = sys.argv[1], sys.argv[2]
+crash_on = {int(part) for part in sys.argv[3].split(",") if part} if len(sys.argv) > 3 else set()
+with open(counter_path, "a", encoding="utf-8") as counter:
+    counter.write("x\\n")
+with open(counter_path, encoding="utf-8") as counter:
+    start = len(counter.read().splitlines())
+
+def log(entry):
+    entry["start"] = start
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\\n")
+
+log({"event": "start", "pid": os.getpid()})
+
+def read():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\\r\\n", b"\\n"):
+            break
+        key, value = line.decode().split(":", 1)
+        headers[key.strip().lower()] = value.strip()
+    body = sys.stdin.buffer.read(int(headers["content-length"]))
+    return json.loads(body)
+
+def send(message):
+    body = json.dumps(message).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\\r\\n\\r\\n".encode() + body)
+    sys.stdout.buffer.flush()
+
+def diagnose(uri, text):
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+          "params": {"uri": uri, "diagnostics": [{
+              "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+              "severity": 1, "message": text, "source": "fake"}]}})
+
+while True:
+    message = read()
+    if message is None:
+        break
+    log({"message": message})
+    method = message.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {}}})
+        if start in crash_on:
+            break
+    elif method == "textDocument/didOpen":
+        document = message["params"]["textDocument"]
+        diagnose(document["uri"], document["text"])
+    elif method == "textDocument/didChange":
+        params = message["params"]
+        diagnose(params["textDocument"]["uri"], params["contentChanges"][-1]["text"])
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": message["id"], "result": None})
+    elif method == "exit":
+        break
+'''
+
+
+def write_fake_lsp_server(path: Path) -> Path:
+    path.write_text(_FAKE_LSP_SERVER_SOURCE, encoding="utf-8")
+    return path
+
+
+def fake_lsp_command(server: Path, log: Path, counter: Path, crash_on: str = "") -> tuple[str, ...]:
+    import sys
+
+    return (sys.executable, str(server), str(log), str(counter), crash_on)
+
+
+def lsp_messages(
+    log: Path, *, start: int | None = None, method: str | None = None
+) -> list[dict[str, Any]]:
+    if not log.exists():
+        return []
+    messages: list[dict[str, Any]] = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if start is not None and entry.get("start") != start:
+            continue
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            continue
+        if method is not None and message.get("method") != method:
+            continue
+        messages.append(message)
+    return messages
+
+
+def lsp_server_starts(log: Path) -> list[int]:
+    if not log.exists():
+        return []
+    starts: list[int] = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("event") == "start":
+            starts.append(int(entry["start"]))
+    return starts
+
+
+def lsp_did_open_text(
+    log: Path, path: str, *, start: int | None = None
+) -> str | None:
+    uri = Path(path).resolve().as_uri()
+    for message in lsp_messages(log, start=start, method="textDocument/didOpen"):
+        document = message.get("params", {}).get("textDocument", {})
+        if document.get("uri") == uri:
+            return cast(str | None, document.get("text"))
+    return None
+
+
+def lsp_did_open_paths(log: Path, *, start: int | None = None) -> set[str]:
+    from coco.flet.lsp import _uri_to_path
+
+    return {
+        _uri_to_path(
+            str(message.get("params", {}).get("textDocument", {}).get("uri", ""))
+        )
+        for message in lsp_messages(log, start=start, method="textDocument/didOpen")
+    }
+
+
+def lsp_did_change_texts(
+    log: Path, path: str, *, start: int | None = None
+) -> list[str]:
+    uri = Path(path).resolve().as_uri()
+    texts: list[str] = []
+    for message in lsp_messages(log, start=start, method="textDocument/didChange"):
+        params = message.get("params", {})
+        if params.get("textDocument", {}).get("uri") == uri:
+            texts.append(str(params.get("contentChanges", [{}])[-1].get("text", "")))
+    return texts
+
+
+def lsp_did_close_paths(log: Path, *, start: int | None = None) -> set[str]:
+    from coco.flet.lsp import _uri_to_path
+
+    return {
+        _uri_to_path(
+            str(message.get("params", {}).get("textDocument", {}).get("uri", ""))
+        )
+        for message in lsp_messages(log, start=start, method="textDocument/didClose")
+    }
+
+
+def wait_for(check: Any, message: str, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.02)
+    raise AssertionError(message)
+
+
+def test_lsp_client_close_releases_stdio_pipes(tmp_path: Path):
+    from coco.flet.lsp import LspClient, LspServerSpec
+
+    server = write_fake_lsp_server(tmp_path / "fake_lsp.py")
+    log = tmp_path / "lsp.log"
+    counter = tmp_path / "lsp-starts.txt"
+    root = tmp_path / "proj"
+    root.mkdir()
+    spec = LspServerSpec(
+        "fake-lsp", fake_lsp_command(server, log, counter), "python"
+    )
+    client = LspClient(root, spec, on_diagnostics=lambda _path, _diagnostics: None)
+    client.start()
+    assert client._initialized.wait(5.0), "fake language server did not initialize"
+    process = client._process
+    reader = client._reader
+    assert process is not None and process.stdin is not None and process.stdout is not None
+    assert reader is not None
+    client.close()
+    assert process.poll() is not None
+    assert process.stdin.closed is True
+    assert process.stdout.closed is True
+    reader.join(2.0)
+    assert reader.is_alive() is False
+
+
+def test_lsp_manager_replaces_server_that_exits_after_initialize(tmp_path: Path):
+    from coco.flet.lsp import LspManager, LspServerSpec
+
+    server = write_fake_lsp_server(tmp_path / "fake_lsp.py")
+    log = tmp_path / "lsp.log"
+    counter = tmp_path / "lsp-starts.txt"
+    root = tmp_path / "proj"
+    root.mkdir()
+    first = root / "a.py"
+    second = root / "b.py"
+    first.write_text("a = 1\n", encoding="utf-8")
+    second.write_text("b = 1\n", encoding="utf-8")
+    spec = LspServerSpec(
+        "fake-lsp", fake_lsp_command(server, log, counter, "1"), "python"
+    )
+    manager = LspManager(
+        resolver=lambda path: spec if path.suffix == ".py" else None, debounce=0
+    )
+    first_path, second_path = str(first.resolve()), str(second.resolve())
+    try:
+        manager.open_document(first_path, "a = 1\n", root)
+        first_client = manager._clients[(str(root.resolve()), "fake-lsp")]
+        wait_for(lambda: not first_client.alive, "first language server did not exit")
+        assert manager.status(first_path) == ""
+        assert manager.diagnostics(first_path) == ()
+        manager.open_document(second_path, "b = 1\n", root)
+        wait_for(
+            lambda: lsp_did_open_paths(log, start=2) == {first_path, second_path},
+            "replacement server did not reopen both documents",
+        )
+        assert lsp_server_starts(log) == [1, 2]
+        assert lsp_did_open_text(log, first_path, start=2) == "a = 1\n"
+        assert lsp_did_open_text(log, second_path, start=2) == "b = 1\n"
+        assert manager.status(first_path) == "LSP fake-lsp"
+        assert manager.status(second_path) == "LSP fake-lsp"
+        assert first_client._process is not None
+        assert first_client._process.stdin is not None
+        assert first_client._process.stdin.closed is True
+    finally:
+        manager.close()
+
+
+def test_lsp_manager_restarts_crashed_server_and_reopens_open_documents(tmp_path: Path):
+    from coco.flet.lsp import LspManager, LspServerSpec
+
+    server = write_fake_lsp_server(tmp_path / "fake_lsp.py")
+    log = tmp_path / "lsp.log"
+    counter = tmp_path / "lsp-starts.txt"
+    root = tmp_path / "proj"
+    root.mkdir()
+    first = root / "a.py"
+    second = root / "b.py"
+    first.write_text("a = 1\n", encoding="utf-8")
+    second.write_text("b = 1\n", encoding="utf-8")
+    spec = LspServerSpec("fake-lsp", fake_lsp_command(server, log, counter), "python")
+    manager = LspManager(
+        resolver=lambda path: spec if path.suffix == ".py" else None, debounce=1.0
+    )
+    first_path, second_path = str(first.resolve()), str(second.resolve())
+    try:
+        manager.open_document(first_path, "a = 1\n", root)
+        manager.open_document(second_path, "b = 1\n", root)
+        wait_for(
+            lambda: lsp_did_open_paths(log, start=1) == {first_path, second_path},
+            "first server did not receive both didOpen notifications",
+        )
+        assert manager.status(first_path) == "LSP fake-lsp"
+        manager.change_document(first_path, "a = pending\n")
+        assert manager._pending_text[first_path] == "a = pending\n"
+        crashed = manager._clients[(str(root.resolve()), "fake-lsp")]
+        assert crashed._process is not None
+        crashed._process.kill()
+        crashed._process.wait(timeout=5.0)
+        assert not crashed.alive
+        assert manager.status(first_path) == ""
+        assert manager.diagnostics(first_path) == ()
+        manager.open_document(second_path, "b = reopened\n", root)
+        wait_for(
+            lambda: lsp_did_open_paths(log, start=2) == {first_path, second_path},
+            "replacement server did not reopen both documents",
+        )
+        assert lsp_server_starts(log) == [1, 2]
+        assert lsp_did_open_text(log, first_path, start=2) == "a = pending\n"
+        assert lsp_did_open_text(log, second_path, start=2) == "b = reopened\n"
+        assert manager.status(first_path) == "LSP fake-lsp"
+        assert manager.status(second_path) == "LSP fake-lsp"
+        wait_for(
+            lambda: bool(manager.diagnostics(first_path))
+            and manager.diagnostics(first_path)[0].message == "a = pending\n",
+            "replacement diagnostics did not arrive",
+        )
+        assert crashed not in manager._clients.values()
+        assert crashed._process.stdin is not None
+        assert crashed._process.stdin.closed is True
+    finally:
+        manager.close()
+
+
+def test_lsp_manager_edit_after_crash_recovers(tmp_path: Path):
+    from coco.flet.lsp import LspManager, LspServerSpec
+
+    server = write_fake_lsp_server(tmp_path / "fake_lsp.py")
+    log = tmp_path / "lsp.log"
+    counter = tmp_path / "lsp-starts.txt"
+    root = tmp_path / "proj"
+    root.mkdir()
+    source = root / "a.py"
+    source.write_text("a = 1\n", encoding="utf-8")
+    spec = LspServerSpec("fake-lsp", fake_lsp_command(server, log, counter), "python")
+    manager = LspManager(
+        resolver=lambda path: spec if path.suffix == ".py" else None, debounce=0
+    )
+    path = str(source.resolve())
+    try:
+        manager.open_document(path, "a = 1\n", root)
+        wait_for(
+            lambda: lsp_did_open_text(log, path, start=1) == "a = 1\n",
+            "first server did not receive didOpen",
+        )
+        crashed = manager._clients[(str(root.resolve()), "fake-lsp")]
+        assert crashed._process is not None
+        crashed._process.kill()
+        crashed._process.wait(timeout=5.0)
+        manager.change_document(path, "a = edited\n")
+        wait_for(
+            lambda: lsp_did_open_text(log, path, start=2) == "a = edited\n",
+            "replacement server did not reopen the document with the edited text",
+        )
+        assert lsp_server_starts(log) == [1, 2]
+        assert manager.status(path) == "LSP fake-lsp"
+        manager.change_document(path, "a = again\n")
+        wait_for(
+            lambda: "a = again\n" in lsp_did_change_texts(log, path, start=2),
+            "live edit did not reach the replacement server",
+        )
+        assert len(lsp_messages(log, start=2, method="textDocument/didOpen")) == 1
+    finally:
+        manager.close()
+
+
+def test_lsp_manager_debounced_flush_restarts_crashed_server(tmp_path: Path):
+    from coco.flet.lsp import LspManager, LspServerSpec
+
+    server = write_fake_lsp_server(tmp_path / "fake_lsp.py")
+    log = tmp_path / "lsp.log"
+    counter = tmp_path / "lsp-starts.txt"
+    root = tmp_path / "proj"
+    root.mkdir()
+    source = root / "a.py"
+    source.write_text("a = 1\n", encoding="utf-8")
+    spec = LspServerSpec("fake-lsp", fake_lsp_command(server, log, counter), "python")
+    manager = LspManager(
+        resolver=lambda path: spec if path.suffix == ".py" else None, debounce=0.4
+    )
+    path = str(source.resolve())
+    try:
+        manager.open_document(path, "a = 1\n", root)
+        wait_for(
+            lambda: lsp_did_open_text(log, path, start=1) == "a = 1\n",
+            "first server did not receive didOpen",
+        )
+        crashed = manager._clients[(str(root.resolve()), "fake-lsp")]
+        assert crashed._process is not None
+        manager.change_document(path, "a = pending\n")
+        crashed._process.kill()
+        crashed._process.wait(timeout=5.0)
+        wait_for(
+            lambda: lsp_did_open_text(log, path, start=2) == "a = pending\n",
+            "debounced flush did not restart the server with pending text",
+        )
+        assert lsp_server_starts(log) == [1, 2]
+        assert manager.status(path) == "LSP fake-lsp"
+    finally:
+        manager.close()
+
+
+@pytest.mark.anyio
+async def test_flet_close_paths_send_did_close_and_forget_documents(tmp_path, monkeypatch):
+    from coco.flet.lsp import LspManager, LspServerSpec
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    first = root / "first.py"
+    second = root / "second.py"
+    first.write_text("one = 1\n", encoding="utf-8")
+    second.write_text("two = 2\n", encoding="utf-8")
+    first_path, second_path = str(first.resolve()), str(second.resolve())
+    server = write_fake_lsp_server(tmp_path / "fake_lsp.py")
+    log = tmp_path / "lsp.log"
+    counter = tmp_path / "lsp-starts.txt"
+    spec = LspServerSpec("fake-lsp", fake_lsp_command(server, log, counter), "python")
+    manager = LspManager(
+        resolver=lambda path: spec if path.suffix == ".py" else None, debounce=0
+    )
+
+    def factory(*, on_diagnostics: Any = None, **_kwargs: Any) -> LspManager:
+        manager._on_diagnostics = on_diagnostics
+        return manager
+
+    monkeypatch.setattr("coco.flet.app.LspManager", factory)
+    app, _page, controller, _host, _modes = await build_app(
+        root, config=GuiConfig(theme="dark", lsp=True)
+    )
+    try:
+        app._tick()
+        app._open_file(first_path)
+        app._open_file(second_path)
+        app._tick()
+        wait_for(
+            lambda: lsp_did_open_paths(log, start=1) == {first_path, second_path},
+            "language server did not receive both didOpen notifications",
+        )
+        found = controller.workspace.find("file", first_path)
+        assert found is not None
+        pane, tab = found
+        app._close_pane_tab(pane.id, tab.id)
+        app._tick()
+        assert first_path not in manager._doc_clients
+        assert first_path not in controller.open_files
+        wait_for(
+            lambda: first_path in lsp_did_close_paths(log, start=1),
+            "pane tab close did not send didClose",
+        )
+        editor = app._editor_view(second_path)
+        editor.sync()
+        close_button = next(
+            control
+            for control in walk_controls(editor._header_box)
+            if getattr(control, "tooltip", None) == "关闭文件"
+        )
+        assert close_button.on_click is not None
+        close_button.on_click(None)
+        app._tick()
+        assert second_path not in manager._doc_clients
+        assert second_path not in controller.open_files
+        wait_for(
+            lambda: second_path in lsp_did_close_paths(log, start=1),
+            "editor close button did not send didClose",
+        )
+        assert lsp_did_close_paths(log, start=1) == {first_path, second_path}
+    finally:
+        manager.close()
 
 
 @pytest.mark.anyio
