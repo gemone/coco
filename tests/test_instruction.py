@@ -407,11 +407,11 @@ async def test_a_model_scoped_once_instruction_dropped_by_the_budget_stays_unspe
     """A standing file that fills the budget drops the model-scoped ``once``
     section after it; the instruction stays unspent, so once the standing file
     is gone a later turn delivers it once and only then spends it."""
-    standing = write(tmp_path / "AGENTS.md", "x" * 500)
+    standing = write(tmp_path / "AGENTS.md", "x" * 1000)
     write(directory(tmp_path) / "t.md", frontmatter("on:\n  model: glm\nonce: true", "MODEL"))
     glm = ModelSpec(id="glm-4")
 
-    async with plugin(project_files=["AGENTS.md"], max_chars=120) as ctx:
+    async with plugin(project_files=["AGENTS.md"], max_chars=500) as ctx:
         clipped = fragment(ctx, tmp_path, spec=glm)
         assert clipped is not None
         assert "…(clipped)" in clipped
