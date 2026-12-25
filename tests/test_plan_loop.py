@@ -1403,6 +1403,43 @@ async def test_a_report_with_an_unknown_step_id_is_a_parse_error(
     assert [detail(e)["category"] for e in errors] == ["finish_gate"]
 
 
+@pytest.mark.parametrize(
+    "limits",
+    [(100, 1000), (1000, 100)],
+    ids=["strict-first", "loose-first"],
+)
+async def test_duplicate_artifact_limits_fold_to_the_strictest_in_any_order(
+    tmp_path, monkeypatch, limits
+):
+    """Two acceptance gates on one artifact with different limits: the
+    minimum ``max_bytes`` applies regardless of entry order, so a 500-byte
+    file fails the 100-byte gate and the report's pass becomes gaps."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(
+        acceptance=[
+            {"id": "A1", "artifact": "out.txt", "max_bytes": limits[0]},
+            {"id": "A2", "artifact": "out.txt", "max_bytes": limits[1]},
+        ]
+    )
+    (tmp_path / "out.txt").write_bytes(b"x" * 500)
+    async with plan_assembly(plan_config={"review_rounds": 1}) as (
+        _ctx,
+        outcome,
+        run,
+    ):
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    assert worklog["failed"] >= 1
+    review = reviews(outcome)[-1]
+    assert review["verdict"] == "gaps"
+    assert review["artifacts_pass"] == 0
+    assert review["checks_pass"] == 0
+    assert review["gaps"] >= 1
+    prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "500 bytes, limit 100" in prompt
+
+
 async def test_a_pass_report_with_an_oversize_artifact_becomes_gaps(
     tmp_path, monkeypatch
 ):

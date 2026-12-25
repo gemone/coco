@@ -954,13 +954,22 @@ def _add_gap(
 
 
 def _acceptance_limits(plan: _Plan | None) -> dict[str, int]:
+    """The effective byte limit per artifact: the strictest gate wins.
+
+    Acceptance entries may name the same artifact more than once; the minimum
+    ``max_bytes`` applies regardless of entry order, so a looser gate never
+    overrides a stricter one and every consumer reads the same limit.
+    """
     if plan is None:
         return {}
-    return {
-        acceptance.artifact: acceptance.max_bytes
-        for acceptance in plan.acceptance
-        if acceptance.artifact is not None and acceptance.max_bytes is not None
-    }
+    limits: dict[str, int] = {}
+    for acceptance in plan.acceptance:
+        if acceptance.artifact is None or acceptance.max_bytes is None:
+            continue
+        current = limits.get(acceptance.artifact)
+        if current is None or acceptance.max_bytes < current:
+            limits[acceptance.artifact] = acceptance.max_bytes
+    return limits
 
 
 def _measured_status(artifact: _Artifact, limit: int | None) -> str:
