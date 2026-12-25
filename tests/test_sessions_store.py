@@ -56,6 +56,24 @@ def _lines(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def _external_turn(path: Path, content: str) -> None:
+    """Append one turn line behind the store's back."""
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "seq": 2,
+                    "kind": "turn",
+                    "updated": "2099-01-01 00:00:00",
+                    "messages": [
+                        {"role": "user", "provenance": "human", "content": content}
+                    ],
+                }
+            )
+            + "\n"
+        )
+
+
 @pytest.fixture(autouse=True)
 def sandbox(monkeypatch, tmp_path):
     """No ``COCO_DATA_HOME`` leaking in from the developer's shell, and the
@@ -226,54 +244,88 @@ async def test_an_external_edit_still_invalidates_the_summary(data_home):
     write_session(store, session)
     assert store.list_sessions()[0].turns == 1
 
-    path = store_dir(data_home) / f"{session.id}.jsonl"
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(
-            json.dumps(
-                {
-                    "seq": 2,
-                    "kind": "turn",
-                    "updated": "2099-01-01 00:00:00",
-                    "messages": [
-                        {"role": "user", "provenance": "human", "content": "outside"}
-                    ],
-                }
-            )
-            + "\n"
-        )
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
 
     [info] = store.list_sessions()
     assert info.updated == "2099-01-01 00:00:00"
     assert info.turns == 2
 
 
-async def test_an_external_edit_before_the_next_landing_is_not_masked(data_home):
-    """A file changed behind the store's back before another landing still
-    folds: the store drops its cached summary rather than building on state
-    the file no longer matches."""
+async def test_landings_after_an_external_edit_keep_folding(data_home):
+    """Two landings before any listing after an external edit must not let the
+    second overwrite the cache from stale in-memory messages: the listing
+    still reports the externally written turn."""
     store = await store_for()
     session = Session(id="cli")
     write_session(store, session)
-    path = store_dir(data_home) / f"{session.id}.jsonl"
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(
-            json.dumps(
-                {
-                    "seq": 2,
-                    "kind": "turn",
-                    "updated": "2099-01-01 00:00:00",
-                    "messages": [
-                        {"role": "user", "provenance": "human", "content": "outside"}
-                    ],
-                }
-            )
-            + "\n"
-        )
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+    session.append(Message.human("third"))
+    store.turn_done(session)
+
+    [info] = store.list_sessions()
+    assert info.turns == 4
+
+
+async def test_a_listing_between_drifted_landings_keeps_the_external_turn(data_home):
+    """A resource sync listing between two drifted landings folds the external
+    turn, and the next landing keeps it rather than rebuilding the summary
+    from the stale in-memory session."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+    assert store.list_sessions()[0].turns == 3
 
     session.append(Message.human("third"))
     store.turn_done(session)
 
     [info] = store.list_sessions()
+    assert info.turns == 4
+
+
+async def test_an_external_title_edit_survives_later_landings(data_home):
+    """An externally appended title line stays the listing title across
+    subsequent landings, even though the in-memory session never saw it."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    path = store_dir(data_home) / f"{session.id}.jsonl"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"kind": "title", "title": "outside title"}) + "\n")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+    [info] = store.list_sessions()
+    assert info.title == "outside title"
+    assert info.turns == 2
+
+    session.append(Message.human("third"))
+    store.turn_done(session)
+    [info] = store.list_sessions()
+    assert info.title == "outside title"
+    assert info.turns == 3
+
+
+async def test_a_rename_cleared_cache_still_detects_an_external_edit(data_home):
+    """A rename pops the cached summary; an external edit arriving before the
+    next landing is still detected, so the landing does not hide it."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    store.rename(session.id, "renamed")
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+
+    [info] = store.list_sessions()
+    assert info.title == "renamed"
     assert info.turns == 3
 
 
