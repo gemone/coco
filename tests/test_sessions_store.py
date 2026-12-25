@@ -56,6 +56,24 @@ def _lines(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def _external_turn(path: Path, content: str) -> None:
+    """Append one turn line behind the store's back."""
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "seq": 2,
+                    "kind": "turn",
+                    "updated": "2099-01-01 00:00:00",
+                    "messages": [
+                        {"role": "user", "provenance": "human", "content": content}
+                    ],
+                }
+            )
+            + "\n"
+        )
+
+
 @pytest.fixture(autouse=True)
 def sandbox(monkeypatch, tmp_path):
     """No ``COCO_DATA_HOME`` leaking in from the developer's shell, and the
@@ -135,12 +153,10 @@ def write_session(store: SessionStore, session: Session) -> None:
     store.turn_done(session)
 
 
-async def test_a_landing_folds_nothing_and_the_picker_folds_only_what_changed(data_home, monkeypatch):
-    """The landing's retention pass lists the store; folding every session
-    each turn makes a turn cost the whole store's bytes. The pass skips the
-    session that just landed -- it is protected by construction -- and other
-    sessions are memoized on size and mtime, so a landing folds nothing. The
-    picker still re-folds the one file that changed, once."""
+async def test_a_landing_updates_its_summary_without_folding(data_home, monkeypatch):
+    """Landing a turn updates that session's cached summary in place, so the
+    listing that the resource sync runs after every landing costs no fold --
+    not for the file that just changed, and not for the unchanged ones."""
     store = await store_for()
     first = Session(id="cli")
     write_session(store, first)  # also warms the picker cache for `first`
@@ -162,12 +178,201 @@ async def test_a_landing_folds_nothing_and_the_picker_folds_only_what_changed(da
     assert folded == [], "a landing never folds a transcript"
 
     infos = {i.id: i for i in store.list_sessions()}
-    assert folded == [f"{second.id}.jsonl"], "the picker folds the changed file once"
+    assert folded == [], "the listing answers the changed file from its updated summary"
     assert infos[first.id].turns == 1
     assert infos[second.id].turns == 1, "the changed file's fresh count is visible"
 
     store.list_sessions()
-    assert folded == [f"{second.id}.jsonl"], "an unchanged listing folds nothing again"
+    assert folded == [], "an unchanged listing folds nothing again"
+
+
+async def test_an_incremental_summary_matches_a_full_fold(data_home, steps):
+    """Every field the listing shows -- title, updated, turns, project, cwd
+    and model -- matches what a fresh fold of the landed file produces."""
+    store = await store_for()
+    session = Session(id="cli", project="/w/proj", cwd="/w/proj/sub", model="local/fast")
+    store.begin(session)
+    session.append(Message.human("first question"))
+    session.append(Message.agent("reply"))
+    store.turn_done(session)
+    session.append(Message.human("second question"))
+    store.turn_done(session)
+
+    incremental = {i.id: i for i in store.list_sessions()}
+    session.model = "local/slow"
+    store.turn_done(session)
+    incremental = {i.id: i for i in store.list_sessions()}
+
+    fresh = await store_for()
+    assert incremental == {i.id: i for i in fresh.list_sessions()}
+
+    session.messages[:] = [Message.human("folded question")]
+    store.turn_done(session, compact=True)
+    incremental = {i.id: i for i in store.list_sessions()}
+    fresh = await store_for()
+    assert incremental == {i.id: i for i in fresh.list_sessions()}
+
+
+async def test_a_landing_without_a_prior_listing_still_populates_the_summary(data_home, monkeypatch):
+    """The first listing after a turn folds nothing even when no cache entry
+    existed before the landing: ``turn_done`` computes the summary itself."""
+    store = await store_for()
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first question"))
+    store.turn_done(session)
+
+    folded: list[str] = []
+    real = sessions_module._fold
+
+    def counting(path):
+        folded.append(path.name)
+        return real(path)
+
+    monkeypatch.setattr(sessions_module, "_fold", counting)
+    [info] = store.list_sessions()
+    assert folded == []
+    assert info.title == "first question"
+    assert info.turns == 1
+
+
+async def test_an_external_edit_still_invalidates_the_summary(data_home):
+    """A transcript changed behind the store's back mismatches its cached
+    signature, so the next listing folds it again and shows the new turn."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    assert store.list_sessions()[0].turns == 1
+
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
+
+    [info] = store.list_sessions()
+    assert info.updated == "2099-01-01 00:00:00"
+    assert info.turns == 2
+
+
+async def test_landings_after_an_external_edit_keep_folding(data_home):
+    """Two landings before any listing after an external edit must not let the
+    second overwrite the cache from stale in-memory messages: the listing
+    still reports the externally written turn."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+    session.append(Message.human("third"))
+    store.turn_done(session)
+
+    [info] = store.list_sessions()
+    assert info.turns == 4
+
+
+async def test_a_listing_between_drifted_landings_keeps_the_external_turn(data_home):
+    """A resource sync listing between two drifted landings folds the external
+    turn, and the next landing keeps it rather than rebuilding the summary
+    from the stale in-memory session."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+    assert store.list_sessions()[0].turns == 3
+
+    session.append(Message.human("third"))
+    store.turn_done(session)
+
+    [info] = store.list_sessions()
+    assert info.turns == 4
+
+
+async def test_an_external_title_edit_survives_later_landings(data_home):
+    """An externally appended title line stays the listing title across
+    subsequent landings, even though the in-memory session never saw it."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    path = store_dir(data_home) / f"{session.id}.jsonl"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"kind": "title", "title": "outside title"}) + "\n")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+    [info] = store.list_sessions()
+    assert info.title == "outside title"
+    assert info.turns == 2
+
+    session.append(Message.human("third"))
+    store.turn_done(session)
+    [info] = store.list_sessions()
+    assert info.title == "outside title"
+    assert info.turns == 3
+
+
+async def test_a_rename_cleared_cache_still_detects_an_external_edit(data_home):
+    """A rename pops the cached summary; an external edit arriving before the
+    next landing is still detected, so the landing does not hide it."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    store.rename(session.id, "renamed")
+    _external_turn(store_dir(data_home) / f"{session.id}.jsonl", "outside")
+
+    session.append(Message.human("second"))
+    store.turn_done(session)
+
+    [info] = store.list_sessions()
+    assert info.title == "renamed"
+    assert info.turns == 3
+
+
+async def test_a_rename_refreshes_and_survives_the_next_landing(data_home, monkeypatch):
+    """A rename invalidates the summary and its title override survives the
+    next incremental landing without folding the transcript."""
+    store = await store_for()
+    session = Session(id="cli")
+    write_session(store, session)
+    store.rename(session.id, "chosen title")
+    assert store.list_sessions()[0].title == "chosen title"
+
+    folded: list[str] = []
+    real = sessions_module._fold
+
+    def counting(path):
+        folded.append(path.name)
+        return real(path)
+
+    monkeypatch.setattr(sessions_module, "_fold", counting)
+    store.rename(session.id, "second title")
+    session.append(Message.human("follow-up"))
+    store.turn_done(session)
+
+    [info] = store.list_sessions()
+    assert folded == []
+    assert info.title == "second title"
+    assert info.turns == 2
+
+
+async def test_pruning_still_drops_the_oldest_with_incremental_summaries(data_home, steps):
+    """``keep=2``: the oldest session is pruned and gone from the listing,
+    while the surviving summaries reflect their own landed turns."""
+    store = await store_for({"keep": 2})
+    sessions = []
+    for index in range(3):
+        session = Session(id="cli")
+        store.begin(session)
+        session.append(Message.human(f"question {index}"))
+        store.turn_done(session)
+        sessions.append(session)
+
+    infos = store.list_sessions()
+    assert [i.id for i in infos] == [sessions[2].id, sessions[1].id]
+    assert [i.title for i in infos] == ["question 2", "question 1"]
+    assert all(i.turns == 1 for i in infos)
+    assert not (store_dir(data_home) / f"{sessions[0].id}.jsonl").exists()
 
 
 # --- naming -------------------------------------------------------------------

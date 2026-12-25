@@ -554,12 +554,24 @@ class SessionStore(Plugin):
         self._live_map: dict[str, _Live] = {}
         #: The ``Session`` resource controller once setup registered it.
         self._resources: SessionController | None = None
-        #: Picker lines, memoized against each file's size and mtime. The
-        #: listing runs on every landing (the retention pass) as well as in
-        #: the picker, and a fold costs the file's bytes; the one file that
-        #: changes per turn is excluded from the pass, so unchanged sessions
-        #: are never folded twice.
+        #: Picker lines, memoized against each file's size and mtime. A landing
+        #: updates its own entry in place from the session it already holds, so
+        #: the resource sync that follows costs no fold; unchanged sessions are
+        #: never folded twice, and a changed signature still re-folds.
         self._summaries: dict[str, tuple[tuple[int, int], SessionInfo | None]] = {}
+        #: Title overrides landed by ``rename`` or folded from a ``title`` line:
+        #: carried in memory so an incremental landing summary keeps the chosen
+        #: name without re-reading the file.
+        self._titles: dict[str, str] = {}
+        #: The file signature each session's live state was last anchored to:
+        #: written when this store creates or lands a line, or reads a session,
+        #: so a different pre-append signature exposes an external edit.
+        self._anchors: dict[str, tuple[int, int]] = {}
+        #: Sessions whose transcript diverged from the live state: a listing
+        #: may fold the file in between, but the in-memory session stays stale
+        #: until ``_read`` reloads it, so landings must keep their summaries out
+        #: of the cache rather than rebuild them from ``session.messages``.
+        self._diverged: set[str] = set()
 
     async def setup(self, ctx: Context) -> None:
         """Resolve the store's directory and retention from its config section."""
@@ -632,6 +644,8 @@ class SessionStore(Plugin):
                 continue
             break
         self._live_map[session.id] = _Live(messages=0, lines=1)
+        self._anchors[session.id] = self._signature(path)
+        self._diverged.discard(session.id)
         self._emit(SESSION_BEGUN, session.id)
         self._notify_resources()
 
@@ -660,11 +674,17 @@ class SessionStore(Plugin):
         path = self._dir / f"{session_id}.jsonl"
         if not path.is_file():
             raise ValueError(f"no stored session {session_id!r}")
+        diverged = self._has_diverged(session_id, path)
         _append(path, {"kind": "title", "title": cleaned})
         live = self._live_map.get(session_id)
         if live is not None:
             live.lines += 1
-        self._summaries.pop(session_id, None)
+        if diverged:
+            self._mark_diverged(session_id)
+        else:
+            self._anchors[session_id] = self._signature(path)
+            self._summaries.pop(session_id, None)
+        self._titles[session_id] = cleaned
         self._notify_resources()
 
     def set_compacting(self, session_id: str, active: bool) -> None:
@@ -741,11 +761,33 @@ class SessionStore(Plugin):
         # append must leave the next turn carrying what this one lost. The
         # images are already written by ``_raw``: a dangling ref is impossible,
         # an unreferenced asset is harmless.
-        _append(self._dir / f"{session.id}.jsonl", line)
+        path = self._dir / f"{session.id}.jsonl"
+        diverged = self._has_diverged(session.id, path)
+        _append(path, line)
         live.messages = len(session.messages)
         live.lines += 1
         self._prune(exclude=session.id)
-        self._summaries.pop(session.id, None)
+        if diverged:
+            # The transcript diverged from the live session: an incremental
+            # summary built from ``session.messages`` would hide the external
+            # content, and a listing folded in between does not reload the
+            # live session, so keep the divergence sticky until ``_read``.
+            self._mark_diverged(session.id)
+        else:
+            signature = self._signature(path)
+            self._anchors[session.id] = signature
+            self._summaries[session.id] = (
+                signature,
+                SessionInfo(
+                    id=session.id,
+                    title=self._titles.get(session.id) or _title(session.messages),
+                    updated=now,
+                    turns=sum(1 for message in session.messages if message.role == "user"),
+                    project=session.project,
+                    cwd=session.cwd,
+                    model=session.model,
+                ),
+            )
         self._notify_resources()
 
     def fork(self, source: Session) -> Session:
@@ -798,6 +840,9 @@ class SessionStore(Plugin):
         shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
         self._live_map.pop(session_id, None)
         self._summaries.pop(session_id, None)
+        self._titles.pop(session_id, None)
+        self._anchors.pop(session_id, None)
+        self._diverged.discard(session_id)
         self._notify_resources()
 
     def list_sessions(self) -> tuple[SessionInfo, ...]:
@@ -838,20 +883,59 @@ class SessionStore(Plugin):
         infos.sort(key=lambda i: (i.updated, i.id), reverse=True)
         return tuple(infos)
 
+    @staticmethod
+    def _signature(entry: Path) -> tuple[int, int]:
+        """The file signature a cached summary is valid for."""
+        stamp = entry.stat()
+        return (stamp.st_mtime_ns, stamp.st_size)
+
+    def _has_diverged(self, session_id: str, path: Path) -> bool:
+        """Whether the transcript may not match the live session.
+
+        A session this store anchored must still carry that exact signature;
+        a preexisting file without an anchor is unknown and treated as
+        divergent. A missing file has nothing to diverge from.
+        """
+        if session_id in self._diverged:
+            return True
+        anchor = self._anchors.get(session_id)
+        try:
+            signature = self._signature(path)
+        except OSError:
+            return anchor is not None
+        if anchor is None:
+            return True
+        return signature != anchor
+
+    def _mark_diverged(self, session_id: str) -> None:
+        """Record that the file diverged and drop every cached view of it."""
+        self._diverged.add(session_id)
+        self._anchors.pop(session_id, None)
+        self._summaries.pop(session_id, None)
+        self._titles.pop(session_id, None)
+
+    def _remember_title(self, session_id: str, title: str) -> None:
+        """Track a folded title override, or forget it once the file has none."""
+        if title:
+            self._titles[session_id] = title
+        else:
+            self._titles.pop(session_id, None)
+
     def _summary(self, entry: Path) -> SessionInfo | None:
         """One file's picker line, or ``None`` when it is not a transcript: no
         turn/compact line, so no ``updated`` stamp.
 
         Memoized on the file's size and mtime: folding is proportional to the
-        session's bytes, and the listing runs on every landing. A changed
-        file (a new landing) misses the signature and folds again.
+        session's bytes, and a landing writes its own updated entry in place.
+        A changed file (an external edit or a fresh process) misses the
+        signature and folds again.
         """
-        stamp = entry.stat()
-        signature = (stamp.st_mtime_ns, stamp.st_size)
+        signature = self._signature(entry)
         cached = self._summaries.get(entry.stem)
         if cached is not None and cached[0] == signature:
             return cached[1]
         fold = _fold(entry)
+        self._remember_title(entry.stem, fold.title)
         info = None
         if fold.updated is not None:
             info = SessionInfo(
@@ -920,6 +1004,7 @@ class SessionStore(Plugin):
             except msgspec.ValidationError:
                 live = _Live(messages=0, lines=0)
             else:
+                self._remember_title(session_id, fold.title)
                 live = _Live(messages=len(fold.messages), lines=fold.lines)
             self._live_map[session_id] = live
         return live
@@ -934,7 +1019,12 @@ class SessionStore(Plugin):
             fold = _fold(self._dir / f"{session_id}.jsonl", resolve_assets=True)
         except (OSError, msgspec.ValidationError) as exc:
             raise ValueError(f"session {session_id!r} is unreadable: {exc}") from None
+        self._remember_title(session_id, fold.title)
         self._live_map[session_id] = _Live(messages=len(fold.messages), lines=fold.lines)
+        path = self._dir / f"{session_id}.jsonl"
+        with contextlib.suppress(OSError):
+            self._anchors[session_id] = self._signature(path)
+        self._diverged.discard(session_id)
         return Session(
             id=session_id,
             messages=list(fold.messages),
@@ -963,4 +1053,7 @@ class SessionStore(Plugin):
                 (self._dir / f"{session_id}.reasoning.jsonl").unlink()
             shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
             self._summaries.pop(session_id, None)
+            self._titles.pop(session_id, None)
+            self._anchors.pop(session_id, None)
+            self._diverged.discard(session_id)
             self._live_map.pop(session_id, None)

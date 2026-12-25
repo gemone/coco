@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Any, cast
 
 import anyio
+import coco.sessions as sessions_module
 import msgspec
 import pytest
 from conftest import TEST_PROFILE, assembly, entry
@@ -439,6 +440,43 @@ async def test_session_resources_project_store_and_actions(homes):
         # Domain events remain separate from resource lifecycle events.
         assert EventKind.RESOURCE_ADDED in kinds
 
+
+async def test_a_landed_turn_refreshes_the_session_resource_without_folding(homes, monkeypatch):
+    """The resource sync that SESSIONS_CHANGED triggers answers from the store's
+    incremental summary: a landed turn updates the resource with no full
+    transcript fold."""
+    found = {"sessions": entry("sessions", SessionStore)}
+    app = AppConfig()
+    plan = solve(list(found), found, app, TEST_PROFILE)
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        store = ctx.select(Sessions)
+        session = Session(id="cli")
+        store.begin(session)
+        session.append(Message.human("first question"))
+        store.turn_done(session)
+
+        def status() -> Mapping[str, Any] | None:
+            resources = ctx.list_resources("sessions/Session")[0]
+            return resources[0].status if resources else None
+
+        await wait_until(lambda: (status() or {}).get("turns") == 1)
+        await bus.drain()
+
+        folded: list[str] = []
+        real = sessions_module._fold
+
+        def counting(path):
+            folded.append(path.name)
+            return real(path)
+
+        monkeypatch.setattr(sessions_module, "_fold", counting)
+        session.append(Message.human("second question"))
+        store.turn_done(session)
+        await wait_until(lambda: (status() or {}).get("turns") == 2)
+        await bus.drain()
+        assert folded == []
 
 
 async def test_session_delete_purges_session_namespace_resources(homes, tmp_path):
