@@ -749,7 +749,7 @@ async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home
         sessions.append({"profile": profile, "drive": drive, "extra": dict(extra or {})})
 
     monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
-    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: ["shadowed"])
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name, found=None: ["shadowed"])
     monkeypatch.setattr(agent_cli, "run_session", fake_run_session)
 
     await agent_cli._run("agent")
@@ -779,7 +779,7 @@ async def test_the_agent_injects_only_the_front_not_a_panel_plugin(coco_home, mo
         sessions.append({"extra": dict(extra or {})})
 
     monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
-    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: [])
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name, found=None: [])
     monkeypatch.setattr(agent_cli, "run_session", fake_run_session)
 
     await agent_cli._run("agent")
@@ -795,7 +795,7 @@ def test_provider_injection_falls_back_to_the_config_default_profile(coco_home, 
 
     asked: list[str] = []
 
-    def names(name):
+    def names(name, found=None):
         asked.append(name)
         return []
 
@@ -2339,9 +2339,68 @@ def test_provider_injection_skips_a_profile_listed_adapter(coco_home, monkeypatc
 
     installed = {"local": entry("local", Local), "other": entry("other", Other)}
     monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
-    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name: ["local"])
+    monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name, found=None: ["local"])
 
     assert set(agent_cli._provider_plugins(AppConfig(), "agent")) == {"other"}
+
+
+def test_provider_injection_resolves_a_profile_from_a_profile_paths_directory(
+    coco_home, monkeypatch
+):
+    """A profile in ``core.profile_paths`` is looked up through the config, so
+    its own adapters are skipped and the others still join the assembly."""
+    from coco.agent import cli as agent_cli
+
+    class Local(Plugin):
+        provides = ((Model, "local"),)
+
+    class Other(Plugin):
+        provides = ((Model, "other"),)
+
+    (coco_home / "extras").mkdir()
+    (coco_home / "extras" / "extra.yaml").write_text("plugins: [local]\n")
+    (coco_home / "config.yaml").write_text(
+        "core:\n  profile_paths: [extras]\n  profile: extra\n"
+    )
+    installed = {"local": entry("local", Local), "other": entry("other", Other)}
+    monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
+
+    config = load()
+
+    assert set(agent_cli._provider_plugins(config, "extra")) == {"other"}
+    assert set(agent_cli._provider_plugins(config, None)) == {"other"}
+
+
+async def test_profile_command_lists_and_accepts_a_profile_from_a_profile_paths_directory(
+    coco_home, monkeypatch
+):
+    """``/profile`` reads available profiles through the config too: it lists
+    the extra profile and accepts switching to it."""
+    from coco.agent import cli as agent_cli
+    from coco.core.paths import config_file
+
+    (coco_home / "extras").mkdir()
+    (coco_home / "extras" / "extra.yaml").write_text("plugins: []\n")
+    (coco_home / "config.yaml").write_text("core:\n  profile_paths: [extras]\n")
+    config = load()
+
+    with pytest.raises(BaseExceptionGroup) as group:
+        await run_drive(
+            ["/profile", "/profile extra"],
+            config=config,
+            more_configs=[config],
+            monkeypatch=monkeypatch,
+        )
+
+    matches, _ = group.value.split(agent_cli._ProfileRestart)
+    assert matches is not None
+    restart = matches.exceptions[0]
+    assert isinstance(restart, agent_cli._ProfileRestart)
+    assert restart.profile == "extra"
+    listing = f"profiles: {', '.join(sorted(registry.profile_files(load())))}"
+    assert "extra" in RecordingChannel.reports[0]
+    assert RecordingChannel.reports[0] == listing
+    assert read_yaml(config_file())["core"]["profile"] == "extra"
 
 
 def body(*chunks: str) -> tuple[Delta, ...]:
