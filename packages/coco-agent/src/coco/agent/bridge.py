@@ -174,10 +174,12 @@ class Bridge:
         """The next queued line, or ``None`` once closed and drained of lines.
 
         A cancel that arrives while no turn runs targets nothing; dropping it
-        here keeps the idle ctrl+c from killing the next turn instead.
+        before and after the wait keeps the idle ctrl+c from killing the next
+        turn instead.
         """
         self._drop("cancel")
         await self._wait_until(lambda: self.closed() or self._peek("line"))
+        self._drop("cancel")
         return self._pop("line")
 
     async def wait_cancel(self) -> None:

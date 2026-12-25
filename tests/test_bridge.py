@@ -40,6 +40,31 @@ async def test_receive_drops_an_idle_cancel_and_waits_for_a_line():
     assert await bridge.receive() == "late"
 
 
+async def test_receive_drops_a_cancel_queued_while_it_was_parked():
+    bridge = Bridge()
+    await bridge.start()
+    seen: list[str | None] = []
+
+    async def receive_line() -> None:
+        seen.append(await bridge.receive())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(receive_line)
+        await anyio.sleep(0.05)  # receive() is parked waiting for input
+        bridge.cancel()
+        await anyio.sleep(0.05)
+        bridge.send("late")
+        await anyio.sleep(0.05)
+        tg.cancel_scope.cancel()
+    assert seen == ["late"]
+
+    with anyio.move_on_after(0.1) as scope:
+        await bridge.wait_cancel()
+    assert scope.cancelled_caught
+    bridge.cancel()
+    await bridge.wait_cancel()
+
+
 async def test_resource_intents_and_calls_use_the_same_queue():
     bridge = Bridge()
     await bridge.start()
