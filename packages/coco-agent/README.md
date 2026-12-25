@@ -324,7 +324,9 @@ the core never imports.
   commands the static rules did not approve); the first tool-less reply is a
   fenced YAML plan with `goal`, optional `requirements`, ordered `steps`
   (unique ids, `depends_on` naming earlier steps only, `files`, `deliverable`,
-  `check`) and optional `acceptance` (`check`, `artifact` plus `max_bytes`). A
+  `check`) and optional `acceptance` (`check`, `artifact` plus `max_bytes`);
+  when several acceptance entries name the same artifact, the smallest
+  `max_bytes` applies regardless of entry order. A
   malformed or oversized plan returns one format correction with the schema; a
   valid one is parsed, its canonical YAML is written with explicit LF to
   `<plan_dir>/<session>.md`, and `approval: auto` sends it into execution in
