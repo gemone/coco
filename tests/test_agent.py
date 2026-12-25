@@ -77,6 +77,7 @@ from coco.core.plan import plan_for
 from coco.core.resolve import solve
 from coco.core.yaml import read_yaml, write_yaml
 from coco.sessions import SessionStore
+from coco.skill import Skills
 from conftest import TEST_PROFILE, assembly, entry, plan_from, plan_of, real_ctx, set_up
 from typer.testing import CliRunner
 
@@ -1094,6 +1095,31 @@ class RecordingLoop(Plugin, Loop):
         RecordingLoop.messages.append(list(session.messages))
 
 
+class PromptLoop(Plugin, Loop):
+    """Provides ``Loop``: records each turn's session id and joined
+    ``system_context`` fragment, so a queued skill body's session scope is
+    observable across a drive session switch."""
+
+    provides = ((Loop, "prompt"),)
+
+    fragments: ClassVar[list[tuple[str, str | None]]] = []
+
+    async def setup(self, ctx):
+        ctx.provide(Loop, "prompt", self)
+
+    async def run_turn(self, ctx, session, *, model, spec):
+        caller = getattr(ctx.hook, "system_context", None)
+        prompt: str | None = None
+        if caller is not None:
+            parts = [
+                fragment
+                for fragment in caller(root=ctx.root, session=session, spec=spec)
+                if fragment
+            ]
+            prompt = "\n\n".join(parts) if parts else None
+        PromptLoop.fragments.append((session.id, prompt))
+
+
 def model_config(*models: tuple[str, str, str, str]) -> AppConfig:
     """An app config whose ``provider`` namespace names models:
     ``(provider, model, type, wire id)``."""
@@ -1708,6 +1734,74 @@ async def test_new_begins_a_fresh_session_mid_drive(coco_home, monkeypatch, tmp_
     [notice] = RecordingChannel.reports
     assert notice.startswith("new session ")
     assert RecordingChannel.history[-1] == [], "the transcript was cleared"
+
+
+async def test_a_skill_queued_before_new_stays_out_of_the_new_sessions_prompt(
+    coco_home, monkeypatch, tmp_path
+):
+    """``/new`` swaps the conversation in place; a skill queued by ``/skill``
+    in the previous session is delivered to that session's turn only, never
+    to the new session's."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    path = tmp_path / ".agents" / "skills" / "pdf" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "---\ndescription: PDF\n---\nRUN $ARGUMENTS\n", encoding="utf-8"
+    )
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    PromptLoop.fragments = []
+
+    await run_drive(
+        ["/skill pdf --fast", "hi", "/new", "hi again"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        loop_plugin=PromptLoop,
+        extra={"skill": entry("skill", Skills)},
+    )
+
+    [(first_session, first_prompt), (second_session, second_prompt)] = PromptLoop.fragments
+    assert first_session != second_session
+    assert first_prompt is not None and "RUN --fast" in first_prompt
+    assert second_prompt is not None and "RUN --fast" not in second_prompt
+    assert "- pdf: PDF" in second_prompt
+
+
+async def test_a_skill_queued_in_one_session_waits_for_a_switch_back(
+    coco_home, monkeypatch, tmp_path
+):
+    """``/sessions`` switches conversations live; a body queued for one
+    session is absent from the other's turn and still delivered when the
+    operator returns to its own."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    path = tmp_path / ".agents" / "skills" / "pdf" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "---\ndescription: PDF\n---\nRUN $ARGUMENTS\n", encoding="utf-8"
+    )
+    await seed_session(tmp_path, "seed01", "first opener")
+    await seed_session(tmp_path, "seed02", "second opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    PromptLoop.fragments = []
+
+    await run_drive(
+        ["/skill pdf --fast", "/sessions seed01", "hi one", "/sessions seed02", "hi two"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        loop_plugin=PromptLoop,
+        extra={"skill": entry("skill", Skills)},
+    )
+
+    [(switched, switched_prompt), (returned, returned_prompt)] = PromptLoop.fragments
+    assert switched == "seed01"
+    assert returned == "seed02"
+    assert switched_prompt is not None and "RUN --fast" not in switched_prompt
+    assert returned_prompt is not None and "RUN --fast" in returned_prompt
 
 
 async def test_the_resume_flag_loads_by_id_prefix(coco_home, monkeypatch, tmp_path):

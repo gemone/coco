@@ -349,6 +349,12 @@ class RealContext(Context):
         """The core resource interface: definitions, list/watch, intents."""
         return self._resources()
 
+    @property
+    def active_session(self) -> str | None:
+        """The active resource session namespace, or ``None`` when none is set."""
+        runtime = self._resource_runtime
+        return None if runtime is None else runtime.active_session
+
     def register_resource_controller(self, kind: str, controller: Any) -> None:
         """Register the controller for one declared kind, charged to this plugin."""
         owner = self._owner_required()

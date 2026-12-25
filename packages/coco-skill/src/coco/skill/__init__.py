@@ -6,8 +6,9 @@ the context only when the skill is called. The catalogue is the model's index
 -- it names each skill and when it applies -- and the ``skill`` tool loads one
 body on demand. The operator has the same two doors: ``/skills`` lists the
 catalogue, and ``/skill <name> [arguments]`` puts a body into the next turn's
-system fragment, where it stays for that turn's calls and is gone after it;
-the body never reaches the ledger or the session store.
+system fragment for the session that issued it, where it stays for that turn's
+calls and is gone after it; the body never reaches the ledger or the session
+store.
 
 Discovery rescans the configured roots every turn, so a skill added or edited
 between turns takes effect at once. A file that cannot be read or parsed is
@@ -369,8 +370,7 @@ class _SkillCommand:
         skill = skills.get(name)
         if skill is None:
             return f"unknown skill {name!r}; run /skills to list the available skills"
-        self._plugin._loaded = _note(skill, self._plugin._body(skill, extra))
-        self._plugin._announce(skill, None)
+        self._plugin._queue_load(skill, extra, ctx)
         return f"skill {skill.name} queued; it loads with your next message"
 
 
@@ -414,7 +414,7 @@ class _SkillController:
             arguments = args.get("arguments", "")
             if not isinstance(arguments, str):
                 arguments = ""
-            text = plugin._queue_load(chosen, arguments)
+            text = plugin._queue_load(chosen, arguments, plugin._ctx)
             return ActionResult(
                 result=CommandResult(level="info", text=text),
                 resources=(
@@ -444,7 +444,8 @@ class Skills(Plugin):
     config section is ``SkillConfig``, whose docstring says what each field
     does. Parses are cached in memory by file stat, so a refused file is
     reported once per content; a body queued by ``/skill`` is rendered once,
-    carried by the next turn's system fragment, and lost with the process.
+    carried by its own session's next system fragment, and lost with the
+    process.
     """
 
     provides = ()
@@ -456,7 +457,7 @@ class Skills(Plugin):
         self._ctx: Context | None = None
         self._config_dir: Path | None = None
         self._cache: dict[Path, _Entry] = {}
-        self._loaded: str | None = None
+        self._loaded: dict[str, str] = {}
         self._kind: str | None = None
         self._root: Path | None = None
         self._last_root: Path | None = None
@@ -487,17 +488,18 @@ class Skills(Plugin):
             await self._refresh_resources(ctx.root)
 
     @hookimpl
-    def system_context(self, root: Path) -> str | None:
+    def system_context(self, root: Path, session: Session) -> str | None:
         """The turn's fragment: the catalogue, then the body ``/skill`` queued.
 
         The catalogue is the heading, the preamble, then one line per skill,
         sorted by name. The budget applies to the entry lines alone, the
         newlines between them included; the line that crosses it is cut with a
         clipped note and the lines after it are dropped. A queued body follows,
-        rendered once and cleared, so it rides every call of the next turn --
-        retries included -- and no later one. ``None`` when there is neither a
-        catalogue nor a queued body -- the plugin declines rather than
-        contributing a preamble alone.
+        rendered once from the turn's own session and cleared, so it rides
+        every call of that turn -- retries included -- and no later one; a body
+        queued for another session is never delivered here. ``None`` when there
+        is neither a catalogue nor a queued body -- the plugin declines rather
+        than contributing a preamble alone.
         """
         self._last_root = root
         skills = self._discover(root)
@@ -505,8 +507,7 @@ class Skills(Plugin):
         rendered = self._catalogue(skills.values())
         if rendered is not None:
             parts.append(f"{_HEADING}\n\n{_PREAMBLE}\n\n{rendered}")
-        loaded = self._loaded
-        self._loaded = None
+        loaded = self._loaded.pop(session.id, None)
         if loaded is not None:
             parts.append(loaded)
         return "\n\n".join(parts) if parts else None
@@ -529,9 +530,15 @@ class Skills(Plugin):
         assert root is not None, "the action root is read after setup held the assembly root"
         return root
 
-    def _queue_load(self, skill: _Skill, arguments: str) -> str:
-        """Queue one skill's body for the next turn, as ``/skill`` does."""
-        self._loaded = _note(skill, self._body(skill, arguments))
+    def _queue_load(self, skill: _Skill, arguments: str, ctx: Context | None) -> str:
+        """Queue one skill's body for its session's next turn, as ``/skill`` does.
+
+        The body is keyed by the active session namespace. Without one it is
+        queued under the empty namespace, which no named session consumes --
+        never under a slot shared across sessions.
+        """
+        session = (ctx.active_session if ctx is not None else None) or ""
+        self._loaded[session] = _note(skill, self._body(skill, arguments))
         self._announce(skill, None)
         return f"skill {skill.name} queued; it loads with your next message"
 
