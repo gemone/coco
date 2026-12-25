@@ -216,6 +216,19 @@ class ChatApp(App[None]):
         self._kernel.apply_resource_event(self._runtime, event)
         self.refresh_surfaces()
 
+    def load_resources(
+        self, resources: Sequence[Resource], resource_version: int
+    ) -> None:
+        """Replace the resource snapshot after the watch cursor expired."""
+        self._kernel.apply_snapshot(
+            ResourceSnapshotFrame(
+                runtime=self._runtime,
+                resources=tuple(resources),
+                resource_version=resource_version,
+            )
+        )
+        self.refresh_surfaces()
+
     def show_intent_reply(self, request_id: str, reply: IntentReply, intent: ResourceIntent) -> None:
         """Handle one intent reply on the app thread.
 

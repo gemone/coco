@@ -26,7 +26,8 @@ concurrency, distribution version and `schema_hash`), `Resource`,
 result payload and affected-resource references), `ResourceEvent`,
 `ResourceController`, `ReconcileApi`, `ResourceWatch` and `ResourceApi`, plus
 the resource errors (`ResourceNotFound`, `ResourceConflict`,
-`ResourceValidationError`, `ActionRejected`, `MigrationError`). Resource
+`ResourceValidationError`, `ResourceCursorExpired`, `ActionRejected`,
+`MigrationError`). Resource
 definitions are YAML files shipped in a plugin package; the core loads and
 validates them at discovery/planning time, stamps instances with
 `schema_version` / `schema_hash`, and serves them through the resource

@@ -98,7 +98,7 @@ packages/
       config.py             # 配置模型（msgspec，frozen；Section 基类与 core 节）
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
       hooks.py              # 扩展点标记（hookspec / hookimpl）；SessionSpec 声明会话上下文修改契约，SystemSpec 声明系统提示词契约，TurnSpec 声明回合守卫契约（TurnSnapshot → TurnVerdict | None），TurnNotesSpec 声明一次性指导契约（turn_notes → 文本 | None，循环在每次模型调用前以会话、spec 与上一轮已执行调用咨询，文本随该次调用发出、不落账本），ToolReviewSpec 声明工具审查契约，FinishSpec 声明最终答案验收契约（review_finish(session, spec, reply, model, closing) → 纠正文本 | None，循环在提交无工具回复前以 closing=False 咨询、在收尾回合以 closing=True 咨询；打回时该回复不落账本，收尾打回则落 marker 且无修复轮；pluggy 只传实现声明的参数，未声明 closing 的实现照常受咨询、其纠正同样拒绝收尾；声明 closing 时不能带默认值（pluggy 不投递带默认值的参数，`closing: bool = False` 永远看到 False）；失败 fail-open；model 是当回合的适配器，审查器可以用它发起自己的模型调用），CommandSpec 声明 run_command 的命令策略契约（command → serve/deny/None），WriteSpec 声明写入后观察契约（after_write → note | None，写工具在写入后调用，不可否决）
-      errors.py             # 错误类型（含 BusOverflow / BusClosed、ResourceNotFound / ResourceConflict / ResourceValidationError / ActionRejected / MigrationError）
+      errors.py             # 错误类型（含 BusOverflow / BusClosed、ResourceNotFound / ResourceConflict / ResourceValidationError / ResourceCursorExpired / ActionRejected / MigrationError）
       provider.py           # Model 协议、ModelSpec、FacadePlugin 基类
       sessions.py           # Sessions 协议与 SessionInfo（会话存储契约）
       history.py            # PromptHistory 协议（输入环契约：current / append）
@@ -274,7 +274,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 - `Resource`（`kind`、`ObjectMeta`、`spec`、`status`）与 `ObjectMeta`（`uid`、`resource_version`、`generation`、`labels`、`annotations`、`created_at`、`schema_version`、`schema_hash`、`namespace`、`name`）都是普通可序列化数据。
 - `ResourceIntent` 是唯一写路径：`create` / `update` / `patch` / `delete` / `action`；`IntentReply` 携带成功/失败、结构化错误（`error`、`error_code`、`error_field`）、可选领域结果载荷与受影响 `ResourceRef`；`ActionResult` / `CommandResult` 描述控制器返回的领域结果；`ResourceEvent` 承载已提交变更。
 - `ResourceController`（`reconcile`、`on_action`、`on_deleted`，可选 `migrate`）与 `ReconcileApi`（`resource`、`status`、`apply`）；`ResourceApi` 暴露 `definitions`、`definition`、`get`、`list`、`watch`、`apply`、`request_reconcile`、`activate_session`、`leave_session`、`purge_namespace`；`ResourceWatch` 提供 `cancel()`。
-- 错误类型：`ResourceNotFound`、`ResourceConflict`、`ResourceValidationError`、`ActionRejected`、`MigrationError`；坏声明与控制器注册错误用 `ContractViolation`。
+- 错误类型：`ResourceNotFound`、`ResourceConflict`、`ResourceValidationError`、`ResourceCursorExpired`、`ActionRejected`、`MigrationError`；坏声明与控制器注册错误用 `ContractViolation`。
 - 总线事件词汇：`RESOURCE_ADDED`（`resource.added`）/ `RESOURCE_MODIFIED`（`resource.modified`）/ `RESOURCE_DELETED`（`resource.deleted`），detail 为 `{kind, namespace, name, resource_version}`，不携带资源全文。
 
 ### 核心资源运行时
@@ -282,7 +282,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 - **规划期加载与静态校验**：`resolve.solve` 末尾对各插件调用 `load_plugin_resources`，读取 `Plugin.resource_files` 与 `migration_dir` 的 YAML，规范化定义、注入入口点分发版本、计算 schema 哈希，并校验未知键（含 `views` 等呈现键与动作 `label` / `tone` / `key`）、字段定义、作用域/保留组合、动作、不可变路径、迁移目录与 YAML 迁移；重复全称类型（含与核心内置 kind 冲突）在规划期失败。结果作为 `Plan.resources` 传入运行时。
 - **账本与所有权**：`ResourceRuntime` 先注册内置 `core/Notice`、`core/StatusItem` 及其控制器，再注册计划定义；插件 setup 期间经 `ctx.register_resource_controller(kind, controller)` 注册控制器，定义与控制器一一对应、重复控制器被拒，注册记在插件键下。`dispose_owner` 取消该 key 的 watch、排队与在途调谐，撤销控制器与定义、移除迁移声明，清除内存实例并广播 ephemeral 删除；持久行保留。`reload_sync` 为活动资源排重调谐，`apply_plan` 在 profile 切换时增删 owner 定义与缓存，`shutdown_resources` 停止运行时并关闭存储。
 - **存储**：`_BaseStore` 统一 `MemoryStore` 与 `SQLiteStore`；有状态主目录时数据库位于 `<state home>/resources/resources.db`，WAL 与 `busy_timeout`。`ephemeral` 只留内存缓存，`session` / `durable` 写 SQLite 并同步缓存；`resource_version` 由 `versions` 表全局单调递增，实例带 `schema_version` 与 `schema_hash` 打戳。写入在单事务内校验、比较版本、分配版本、写行、提交，随后通知 watchers、入队调谐、发总线事件；spec 相同重复写幂等成功且不广播。
-- **watch 与跨进程**：`list` 返回按身份排序的快照与当前版本；`watch` 重放 `since` 之后的历史事件并持续送已提交增量。进程外提交由 `PRAGMA data_version` 检测（读路径与 `RESOURCE_POLL_INTERVAL` 轮询），重新 list 后 diff 出 added / modified / deleted 事件；SQLite 写入以事务内版本比较拒绝跨进程冲突并回 `ResourceConflict`。
+- **watch 与跨进程**：`list` 返回按身份排序的快照与当前版本；`watch` 重放 `since` 之后的历史事件并持续送已提交增量，历史保留最近 `RESOURCE_HISTORY_LIMIT` 条（`purge_namespace` 与离开会话时清理对应旧条目，`shutdown` 释放）；`since` 早于保留窗口下界时抛 `ResourceCursorExpired`，调用方须重新 `list` 全量快照并以新版本续订。进程外提交由 `PRAGMA data_version` 检测（读路径与 `RESOURCE_POLL_INTERVAL` 轮询），重新 list 后 diff 出 added / modified / deleted 事件；SQLite 写入以事务内版本比较拒绝跨进程冲突并回 `ResourceConflict`。
 - **调谐与动作**：按资源键建 worker，排队去重，运行中再触发标 `rerun` 结束后补跑一次；按定义 `concurrency` 建 kind 信号量；失败以 `RESOURCE_BACKOFF_BASE` / `RESOURCE_BACKOFF_CAP` 指数退避、成功后清零，并记 `ERROR {category: "resource"}`。`request_reconcile` 为已缓存资源排一次调谐，不推进 generation / resourceVersion、不发事件。动作先静态校验 kind、动作名、控制器与输入 schema（静态参数与表单输入合并），再按资源键或 kind 键加锁执行 `on_action`；控制器返回领域结果载荷与受影响资源引用，`None` 为空回执；失败回 `ok=False`、带 `error_code` 的结构化错误回执。删除通知 `on_deleted`，不调谐已删除资源。
 - **会话作用域**：`set_session` / `activate_session` 加载活动会话的 `session` 保留行并重调谐，离开时卸载会话内存实例并取消 worker；`purge_namespace` 删除该 namespace 的 session 保留行与 ephemeral 内存实例并广播删除。
 - **升级与迁移**：启动加载持久行时按实例 `schema_version` 与当前定义 `version` 判定。非降级行先按当前 schema 校验，通过即保留重打戳，失败按旧版本分组（PEP 440 升序）执行 up 迁移；显式降级（实例版本高于定义版本）进入 down 组（按实例版本降序），对区间 `(定义, 实例]` 的版本目录按 PEP 440 降序、配对的 `<stem>.down.yaml` / `.down.sql` 逆序执行，有 down 待跑时不以前置校验为条件，仅区间无待跑文件时按当前 schema 校验重打戳。每组在同一工作集混合执行 YAML 与 SQL，全组结束按当前 schema 终验一次，通过则单次事务写回打戳并记录已应用文件校验和（`migrations` 表含 `direction` 维度）；失败或缺少配对 down 时整组回滚、原行保持并 quarantine，记 `ERROR {category: "resource"}`。已应用文件校验和变化时报错并跳过。隔离行可交控制器 `migrate` 处理。SQL 迁移在隔离内存 SQLite 库的 `resources` 表上执行，authorizer 屏蔽核心库与其他对象。
@@ -305,7 +305,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 - 呈现清单属于 UI 发行版：`coco.agent.presentation` 提供 UI 侧投影辅助，TUI 清单在 `coco.agent.tui_presentation`，Flet 清单在 `coco.flet.presentation`。清单把资源 kind 映射到视图落点、组件、字段绑定、格式、标签、动作文案、色调与键位；`coco-agent` 与 `coco-flet` 的渲染器只消费各自清单的投影结果。
 - `coco.agent.front_kernel.FrontKernel(manifest)` 是 UI 侧资源内核：按 runtime 保存定义帧、list 快照与 watch 增量，从资源推导 `ProjectionContext`，用所持清单本地投影 `KernelView`，按 kind 聚合 `items`（runtime 前缀身份），把动作输入 schema 生成通用表单并构造 `ResourceIntent`。`coco.agent.front.FrontHost` 只提供 `ResourceFront`；`_serve` 把 `IntentReply` 交回 UI，领域结果如 `CommandResult` 文本由 UI 决定呈现。
 - TUI（`coco.agent.tui` + `tui_render`）与 Flet（`coco.flet.controller` / `app` / `workbench` / `inbox` / `status`）各自从 manifest 投影并渲染 `list`、`form`、`detail`、`bar`、`inline`、`status`、`inspector`、`inbox`。正文按清单格式渲染为 plain / markdown / diff / code；UI 不依赖运行时节点树或能力协商。
-- 进程外 UI 经 `RuntimePort` 与 `coco.api.front` 协议帧接入：字段级 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame` 与 `FrontSnapshot.definitions`；wire 版本在每帧声明，帧只携带普通资源 data 与 UI 无关的动作载荷。UI 按 `resource_version` 游标重连重放。
+- 进程外 UI 经 `RuntimePort` 与 `coco.api.front` 协议帧接入：字段级 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame` 与 `FrontSnapshot.definitions`；wire 版本在每帧声明，帧只携带普通资源 data 与 UI 无关的动作载荷。UI 按 `resource_version` 游标重连重放，游标早于保留窗口时重新取全量快照。
 - UI 本地状态不进入资源存储：草稿、输入历史、搜索过滤、选中行、表单草稿、编辑器缓冲区与标签、工作区布局、笔记、项目注册表、键位与状态带布局留在 UI 或宿主状态。
 - 旧呈现契约已退场：`coco-api` 不再包含任何 UI 节点、视图或能力类型；旧面板与工具视图契约均不存在。
 

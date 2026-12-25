@@ -43,3 +43,8 @@ RESOURCE_BACKOFF_CAP = 30.0
 
 #: How often the SQLite backend polls for commits made by another process.
 RESOURCE_POLL_INTERVAL = 0.25
+
+#: Committed resource events retained for ``watch(since=...)`` replay. Older
+#: events are evicted; cursors below the retained window are rebuilt from the
+#: live resource cache.
+RESOURCE_HISTORY_LIMIT = 256

@@ -107,6 +107,7 @@ def test_field_only_contract_types_are_exported_from_coco_api():
         "ResourceNotFound",
         "ResourceConflict",
         "ResourceValidationError",
+        "ResourceCursorExpired",
         "ActionRejected",
         "MigrationError",
         "EventKind",

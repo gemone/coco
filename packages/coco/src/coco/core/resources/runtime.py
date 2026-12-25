@@ -26,6 +26,7 @@ from coco.api.errors import (
     ContractViolation,
     MigrationError,
     ResourceConflict,
+    ResourceCursorExpired,
     ResourceNotFound,
     ResourceValidationError,
 )
@@ -316,6 +317,10 @@ class ResourceRuntime(ResourceApi):
         self._active_session: str | None = None
         self._watchers: list[_WatchEntry] = []
         self._history: list[ResourceEvent] = []
+        # Highest resource version that may be absent from _history: events
+        # at or below it were evicted or pruned, or predate this runtime's
+        # history. A cursor below it is rebuilt from the live cache.
+        self._history_floor = 0
         self._data_version = 0
         self._quarantine_pending: list[Resource] = []
         self._reported_migration_errors: set[tuple[str, str, str, str]] = set()
@@ -430,6 +435,12 @@ class ResourceRuntime(ResourceApi):
                 watch.cancelled = True
                 entry.cancelled = True
                 return watch
+            if since > 0 and since < self._history_floor:
+                raise ResourceCursorExpired(
+                    f"watch cursor {since} predates retained resource history "
+                    f"(floor {self._history_floor}); re-list the resource "
+                    "snapshot and resume from its version"
+                )
             self._watchers.append(entry)
             if since > 0:
                 replay = [
@@ -652,8 +663,18 @@ class ResourceRuntime(ResourceApi):
             for key in list(self._workers):
                 if key[0] in session_kinds and key[1] == namespace:
                     self._cancel_worker_locked(key)
-        for event in sorted(events, key=lambda item: item.resource_version):
-            self._record_event(event)
+            # Drop earlier churn for the purged resources, keeping the deletion
+            # events emitted just below so in-window cursors can replay them.
+            self._prune_history_locked(
+                lambda item: item.resource.metadata.namespace == namespace
+                and item.resource.kind in session_kinds
+            )
+            ordered_events = sorted(
+                events, key=lambda item: item.resource_version
+            )
+            for event in ordered_events:
+                self._record_event(event)
+        for event in ordered_events:
             self._notify(event)
             self._emit_bus(event)
 
@@ -890,6 +911,8 @@ class ResourceRuntime(ResourceApi):
             store = self._store
             self._store = None
             self._cache.clear()
+            self._history.clear()
+            self._history_floor = 0
             self._workers.clear()
         if store is not None:
             store.close()
@@ -1562,6 +1585,28 @@ class ResourceRuntime(ResourceApi):
     def _record_event(self, event: ResourceEvent) -> None:
         with self._lock:
             self._history.append(event)
+            overflow = len(self._history) - constants.RESOURCE_HISTORY_LIMIT
+            if overflow > 0:
+                dropped = self._history[:overflow]
+                del self._history[:overflow]
+                self._history_floor = max(
+                    self._history_floor,
+                    max(item.resource_version for item in dropped),
+                )
+
+    def _prune_history_locked(
+        self, predicate: Callable[[ResourceEvent], bool]
+    ) -> None:
+        removed = [event for event in self._history if predicate(event)]
+        if not removed:
+            return
+        kept = [event for event in self._history if not predicate(event)]
+        self._history.clear()
+        self._history.extend(kept)
+        self._history_floor = max(
+            self._history_floor,
+            max(event.resource_version for event in removed),
+        )
 
     def _notify(self, event: ResourceEvent) -> None:
         with self._lock:
@@ -1756,6 +1801,9 @@ class ResourceRuntime(ResourceApi):
             self._register_loaded_locked(loaded, seen=seen)
         assert self._store is not None
         self._data_version = self._store.data_version()
+        self._history_floor = max(
+            self._history_floor, self._store.current_version()
+        )
         if isinstance(self._store, SQLiteStore):
             if self._task_group is not None:
                 with contextlib.suppress(Exception):
@@ -2327,6 +2375,11 @@ class ResourceRuntime(ResourceApi):
         )
 
     def _leave_session_locked(self, namespace: str) -> None:
+        session_kinds = {
+            kind
+            for kind, definition in self._definitions.items()
+            if definition.scope == "session"
+        }
         for key in list(self._cache):
             kind, ns, _ = key
             if ns != namespace:
@@ -2339,6 +2392,10 @@ class ResourceRuntime(ResourceApi):
                 self._cancel_worker_locked(key)
         if self._active_session == namespace:
             self._active_session = None
+        self._prune_history_locked(
+            lambda event: event.resource.metadata.namespace == namespace
+            and event.resource.kind in session_kinds
+        )
 
     async def _poll_loop(self) -> None:
         scope = anyio.CancelScope()

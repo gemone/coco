@@ -66,6 +66,15 @@ class ResourceValidationError(CocoError):
     """A resource spec, status, action argument or declaration is invalid."""
 
 
+class ResourceCursorExpired(CocoError):
+    """A watch cursor predates the retained resource history.
+
+    Events after the cursor can no longer be replayed exactly (deletions in
+    particular are not recoverable from live rows), so the caller must re-list
+    the resource snapshot and resume watching from its version.
+    """
+
+
 class ActionRejected(CocoError):
     """A controller refused an action; the message becomes IntentReply.error."""
 
