@@ -220,6 +220,7 @@ async def test_skill_plugin_projects_catalog_and_serves_resource_actions(
         assert list_view.data["row_action"]["name"] == "load"
         assert [item["name"] for item in list_view.data["kind_actions"]] == ["check"]
 
+        await ctx.set_resource_session("s")
         loaded = await ctx.apply_resource_intent(
             ResourceIntent(
                 op="action",

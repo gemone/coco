@@ -94,9 +94,11 @@ async def plugin(
         yield ctx
 
 
-def fragment(ctx: RealContext, root: Path) -> str | None:
+def fragment(
+    ctx: RealContext, root: Path, session: Session = SESSION
+) -> str | None:
     """One turn's system fragment, asked for as the loop asks."""
-    results = ctx.hook.system_context(root=root, session=SESSION, spec=SPEC)
+    results = ctx.hook.system_context(root=root, session=session, spec=SPEC)
     return results[0] if results else None
 
 
@@ -858,6 +860,7 @@ async def test_the_skill_command_loads_the_body_for_the_next_turn(tmp_path, monk
     path = skill(project_skills(tmp_path), "pdf", skill_md("PDF", body="RUN $ARGUMENTS"))
 
     async with plugin() as ctx:
+        await ctx.set_resource_session(SESSION.id)
         queued = await command(ctx, "skill", "pdf --fast")
         assert queued == "skill pdf queued; it loads with your next message"
 
@@ -870,6 +873,89 @@ async def test_the_skill_command_loads_the_body_for_the_next_turn(tmp_path, monk
         assert note not in second
 
 
+async def test_a_queued_body_stays_with_its_own_session(tmp_path, monkeypatch):
+    """A body queued by ``/skill`` in one session appears in that session's
+    next fragment and never in another session's."""
+    monkeypatch.chdir(tmp_path)
+    path = skill(project_skills(tmp_path), "pdf", skill_md("PDF", body="RUN $ARGUMENTS"))
+    other = Session(id="other-session")
+
+    async with plugin() as ctx:
+        await ctx.set_resource_session(SESSION.id)
+        await command(ctx, "skill", "pdf --fast")
+
+        note = f"[skill pdf]\nbase: {path.parent.resolve()}\n\nRUN --fast"
+        foreign = fragment(ctx, tmp_path, session=other)
+        assert foreign is not None
+        assert note not in foreign
+        own = fragment(ctx, tmp_path, session=SESSION)
+        assert own is not None and note in own
+        assert note not in (fragment(ctx, tmp_path, session=other) or "")
+        assert note not in (fragment(ctx, tmp_path, session=SESSION) or "")
+
+
+async def test_a_queued_body_survives_a_session_switch_to_its_own_session(
+    tmp_path, monkeypatch
+):
+    """Switching the active session before the turn does not move a queued
+    body to the new session; switching back delivers it to the original one."""
+    monkeypatch.chdir(tmp_path)
+    path = skill(project_skills(tmp_path), "pdf", skill_md("PDF", body="BODY"))
+    first = Session(id="session-a")
+    second = Session(id="session-b")
+
+    async with plugin() as ctx:
+        await ctx.set_resource_session(first.id)
+        await command(ctx, "skill", "pdf")
+        await ctx.set_resource_session(second.id)
+
+        note = f"[skill pdf]\nbase: {path.parent.resolve()}\n\nBODY"
+        assert note not in (fragment(ctx, tmp_path, session=second) or "")
+        await ctx.set_resource_session(first.id)
+        assert note in (fragment(ctx, tmp_path, session=first) or "")
+
+
+async def test_a_queued_body_without_an_active_session_never_reaches_a_session(
+    tmp_path, monkeypatch
+):
+    """With no active session the body stays under the empty namespace and a
+    named session's fragment does not pick it up."""
+    monkeypatch.chdir(tmp_path)
+    skill(project_skills(tmp_path), "pdf", skill_md("PDF", body="HIDDEN"))
+
+    async with plugin() as ctx:
+        await command(ctx, "skill", "pdf")
+        found = fragment(ctx, tmp_path)
+        assert found is not None
+        assert "HIDDEN" not in found
+
+
+async def test_the_load_action_queues_for_the_active_session(tmp_path, monkeypatch):
+    """The ``Skill`` resource ``load`` action keys its body by the active
+    session, so only that session consumes it."""
+    monkeypatch.chdir(tmp_path)
+    path = skill(project_skills(tmp_path), "pdf", skill_md("PDF", body="USE $ARGUMENTS"))
+    first = Session(id="session-a")
+    second = Session(id="session-b")
+
+    async with plugin() as ctx:
+        await ctx.set_resource_session(first.id)
+        loaded = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind="Skills/Skill",
+                action="load",
+                name="pdf",
+                args={"arguments": "fast"},
+            )
+        )
+        assert loaded.ok is True
+
+        note = f"[skill pdf]\nbase: {path.parent.resolve()}\n\nUSE fast"
+        assert note not in (fragment(ctx, tmp_path, session=second) or "")
+        assert note in (fragment(ctx, tmp_path, session=first) or "")
+
+
 async def test_a_queued_body_is_read_before_the_hook_runs(tmp_path, monkeypatch):
     """The command materialises the body, so the system fragment never touches
     the disk: deleting the file after ``/skill`` does not empty the note."""
@@ -877,6 +963,7 @@ async def test_a_queued_body_is_read_before_the_hook_runs(tmp_path, monkeypatch)
     path = skill(project_skills(tmp_path), "pdf", skill_md("PDF", body="KEEP ME"))
 
     async with plugin() as ctx:
+        await ctx.set_resource_session(SESSION.id)
         await command(ctx, "skill", "pdf")
         path.unlink()
         found = fragment(ctx, tmp_path)
@@ -984,6 +1071,7 @@ async def test_tool_commands_and_resource_actions_use_the_assembly_root(
     monkeypatch.chdir(work)
 
     async with plugin(root=project) as ctx:
+        await ctx.set_resource_session(SESSION.id)
         result = await call(ctx, {"name": "rooted"})
         assert result == (
             f"# skill: rooted\nbase: {path.parent.resolve()}\n\nRUN $ARGUMENTS"

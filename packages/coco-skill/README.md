@@ -50,7 +50,8 @@ name.
 
 The catalogue is `SystemSpec.system_context`'s fragment. It is the model's
 index, sorted by skill name, and is re-read every turn. A body queued by
-`/skill` joins the same fragment on the next turn.
+`/skill` joins the same fragment on the issuing session's next turn; a body
+queued for one session is never delivered to another.
 
 The `skill` tool (contributed through `ToolsSpec.tools`; the implementation
 declares only the session, which it needs to attribute the load) loads one
@@ -62,10 +63,11 @@ when the call passes a non-empty argument string.
 
 The operator has two commands (`CommandsSpec.commands`): `/skills` lists every
 skill with its `SKILL.md` path, and `/skill <name> [arguments]` loads a body
-into the next turn's system fragment. The command reads the body itself, so
-the hook stays pure memory; the fragment renders it once, it rides every call
-of that turn -- retries included -- and it never reaches the ledger or the
-session store.
+into the next turn's system fragment of the active session (the `Skill`
+resource `load` action does the same). The command reads the body itself, so
+the hook stays pure memory; the fragment renders it once for that session, it
+rides every call of that turn -- retries included -- and it never reaches the
+ledger or the session store.
 
 Every successful load emits one `skill.loaded` event (a plugin event, not a
 core kind): `{name, path}`, plus `session` when a turn's tool made the call.

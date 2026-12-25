@@ -272,6 +272,16 @@ class Context(Protocol):
         """The core resource interface: definitions, list/watch, intents."""
         ...
 
+    @property
+    def active_session(self) -> str | None:
+        """The active session namespace, as ``set_resource_session`` set it.
+
+        ``None`` when no session is active. Plugins keeping per-session state
+        outside the resource store key it by this id instead of inferring the
+        session from process state.
+        """
+        ...
+
     def register_resource_controller(self, kind: str, controller: ResourceController) -> None:
         """Register the controller for a declared resource kind during setup.
 
