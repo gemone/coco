@@ -590,6 +590,92 @@ def _write_denied(target: str) -> CommandVerdict:
     )
 
 
+#: ``sort``'s short output flag after its boolean flags: ``-o f`` takes
+#: the next word, while ``-of`` (or ``-nof``) carries the file in the token.
+#: Value-taking short options (``-k``, ``-t``, ``-S``, ``-T``) are absent so
+#: their arguments never read as an attached ``-o``.
+_SORT_OUTPUT = re.compile(r"^-[bcCdfghimMnRrsuVz]*o(.*)$")
+
+
+def _sort_targets(rest: list[str]) -> list[str]:
+    """The files ``sort`` writes through its output flags, in order."""
+    targets: list[str] = []
+    for index, arg in enumerate(rest):
+        if arg == "--":
+            break
+        if arg == "--output":
+            if index + 1 < len(rest):
+                targets.append(rest[index + 1])
+        elif arg.startswith("--output="):
+            targets.append(arg.partition("=")[2])
+        elif arg.startswith("-") and not arg.startswith("--"):
+            match = _SORT_OUTPUT.fullmatch(arg)
+            if match:
+                if match[1]:
+                    targets.append(match[1])
+                elif index + 1 < len(rest):
+                    targets.append(rest[index + 1])
+    return targets
+
+
+def _in_place(arg: str) -> bool:
+    """Whether ``arg`` is ``sed``/``perl``'s in-place flag: ``-i``,
+    ``--in-place``, a cluster (``-ni``) or a suffixed backup (``-i.bak``)."""
+    return arg.startswith("--in-place") or _INPLACE.fullmatch(arg) is not None
+
+
+def _write_verdict(
+    head: str, rest: list[str], operands: list[str], piped: bool, base: Path | None
+) -> CommandVerdict | None:
+    """The refusal for a write-producing command, judged before the piped
+    filter shortcut so a pipe never hides a write; ``None`` otherwise."""
+    if head == "sed" and any(_in_place(arg) for arg in rest):
+        if len(operands) >= 2:
+            return CommandVerdict(
+                "deny",
+                reason=(
+                    "shell editing is intercepted: use edit_file on "
+                    f"{operands[-1]} for an exact-match replacement"
+                ),
+            )
+        if piped:
+            return CommandVerdict("deny", reason=_EDIT_GUIDANCE)
+        return None
+    if head == "perl" and any(_in_place(arg) for arg in rest):
+        return CommandVerdict("deny", reason=_EDIT_GUIDANCE)
+    if head == "tee" and operands:
+        return CommandVerdict(
+            "deny",
+            reason=(
+                "shell file writes are intercepted: use write_file on "
+                + ", ".join(operands)
+            ),
+        )
+    if head in ("cp", "mv") and len(operands) >= 2:
+        target = (base or Path.cwd()) / Path(operands[-1])
+        if target.is_dir():
+            target = target / Path(operands[-2]).name
+        if target.exists():
+            return CommandVerdict("deny", reason=_WRITE_GUIDANCE)
+        return None
+    if _PYTHON.fullmatch(head) and "-c" in rest:
+        code = rest[rest.index("-c") + 1 : rest.index("-c") + 2]
+        if code and _OPEN_WRITE.search(code[0]):
+            return CommandVerdict("deny", reason=_WRITE_GUIDANCE)
+        return None
+    if head == "dd":
+        outputs = [operand[3:] for operand in operands if operand.startswith("of=")]
+        if outputs and not _exempt(outputs[0]):
+            return _write_denied(outputs[0])
+        return None
+    if head == "sort":
+        for target in _sort_targets(rest):
+            if target and not _exempt(target):
+                return _write_denied(target)
+        return None
+    return None
+
+
 def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdict | None:
     """The verdict for one segment of a line: served, denied, or ``None``
     when the policy has no opinion and the shell should run it.
@@ -608,10 +694,14 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     ``~``-relative operand aside. A write -- ``sed -i``, ``tee``,
     ``perl -pi``, ``cp``/``mv`` onto an existing path under ``base`` (the
     directory the command runs in), interpreter code opening a file to
-    write, ``dd of=``, ``sort -o`` -- is denied with the replacement named.
-    ``piped`` marks a segment reading the previous one's output: a reader
-    naming no file of its own is then a filter, not a read. ``cp``/``mv``
-    onto a path that does not exist creates it and runs as written.
+    write, ``dd of=``, ``sort -o`` (including the attached ``-oFILE`` and
+    ``--output=FILE`` spellings) -- is denied with the replacement named.
+    Writes are judged before ``piped`` so a pipe never hides one: a piped
+    ``sed -i`` with no file operand still names ``edit_file`` instead of
+    passing as a filter. ``piped`` marks a segment reading the previous
+    one's output: a reader naming no file of its own is then a filter, not
+    a read. ``cp``/``mv`` onto a path that does not exist creates it and
+    runs as written.
     """
     word = _command_word(command)
     if _DIRECTORY_CHANGE.match(command) or _DIRECTORY_CHANGE.match(word):
@@ -636,6 +726,9 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     if fed:
         return None
     operands = _operands(rest)
+    write = _write_verdict(head, rest, operands, piped, base)
+    if write is not None:
+        return write
     if piped and not operands:
         return None
     plain = not any(operand.startswith(("/", "~")) for operand in operands)
@@ -673,66 +766,16 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
             )
         return None
     if head == "sed":
-        if any(arg.startswith("--in-place") or _INPLACE.fullmatch(arg) for arg in rest):
-            if len(operands) >= 2:
-                return CommandVerdict(
-                    "deny",
-                    reason=(
-                        "shell editing is intercepted: use edit_file on "
-                        f"{operands[-1]} for an exact-match replacement"
-                    ),
-                )
-            return None
         if plain and rest[:1] == ["-n"] and len(rest) == 3:
             return _sed_range(rest[1], rest[2])
         return None
     if head == "awk" and plain and len(rest) == 2 and not rest[1].startswith("-"):
         return _awk(rest[0], rest[1])
-    if head == "tee":
-        if operands:
-            return CommandVerdict(
-                "deny",
-                reason=(
-                    "shell file writes are intercepted: use write_file on "
-                    + ", ".join(operands)
-                ),
-            )
-        return None
-    if head == "perl" and any(
-        arg.startswith("--in-place") or _INPLACE.fullmatch(arg) for arg in rest
-    ):
-        return CommandVerdict("deny", reason=_EDIT_GUIDANCE)
-    if head in ("cp", "mv") and len(operands) >= 2:
-        target = (base or Path.cwd()) / Path(operands[-1])
-        if target.is_dir():
-            target = target / Path(operands[-2]).name
-        if target.exists():
-            return CommandVerdict("deny", reason=_WRITE_GUIDANCE)
-        return None
-    if _PYTHON.fullmatch(head) and "-c" in rest:
-        code = rest[rest.index("-c") + 1 : rest.index("-c") + 2]
-        if code and _OPEN_WRITE.search(code[0]):
-            return CommandVerdict("deny", reason=_WRITE_GUIDANCE)
-        return None
     if head == "curl":
         return _curl(rest)
     if head == "wget":
         # wget writes the page to a file by nature: web_fetch hands it over.
         return CommandVerdict("deny", reason=_FETCH_GUIDANCE)
-    if head == "dd":
-        outputs = [operand[3:] for operand in operands if operand.startswith("of=")]
-        if outputs and not _exempt(outputs[0]):
-            return _write_denied(outputs[0])
-        return None
-    if head == "sort":
-        # ``-o f``/``--output f``/``--output=f``: the file the sort writes.
-        target = next(
-            (rest[index + 1] for index in range(len(rest) - 1) if rest[index] in ("-o", "--output")),
-            None,
-        ) or next((arg.partition("=")[2] for arg in rest if arg.startswith("--output=")), None)
-        if target and not _exempt(target):
-            return _write_denied(target)
-        return None
     return None
 
 
