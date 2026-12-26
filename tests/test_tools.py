@@ -1553,21 +1553,87 @@ def test_the_command_policy_denies_a_heredoc_with_a_variable_delimiter(command):
         "sort -o f a",
         "sort --output f a",
         "sort --output=f a",
+        "sort -of a",
+        "sort -of",
+        "sort a -of",
+        "sort -nof a",
         "dd if=a of=f 2>/dev/null",
     ],
 )
 def test_the_command_policy_refuses_a_write_without_a_writer_word(command):
     """A redirect from a command that writes nothing else (``: > f``) and a
-    file named by an operand (``dd of=``, ``sort -o``) are writes like any
-    other, refused with ``write_file`` named; a target under the exempt
-    prefixes stays the shell's."""
+    file named by an operand (``dd of=``, ``sort -o``, including the attached
+    ``-oFILE`` spelling) are writes like any other, refused with ``write_file``
+    named; a target under the exempt prefixes stays the shell's."""
     verdict = builtin._command_policy(command)
 
     assert verdict is not None and verdict.action == "deny", command
     assert verdict.reason == "shell file writes are intercepted: use write_file on f", command
     assert builtin._command_policy("dd if=a of=/dev/null") is None
     assert builtin._command_policy("sort --help") is None
+    assert builtin._command_policy("sort -o/tmp/a f") is None
     assert builtin._command_policy("dd --help") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat f | sort --output=f",
+        "cat f | sort -of",
+        "cat f | sort --output f",
+        "cat f | sort -o f",
+        "cat f | sort -u -of",
+    ],
+)
+def test_the_command_policy_refuses_a_sort_write_behind_a_pipe(command):
+    """A piped ``sort`` writing to a file is judged as a write before the
+    filter shortcut, whatever spelling names the output file -- the serve
+    must never report the segment as not applied while the shell overwrites
+    its target."""
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None and verdict.action == "deny", command
+    assert verdict.reason == "shell file writes are intercepted: use write_file on f", command
+    assert "not applied" not in verdict.reason, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat notes.txt | sed -i 's/ORIGINAL/CHANGED/'",
+        "cat notes.txt | sed -i.bak 's/a/b/'",
+        "cat notes.txt | sed --in-place 's/a/b/'",
+    ],
+)
+def test_the_command_policy_refuses_a_piped_sed_in_place_without_a_file_operand(command):
+    """A piped ``sed -i`` with no file operand names no target: GNU sed exits
+    with ``no input files`` and edits nothing. The policy still refuses the
+    segment with the ``edit_file`` guidance rather than letting the empty
+    operand list pass it as a filter; the unpiped form without a file is left
+    to the shell's own missing-operand error."""
+    verdict = builtin._command_policy(command)
+
+    assert verdict is not None and verdict.action == "deny", command
+    assert verdict.reason == "edits belong to edit_file", command
+    assert builtin._command_policy("sed -i 's/a/b/'") is None
+    assert builtin._command_policy("sed -i.bak 's/a/b/'") is None
+
+
+async def test_run_command_refuses_a_sort_write_behind_a_pipe(tmp_path, monkeypatch):
+    """The shell never runs a piped ``sort --output``/``-oFILE``: the victim
+    file keeps its bytes and the call names ``write_file``."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("b\na\n")
+    (tmp_path / "victim.txt").write_text("ORIGINAL\n")
+    tool = builtin.RunCommand(policy=builtin._command_policy)
+
+    for command in (
+        "cat notes.txt | sort --output=victim.txt",
+        "cat notes.txt | sort -ovictim.txt",
+    ):
+        with pytest.raises(ValueError, match=r"use write_file on victim\.txt"):
+            await tool.run({"command": command})
+        assert (tmp_path / "victim.txt").read_text() == "ORIGINAL\n", command
 
 
 @pytest.mark.posix_only
