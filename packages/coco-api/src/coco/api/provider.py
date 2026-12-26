@@ -19,7 +19,7 @@ import anyio
 import msgspec
 
 from coco.api.context import Context
-from coco.api.errors import RATE_LIMITED, ProviderError
+from coco.api.errors import RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Event, EventKind, Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
@@ -154,6 +154,124 @@ class FailureTier(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fiel
     count: int = 1
     status: int = 0
     seconds: float = 0.0
+
+
+#: The HTTP status each HTTP failure mode injects when ``FailureTier.status``
+#: is ``0``.
+_FAILURE_STATUS = {
+    FailureMode.RATE_LIMIT: 429,
+    FailureMode.SERVER_ERROR: 500,
+}
+
+#: The normalized ``ProviderError.reason`` each HTTP failure mode injects.
+_FAILURE_REASON = {
+    FailureMode.RATE_LIMIT: RATE_LIMITED,
+    FailureMode.SERVER_ERROR: SERVER,
+}
+
+#: The partial body a :attr:`FailureMode.TRUNCATED_STREAM` reply carries. The
+#: reply is also marked ``finish_reason="length"``, so a caller can tell a cut
+#: stream from a complete one.
+TRUNCATED_REPLY_TEXT = "(truncated)"
+
+
+class FailureInjector:
+    """The one owner of ``ModelSpec.failure_tiers`` for an adapter.
+
+    Each adapter keeps one injector and calls :meth:`inject` before it builds
+    or streams a wire request. Calls are counted per model: the key is the
+    spec's wire id and endpoint, so one model's calls never disturb another's.
+    A tier arms after ``after`` completed calls, then fires on every
+    ``every``-th call for ``count`` calls -- its first failure on the
+    ``after``-th call (0-based), the next ``every`` calls later, and so on
+    until ``count`` failures have been injected; ``count == 0`` never
+    disarms. An injected failure is raised or answered before any SDK call,
+    so it never reaches the network.
+
+    :meth:`inject` raises :class:`ProviderError` for the HTTP and timeout
+    modes (after waiting ``seconds`` for the timeout mode), and returns the
+    reply for the reply modes: an empty :class:`Message` for
+    :attr:`FailureMode.EMPTY_REPLY`, and a partial reply with body
+    :data:`TRUNCATED_REPLY_TEXT` and ``finish_reason="length"`` for
+    :attr:`FailureMode.TRUNCATED_STREAM`. It returns ``None`` on a normal
+    call.
+    """
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self._calls: dict[str, int] = {}
+        #: Per (model key, tier index) state: how many calls were seen since
+        #: the tier armed, how many failures it has injected, and whether it
+        #: has armed (``after`` reached).
+        self._armed: dict[tuple[str, int], int] = {}
+        self._injected: dict[tuple[str, int], int] = {}
+        self._next: dict[tuple[str, int], int] = {}
+
+    def _key(self, spec: ModelSpec) -> str:
+        """The counter a model's calls share: its wire id and endpoint."""
+        return f"{spec.id}\x00{spec.url}"
+
+    async def inject(
+        self, spec: ModelSpec, *, on_delta: DeltaSink | None = None
+    ) -> Message | None:
+        """Account for one call and inject the first armed tier that fires.
+
+        Returns ``None`` on a normal call (the caller reaches the wire), or
+        the reply a reply mode produces -- the caller returns it without
+        touching the wire. A truncated reply streams its partial body to
+        ``on_delta`` first when the caller asked for streaming. HTTP and
+        timeout modes raise :class:`ProviderError`.
+        """
+        tiers = spec.failure_tiers
+        if not tiers:
+            return None
+        key = self._key(spec)
+        call = self._calls.get(key, 0)
+        self._calls[key] = call + 1
+        for index, tier in enumerate(tiers):
+            state = (key, index)
+            if state not in self._armed:
+                if call < tier.after:
+                    continue
+                self._armed[state] = call
+                self._next[state] = call
+            if call != self._next[state]:
+                continue
+            injected = self._injected.get(state, 0)
+            if tier.count and injected >= tier.count:
+                continue
+            self._injected[state] = injected + 1
+            self._next[state] = call + tier.every
+            outcome = await self._fire(tier, on_delta)
+            if outcome is not None:
+                return outcome
+        return None
+
+    async def _fire(
+        self, tier: FailureTier, on_delta: DeltaSink | None
+    ) -> Message | None:
+        """Perform one tier's failure: raise, wait and raise, or answer."""
+        if tier.mode in _FAILURE_STATUS:
+            status = tier.status or _FAILURE_STATUS[tier.mode]
+            raise ProviderError(
+                f"{self._label}: injected {tier.mode.value} failure (HTTP {status})",
+                status=status,
+                reason=_FAILURE_REASON[tier.mode],
+            )
+        if tier.mode is FailureMode.TIMEOUT:
+            if tier.seconds > 0:
+                await anyio.sleep(tier.seconds)
+            raise ProviderError(
+                f"{self._label}: injected timeout failure after {tier.seconds:g}s",
+                reason="timeout",
+            )
+        if tier.mode is FailureMode.EMPTY_REPLY:
+            return Message.agent("")
+        if on_delta is not None:
+            on_delta(Delta(kind=DeltaKind.TEXT, text=TRUNCATED_REPLY_TEXT))
+        return msgspec.structs.replace(
+            Message.agent(TRUNCATED_REPLY_TEXT), finish_reason="length"
+        )
 
 
 class CachePolicy(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):

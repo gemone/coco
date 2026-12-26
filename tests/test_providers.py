@@ -18,10 +18,19 @@ from coco.agent.capabilities import Loop, Toolset
 from coco.api import BackgroundTasks, ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
-from coco.api.errors import RATE_LIMITED, ProviderError
+from coco.api.errors import RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import ImagePart, Message, ToolCall
 from coco.api.plugin import Plugin
-from coco.api.provider import CachePolicy, Delta, DeltaKind, Model, ModelSpec
+from coco.api.provider import (
+    TRUNCATED_REPLY_TEXT,
+    CachePolicy,
+    Delta,
+    DeltaKind,
+    FailureMode,
+    FailureTier,
+    Model,
+    ModelSpec,
+)
 from coco.core.config import load
 from coco.core.context import RealContext
 from coco.core.plan import plan_for
@@ -1748,3 +1757,261 @@ async def test_reserved_cache_params_are_refused_by_name(
 
         assert key in str(exc.value)
         assert captured["calls"] == []
+
+
+# --- failure tiers --------------------------------------------------------------
+
+
+def failure(mode: str, **kwargs: Any) -> FailureTier:
+    """One configured fault tier for a test spec."""
+    return FailureTier(mode=FailureMode(mode), **kwargs)
+
+
+async def outcomes(model: Model, spec: ModelSpec, count: int) -> list[str]:
+    """Drive ``count`` calls against ``model``; each answer is ``"ok"`` for a
+    normal reply (the scripted wire reply says ``"ok"``) or the injected
+    ``ProviderError``'s ``reason:status``."""
+    seen: list[str] = []
+    for _ in range(count):
+        try:
+            reply = await model.complete([Message.human("hi")], spec=spec)
+        except ProviderError as exc:
+            seen.append(f"{exc.reason}:{exc.status}")
+        else:
+            seen.append("ok" if reply.text == "ok" else reply.text)
+    return seen
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+@pytest.mark.parametrize("streaming", (False, True), ids=("plain", "stream"))
+async def test_a_configured_rate_limit_tier_fails_before_the_wire(
+    plugin_cls, streaming, coco_home, monkeypatch
+):
+    """A rate-limit tier configured on the spec injects on the first call,
+    with the normalized reason and the default 429 status; the SDK client is
+    never called and, without streaming, never even built."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    spec = ModelSpec(id="m", failure_tiers=(failure("rate_limit"),))
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete(
+            [Message.human("hi")],
+            spec=spec,
+            on_delta=_sink if streaming else None,
+        )
+
+    assert exc.value.reason == RATE_LIMITED
+    assert exc.value.status == 429
+    assert str(exc.value).startswith(f"{plugin_cls.provides[0][1]}: injected rate_limit")
+    assert captured["calls"] == []
+    assert captured["clients"] == []
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_a_configured_server_error_tier_fails_with_500(
+    plugin_cls, coco_home, monkeypatch
+):
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    spec = ModelSpec(id="m", failure_tiers=(failure("server_error"),))
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=spec)
+
+    assert exc.value.reason == SERVER
+    assert exc.value.status == 500
+    assert captured["calls"] == []
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_a_tier_status_override_replaces_the_mode_default(
+    plugin_cls, coco_home, monkeypatch
+):
+    """``status`` overrides the HTTP status the HTTP modes inject; the reason
+    still comes from the mode."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    specs = [
+        (failure("rate_limit", status=418), RATE_LIMITED, 418),
+        (failure("server_error", status=503), SERVER, 503),
+    ]
+    for index, (tier, reason, status) in enumerate(specs):
+        with pytest.raises(ProviderError) as exc:
+            await model.complete(
+                [Message.human("hi")],
+                spec=ModelSpec(id=f"m{index}", failure_tiers=(tier,)),
+            )
+        assert (exc.value.reason, exc.value.status) == (reason, status)
+    assert captured["calls"] == []
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+@pytest.mark.parametrize("streaming", (False, True), ids=("plain", "stream"))
+async def test_a_configured_timeout_tier_waits_seconds_then_raises(
+    plugin_cls, streaming, coco_home, monkeypatch
+):
+    """The timeout tier waits its configured seconds, then raises a timeout
+    ProviderError without reaching the wire."""
+    delays: list[float] = []
+
+    async def record(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr("coco.api.provider.anyio.sleep", record)
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    spec = ModelSpec(id="m", failure_tiers=(failure("timeout", seconds=1.5),))
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete(
+            [Message.human("hi")],
+            spec=spec,
+            on_delta=_sink if streaming else None,
+        )
+
+    assert exc.value.reason == "timeout"
+    assert exc.value.status is None
+    assert delays == [1.5]
+    assert captured["calls"] == []
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+@pytest.mark.parametrize("streaming", (False, True), ids=("plain", "stream"))
+async def test_a_configured_empty_reply_tier_returns_an_empty_reply_without_the_wire(
+    plugin_cls, streaming, coco_home, monkeypatch
+):
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    spec = ModelSpec(id="m", failure_tiers=(failure("empty_reply"),))
+
+    reply = await model.complete(
+        [Message.human("hi")],
+        spec=spec,
+        on_delta=_sink if streaming else None,
+    )
+
+    assert reply == Message.agent("")
+    assert captured["calls"] == []
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_a_configured_truncated_stream_tier_returns_a_partial_reply_without_the_wire(
+    plugin_cls, coco_home, monkeypatch
+):
+    """The truncated-stream tier answers with a partial body marked
+    ``finish_reason="length"`` -- and streams that partial body to the sink
+    when the caller asked for streaming -- without any SDK call."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    plain = await model.complete(
+        [Message.human("hi")],
+        spec=ModelSpec(id="plain", failure_tiers=(failure("truncated_stream"),)),
+    )
+    assert plain.text == TRUNCATED_REPLY_TEXT
+    assert plain.finish_reason == "length"
+
+    fragments: list[Delta] = []
+    streamed = await model.complete(
+        [Message.human("hi")],
+        spec=ModelSpec(id="streamed", failure_tiers=(failure("truncated_stream"),)),
+        on_delta=fragments.append,
+    )
+    assert body_texts(fragments) == [TRUNCATED_REPLY_TEXT]
+    assert streamed == plain
+    assert captured["calls"] == []
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_a_failure_tier_arms_after_every_and_count(
+    plugin_cls, coco_home, monkeypatch
+):
+    """The tier's counters: ``after`` calls pass first, then every ``every``-th
+    call fails until ``count`` failures have been injected, after which the
+    model behaves normally again; ``count=0`` never disarms."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    cases = [
+        # after=2 lets two calls through, then fails every 1st call once.
+        (failure("rate_limit", after=2, every=1, count=1),
+         ["ok", "ok", "rate_limited:429", "ok"]),
+        # after arms at call 1; the second failure lands two calls later.
+        (failure("server_error", after=1, every=2, count=2),
+         ["ok", "server:500", "ok", "server:500", "ok"]),
+        # count=0 keeps failing every N-th call forever.
+        (failure("rate_limit", after=0, every=2, count=0),
+         ["rate_limited:429", "ok", "rate_limited:429", "ok", "rate_limited:429"]),
+        # count=2 with every=1 fires twice then disarms.
+        (failure("server_error", after=0, every=1, count=2),
+         ["server:500", "server:500", "ok", "ok"]),
+    ]
+    for index, (tier, expected) in enumerate(cases):
+        # A distinct model id per case keeps the counters independent.
+        spec = ModelSpec(id=f"m{index}", failure_tiers=(tier,))
+        assert await outcomes(model, spec, len(expected)) == expected
+    assert len(captured["calls"]) == sum(
+        expected.count("ok") for _, expected in cases
+    )
+
+
+@pytest.mark.parametrize("plugin_cls", tuple(_ADAPTERS))
+async def test_failure_tiers_count_per_model_and_endpoint(
+    plugin_cls, coco_home, monkeypatch
+):
+    """Two models (or the same model on two endpoints) carry independent
+    counters and their own tiers."""
+    _, model, captured = await set_up(plugin_cls, monkeypatch)
+    tier = (failure("rate_limit", after=1, count=1),)
+    first = ModelSpec(id="a", url="https://a/v1", failure_tiers=tier)
+    second = ModelSpec(id="a", url="https://b/v1", failure_tiers=tier)
+
+    assert await model.complete([Message.human("hi")], spec=first) == Message.agent("ok")
+    assert await model.complete([Message.human("hi")], spec=second) == Message.agent("ok")
+    for spec in (first, second):
+        with pytest.raises(ProviderError) as exc:
+            await model.complete([Message.human("hi")], spec=spec)
+        assert exc.value.reason == RATE_LIMITED
+    assert len(captured["calls"]) == 2
+
+
+async def test_a_catalogue_failure_tier_injects_through_a_real_adapter(
+    coco_home, monkeypatch
+):
+    """The configuration path the issue reports: a model configured with
+    ``failure_tiers`` resolves to a spec whose tier injects on the real
+    adapter instead of reaching the wire."""
+    from coco.agent.catalogue import resolve
+
+    config = {
+        "provider": {
+            "p": {
+                "type": "openai",
+                "url": "http://127.0.0.1:9/v1",
+                "model": {
+                    "faulted": {
+                        "id": "wire",
+                        "failure_tiers": [
+                            {"mode": "rate_limit", "after": 0, "every": 1, "count": 1}
+                        ],
+                    }
+                },
+            }
+        }
+    }
+    choice = resolve(config, "p/faulted")
+    assert choice.spec.failure_tiers == (
+        FailureTier(mode=FailureMode.RATE_LIMIT, after=0, every=1, count=1),
+    )
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("go")], spec=choice.spec)
+
+    assert exc.value.reason == RATE_LIMITED
+    assert exc.value.status == 429
+    assert captured["calls"] == []
+
+
+async def test_a_tier_with_no_matching_calls_leaves_the_wire_path_untouched(
+    coco_home, monkeypatch
+):
+    """A spec carrying tiers that never fire (``after`` not reached yet) calls
+    the wire normally."""
+    _, model, captured = await set_up(OpenAIModel, monkeypatch)
+    spec = ModelSpec(id="m", failure_tiers=(failure("rate_limit", after=2, count=1),))
+
+    assert await model.complete([Message.human("hi")], spec=spec) == Message.agent("ok")
+    assert len(captured["calls"]) == 1

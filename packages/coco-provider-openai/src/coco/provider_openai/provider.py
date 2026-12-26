@@ -19,7 +19,14 @@ lazy import openai
 from coco.api.context import Context
 from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message
-from coco.api.provider import CACHE_RESERVED_PARAMS, DeltaSink, FacadePlugin, Model, ModelSpec
+from coco.api.provider import (
+    CACHE_RESERVED_PARAMS,
+    DeltaSink,
+    FacadePlugin,
+    FailureInjector,
+    Model,
+    ModelSpec,
+)
 from coco.api.tools import Tool
 
 from coco.provider_openai.convert import (
@@ -134,6 +141,7 @@ class _SharedModel(FacadePlugin):
     def __init__(self) -> None:
         self._secret: Callable[[str], str | None] | None = None
         self._clients: dict[tuple[str, str, str, tuple[tuple[str, str], ...]], Any] = {}
+        self._failures = FailureInjector(self._label)
 
     @property
     def _label(self) -> str:
@@ -250,6 +258,9 @@ class OpenAIModel(_SharedModel):
         tools: Sequence[Tool] | None = None,
         on_delta: DeltaSink | None = None,
     ) -> Message:
+        injected = await self._failures.inject(spec, on_delta=on_delta)
+        if injected is not None:
+            return injected
         kwargs = self._request(spec)
         kwargs["messages"] = to_chat_messages(messages)
         if spec.system:
@@ -306,6 +317,9 @@ class OpenAIResponsesModel(_SharedModel):
         tools: Sequence[Tool] | None = None,
         on_delta: DeltaSink | None = None,
     ) -> Message:
+        injected = await self._failures.inject(spec, on_delta=on_delta)
+        if injected is not None:
+            return injected
         kwargs = self._request(spec)
         kwargs["input"] = to_responses_input(messages)
         if spec.system:
