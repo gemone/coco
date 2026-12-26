@@ -235,7 +235,10 @@ class LspClient:
             return
         stream = process.stdout
         while not self._closed.is_set():
-            message = self._read_message(stream)
+            try:
+                message = self._read_message(stream)
+            except (OSError, ValueError):
+                break
             if message is None:
                 break
             self._handle_message(message)
@@ -370,6 +373,12 @@ class LspClient:
         except Exception:
             with contextlib.suppress(Exception):
                 process.kill()
+            with contextlib.suppress(Exception):
+                process.wait(timeout=1.0)
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
 
 
 class LspManager:
@@ -387,6 +396,8 @@ class LspManager:
         self._debounce = max(0.0, debounce)
         self._clients: dict[tuple[str, str], LspClient] = {}
         self._doc_clients: dict[str, LspClient] = {}
+        self._doc_text: dict[str, str] = {}
+        self._doc_languages: dict[str, str] = {}
         self._diagnostics: dict[str, tuple[LspDiagnostic, ...]] = {}
         self._timers: dict[str, threading.Timer] = {}
         self._pending_text: dict[str, str] = {}
@@ -395,84 +406,244 @@ class LspManager:
 
     def open_document(self, path: str, text: str, root: Path) -> None:
         resolved = str(Path(path).resolve())
-        if resolved in self._doc_clients:
-            self.change_document(resolved, text)
-            return
         spec = self._resolver(Path(resolved))
         if spec is None:
             return
         key = (str(root.resolve()), spec.name)
+        client: LspClient | None = None
+        dead: list[LspClient] = []
+        reopen: list[tuple[str, str, str]] = []
         with self._lock:
-            client = self._clients.get(key)
-            if client is None or not client.alive:
-                client = LspClient(root, spec, on_diagnostics=self._diagnostics_from)
-                try:
-                    client.start()
-                except OSError as exc:
-                    self._status[resolved] = t(
-                        "LSP {name} 启动失败: {exc}", name=spec.name, exc=exc
-                    )
-                    return
-                self._clients[key] = client
+            current = self._doc_clients.get(resolved)
+            already_open = current is not None and current.alive
+            if not already_open:
+                self._doc_text[resolved] = self._take_pending_locked(resolved, text)
+                self._doc_languages[resolved] = spec.language_id
+                client, dead, reopen = self._client_for_locked(
+                    key, root, spec, resolved
+                )
+        if already_open:
+            self.change_document(resolved, text)
+            return
+        self._close_dead(dead)
+        if client is not None:
+            for path_to_open, latest, language_id in reopen:
+                client.open_document(path_to_open, latest, language_id)
+
+    def _client_for_locked(
+        self,
+        key: tuple[str, str],
+        root: Path,
+        spec: LspServerSpec,
+        resolved: str,
+    ) -> tuple[LspClient | None, list[LspClient], list[tuple[str, str, str]]]:
+        """Return a live client with ``resolved`` open, replacing a dead one.
+
+        Must be called with ``self._lock`` held.  When a dead client is
+        replaced, every document still mapped to it is rebound to the
+        replacement and reopened with its latest known text.  Returns the live
+        client, the dead clients to close, and the ``(path, text, language)``
+        pairs to send as ``didOpen`` once the lock is released.
+        """
+        client = self._clients.get(key)
+        if client is not None and client.alive:
             self._doc_clients[resolved] = client
+            self._diagnostics.pop(resolved, None)
             self._status[resolved] = f"LSP {spec.name}"
-        client.open_document(resolved, text, spec.language_id)
+            latest = self._doc_text.get(resolved, "")
+            language_id = self._doc_languages.get(resolved, spec.language_id)
+            return client, [], [(resolved, latest, language_id)]
+        dead = client
+        affected = [
+            mapped
+            for mapped, mapped_client in self._doc_clients.items()
+            if mapped_client is dead
+        ]
+        if resolved not in affected:
+            affected.append(resolved)
+        if dead is not None:
+            self._clients.pop(key, None)
+        for mapped in affected:
+            self._doc_clients.pop(mapped, None)
+            self._diagnostics.pop(mapped, None)
+            self._status.pop(mapped, None)
+        replacement = self._new_client(root, spec)
+        try:
+            replacement.start()
+        except OSError as exc:
+            message = t("LSP {name} 启动失败: {exc}", name=spec.name, exc=exc)
+            for mapped in affected:
+                self._status[mapped] = message
+            return None, [dead] if dead is not None else [], []
+        self._clients[key] = replacement
+        reopen: list[tuple[str, str, str]] = []
+        for mapped in affected:
+            if mapped == resolved:
+                latest = self._doc_text.get(mapped, "")
+            else:
+                latest = self._take_pending_locked(
+                    mapped, self._doc_text.get(mapped, "")
+                )
+                self._doc_text[mapped] = latest
+            language_id = self._doc_languages.get(mapped, spec.language_id)
+            self._doc_clients[mapped] = replacement
+            self._status[mapped] = f"LSP {spec.name}"
+            reopen.append((mapped, latest, language_id))
+        return replacement, [dead] if dead is not None else [], reopen
+
+    def _new_client(self, root: Path, spec: LspServerSpec) -> LspClient:
+        holder: dict[str, LspClient] = {}
+        client = LspClient(
+            root,
+            spec,
+            on_diagnostics=lambda path, diagnostics, holder=holder: (
+                self._diagnostics_from_client(holder["client"], path, diagnostics)
+            ),
+        )
+        holder["client"] = client
+        return client
+
+    @staticmethod
+    def _close_dead(clients: list[LspClient]) -> None:
+        for client in clients:
+            client.close()
+
+    def _take_pending_locked(self, resolved: str, default: str) -> str:
+        timer = self._timers.pop(resolved, None)
+        if timer is not None:
+            timer.cancel()
+        return self._pending_text.pop(resolved, default)
 
     def change_document(self, path: str, text: str) -> None:
         resolved = str(Path(path).resolve())
-        client = self._doc_clients.get(resolved)
-        if client is None:
-            return
-        if self._debounce <= 0:
-            client.change_document(resolved, text)
-            return
-        self._pending_text[resolved] = text
-        previous = self._timers.pop(resolved, None)
-        if previous is not None:
-            previous.cancel()
-        timer = threading.Timer(self._debounce, self._flush_change, args=(resolved,))
-        timer.daemon = True
-        self._timers[resolved] = timer
-        timer.start()
+        live: LspClient | None = None
+        client: LspClient | None = None
+        reopen: list[tuple[str, str, str]] = []
+        dead: list[LspClient] = []
+        with self._lock:
+            current = self._doc_clients.get(resolved)
+            if current is None:
+                return
+            if current.alive:
+                self._doc_text[resolved] = text
+                if self._debounce <= 0:
+                    live = current
+                else:
+                    self._pending_text[resolved] = text
+                    previous = self._timers.pop(resolved, None)
+                    if previous is not None:
+                        previous.cancel()
+                    timer = threading.Timer(
+                        self._debounce, self._flush_change, args=(resolved,)
+                    )
+                    timer.daemon = True
+                    self._timers[resolved] = timer
+                    timer.start()
+                    return
+            else:
+                self._doc_text[resolved] = text
+                self._take_pending_locked(resolved, text)
+                root, spec = current.root, current.spec
+                key = (str(root.resolve()), spec.name)
+                client, dead, reopen = self._client_for_locked(
+                    key, root, spec, resolved
+                )
+        self._close_dead(dead)
+        if live is not None:
+            live.change_document(resolved, text)
+        elif client is not None:
+            for path_to_open, latest, language_id in reopen:
+                client.open_document(path_to_open, latest, language_id)
 
     def _flush_change(self, resolved: str) -> None:
+        live: LspClient | None = None
+        reopen_client: LspClient | None = None
+        dead: list[LspClient] = []
+        reopen: list[tuple[str, str, str]] = []
         with self._lock:
             self._timers.pop(resolved, None)
             text = self._pending_text.pop(resolved, None)
+            if text is None:
+                return
             client = self._doc_clients.get(resolved)
-        if text is not None and client is not None:
-            client.change_document(resolved, text)
+            if client is None:
+                return
+            self._doc_text[resolved] = text
+            if client.alive:
+                live = client
+            else:
+                root, spec = client.root, client.spec
+                key = (str(root.resolve()), spec.name)
+                reopen_client, dead, reopen = self._client_for_locked(
+                    key, root, spec, resolved
+                )
+        if live is not None:
+            live.change_document(resolved, text)
+            return
+        self._close_dead(dead)
+        if reopen_client is not None:
+            for path_to_open, latest, language_id in reopen:
+                reopen_client.open_document(path_to_open, latest, language_id)
 
     def save_document(self, path: str, text: str) -> None:
         resolved = str(Path(path).resolve())
-        client = self._doc_clients.get(resolved)
-        if client is not None:
-            self._flush_change(resolved)
+        with self._lock:
+            client = self._doc_clients.get(resolved)
+            alive = client is not None and client.alive
+        if client is None:
+            return
+        if not alive:
+            self.change_document(resolved, text)
+            return
+        self._flush_change(resolved)
+        with self._lock:
+            client = self._doc_clients.get(resolved)
+            alive = client is not None and client.alive
+        if alive and client is not None:
             client.save_document(resolved, text)
 
     def close_document(self, path: str) -> None:
         resolved = str(Path(path).resolve())
-        timer = self._timers.pop(resolved, None)
+        with self._lock:
+            timer = self._timers.pop(resolved, None)
+            self._pending_text.pop(resolved, None)
+            self._doc_text.pop(resolved, None)
+            self._doc_languages.pop(resolved, None)
+            client = self._doc_clients.pop(resolved, None)
+            self._diagnostics.pop(resolved, None)
+            self._status.pop(resolved, None)
         if timer is not None:
             timer.cancel()
-        self._pending_text.pop(resolved, None)
-        client = self._doc_clients.pop(resolved, None)
-        self._diagnostics.pop(resolved, None)
-        self._status.pop(resolved, None)
-        if client is not None:
+        if client is not None and client.alive:
             client.close_document(resolved)
 
     def diagnostics(self, path: str) -> tuple[LspDiagnostic, ...]:
-        return self._diagnostics.get(str(Path(path).resolve()), ())
+        resolved = str(Path(path).resolve())
+        with self._lock:
+            client = self._doc_clients.get(resolved)
+            if client is not None and not client.alive:
+                return ()
+            return self._diagnostics.get(resolved, ())
 
     def status(self, path: str) -> str:
-        return self._status.get(str(Path(path).resolve()), "")
+        resolved = str(Path(path).resolve())
+        with self._lock:
+            client = self._doc_clients.get(resolved)
+            if client is not None and not client.alive:
+                return ""
+            return self._status.get(resolved, "")
 
-    def _diagnostics_from(
-        self, path: str, diagnostics: tuple[LspDiagnostic, ...]
+    def _diagnostics_from_client(
+        self,
+        client: LspClient,
+        path: str,
+        diagnostics: tuple[LspDiagnostic, ...],
     ) -> None:
         resolved = str(Path(path).resolve())
-        self._diagnostics[resolved] = diagnostics
+        with self._lock:
+            if self._doc_clients.get(resolved) is not client or not client.alive:
+                return
+            self._diagnostics[resolved] = diagnostics
         callback = self._on_diagnostics
         if callback is not None:
             callback(resolved, diagnostics)
@@ -484,6 +655,11 @@ class LspManager:
             clients = list(self._clients.values())
             self._clients.clear()
             self._doc_clients.clear()
+            self._doc_text.clear()
+            self._doc_languages.clear()
+            self._pending_text.clear()
+            self._diagnostics.clear()
+            self._status.clear()
         for timer in timers:
             timer.cancel()
         for client in clients:
