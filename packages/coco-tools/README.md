@@ -133,9 +133,11 @@ the tldr-pages repository; empty leaves only the machine's own help).
 
 `run_command` runs a foreground command against a timeout (default 60 s) and
 returns its exit code and output; a timeout kills the command's process tree
-and keeps the partial output. A process starts in its own group: POSIX uses
-`start_new_session` and `killpg`; Windows uses `CREATE_NEW_PROCESS_GROUP` and
-`taskkill /F /T /PID`, falling back to `proc.kill()`. Timeout, `task stop`
+and keeps the partial output. A process starts in its own group: POSIX sends
+`SIGTERM` to the group (`start_new_session` and `killpg`), waits up to 1 s for
+it to exit, then sends `SIGKILL` to whatever survives; Windows uses
+`CREATE_NEW_PROCESS_GROUP` and `taskkill /F /T /PID`, falling back to
+`proc.kill()`. Timeout, `task stop`
 and `teardown` share that kill helper. A call may set `timeout`, up to the foreground
 cap: 180 s by default, configurable through the `tools` config section key
 `timeout_cap` (greater than 0). The section is the declared `ToolsConfig` --
