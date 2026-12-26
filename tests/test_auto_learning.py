@@ -557,6 +557,7 @@ async def test_a_registered_decision_rides_the_next_turn(tmp_path):
     _memory_dir(root, "# learned memory\n\n## facts\n- python 3.14\n")
     async with running(root) as (plugin, ctx, _, _):
         session = Session(id="s2", messages=[Message.human("first")])
+        await ctx.set_resource_session(session.id)
         [registered] = plugin.history_messages(session) or []
         session.messages.append(registered)
         command = next(c for c in plugin.commands() if c.name == "learn")
@@ -567,7 +568,53 @@ async def test_a_registered_decision_rides_the_next_turn(tmp_path):
         [update] = plugin.history_messages(session) or []
         assert update.text.startswith(memory.UPDATE_FRAME)
         assert "gates" in update.text
-        assert plugin._pending == [], "the update is handed over once"
+        assert plugin._pending == {}, "the update is handed over once"
+
+
+async def test_a_decision_stays_with_the_session_that_recorded_it(tmp_path):
+    """A decision recorded in session A is not drained by session B's next
+    turn; it stays pending until session A asks, then arrives once."""
+    root = tmp_path / "coco"
+    _memory_dir(root, "# learned memory\n\n## facts\n- python 3.14\n")
+    async with running(root) as (plugin, ctx, _, _):
+        first = Session(id="session-a", messages=[Message.human("first")])
+        second = Session(id="session-b", messages=[Message.human("second")])
+        for session in (first, second):
+            [registered] = plugin.history_messages(session) or []
+            session.messages.append(registered)
+        await ctx.set_resource_session(first.id)
+        command = next(c for c in plugin.commands() if c.name == "learn")
+        answer = await command.run(ctx, "always run the gates before claiming green")
+        assert "recorded" in str(answer)
+
+        assert plugin.history_messages(second) is None, (
+            "another session must not drain the recording session's decision"
+        )
+        assert plugin._pending[first.id] == ["always run the gates before claiming green"]
+
+        [update] = plugin.history_messages(first) or []
+        assert update.text.startswith(memory.UPDATE_FRAME)
+        assert "gates" in update.text
+        assert plugin._pending == {}, "the update is handed over once"
+        assert plugin.history_messages(first) is None
+        assert plugin.history_messages(second) is None
+
+
+async def test_a_decision_recorded_without_an_active_session_stays_queued(tmp_path):
+    """With no active session the decision queues under the empty key, which
+    no named session drains."""
+    root = tmp_path / "coco"
+    _memory_dir(root, "# learned memory\n\n## facts\n- python 3.14\n")
+    async with running(root) as (plugin, ctx, _, _):
+        session = Session(id="session-a", messages=[Message.human("first")])
+        [registered] = plugin.history_messages(session) or []
+        session.messages.append(registered)
+        command = next(c for c in plugin.commands() if c.name == "learn")
+        answer = await command.run(ctx, "always run the gates before claiming green")
+        assert "recorded" in str(answer)
+
+        assert plugin.history_messages(session) is None
+        assert plugin._pending[""] == ["always run the gates before claiming green"]
 
 
 async def test_the_memory_command_shows_what_was_learned(tmp_path):
