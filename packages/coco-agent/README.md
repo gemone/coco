@@ -219,7 +219,13 @@ the core never imports.
   `prompt_cache_key` and `prompt_cache_retention`). `meta` is free-form metadata, never sent
   to an adapter; `ModelChoice.meta` carries it. `failure_tiers` declares
   automatic faults (`mode`, `after`, `every`, `count`, `status`, `seconds`) for
-  fault injection; an empty or absent list injects none. An unknown entry key
+  fault injection; an empty or absent list injects none. The shipped adapters
+  inject the declared tiers through `coco.api.provider.FailureInjector` before
+  any SDK call: `rate_limit` and `server_error` raise `ProviderError` with a
+  normalized reason and the status override (default 429 / 500), `timeout`
+  waits `seconds` then raises `ProviderError`, `empty_reply` returns an empty
+  reply and `truncated_stream` a partial reply; an injected failure never
+  reaches the network. An unknown entry key
   is a `CatalogueError`, as is a missing `id`.
 - `state.yaml`, in the state home (`~/.local/state/coco/` on Unix;
   `COCO_STATE_HOME` overrides it, and an explicit `COCO_CONFIG_HOME` keeps it

@@ -19,7 +19,14 @@ lazy import anthropic
 from coco.api.context import Context
 from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Message
-from coco.api.provider import CACHE_RESERVED_PARAMS, DeltaSink, FacadePlugin, Model, ModelSpec
+from coco.api.provider import (
+    CACHE_RESERVED_PARAMS,
+    DeltaSink,
+    FacadePlugin,
+    FailureInjector,
+    Model,
+    ModelSpec,
+)
 from coco.api.tools import Tool
 
 from coco.provider_anthropic.convert import (
@@ -129,6 +136,7 @@ class AnthropicModel(FacadePlugin, Model):
     def __init__(self) -> None:
         self._secret: Callable[[str], str | None] | None = None
         self._clients: dict[tuple[str, str, str, tuple[tuple[str, str], ...]], Any] = {}
+        self._failures = FailureInjector(self._label)
 
     @property
     def _label(self) -> str:
@@ -196,6 +204,9 @@ class AnthropicModel(FacadePlugin, Model):
         tools: Sequence[Tool] | None = None,
         on_delta: DeltaSink | None = None,
     ) -> Message:
+        injected = await self._failures.inject(spec, on_delta=on_delta)
+        if injected is not None:
+            return injected
         reserved = sorted(_RESERVED_PARAMS.intersection(spec.params))
         if reserved:
             raise ProviderError(
