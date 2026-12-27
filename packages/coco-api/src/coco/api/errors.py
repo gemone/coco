@@ -105,6 +105,7 @@ RATE_LIMITED = "rate_limited"  # HTTP 429: quota spent or rate limited
 BILLING = "billing"            # HTTP 402: payment required / no balance
 AUTH = "auth"                  # HTTP 401/403
 SERVER = "server"              # HTTP 5xx
+CONTEXT_OVERFLOW = "context_overflow"  # the prompt exceeds the model's context limit
 
 
 class ProviderError(CocoError):
@@ -114,8 +115,10 @@ class ProviderError(CocoError):
 
     ``status`` is the provider's HTTP status code when the SDK exposed one,
     and ``reason`` is its normalized category (``rate_limited``, ``auth``,
-    ``server``, or ``None``). A ``rate_limited`` failure cannot be retried
-    into succeeding: the loop aborts the turn on it.
+    ``server``, ``context_overflow``, or ``None``). A ``rate_limited`` failure
+    cannot be retried into succeeding: the loop aborts the turn on it. A
+    ``context_overflow`` failure is the prompt exceeding the model's context
+    limit: the loop may fold the conversation once and retry the call.
     """
 
     def __init__(

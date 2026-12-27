@@ -119,4 +119,7 @@ persisted or sent back. `stream` stays reserved -- the adapter sets it
 itself. One async SDK client is cached per endpoint, credential and header
 set, and a rotated credential rebuilds it. Clients send the default user agent
 `coco/<version>`; a spec's `headers` override it. Errors raise `ProviderError`,
-naming the adapter.
+naming the adapter; a prompt over the model's context limit -- HTTP 400 or 413,
+a structured `context_length_exceeded` code, a stream `error` /
+`response.failed` event naming it, or a message saying the maximum context
+length was exceeded -- carries the normalized reason `context_overflow`.

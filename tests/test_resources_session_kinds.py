@@ -1181,6 +1181,8 @@ async def test_turn_names_survive_a_compaction_fold(homes):
             messages=list(session.messages),
             model=fold_model,
             spec=ModelSpec(id="fake-model"),
+            trigger="manual",
+            budget=None,
         ):
             folded = await answer
             if folded is not None:

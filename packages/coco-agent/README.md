@@ -291,20 +291,35 @@ the core never imports.
   current local time as ISO 8601 with its weekday, read when the turn begins.
   The prompt is per-call state, never a session message, so nothing about it is
   persisted.
+- Automatic compaction lives in the loop. Before every model call (the first
+  call of a turn and between tool rounds) the loop estimates the prompt in
+  tokens (`coco.api.models.estimate_prompt_tokens`, anchored on reported
+  usage and calibrated from content otherwise). When the model declares
+  `context_window` and the estimate crosses `context_window - reserve` (the
+  reserve asked for through `SessionSpec.session_reserve`, 0 when none is),
+  it consults `session_context` with trigger `pressure` and that threshold as
+  the budget; a returned fold replaces the ledger, lands a compact line
+  through the `Sessions` store, emits a `NOTICE` event and is what the call
+  sends. When a provider call fails with `context_overflow`, the loop consults
+  the hook once with trigger `overflow` and retries the call once on the
+  folded ledger; a decline, a hook failure, or a second overflow surfaces the
+  original provider error unchanged and ends the turn.
 - `/compact` folds the conversation through the `session_context` extension
   point (`coco.api.hooks.SessionSpec`, firstresult): the drive offers the
-  session's messages plus the current selection's adapter and resolved spec,
-  and takes the first non-`None` answer as the replacement list. The shipped
-  implementation is the separate `coco-compaction` distribution (plugin
-  `compaction`): old turns beyond the configured `keep_turns` (default 2) are
-  summarized through the session's model. No implementation reports `no
-  compaction plugin in this profile`; a declining one reports `nothing
-  folded`; a fold reports `folded N -> M messages`, lands a compact line
-  through the store, and replays the folded transcript on the front. After
-  each turn, and once at startup, the drive estimates the conversation's
-  character count against the selection's `meta.context_window` and reports
-  once per crossing -- `context ~N% of window — consider /compact`; no
-  metadata, no reminder.
+  session's messages plus the current selection's adapter and resolved spec
+  with trigger `manual`, and takes the first non-`None` answer as the
+  replacement list. The shipped implementation is the separate
+  `coco-compaction` distribution (plugin `compaction`): old turns beyond the
+  configured `keep_turns` (default 2) are summarized through the session's
+  model, automatic triggers are opt-in (`auto: true`, with `reserve_tokens`).
+  No implementation reports `no compaction plugin in this profile`; a
+  declining one reports `nothing folded`; a fold reports
+  `folded N -> M messages`, lands a compact line through the store, and
+  replays the folded transcript on the front. After each turn, and once at
+  startup, the drive estimates the conversation's prompt tokens
+  (`estimate_prompt_tokens`) against the selection's `meta.context_window`
+  and reports once per crossing -- `context ~N% of window — consider
+  /compact`; no metadata, no reminder.
 - Slash commands: the TUI handles `/quit` locally and opens kind overlays for
   bare `/model`, `/sessions`, `/profile` and `/commands`; a slash line that
   matches a `Command` resource row submits its `invoke(arguments=...)` action

@@ -69,6 +69,56 @@ def usage_prompt_tokens(usage: Mapping[str, int] | None) -> int:
     return input_tokens
 
 
+#: Calibrated fallback for prompt-token estimation: nominal characters per
+#: token when no provider usage anchors the conversation, and the nominal
+#: token cost assumed for one inline image (real image tokenization is the
+#: provider's; this is an equivalent, never a measurement).
+CHARS_PER_TOKEN = 4
+IMAGE_TOKENS = 1600
+#: Per-message framing overhead in the fallback estimate.
+MESSAGE_OVERHEAD_TOKENS = 4
+
+
+def estimate_message_tokens(message: Message) -> int:
+    """Calibrated token estimate for one message, without provider usage."""
+    text = message.text
+    tool_chars = sum(len(call.name) + len(call.arguments) for call in message.tool_calls)
+    body = len(text) + tool_chars
+    chars = body + IMAGE_TOKENS * CHARS_PER_TOKEN * len(message.images)
+    tokens = (chars + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+    return tokens + MESSAGE_OVERHEAD_TOKENS
+
+
+def estimate_prompt_tokens(
+    messages: Sequence[Message], *, anchored: bool = True
+) -> int:
+    """Estimated prompt tokens for a conversation.
+
+    Anchors on the most recent provider-reported prompt size: the last message
+    carrying ``usage`` with a positive :func:`usage_prompt_tokens` gives the
+    full prompt the call that answered it received (system prompt, tools and
+    cache included). That call's prompt covered the messages before the reply;
+    the reply itself and every later message add the calibrated per-message
+    estimate. Without any reported usage the whole list is estimated from
+    content. This is the one estimate the context reminder and the automatic
+    fold trigger share.
+
+    ``anchored=False`` estimates from content alone. A message's usage
+    describes the prompt of the call that produced it, so it stops being a
+    valid anchor once the conversation before that reply changed -- a kept
+    tail reply after a fold still carries the pre-fold prompt size. Checking a
+    folded list against a budget passes ``anchored=False`` so that stale
+    anchor is not counted.
+    """
+    if anchored:
+        for index in range(len(messages) - 1, -1, -1):
+            anchor_tokens = usage_prompt_tokens(messages[index].usage)
+            if anchor_tokens > 0:
+                tail = sum(estimate_message_tokens(message) for message in messages[index:])
+                return anchor_tokens + tail
+    return sum(estimate_message_tokens(message) for message in messages)
+
+
 class Provenance(StrEnum):
     """Where content came from.
 
@@ -327,6 +377,13 @@ class EventKind(StrEnum):
     ``count`` is how many messages landed and ``chars`` the text they added.
     The event is the audit line for content the operator did not type; the
     messages themselves are ordinary history from then on.
+
+    ``NOTICE`` ``{text, reason}``, a user-visible notice from the loop that is
+    not a correction to the model: ``text`` is the line a front shows and
+    ``reason`` names what produced it (``auto_compact`` / ``overflow_compact``
+    for an automatic fold the loop performed, with ``trigger`` any of the
+    ``SessionSpec`` triggers). Fronts render it as the notice line (TUI
+    transcript notice; line mode stderr); the model never sees it.
     """
 
     TURN_STARTED = "turn.started"
@@ -346,6 +403,7 @@ class EventKind(StrEnum):
     RESOURCE_MODIFIED = "resource.modified"
     RESOURCE_DELETED = "resource.deleted"
     HISTORY_REGISTERED = "history.registered"
+    NOTICE = "notice"
 
 
 class Priority(IntEnum):

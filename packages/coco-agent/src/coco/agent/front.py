@@ -134,6 +134,8 @@ def event_actions(
         return [("restart_assistant", ())]
     if event.kind is EventKind.REVIEW:
         return [("show_review", (detail["text"],))]
+    if event.kind is EventKind.NOTICE:
+        return [("show_notice", (detail["text"],))]
     if tool_line:
         calls: list[tuple[str, tuple[Any, ...]]] = [("show_tool", (detail,))]
         if event.kind is EventKind.TOOL_STARTED:
@@ -184,6 +186,7 @@ class FrontHost(Plugin):
                 EventKind.TOOL_FINISHED,
                 EventKind.REVIEW,
                 EventKind.RETRY,
+                EventKind.NOTICE,
                 EventKind.TURN_FINISHED,
             ),
             capacity=1024,

@@ -11,13 +11,19 @@ tests pin it without a client or a network.
 
 import contextlib
 import importlib.metadata
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, Never
 
 import anyio
 lazy import openai
 from coco.api.context import Context
-from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
+from coco.api.errors import (
+    AUTH,
+    BILLING,
+    RATE_LIMITED,
+    SERVER,
+    ProviderError,
+)
 from coco.api.models import Message
 from coco.api.provider import (
     CACHE_RESERVED_PARAMS,
@@ -41,6 +47,7 @@ from coco.provider_openai.convert_responses import (
     to_responses_input,
     to_responses_tools,
 )
+from coco.provider_openai.overflow import error_fields, overflow_reason
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_TIMEOUT = 120.0
@@ -87,7 +94,7 @@ def _status_of(exc: Exception) -> int | None:
 
 def _reason_of(status: int | None, exc: Exception) -> str | None:
     """The normalized failure category. Status first; a gateway that spells a
-    rate-limit signal in the message without a status still yields one."""
+    signal in the message without a status still yields one."""
     if status == 429:
         return RATE_LIMITED
     if status == 402:
@@ -96,6 +103,13 @@ def _reason_of(status: int | None, exc: Exception) -> str | None:
         return AUTH
     if status is not None and status >= 500:
         return SERVER
+    body = getattr(exc, "body", None)
+    code, message = error_fields(body if isinstance(body, Mapping) else None)
+    if not code:
+        code = str(getattr(exc, "code", None) or "")
+    overflow = overflow_reason(code, f"{message} {exc}")
+    if overflow is not None:
+        return overflow
     text = str(exc).lower()
     if "quota" in text or "rate limit" in text or "rate_limit" in text:
         return RATE_LIMITED

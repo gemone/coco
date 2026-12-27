@@ -34,7 +34,8 @@ from coco.api.errors import (
     CocoError,
     ProviderError,
 )
-from coco.api.models import Message, Session
+from coco.api.hooks import TRIGGER_MANUAL
+from coco.api.models import Message, Session, estimate_prompt_tokens
 from coco.api.provider import Model
 from coco.cli import _fail
 from coco.core import discovery, registry
@@ -67,10 +68,6 @@ FINAL_ONLY = typer.Option(
     "--final-only",
     help="stdout carries only the authoritative per-turn reply; status and tools stay on stderr.",
 )
-
-#: Nominal characters one image adds to the context estimate. Real cost is the
-#: provider's image tokenization; this is a rough equivalent, not a measurement.
-_IMAGE_CONTEXT_CHARS = 6000
 
 
 def register(app: typer.Typer) -> None:
@@ -442,9 +439,12 @@ def _context_reminder(
 ) -> bool:
     """The context-window reminder: one report per crossing of 70%.
 
-    The estimate is the conversation's character total against the current
-    choice's ``meta.context_window`` -- the same free-form metadata the model
-    catalogue never sends to an API. No window configured means silent; back
+    The estimate is the conversation's prompt tokens
+    (:func:`coco.api.models.estimate_prompt_tokens` -- anchored to the latest
+    provider-reported usage, calibrated from content otherwise) against the
+    current choice's ``meta.context_window`` -- the same free-form metadata the
+    model catalogue never sends to an API, and the same token estimate the
+    loop's automatic fold trigger uses. No window configured means silent; back
     below the line re-arms the report, so a fold (``/compact``) makes the next
     crossing speak again. Returns whether the crossing has been reported, the
     state the drive carries between checks.
@@ -452,9 +452,7 @@ def _context_reminder(
     window = choice.meta.get("context_window") if choice is not None else None
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
         return reminded
-    estimate = sum(
-        len(m.text) + _IMAGE_CONTEXT_CHARS * len(m.images) for m in session.messages
-    )
+    estimate = estimate_prompt_tokens(session.messages)
     if estimate <= 0.7 * window:
         return False  # back below the line: the next crossing reports again
     if reminded:
@@ -728,7 +726,15 @@ async def _drive(
                 # below can close whatever break, a failure or a cancel
                 # leaves behind -- a coroutine nobody awaits warns on
                 # collection.
-                answers = list(caller(messages=session.messages, model=adapter, spec=choice.spec))
+                answers = list(
+                    caller(
+                        messages=session.messages,
+                        model=adapter,
+                        spec=choice.spec,
+                        trigger=TRIGGER_MANUAL,
+                        budget=None,
+                    )
+                )
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(_watch_cancel, console, tg.cancel_scope)
                     try:

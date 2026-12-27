@@ -23,8 +23,10 @@ from coco.agent.resources.catalog import CatalogProjection
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.errors import ProviderError
+from coco.api.errors import CONTEXT_OVERFLOW, CocoError, ProviderError
 from coco.api.hooks import (
+    TRIGGER_OVERFLOW,
+    TRIGGER_PRESSURE,
     CommandRuleSpec,
     FinishSpec,
     HistorySpec,
@@ -45,10 +47,12 @@ from coco.api.models import (
     Provenance,
     Session,
     ToolCall,
+    estimate_prompt_tokens,
     usage_cache_creation_tokens,
     usage_cache_read_tokens,
     usage_prompt_tokens,
 )
+from coco.api.sessions import Sessions
 from coco.api.shells import (
     SEPARATORS,
     TOKEN_BREAKS,
@@ -1588,10 +1592,11 @@ class AgentLoop(Plugin, Loop):
             if projection is not None:
                 with contextlib.suppress(Exception):
                     await projection.begin_turn(ctx, session, spec.id)
-                projection.set_usage_context(
-                    session.id,
-                    self._usage_context_window(ctx, session, spec, context_window),
-                )
+            # The declared context window (0 when the model declares none):
+            # the pressure threshold and the overflow fold budget come from it.
+            window = self._usage_context_window(ctx, session, spec, context_window)
+            if projection is not None:
+                projection.set_usage_context(session.id, window)
             rounds = 0
             # The incomplete-reply retries, bounded per attempt pair: every
             # committed round re-arms the budget, so one unusable reply late
@@ -1697,6 +1702,10 @@ class AgentLoop(Plugin, Loop):
                 return feed
 
             while True:
+                # Before every model call -- the first call of the turn and
+                # between tool rounds -- fold when the prompt estimate crosses
+                # the model's context window minus the strategies' reserve.
+                await self._maybe_fold_for_pressure(ctx, session, model, spec, window)
                 tools = self._toolset(ctx, session, spec)
                 sink = DeltaCoalescer(ctx)
                 try:
@@ -1709,11 +1718,8 @@ class AgentLoop(Plugin, Loop):
                         pending_nudge = f"{notes}\n\n{pending_nudge}" if pending_nudge else notes
                     # A nudge staged by the guard rides the next main call only:
                     # it is call-time state, never appended to the ledger.
-                    outgoing = (
-                        [*session.messages, Message.human(pending_nudge)]
-                        if pending_nudge
-                        else list(session.messages)
-                    )
+                    nudge = Message.human(pending_nudge) if pending_nudge else None
+                    outgoing = [*session.messages, nudge] if nudge is not None else list(session.messages)
                     reply = await self._complete(
                         ctx,
                         model,
@@ -1722,6 +1728,9 @@ class AgentLoop(Plugin, Loop):
                         tools=tools,
                         on_delta=make_feed(sink),
                         on_call=count_model_call,
+                        session=session,
+                        scaffold=(nudge,) if nudge is not None else (),
+                        context_window=window,
                     )
                     add_usage(reply)
                     await flush_usage()
@@ -1781,6 +1790,9 @@ class AgentLoop(Plugin, Loop):
                             tools=tools,
                             on_delta=make_feed(sink),
                             on_call=count_model_call,
+                            session=session,
+                            scaffold=(correction,),
+                            context_window=window,
                         )
                         add_usage(reply)
                         await flush_usage()
@@ -1841,14 +1853,18 @@ class AgentLoop(Plugin, Loop):
                             )
                         base = session.fork()
                         retry_sink = DeltaCoalescer(ctx)
+                        retry_prompt = Message.human(_FINAL_ANSWER_NUDGE)
                         retry_reply = await self._complete(
                             ctx,
                             model,
-                            [*base.messages, Message.human(_FINAL_ANSWER_NUDGE)],
+                            [*base.messages, retry_prompt],
                             spec=spec,
                             tools=tools,
                             on_delta=make_feed(retry_sink),
                             on_call=count_model_call,
+                            session=session,
+                            scaffold=(retry_prompt,),
+                            context_window=window,
                         )
                         add_usage(retry_reply)
                         await flush_usage()
@@ -1933,6 +1949,7 @@ class AgentLoop(Plugin, Loop):
                         base=base,
                         on_call=count_model_call,
                         on_reply=add_usage,
+                        context_window=window,
                     )
                     await flush_usage()
                     break
@@ -2042,6 +2059,7 @@ class AgentLoop(Plugin, Loop):
                         reason="work_guard_stop",
                         on_call=count_model_call,
                         on_reply=add_usage,
+                        context_window=window,
                     )
                     await flush_usage()
                     break
@@ -2131,6 +2149,67 @@ class AgentLoop(Plugin, Loop):
         tools: Sequence[Tool] | None,
         on_delta: DeltaSink | None = None,
         on_call: Callable[[], None] | None = None,
+        session: Session | None = None,
+        scaffold: Sequence[Message] = (),
+        context_window: int = 0,
+    ) -> Message:
+        """One model call: rate limits backed off, an overflow recovered once.
+
+        The wait and timeout policy is :meth:`_attempt`'s. When the provider
+        refuses the call for exceeding the model's context limit
+        (``CONTEXT_OVERFLOW``), the conversation is offered to
+        ``session_context`` once with the overflow trigger and the call is
+        retried once on the folded list (the call-time ``scaffold`` messages
+        -- a corrective prompt or a guard nudge -- rejoin the folded ledger).
+        If the hook declines or fails, or the retry overflows again, the
+        original provider error propagates unchanged and the turn ends: one
+        recovery attempt per call, never a loop.
+        """
+        try:
+            return await self._attempt(
+                ctx,
+                model,
+                messages,
+                spec=spec,
+                tools=tools,
+                on_delta=on_delta,
+                on_call=on_call,
+            )
+        except ProviderError as exc:
+            if exc.reason != CONTEXT_OVERFLOW or session is None:
+                raise
+            original = exc
+        folded = await self._recover_overflow(
+            ctx, session, model, spec, context_window=context_window
+        )
+        if folded is None:
+            raise original
+        retry_messages = [*session.messages, *scaffold]
+        try:
+            return await self._attempt(
+                ctx,
+                model,
+                retry_messages,
+                spec=spec,
+                tools=tools,
+                on_delta=on_delta,
+                on_call=on_call,
+            )
+        except ProviderError as retry_exc:
+            if retry_exc.reason == CONTEXT_OVERFLOW:
+                raise original from None
+            raise
+
+    async def _attempt(
+        self,
+        ctx: Context,
+        model: Model,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Sequence[Tool] | None,
+        on_delta: DeltaSink | None = None,
+        on_call: Callable[[], None] | None = None,
     ) -> Message:
         """One model call, a rate limit backed off instead of raised.
 
@@ -2194,6 +2273,188 @@ class AgentLoop(Plugin, Loop):
                 ) from exc
         raise AssertionError("unreachable: every attempt returns or raises")
 
+    @staticmethod
+    def _session_context_caller(ctx: Context) -> Any:
+        """The ``session_context`` hook relay, or ``None`` when undeclared."""
+        hook = getattr(ctx, "hook", None)
+        return getattr(hook, "session_context", None) if hook is not None else None
+
+    def _session_reserve(self, ctx: Context) -> int:
+        """The reserve the context strategies ask for, in prompt tokens.
+
+        Every ``session_reserve`` implementation answers an ``int`` or
+        ``None`` to decline; the largest answer wins, so the earliest
+        strategy threshold is respected (a strategy below its own reserve
+        declines its own trigger). No implementation -- or a broken one --
+        means 0: the pressure trigger fires only at the window itself.
+        """
+        hook = getattr(ctx, "hook", None)
+        caller = getattr(hook, "session_reserve", None) if hook is not None else None
+        if caller is None:
+            return 0
+        try:
+            values = caller()
+        except Exception:
+            return 0
+        reserves = [
+            int(value)
+            for value in values
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0
+        ]
+        return max(reserves, default=0)
+
+    async def _maybe_fold_for_pressure(
+        self,
+        ctx: Context,
+        session: Session,
+        model: Model,
+        spec: ModelSpec,
+        window: int,
+    ) -> None:
+        """Fold the ledger before a call when its token estimate crosses the line.
+
+        Runs before every model call of the turn -- the first call and each
+        call between tool rounds. Only a model that declares a
+        ``context_window`` has a line: the threshold is the window minus the
+        strategies' ``session_reserve`` (0 when none asks for one). The
+        ``session_context`` implementations are consulted with the pressure
+        trigger and the threshold as their budget; the first fold replaces
+        the ledger, persists a compact landing, emits a ``NOTICE`` and is
+        what the call sends. A decline leaves the ledger as it was; a fold
+        that raises is reported as a ``compaction`` error and the call goes
+        ahead on the unfolded ledger.
+        """
+        if window <= 0 or self._session_context_caller(ctx) is None:
+            return
+        budget = max(0, window - self._session_reserve(ctx))
+        if estimate_prompt_tokens(session.messages) <= budget:
+            return
+        try:
+            await self._fold_context(
+                ctx, session, model, spec, trigger=TRIGGER_PRESSURE, budget=budget
+            )
+        except Exception as exc:
+            self._report_compaction_error(ctx, exc)
+
+    async def _recover_overflow(
+        self,
+        ctx: Context,
+        session: Session,
+        model: Model,
+        spec: ModelSpec,
+        *,
+        context_window: int,
+    ) -> list[Message] | None:
+        """One overflow fold, or ``None`` when no strategy answered.
+
+        With a declared window the budget is the window minus the reserve
+        (so the retried prompt has headroom); without one no budget is
+        passed and the strategy applies its standard fold. A failure from the
+        hook is reported and treated as a decline: the caller surfaces the
+        original provider error unchanged.
+        """
+        budget: int | None = None
+        if context_window > 0:
+            budget = max(0, context_window - self._session_reserve(ctx))
+        try:
+            return await self._fold_context(
+                ctx, session, model, spec, trigger=TRIGGER_OVERFLOW, budget=budget
+            )
+        except Exception as exc:
+            self._report_compaction_error(ctx, exc)
+            return None
+
+    async def _fold_context(
+        self,
+        ctx: Context,
+        session: Session,
+        model: Model,
+        spec: ModelSpec,
+        *,
+        trigger: str,
+        budget: int | None,
+    ) -> list[Message] | None:
+        """Offer the ledger to ``session_context``; apply the first fold.
+
+        The implementations are awaited one at a time in pluggy's delivery
+        order; the first non-``None`` list wins and every later coroutine is
+        closed so none is left un-awaited. ``None`` means every
+        implementation declined. A fold replaces ``session.messages``, lands
+        a compact line through the assembled ``Sessions`` store (best-effort:
+        a refusing store is reported and the in-memory ledger stays folded),
+        emits the ``NOTICE`` event, and returns the folded list. A failure
+        from an implementation propagates to the caller.
+        """
+        caller = self._session_context_caller(ctx)
+        if caller is None:
+            return None
+        before = len(session.messages)
+        answers = list(
+            caller(
+                messages=list(session.messages),
+                model=model,
+                spec=spec,
+                trigger=trigger,
+                budget=budget,
+            )
+        )
+        folded: list[Message] | None = None
+        try:
+            while answers:
+                answer = answers.pop(0)
+                folded = await answer
+                if folded is not None:
+                    break
+        finally:
+            for leftover in answers:
+                leftover.close()
+        if folded is None:
+            return None
+        session.messages[:] = folded
+        self._persist_compact(ctx, session)
+        self._emit_compaction_notice(ctx, trigger, before, len(folded))
+        return folded
+
+    def _persist_compact(self, ctx: Context, session: Session) -> None:
+        """Land a fold as a compact line through the assembled session store."""
+        store: Sessions | None = ctx.try_select(Sessions)
+        if store is None:
+            return
+        try:
+            store.turn_done(session, compact=True)
+        except (CocoError, OSError) as exc:
+            self._report_compaction_error(ctx, exc)
+
+    def _emit_compaction_notice(
+        self, ctx: Context, trigger: str, before: int, after: int
+    ) -> None:
+        """Emit the user-visible ``NOTICE`` for an automatic fold."""
+        reason = "auto_compact" if trigger == TRIGGER_PRESSURE else "overflow_compact"
+        text = f"context compacted automatically ({trigger}): {before} -> {after} messages"
+        with contextlib.suppress(Exception):
+            ctx.emit(
+                Event(
+                    kind=EventKind.NOTICE,
+                    detail={
+                        "text": text,
+                        "reason": reason,
+                        "trigger": trigger,
+                        "before": before,
+                        "after": after,
+                    },
+                )
+            )
+
+    def _report_compaction_error(self, ctx: Context, exc: BaseException) -> None:
+        """Report a failed automatic fold without masking the call it guarded."""
+        with contextlib.suppress(Exception):
+            ctx.emit(
+                Event(
+                    kind=EventKind.ERROR,
+                    detail={"category": "compaction", "text": _clip(str(exc))},
+                )
+            )
+
     async def _capilogue(
         self,
         ctx: Context,
@@ -2205,6 +2466,7 @@ class AgentLoop(Plugin, Loop):
         reason: str = "round_limit",
         on_call: Callable[[], None] | None = None,
         on_reply: Callable[[Message], None] | None = None,
+        context_window: int = 0,
     ) -> str:
         """The turn's closing round: one last call with no tools.
 
@@ -2251,6 +2513,9 @@ class AgentLoop(Plugin, Loop):
                 tools=(),
                 on_delta=sink.feed,
                 on_call=on_call,
+                session=session,
+                scaffold=(correction,),
+                context_window=context_window,
             )
             if on_reply is not None:
                 on_reply(reply)
@@ -2288,14 +2553,18 @@ class AgentLoop(Plugin, Loop):
             )
             retry_sink = DeltaCoalescer(ctx)
             try:
+                retry_nudge = Message.human(_FINAL_ANSWER_NUDGE)
                 retry = await self._complete(
                     ctx,
                     model,
-                    [*base.messages, Message.human(_FINAL_ANSWER_NUDGE)],
+                    [*base.messages, retry_nudge],
                     spec=spec,
                     tools=(),
                     on_delta=retry_sink.feed,
                     on_call=on_call,
+                    session=session,
+                    scaffold=(retry_nudge,),
+                    context_window=context_window,
                 )
                 if on_reply is not None:
                     on_reply(retry)
