@@ -1325,6 +1325,51 @@ def test_the_command_policy_refuses_a_copy_or_move_onto_an_existing_path(tmp_pat
         assert builtin._command_policy(command) is None, command
 
 
+def test_the_command_policy_refuses_a_multi_source_copy_or_move_onto_an_existing_path(
+    tmp_path, monkeypatch
+):
+    """Every source is checked against a directory destination: a later
+    source must not hide an overwrite of an earlier one's existing file, and
+    the ``-t`` / ``--target-directory`` forms name the destination directly."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a").write_text("a\n")
+    (tmp_path / "b").write_text("b\n")
+    (tmp_path / "c").write_text("c\n")
+    (tmp_path / "fresh.txt").write_text("fresh\n")
+    dir_ = tmp_path / "dir"
+    dir_.mkdir()
+    (dir_ / "a").write_text("under dir\n")
+
+    for command in (
+        "cp a b dir",
+        "mv a b dir",
+        "cp -r a b dir",
+        "cp -t dir a",
+        "cp -t dir a b",
+        "cp --target-directory dir a",
+        "cp --target-directory=dir a",
+        "cp --target-directory=dir a b",
+        "mv --target-directory dir a b",
+        "mv --target-directory=dir a b",
+        "cp a b fresh.txt",
+    ):
+        verdict = builtin._command_policy(command)
+        assert verdict is not None and verdict.action == "deny", command
+        assert verdict.reason == "write files with write_file", command
+    for command in (
+        "cp b c dir",
+        "mv b c dir",
+        "cp -r b c dir",
+        "cp -t dir b",
+        "cp -t dir b c",
+        "cp --target-directory dir b",
+        "cp --target-directory=dir b",
+        "mv --target-directory=dir b c",
+        "cp b c newfile.txt",
+    ):
+        assert builtin._command_policy(command) is None, command
+
+
 async def test_the_command_policy_judges_a_copy_target_in_the_declared_directory(
     tmp_path, monkeypatch
 ):
