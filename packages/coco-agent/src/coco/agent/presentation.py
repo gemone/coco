@@ -305,24 +305,26 @@ def _project_field(raw: Mapping[str, Any], resource: Resource) -> Mapping[str, A
 
 
 def _is_current(
-    resource: Resource, context: ProjectionContext
+    resource: Resource, kind: str, context: ProjectionContext
 ) -> bool:
     current = resource.status.get("current")
     if isinstance(current, bool):
         return current
-    if context.model and (
-        resource.metadata.name == context.model
-        or resource.status.get("model") == context.model
-    ):
-        return True
-    return bool(
-        context.profile
-        and (
-            resource.metadata.name == context.profile
-            or resource.status.get("profile") == context.profile
-            or current == context.profile
+    if kind == "Model":
+        return bool(context.model and resource.metadata.name == context.model)
+    if kind == "Profile":
+        return bool(
+            context.profile
+            and (
+                resource.metadata.name == context.profile
+                or current == context.profile
+            )
         )
-    )
+    if kind == "Session":
+        return bool(
+            context.session and resource.metadata.name == context.session
+        )
+    return False
 
 
 def _project_list(
@@ -355,7 +357,7 @@ def _project_list(
                     "values": MappingProxyType(values),
                     "spec": resource.spec,
                     "status": resource.status,
-                    "current": _is_current(resource, context),
+                    "current": _is_current(resource, definition.kind, context),
                 }
             )
         )
