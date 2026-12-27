@@ -33,6 +33,7 @@ async def run_session(
     drive: Callable[[RealContext], Awaitable[None]] | None = None,
     extra: Mapping[str, Discovered] | None = None,
     request: AssemblyRequest | None = None,
+    switch_profiles: bool = True,
 ) -> None:
     """Assemble a profile, host the bus until it settles, then tear down.
 
@@ -48,6 +49,11 @@ async def run_session(
     any live plugin is touched, and a failed setup restores the previous
     profile. Without it the session hosts an idle bus until interrupted, which
     is what ``coco run`` does.
+
+    ``switch_profiles`` binds that in-place switcher on the context (default
+    true; the hosted runtimes use it). With it false the context cannot switch
+    profiles, so a profile selection keeps the caller's own restart path -- the
+    terminal CLI disables it to re-exec the process.
 
     ``extra`` are driver-contributed plugins, pre-keyed by the caller: the
     key and distribution name are its convention, and the runtime merges the
@@ -96,7 +102,8 @@ async def run_session(
                 await assembler.switch_plan(next_plan, config)
                 return next_plan
 
-            ctx.bind_profile_switcher(switch_profile)
+            if switch_profiles:
+                ctx.bind_profile_switcher(switch_profile)
 
             async with bus:
                 # Drain may raise; the cleanup report must not be lost when it

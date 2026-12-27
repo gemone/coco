@@ -866,8 +866,10 @@ async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home
     }
     sessions: list[dict[str, Any]] = []
 
-    async def fake_run_session(config, *, profile=None, drive=None, extra=None):
-        sessions.append({"profile": profile, "drive": drive, "extra": dict(extra or {})})
+    async def fake_run_session(config, *, profile=None, drive=None, extra=None, switch_profiles=True):
+        sessions.append(
+            {"profile": profile, "drive": drive, "extra": dict(extra or {}), "switch_profiles": switch_profiles}
+        )
 
     monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)
     monkeypatch.setattr(agent_cli.registry, "plugin_names", lambda name, found=None: ["shadowed"])
@@ -879,6 +881,7 @@ async def test_chat_runs_one_session_with_every_model_adapter_injected(coco_home
     session = sessions[0]
     assert session["profile"] == "agent"
     assert session["drive"] is not None
+    assert session["switch_profiles"] is False, "the terminal CLI keeps the restart path"
     assert {"adapter", "ui:ChatUI"} <= set(session["extra"])
     assert "shadowed" not in session["extra"], "the profile's own adapter is not re-added"
     assert "unrelated" not in session["extra"], "only Model adapters are injected"
@@ -896,7 +899,7 @@ async def test_the_agent_injects_only_the_front_not_a_panel_plugin(coco_home, mo
     installed = {"adapter": entry("adapter", Adapter)}
     sessions: list[dict[str, Any]] = []
 
-    async def fake_run_session(config, *, profile=None, drive=None, extra=None):
+    async def fake_run_session(config, *, profile=None, drive=None, extra=None, switch_profiles=True):
         sessions.append({"extra": dict(extra or {})})
 
     monkeypatch.setattr(agent_cli.discovery, "plugins", lambda: installed)

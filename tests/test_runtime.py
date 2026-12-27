@@ -601,6 +601,20 @@ async def test_ctx_switch_profile_replans_and_restores_on_setup_failure(tmp_path
     ]
 
 
+async def test_run_session_can_run_without_in_place_profile_switching():
+    """The terminal CLI disables the in-place switcher so a profile choice
+    keeps its own restart path."""
+    seen: list[bool] = []
+
+    async def drive(ctx):
+        seen.append(ctx.can_switch_profile())
+        with pytest.raises(ContractViolation, match="not hosted by a runtime"):
+            await ctx.switch_profile("default")
+
+    await run_session(AppConfig(), drive=drive, switch_profiles=False)
+    assert seen == [False]
+
+
 # --- bounds that must not be defeatable --------------------------------------
 
 

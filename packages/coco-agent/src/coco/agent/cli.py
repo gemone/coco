@@ -26,6 +26,7 @@ from coco.agent.chatui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_l
 from coco.agent.front import FrontHost
 from coco.api import ReviewGuard, Sessions
 from coco.api.config import AppConfig
+from coco.api.context import Context
 from coco.api.errors import (
     AUTH,
     BILLING,
@@ -356,6 +357,7 @@ async def _run(
             final_only=final_only,
             resume_latest=resume_latest,
         ),
+        switch_profiles=False,
     )
 
 
@@ -487,6 +489,30 @@ def _resume_notice(store: Sessions, session: Session) -> str:
     return f"resumed {session.id} — {title}" if title else f"resumed {session.id}"
 
 
+def _command_table(ctx: Context) -> dict[str, Any]:
+    """The plugin-contributed commands, keyed by name, read from the hook now."""
+    caller = getattr(ctx.hook, "commands", None)
+    return {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
+
+
+def _resolve_services(
+    ctx: Context, *, ephemeral: bool, strict_loop: bool = False
+) -> tuple[DriverChannel, Loop | None, Sessions | None, ReviewGuard | None, dict[str, Any]]:
+    """The per-profile services the drive uses, resolved from the context now.
+
+    An in-place profile switch may replace or remove any plugin behind them;
+    resolving afresh after a switch keeps the drive off disposed instances.
+    ``strict_loop`` keeps the startup contract: a profile with no agent loop
+    fails assembly of the drive with ``CapabilityNotFound``.
+    """
+    channel = ctx.try_select(DriverChannel)
+    console = channel if channel is not None else cast(DriverChannel, ctx.select(ResourceFront))
+    loop = ctx.select(Loop) if strict_loop else ctx.try_select(Loop)
+    store = None if ephemeral else ctx.try_select(Sessions)
+    guard = ctx.try_select(ReviewGuard)
+    return console, loop, store, guard, _command_table(ctx)
+
+
 def _context_reminder(
     console: DriverChannel, choice: ModelChoice | None, session: Session, reminded: bool
 ) -> bool:
@@ -550,23 +576,22 @@ async def _drive(
     reports once per crossing, so long chats know when to run ``/compact``.
     An assembly without the plugin runs the same loop with a fresh session and
     nothing persisted.
+
+    A hosted runtime can switch profiles in place while the drive is
+    suspended on ``receive``; every line re-resolves the per-profile services
+    so a removed or replaced plugin (loop, sessions store, review guard,
+    commands) is never used after its disposal.
     """
-    channel = ctx.try_select(DriverChannel)
-    console = channel if channel is not None else cast(DriverChannel, ctx.select(ResourceFront))
-    loop = ctx.select(Loop)
-    # ``--ephemeral``: the conversation lives in this process only. Passing no
-    # store is exactly the assembly-without-sessions path the drive already
-    # handles -- no begin, no resume, no turn_done.
-    store = None if ephemeral else ctx.try_select(Sessions)
-    guard = ctx.try_select(ReviewGuard)
+    console, initial_loop, store, guard, commands = _resolve_services(
+        ctx, ephemeral=ephemeral, strict_loop=True
+    )
+    loop: Loop | None = initial_loop
     console.set_review(guard is not None and guard.enabled)
     if final_only and isinstance(console, LineUI):
         # ``--final-only``: stdout holds the authoritative per-turn reply
         # alone. The assembly constructs the plugin bare, so the drive carries
         # the CLI flag the last step.
         console.final_only = True
-    caller = getattr(ctx.hook, "commands", None)
-    commands = {c.name: c for batch in (caller() or ()) for c in batch} if caller else {}
 
     session = _open_session(
         store, console, new=new, resume=resume, resume_latest=resume_latest
@@ -614,10 +639,42 @@ async def _drive(
         console.set_model(selection)
     _set_usage_context(loop, session.id, choice)
     reminded = _context_reminder(console, choice, session, False)
+
+    async def refresh() -> None:
+        """Re-resolve the per-profile services after a possible switch."""
+        nonlocal console, loop, store, guard, commands
+        fresh_console, fresh_loop, fresh_store, fresh_guard, fresh_commands = (
+            _resolve_services(ctx, ephemeral=ephemeral)
+        )
+        if fresh_console is not console:
+            console = fresh_console
+            if final_only and isinstance(console, LineUI):
+                console.final_only = True
+        loop = fresh_loop
+        commands = fresh_commands
+        if fresh_guard is not guard:
+            guard = fresh_guard
+            console.set_review(guard is not None and guard.enabled)
+        if fresh_store is not store:
+            store = fresh_store
+            if store is not None:
+                try:
+                    store.begin(session)
+                except (CocoError, OSError) as exc:
+                    console.report(f"cannot open the sessions store: {exc}")
+                else:
+                    _bind_session_scope(session, ctx)
+                    await ctx.set_resource_session(session.id)
+        _set_usage_context(loop, session.id, choice)
+
     while True:
         line = await console.receive()
         if line is None:  # EOF
             break
+        # A hosted runtime may switch profiles while the drive waits on the
+        # front; re-resolve its services so a removed or replaced plugin is
+        # never called after disposal.
+        await refresh()
         text = line.strip()
         if not text:
             continue
@@ -674,6 +731,20 @@ async def _drive(
                     registry.profile(args, files)
                 except CocoError as exc:
                     console.report(f"({exc})")
+                    continue
+                if ctx.can_switch_profile():
+                    try:
+                        await ctx.switch_profile(args)
+                    except (CocoError, OSError) as exc:
+                        console.report(f"({exc})")
+                        continue
+                    try:
+                        _remember_profile(args)
+                    except (CocoError, OSError) as exc:
+                        console.report(f"(cannot save profile: {exc})")
+                        continue
+                    await refresh()
+                    console.report(f"switched to profile {args!r}")
                     continue
                 try:
                     _remember_profile(args)
@@ -892,6 +963,9 @@ async def _drive(
             )
             console.report(f"unknown command /{name}; commands: {available}")
             continue
+        if loop is None:
+            console.report("no agent loop in this profile")
+            continue
         if choice is None:
             if selection is None:
                 console.report(
@@ -961,9 +1035,11 @@ def _choice_context_window(choice: ModelChoice | None) -> int:
 
 
 def _set_usage_context(
-    loop: Loop, session_id: str, choice: ModelChoice | None
+    loop: Loop | None, session_id: str, choice: ModelChoice | None
 ) -> None:
     """Tell the loop's usage projection the active model's context window."""
+    if loop is None:
+        return
     setter = getattr(loop, "set_usage_context", None)
     if callable(setter):
         with contextlib.suppress(Exception):

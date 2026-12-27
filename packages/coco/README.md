@@ -16,4 +16,6 @@ the process: a driver calls `await ctx.switch_profile(name)` (or a host uses
 `Assembler.switch_plan` directly). Plugins shared by both profiles keep their
 instance and state, removed plugins are torn down, added ones are set up in the
 new resolved order, and planning or setup failures leave or restore the
-previous profile.
+previous profile. `run_session(..., switch_profiles=False)` leaves the switcher
+unbound so a caller that restarts the process (the terminal CLI) keeps its own
+restart path.

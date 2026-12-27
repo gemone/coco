@@ -274,6 +274,138 @@ async def test_local_runtime_profile_select_switches_in_place(tmp_path, coco_hom
         await host.close()
 
 
+async def _select_profile(port: Any, name: str) -> Any:
+    resource = await _wait_for_profile(port.resources, name)
+    return await port.apply_resource_intent(
+        ResourceIntent(
+            op="action",
+            kind=resource.kind,
+            namespace=resource.metadata.namespace,
+            name=resource.metadata.name,
+            action="select",
+        )
+    )
+
+
+async def test_local_runtime_profile_select_rebinds_drive_services(
+    tmp_path, coco_home, monkeypatch
+):
+    data = tmp_path / "data"
+    monkeypatch.setenv("COCO_DATA_HOME", str(data))
+    write_yaml(config_file(), _config().plugin_config)
+    views: list[CapturingView] = []
+
+    def factory(ref: Any, port: Any) -> RuntimeView:
+        view = CapturingView(ref, port)
+        views.append(view)
+        return cast(RuntimeView, view)
+
+    profiles = coco_home / "profiles"
+    profiles.mkdir()
+    (profiles / "no-sessions.yaml").write_text(
+        "plugins: [tools, agent-loop, compaction, clock, context, auto-review, "
+        "agent-echo, agent-commands, trace]\n",
+        encoding="utf-8",
+    )
+    (profiles / "no-loop.yaml").write_text(
+        "plugins: [sessions, clock, context, agent-echo]\n", encoding="utf-8"
+    )
+    request = AssemblyRequest(
+        profile="echo",
+        project=ProjectRef(key="project", root=tmp_path, name="project"),
+        config=_config(),
+        runtime_id="switch-services",
+    )
+    host = LocalRuntimeHost(factory)
+    port = await host.create(request)
+    try:
+        await port.start()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            files = list((data / "sessions" / "sessions").glob("*.jsonl"))
+            if files and files[0].read_text(encoding="utf-8") and (
+                ("set_review", (True,)) in views[0].calls
+            ):
+                break
+            await anyio.sleep(0.05)
+        else:
+            raise AssertionError(f"drive did not start; calls={views[0].calls!r}")
+        [session_file] = files
+
+        await port.send("/model local/fast")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if ("show_model", ("local/fast",)) in views[0].calls:
+                break
+            await anyio.sleep(0.05)
+        else:
+            raise AssertionError(f"model not selected; calls={views[0].calls!r}")
+        before = session_file.read_text(encoding="utf-8")
+
+        assert (await _select_profile(port, "no-sessions")).ok
+        await port.send("/sessions")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if any(
+                name == "show_notice"
+                and args
+                and "sessions plugin is not in this profile" in str(args[0])
+                for name, args in views[0].calls
+            ):
+                break
+            await anyio.sleep(0.05)
+        else:
+            raise AssertionError(f"no notice; calls={views[0].calls!r}")
+        await port.send("no session")
+        args = await _wait_for(views[0], "finish_assistant")
+        assert args and "echo: no session" in str(args[0])
+        assert session_file.read_text(encoding="utf-8") == before, (
+            "a turn after the sessions plugin was removed must not land on the disposed store"
+        )
+
+        assert (await _select_profile(port, "echo")).ok
+        await port.send("persisted again")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            replies = [
+                payload for name, payload in views[0].calls if name == "finish_assistant"
+            ]
+            if any("persisted again" in str(item) for item in replies):
+                break
+            await anyio.sleep(0.05)
+        else:
+            raise AssertionError("the switched-back store did not answer")
+        assert "persisted again" in session_file.read_text(encoding="utf-8"), (
+            "a new sessions store after switching back must land the turn"
+        )
+
+        reply = await _select_profile(port, "no-loop")
+        assert reply.ok and reply.result["restart"] is False
+        await port.send("/tools")
+        await port.send("no loop")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if any(
+                name == "show_notice"
+                and args
+                and "no agent loop in this profile" in str(args[0])
+                for name, args in views[0].calls
+            ):
+                break
+            await anyio.sleep(0.05)
+        else:
+            raise AssertionError(f"no loop notice; calls={views[0].calls!r}")
+        assert any(
+            name == "show_notice" and args and "unknown command /tools" in str(args[0])
+            for name, args in views[0].calls
+        ), "the removed commands plugin must not answer /tools"
+        assert ("set_review", (False,)) in views[0].calls
+        assert port.state == "idle"
+    finally:
+        await port.close()
+        await host.close()
+
+
 async def test_process_runtime_host_starts_the_daemon(tmp_path, coco_home):
     write_yaml(config_file(), _config().plugin_config)
     views: list[CapturingView] = []
