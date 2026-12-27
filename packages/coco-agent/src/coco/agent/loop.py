@@ -2327,7 +2327,12 @@ class AgentLoop(Plugin, Loop):
         if window <= 0 or self._session_context_caller(ctx) is None:
             return
         budget = max(0, window - self._session_reserve(ctx))
-        if estimate_prompt_tokens(session.messages) <= budget:
+        if (
+            estimate_prompt_tokens(
+                session.messages, anchor_from=session.usage_anchor_from
+            )
+            <= budget
+        ):
             return
         try:
             await self._fold_context(
@@ -2379,11 +2384,13 @@ class AgentLoop(Plugin, Loop):
         The implementations are awaited one at a time in pluggy's delivery
         order; the first non-``None`` list wins and every later coroutine is
         closed so none is left un-awaited. ``None`` means every
-        implementation declined. A fold replaces ``session.messages``, lands
-        a compact line through the assembled ``Sessions`` store (best-effort:
-        a refusing store is reported and the in-memory ledger stays folded),
-        emits the ``NOTICE`` event, and returns the folded list. A failure
-        from an implementation propagates to the caller.
+        implementation declined. A fold replaces ``session.messages`` and
+        excludes its messages from anchoring the prompt estimate (the kept
+        tail still carries the usage of calls made over the pre-fold ledger),
+        lands a compact line through the assembled ``Sessions`` store
+        (best-effort: a refusing store is reported and the in-memory ledger
+        stays folded), emits the ``NOTICE`` event, and returns the folded
+        list. A failure from an implementation propagates to the caller.
         """
         caller = self._session_context_caller(ctx)
         if caller is None:
@@ -2410,7 +2417,7 @@ class AgentLoop(Plugin, Loop):
                 leftover.close()
         if folded is None:
             return None
-        session.messages[:] = folded
+        session.apply_fold(folded)
         self._persist_compact(ctx, session)
         self._emit_compaction_notice(ctx, trigger, before, len(folded))
         return folded

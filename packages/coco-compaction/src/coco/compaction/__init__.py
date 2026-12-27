@@ -172,7 +172,9 @@ class Compaction(Plugin):
         the fold time, carrying the fold's thinking in ``reasoning``. A fold
         after an earlier fold feeds the earlier summary in as conversation
         input, so accumulated state survives repeated folds. The trailing
-        turns are the very same ``Message`` structs, verbatim.
+        turns are the very same ``Message`` structs, verbatim; the caller
+        excludes them from anchoring a prompt estimate because their usage
+        describes the pre-fold prompt.
 
         The summarizing call is awaited directly -- the hook's own task, no
         worker thread -- with the coalescing sink as ``on_delta``: the summary
@@ -233,7 +235,8 @@ class Compaction(Plugin):
             folded = [summary, *messages[cut:]]
             # Content-only: a kept-tail reply still carries the usage of its
             # pre-fold call, and that stale anchor would read as the old
-            # prompt size and always overshoot the budget.
+            # prompt size and always overshoot the budget. The caller records
+            # the fold boundary on the session the same way.
             if estimate_prompt_tokens(folded, anchored=False) <= limit:
                 return folded
         return folded

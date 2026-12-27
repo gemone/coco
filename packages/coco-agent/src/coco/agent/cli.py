@@ -441,18 +441,21 @@ def _context_reminder(
 
     The estimate is the conversation's prompt tokens
     (:func:`coco.api.models.estimate_prompt_tokens` -- anchored to the latest
-    provider-reported usage, calibrated from content otherwise) against the
-    current choice's ``meta.context_window`` -- the same free-form metadata the
-    model catalogue never sends to an API, and the same token estimate the
-    loop's automatic fold trigger uses. No window configured means silent; back
-    below the line re-arms the report, so a fold (``/compact``) makes the next
-    crossing speak again. Returns whether the crossing has been reported, the
-    state the drive carries between checks.
+    provider-reported usage reported since the last fold, calibrated from
+    content otherwise) against the current choice's ``meta.context_window``
+    -- the same free-form metadata the model catalogue never sends to an API,
+    and the same token estimate the loop's automatic fold trigger uses. No
+    window configured means silent; back below the line re-arms the report, so
+    a fold (``/compact``) makes the next crossing speak again. Returns whether
+    the crossing has been reported, the state the drive carries between
+    checks.
     """
     window = choice.meta.get("context_window") if choice is not None else None
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
         return reminded
-    estimate = estimate_prompt_tokens(session.messages)
+    estimate = estimate_prompt_tokens(
+        session.messages, anchor_from=session.usage_anchor_from
+    )
     if estimate <= 0.7 * window:
         return False  # back below the line: the next crossing reports again
     if reminded:
@@ -763,7 +766,7 @@ async def _drive(
                     console.report("nothing folded")
                     continue
                 before = len(session.messages)
-                session.messages[:] = folded
+                session.apply_fold(folded)
                 try:
                     store.turn_done(session, compact=True)
                 except (CocoError, OSError) as exc:

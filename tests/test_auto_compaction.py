@@ -24,6 +24,7 @@ from coco.api.models import Event, EventKind, Message
 from coco.api.plugin import Plugin
 from coco.api.provider import ModelSpec
 from coco.sessions import SessionStore
+from msgspec.structs import replace
 from test_agent import ScriptedModel, TurnOutcome, scripted_turn
 
 pytestmark = pytest.mark.anyio
@@ -435,3 +436,57 @@ async def test_the_shipped_strategy_leaves_short_conversations_alone() -> None:
     assert outcome.failure is None
     assert len(ScriptedModel.messages_seen) == 1, "no summarizing call"
     assert _notices(outcome) == []
+
+
+async def test_a_fold_does_not_anchor_the_next_pressure_check_on_kept_tail_usage() -> None:
+    """A kept-tail reply still carries the usage of its pre-fold call. After
+    the fold its ledger fits the budget content-only, so the pre-call check
+    between tool rounds must read the folded ledger the same way instead of
+    re-anchoring on that pre-fold size and folding a second time."""
+    from coco.api.models import ToolCall
+    from coco.compaction import Compaction
+
+    old = [Message.human(f"old {i} " + "x" * 200) for i in range(3)]
+    recent_reply = replace(
+        Message.agent("recent answer"),
+        usage={"input_tokens": 5000, "output_tokens": 20},
+    )
+    tool_reply = Message.agent(
+        "", tool_calls=(ToolCall(id="t1", name="read_thing", arguments="{}"),)
+    )
+
+    outcome = await scripted_turn(
+        Message.agent("summary body"),
+        tool_reply,
+        Message.agent("done"),
+        session_messages=[*old, Message.human("recent question"), recent_reply],
+        context_window=2000,
+        plugin_config={"compaction": {"auto": True, "reserve_tokens": 500, "keep_turns": 2}},
+        extra_plugins={"compaction": Compaction},
+    )
+
+    assert outcome.failure is None
+    summarizing = [
+        m
+        for m in ScriptedModel.messages_seen
+        if m and m[-1].text.startswith("Summarize")
+    ]
+    assert len(summarizing) == 1, "one summarizing call, not a second fold after the first"
+    notices = _notices(outcome)
+    assert len(notices) == 1
+    assert notices[0].detail is not None
+    assert notices[0].detail["trigger"] == TRIGGER_PRESSURE
+    assert len(ScriptedModel.messages_seen) == 3, "one summary call, two main calls"
+    # The kept tail keeps its usage as audit data; the fold boundary excludes
+    # it from anchoring the estimate, and the first reply appended after the
+    # fold is where anchoring resumes.
+    kept = next(m for m in outcome.session.messages if m.text == "recent answer")
+    assert kept.usage == {"input_tokens": 5000, "output_tokens": 20}
+    first_after_fold = next(
+        index
+        for index, message in enumerate(outcome.session.messages)
+        if message.timestamp is not None and message.role == "assistant"
+    )
+    assert outcome.session.usage_anchor_from == first_after_fold
+    assert outcome.session.messages[first_after_fold].tool_calls
+    assert outcome.session.messages[-1].text == "done"

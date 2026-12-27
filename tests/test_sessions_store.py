@@ -1172,6 +1172,55 @@ async def test_a_compact_landing_splits_reasoning_too(data_home):
     assert [entry["text"] for entry in sidecar] == ["first", "folded"]
 
 
+async def test_a_loaded_compact_landing_excludes_its_usage_from_anchoring(data_home):
+    """A compact landing re-lands the list after a fold: the usage kept on
+    its messages is still persisted and loaded as audit data, but only
+    messages appended on later turn lines can anchor a prompt estimate."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    session.append(replace(Message.agent("reply"), usage={"input_tokens": 5000, "output_tokens": 9}))
+    store.turn_done(session)
+
+    folded = Session(
+        id=session.id,
+        messages=[
+            Message.human("summary"),
+            replace(Message.agent("kept"), usage={"input_tokens": 4000, "output_tokens": 9}),
+        ],
+    )
+    store.turn_done(folded, compact=True)
+
+    loaded = store.load(session.id)
+    assert loaded.usage_anchor_from == 2, "both compact-landed messages predate the fold"
+    assert loaded.messages[1].usage == {"input_tokens": 4000, "output_tokens": 9}
+
+    loaded.append(
+        replace(Message.agent("fresh"), usage={"input_tokens": 300, "output_tokens": 4})
+    )
+    store.turn_done(loaded)
+
+    resumed = store.load(session.id)
+    assert resumed.usage_anchor_from == 2, "the turn line's message can anchor"
+    assert resumed.messages[-1].usage == {"input_tokens": 300, "output_tokens": 4}
+
+
+async def test_a_turn_only_session_anchors_from_the_start(data_home):
+    """Without a compact landing every loaded message can anchor."""
+    store = await store_for()
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    session.append(replace(Message.agent("reply"), usage={"input_tokens": 50, "output_tokens": 9}))
+    store.turn_done(session)
+
+    loaded = store.load(session.id)
+    assert loaded.usage_anchor_from == 0
+    assert loaded.messages[-1].usage == {"input_tokens": 50, "output_tokens": 9}
+
+
 async def test_dropping_a_session_removes_its_reasoning_sidecar(data_home):
     store = await store_for()
     session = Session(id="cli")

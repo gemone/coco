@@ -294,11 +294,15 @@ the core never imports.
 - Automatic compaction lives in the loop. Before every model call (the first
   call of a turn and between tool rounds) the loop estimates the prompt in
   tokens (`coco.api.models.estimate_prompt_tokens`, anchored on reported
-  usage and calibrated from content otherwise). When the model declares
+  usage and calibrated from content otherwise; a usage anchor counts only
+  when the message sits at or past the session's `usage_anchor_from`, so
+  usage carried by messages a fold kept never anchors the estimate). When the
+  model declares
   `context_window` and the estimate crosses `context_window - reserve` (the
   reserve asked for through `SessionSpec.session_reserve`, 0 when none is),
   it consults `session_context` with trigger `pressure` and that threshold as
-  the budget; a returned fold replaces the ledger, lands a compact line
+  the budget; a returned fold replaces the ledger, excludes the folded
+  messages from anchoring the estimate, lands a compact line
   through the `Sessions` store, emits a `NOTICE` event and is what the call
   sends. When a provider call fails with `context_overflow`, the loop consults
   the hook once with trigger `overflow` and retries the call once on the
@@ -317,7 +321,9 @@ the core never imports.
   `folded N -> M messages`, lands a compact line through the store, and
   replays the folded transcript on the front. After each turn, and once at
   startup, the drive estimates the conversation's prompt tokens
-  (`estimate_prompt_tokens`) against the selection's `meta.context_window`
+  (`estimate_prompt_tokens`, with the same `usage_anchor_from` rule: a loaded
+  session anchors only on messages appended after its last compact line)
+  against the selection's `meta.context_window`
   and reports once per crossing -- `context ~N% of window — consider
   /compact`; no metadata, no reminder.
 - Slash commands: the TUI handles `/quit` locally and opens kind overlays for

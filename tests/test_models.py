@@ -207,3 +207,64 @@ def test_the_content_only_estimate_ignores_recorded_usage():
     assert estimate_prompt_tokens(messages, anchored=False) == (
         estimate_message_tokens(messages[0]) + estimate_message_tokens(messages[1])
     )
+
+
+def test_anchor_from_excludes_earlier_messages_as_anchors():
+    """Messages before ``anchor_from`` cannot anchor the estimate: after a
+    fold they still carry the pre-fold prompt size, while a reply appended
+    later anchors normally."""
+    kept = msgspec.structs.replace(
+        Message.agent("kept tail"),
+        usage={"input_tokens": 5000, "output_tokens": 3},
+    )
+    kept_i = estimate_message_tokens(kept)
+    question = Message.human("next question")
+    question_i = estimate_message_tokens(question)
+
+    # Everything is before the boundary: content only.
+    messages = [Message.human("hi"), kept, question]
+    assert estimate_prompt_tokens(messages, anchor_from=len(messages)) == (
+        estimate_message_tokens(messages[0]) + kept_i + question_i
+    )
+
+    # A fresh reply past the boundary anchors, and the kept tail is only
+    # content-estimated before it.
+    fresh = msgspec.structs.replace(
+        Message.agent("fresh"),
+        usage={"input_tokens": 120, "output_tokens": 5},
+    )
+    later = [Message.human("hi"), kept, question, fresh, Message.human("again")]
+    assert estimate_prompt_tokens(later, anchor_from=2) == (
+        120
+        + estimate_message_tokens(fresh)
+        + estimate_message_tokens(later[-1])
+    )
+
+
+def test_apply_fold_moves_the_anchor_boundary_and_keeps_usage():
+    """``Session.apply_fold`` replaces the ledger and excludes the folded
+    messages from anchoring; usage stays on them as audit data, and messages
+    appended after the fold anchor again."""
+    kept = msgspec.structs.replace(
+        Message.agent("kept"),
+        usage={"input_tokens": 5000, "output_tokens": 3},
+    )
+    session = Session(id="s", messages=[Message.human("old"), kept])
+    assert estimate_prompt_tokens(session.messages, anchor_from=session.usage_anchor_from) > 5000
+
+    session.apply_fold([Message.human("summary"), kept])
+    assert session.usage_anchor_from == 2
+    assert session.messages[1].usage == {"input_tokens": 5000, "output_tokens": 3}
+    assert estimate_prompt_tokens(
+        session.messages, anchor_from=session.usage_anchor_from
+    ) == sum(estimate_message_tokens(m) for m in session.messages)
+
+    session.append(
+        msgspec.structs.replace(
+            Message.agent("fresh"), usage={"input_tokens": 40, "output_tokens": 2}
+        )
+    )
+    assert estimate_prompt_tokens(
+        session.messages, anchor_from=session.usage_anchor_from
+    ) == 40 + estimate_message_tokens(session.messages[-1])
+    assert session.fork().usage_anchor_from == 2

@@ -417,13 +417,14 @@ async def test_a_budget_fold_ignores_stale_usage_on_the_kept_tail() -> None:
     assert out[1:] == [old[3], recent_user, recent_reply]
     assert recent_reply in out[1:], "the usage-carrying kept reply survives the fold"
     assert len(model.calls) == 1, "no second summarizing call for the whole conversation"
-    # The anchored estimate still carries the stale pre-fold prompt size; the
-    # content-only check is what fits the budget.
+    # The raw anchored estimate still carries the stale pre-fold prompt size;
+    # the content-only check is what fits the budget. Callers applying the
+    # fold through ``Session.apply_fold`` record the boundary that excludes it.
     from coco.api.models import estimate_prompt_tokens
 
     assert estimate_prompt_tokens(out) > 1000
     assert estimate_prompt_tokens(out, anchored=False) <= 1000
-
+    assert estimate_prompt_tokens(out, anchor_from=len(out)) <= 1000
 
 async def test_repeated_fold_feeds_the_earlier_summary_back_in() -> None:
     """A fold after an earlier fold keeps the prior summary as input: the

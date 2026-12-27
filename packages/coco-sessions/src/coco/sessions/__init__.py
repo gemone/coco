@@ -419,8 +419,10 @@ def _messages(
 class _Fold(NamedTuple):
     """One file folded: the conversation's messages, the stamp of the last
     turn or compact line, the decodable line count, optional project/model
-    metadata carried by the latest conversation line, and an optional title
-    override landed by a rename."""
+    metadata carried by the latest conversation line, an optional title
+    override landed by a rename, and the first index whose usage can anchor a
+    prompt estimate -- the length of the last compact line's payload, since
+    those messages were already on the ledger that line folded."""
 
     messages: list[Message]
     updated: str | None
@@ -429,6 +431,7 @@ class _Fold(NamedTuple):
     cwd: str = ""
     model: str = ""
     title: str = ""
+    usage_anchor_from: int = 0
 
 
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
@@ -463,6 +466,7 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
     cwd = ""
     model = ""
     title = ""
+    usage_anchor_from = 0
     # The asset directory is keyed by the file's stem, so a renamed transcript
     # looks for assets under its new name and degrades the images it cannot
     # find -- the "filename is the id" rule, applied to its sidecar directory.
@@ -476,6 +480,10 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
             )
         elif kind == "compact":
             messages = _messages(line.get("messages"), assets_dir, resolve_assets=resolve_assets)
+            # A compact landing re-lands the list after a fold: every message
+            # in it predates that fold, so its usage cannot anchor a later
+            # estimate. Messages on turn lines after it can.
+            usage_anchor_from = len(messages)
         elif kind == "title":
             raw_title = line.get("title")
             if isinstance(raw_title, str) and raw_title:
@@ -493,7 +501,9 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
                 cwd = raw_cwd
             if isinstance(raw_model, str):
                 model = raw_model
-    return _Fold(messages, updated, lines, project, cwd, model, title)
+    return _Fold(
+        messages, updated, lines, project, cwd, model, title, usage_anchor_from
+    )
 
 
 def _append(path: Path, line: dict[str, Any]) -> None:
@@ -806,6 +816,7 @@ class SessionStore(Plugin):
             project=source.project,
             cwd=source.cwd,
             model=source.model,
+            usage_anchor_from=source.usage_anchor_from,
         )
         self.begin(forked)
         self.turn_done(forked)
@@ -821,6 +832,7 @@ class SessionStore(Plugin):
         landed before goes into the file.
         """
         target.messages[:] = list(source.messages)
+        target.usage_anchor_from = source.usage_anchor_from
         self.turn_done(target)
 
     def drop(self, session_id: str) -> None:
@@ -1031,6 +1043,7 @@ class SessionStore(Plugin):
             project=fold.project,
             cwd=fold.cwd,
             model=fold.model,
+            usage_anchor_from=fold.usage_anchor_from,
         )
 
     def _new_id(self) -> str:
