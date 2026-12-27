@@ -36,9 +36,11 @@ compaction:
 ```
 
 `keep_turns` is the number of user turns kept verbatim after the summary;
-the default is 2, and the value is at least 0 (0 folds everything). A
-negative or non-numeric value is a configuration error naming the field, and
-a conversation holding at most `keep_turns` turns is never folded by a manual
+the default is 2, and the value is at least 0 (0 folds everything). A turn
+begins at a user message with human provenance and runs up to the next;
+registered context messages and earlier summaries are not turns. A negative or
+non-numeric value is a configuration error naming the field, and a
+conversation holding at most `keep_turns` turns is never folded by a manual
 `/compact`.
 
 `auto` (default false) enables automatic folding: the shipped strategy answers

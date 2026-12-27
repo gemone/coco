@@ -66,29 +66,15 @@ _FOLD_RETRIES = 2
 _FOLD_BASE_SECONDS = 2.0
 
 
-def _is_summary(message: Message) -> bool:
-    """Whether ``message`` is an earlier fold's summary, not an operator turn.
-
-    The summary rides as a user-role message under ``_SUMMARY_PREFIX`` with
-    ``AGENT`` provenance; it is conversation input to be folded into the next
-    summary, never one of the ``keep_turns`` kept verbatim or counted as a
-    turn.
-    """
-    return (
-        message.role == "user"
-        and message.provenance is Provenance.AGENT
-        and message.text.startswith(_SUMMARY_PREFIX)
-    )
-
-
 class CompactionConfig(Section, frozen=True):
     """The ``compaction`` section.
 
     ``keep_turns`` is the number of user turns kept verbatim after the
-    summary (at least 0; default 2). A turn is every message from one user
-    message up to the next; a conversation holding at most ``keep_turns``
-    turns is never folded by a manual ``/compact``, and ``0`` folds the whole
-    conversation, so the summary alone precedes the reply.
+    summary (at least 0; default 2). A turn begins at a user message with
+    human provenance and runs up to the next; registered context messages and
+    earlier summaries are not turns. A conversation holding at most
+    ``keep_turns`` turns is never folded by a manual ``/compact``, and ``0``
+    folds the whole conversation, so the summary alone precedes the reply.
 
     ``auto`` (default false) enables automatic folding: the loop's pre-call
     ``pressure`` trigger and its ``overflow`` recovery both ask this strategy,
@@ -149,11 +135,12 @@ class Compaction(Plugin):
     ) -> list[Message] | None:
         """Fold old turns into one summary, budget-aware for automatic folds.
 
-        A turn is every message from one user message up to the next. For the
-        ``manual`` trigger (``/compact``) the fold keeps the last
-        ``keep_turns`` turns verbatim, ignores ``budget``, and declines when
-        the conversation holds at most ``keep_turns`` turns -- the behavior
-        the hook has always had.
+        A turn begins at a user message with human provenance and runs up to
+        the next; registered context messages and earlier summaries are not
+        turns. For the ``manual`` trigger (``/compact``) the fold keeps the
+        last ``keep_turns`` turns verbatim, ignores ``budget``, and declines
+        when the conversation holds at most ``keep_turns`` turns -- the
+        behavior the hook has always had.
 
         The ``pressure`` and ``overflow`` triggers fold only while ``auto`` is
         on. With a ``budget`` -- the prompt-token ceiling the folded list must
@@ -210,7 +197,7 @@ class Compaction(Plugin):
         starts = [
             i
             for i, m in enumerate(messages)
-            if m.role == "user" and not _is_summary(m)
+            if m.role == "user" and m.provenance is Provenance.HUMAN
         ]
         if limit is None:
             if len(starts) <= keep:
