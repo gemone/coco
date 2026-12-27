@@ -2916,6 +2916,29 @@ class ParkTools(ToolPlugin):
         return [ParkTools.parked, ParkTools.healthy]
 
 
+class EchoArgTool(ThingTool):
+    """Echoes its ``v`` argument, so calls sharing an id stay distinguishable
+    in the ledger."""
+
+    name = "echo_arg"
+    description = "echoes its argument"
+    ran_with: ClassVar[list[dict[str, Any]]] = []
+
+    async def run(self, arguments: Mapping[str, Any]) -> str:
+        type(self).ran_with.append(dict(arguments))
+        return f"echoed {arguments.get('v')}"
+
+
+class EchoTools(ToolPlugin):
+    """Contributes the argument-echoing stub."""
+
+    echo_arg = EchoArgTool()
+
+    @hookimpl
+    def tools(self) -> list[Tool]:
+        return [EchoTools.echo_arg]
+
+
 @dataclass
 class TurnOutcome:
     """What one scripted turn produced. A raised exception is recorded rather
@@ -2966,6 +2989,7 @@ async def scripted_turn(
     ScriptedModel.messages_seen = []
     ThingTool.ran_with = []
     WriteTool.ran_with = []
+    EchoArgTool.ran_with = []
     StrictTool.ran_with = []
     CommandTool.ran_with = []
     ThingTool.raises = tool_raises
@@ -6311,9 +6335,121 @@ async def test_a_cancelled_batch_keeps_completed_results_and_fills_the_rest():
     assert [(e.kind, e.detail) for e in events if e.kind is EventKind.TURN_FINISHED] == [
         (EventKind.TURN_FINISHED, {"reply": ""})
     ], "the cancelled turn still closes the front's live state"
-    assert [(m.tool_call_id, m.content) for m in outcome.session.messages[2:4]] == [
-        ("t2", "the content"),
-        ("t1", "(turn interrupted)"),
+    assert [(m.role, m.tool_call_id, m.content) for m in outcome.session.messages[2:4]] == [
+        ("tool", "t2", "the content"),
+        ("tool", "t1", "(turn interrupted)"),
+    ]
+
+
+async def test_two_calls_sharing_an_id_keep_their_own_results_in_call_order():
+    """Two different-argument calls carrying the same wire id: each runs and
+    its own result lands as its own tool message, in call order, both still
+    carrying the wire id."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id="c1", name="echo_arg", arguments='{"v": 1}'),
+                ToolCall(id="c1", name="echo_arg", arguments='{"v": 2}'),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=EchoTools,
+    )
+
+    assert outcome.failure is None
+    assert [(m.role, m.tool_call_id, m.content) for m in outcome.session.messages[2:4]] == [
+        ("tool", "c1", "echoed 1"),
+        ("tool", "c1", "echoed 2"),
+    ]
+    assert sorted(d["v"] for d in EchoArgTool.ran_with) == [1, 2]
+    assert outcome.session.messages[-1].content == "done"
+
+
+async def test_a_cancelled_batch_with_shared_ids_keeps_distinct_results_and_fills_the_rest():
+    """Cancelling mid-batch when every call shares one id: the two completed
+    calls keep their distinct results in call order, and the parked call fills
+    with ``(turn interrupted)``."""
+    reply = Message.agent(
+        "",
+        tool_calls=(
+            ToolCall(id="c1", name="echo_arg", arguments='{"v": 1}'),
+            ToolCall(id="c1", name="echo_arg", arguments='{"v": 2}'),
+            ToolCall(id="c1", name="park_thing"),
+        ),
+    )
+    ScriptedModel.script = [reply, Message.agent("unreached")]
+    ScriptedModel.tools_seen = []
+    EchoArgTool.ran_with = []
+    ParkTool.ran_with = []
+    ParkTool.started = anyio.Event()
+    events: list[Event] = []
+
+    class Audit(Plugin):
+        provides = ()
+
+        async def setup(self, ctx):
+            async def handler(event: Event) -> None:
+                events.append(event)
+
+            ctx.subscribe(handler, name="audit")
+
+    found = {
+        "agent-loop": entry("agent-loop", AgentLoop),
+        "agent-audit": entry("agent-audit", Audit),
+        "park-tools": entry("park-tools", ParkTools),
+        "echo-tools": entry("echo-tools", EchoTools),
+    }
+    app = AppConfig()
+    plan = solve(list(found), found, app, "p")
+    outcome = TurnOutcome(Session(id="t"), events, None)
+    outcome.session.append(Message.human("hi"))
+    bus = EventBus()
+
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(Loop)
+        turn = partial(
+            loop.run_turn, ctx, outcome.session, model=ScriptedModel(), spec=ModelSpec(id="scripted")
+        )
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(turn)
+            await ParkTool.started.wait()
+            while len(EchoArgTool.ran_with) < 2:
+                await anyio.sleep(0)
+            tg.cancel_scope.cancel()
+        await bus.drain()
+
+    assert [(e.kind, e.detail) for e in events if e.kind is EventKind.TURN_FINISHED] == [
+        (EventKind.TURN_FINISHED, {"reply": ""})
+    ], "the cancelled turn still closes the front's live state"
+    assert [(m.tool_call_id, m.content) for m in outcome.session.messages[2:5]] == [
+        ("c1", "echoed 1"),
+        ("c1", "echoed 2"),
+        ("c1", "(turn interrupted)"),
+    ]
+
+
+def test_fill_answers_a_dangling_call_whose_id_matches_an_earlier_round():
+    """An id answered in an earlier round never marks a later call with the
+    same id answered: the dangling call fills with the reason."""
+    loop = AgentLoop()
+    session = Session(id="t")
+    session.append(Message.human("earlier"))
+    session.append(Message.agent("old", tool_calls=(ToolCall(id="call_1", name="read_thing"),)))
+    session.append(Message.tool("call_1", "old result"))
+    session.append(Message.human("new"))
+    session.append(Message.agent("again", tool_calls=(ToolCall(id="call_1", name="read_thing"),)))
+
+    loop._fill(session, "(turn interrupted)")
+
+    assert [(m.role, m.tool_call_id, m.content) for m in session.messages] == [
+        ("user", None, "earlier"),
+        ("assistant", None, "old"),
+        ("tool", "call_1", "old result"),
+        ("user", None, "new"),
+        ("assistant", None, "again"),
+        ("tool", "call_1", "(turn interrupted)"),
     ]
 
 

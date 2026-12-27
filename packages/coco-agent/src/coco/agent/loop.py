@@ -1109,16 +1109,16 @@ class _Plan:
 class _Batch:
     """One round's in-flight ledger state, shared between ``run_turn`` and the
     repair pass in its ``finally``. While a round runs, ``calls`` is the batch
-    in call order and ``results`` holds every landed text keyed by call id --
-    phase-1 refusals, dropped-call markers and executed results alike; once
+    in call order and ``results`` holds one slot per call in that same order
+    -- phase-1 refusals, dropped-call markers and executed results alike; once
     the round's ledger lands, both empty out, so the repair has nothing to
-    recover. A plain dict is safe: trio tasks are single-threaded, so no
+    recover. A plain list is safe: trio tasks are single-threaded, so no
     result write overlaps the repair.
     """
 
     def __init__(self) -> None:
         self.calls: tuple[ToolCall, ...] = ()
-        self.results: dict[str, str] = {}
+        self.results: list[str | None] = []
 
 
 class LoopConfig(Section, frozen=True):
@@ -2623,76 +2623,87 @@ class AgentLoop(Plugin, Loop):
         Phase 1 is strictly serial, so approvals and reviews never overlap:
         each refusal lands in the batch ledger right away, each approval yields
         a plan. Phase 2 runs the plans as task-group children; every child
-        emits its own started/finished events and lands its result keyed by
-        call id, and the group closes only once every child has stopped. When
-        it does, the batch lands in call order -- refusals and results
+        emits its own started/finished events and lands its result in its
+        call's slot, and the group closes only once every child has stopped.
+        When it does, the batch lands in call order -- refusals and results
         interleaved by the call's position, whoever finished first -- and the
         batch state empties, so the turn's repair pass later finds nothing in
         flight. Returns every call with its final result -- refusals included
         -- so the turn guard sees the round whole.
         """
         batch.calls = tuple(calls)
-        batch.results = {}
-        plans: list[_Plan] = []
+        batch.results = [None] * len(batch.calls)
+        plans: list[tuple[int, _Plan]] = []
         # The reply's containment, before any call resolves. A call past the
         # cap is dropped outright. An exact repeat of an earlier call -- same
         # name, same arguments -- never resolves or runs again: it reuses that
         # call's result, so a reply carrying one call a thousand times runs it
-        # once. ``firsts`` is the reply's first call per pair; ``reuses`` pairs
-        # each repeat with its original, in call order, their texts composed
-        # once the originals have landed.
+        # once. ``firsts`` maps each pair to its first call's position;
+        # ``reuses`` pairs each repeat position with its original's, in call
+        # order, their texts composed once the originals have landed.
         cap = self._reply_tool_calls
         dropped = max(len(calls) - cap, 0)
-        firsts: dict[tuple[str, str], ToolCall] = {}
-        reuses: list[tuple[ToolCall, ToolCall]] = []
+        firsts: dict[tuple[str, str], int] = {}
+        reuses: list[tuple[int, int]] = []
         for position, call in enumerate(batch.calls):
             resolved: str | _Plan
             if position >= cap:
                 resolved = _cap_exceeded(cap, dropped) if position == cap else _REPLY_CAP_DROPPED
-            elif (first := firsts.get((call.name, call.arguments))) is not None:
-                reuses.append((call, first))
+            elif (first_position := firsts.get((call.name, call.arguments))) is not None:
+                reuses.append((position, first_position))
                 continue
             else:
-                firsts[(call.name, call.arguments)] = call
+                firsts[(call.name, call.arguments)] = position
                 resolved = await self._resolve(ctx, session, call, tools, model, spec)
             if isinstance(resolved, str):
                 # A refusal -- or a dropped call's marker -- is still an event
                 # the front must show: the call happened, and the operator saw
                 # (or caused) its answer.
                 await self._settled(ctx, session, call, resolved, "denied")
-                batch.results[call.id] = _ledger_result(resolved, self._tool_result_chars)
+                batch.results[position] = _ledger_result(resolved, self._tool_result_chars)
             else:
-                plans.append(resolved)
+                plans.append((position, resolved))
         if plans:
             async with anyio.create_task_group() as tg:
-                for plan in plans:
-                    tg.start_soon(self._run_one, ctx, session, plan, batch.results)
-        for call, first in reuses:
+                for position, plan in plans:
+                    tg.start_soon(self._run_one, ctx, session, plan, position, batch.results)
+        for position, first_position in reuses:
             # The repeat's text is its original's result with the note
             # appended: what the model would have seen again, and why this is
             # a copy rather than a second run.
-            reused = f"{batch.results[first.id]}\n{_DUPLICATE_NOTE.format(id=first.id)}"
-            await self._settled(ctx, session, call, reused, "succeeded")
-            batch.results[call.id] = reused
-        for call in batch.calls:
-            result = msgspec.structs.replace(
-                Message.tool(call.id, batch.results[call.id]), timestamp=time.time()
+            first = batch.calls[first_position]
+            original = batch.results[first_position]
+            assert original is not None, "the original call's result has landed"
+            reused = f"{original}\n{_DUPLICATE_NOTE.format(id=first.id)}"
+            await self._settled(ctx, session, batch.calls[position], reused, "succeeded")
+            batch.results[position] = reused
+        landed: list[tuple[ToolCall, str]] = []
+        for call, result in zip(batch.calls, batch.results, strict=True):
+            assert result is not None, "every call in a delivered batch has a result"
+            session.append(
+                msgspec.structs.replace(
+                    Message.tool(call.id, result), timestamp=time.time()
+                )
             )
-            session.append(result)
-        landed = [(call, batch.results[call.id]) for call in batch.calls]
+            landed.append((call, result))
         batch.calls = ()
-        batch.results = {}
+        batch.results = []
         return landed
 
     async def _run_one(
-        self, ctx: Context, session: Session, plan: _Plan, results: dict[str, str]
+        self,
+        ctx: Context,
+        session: Session,
+        plan: _Plan,
+        position: int,
+        results: list[str | None],
     ) -> None:
         """One approved call as a task-group child: its events, its run, its
         result. The tool's exception becomes the result text, never an escape.
         After the run returns there is no further checkpoint, so cancellation
         cannot split the finish from the store: a TOOL_FINISHED always has its
-        result in ``results``. Single-threaded trio tasks make the shared dict
-        safe without locks."""
+        result in ``results``. Single-threaded trio tasks make the shared
+        slots safe without locks."""
         call = plan.call
         started = time.monotonic()
         projection = self._projection
@@ -2732,7 +2743,7 @@ class AgentLoop(Plugin, Loop):
                 await projection.tool_finished(
                     ctx, session, call, plan.arguments, result, duration, phase
                 )
-        results[call.id] = _ledger_result(result, self._tool_result_chars)
+        results[position] = _ledger_result(result, self._tool_result_chars)
 
     async def _settled(
         self, ctx: Context, session: Session, call: ToolCall, result: str, phase: str
@@ -3184,11 +3195,11 @@ class AgentLoop(Plugin, Loop):
         delivered emptied itself on the way out, so on the normal path this
         touches nothing but the fill's unanswered scan, which also finds
         nothing."""
-        for call in batch.calls:
-            if call.id in batch.results:
+        for call, result in zip(batch.calls, batch.results, strict=True):
+            if result is not None:
                 session.append(
                     msgspec.structs.replace(
-                        Message.tool(call.id, batch.results[call.id]), timestamp=time.time()
+                        Message.tool(call.id, result), timestamp=time.time()
                     )
                 )
         self._fill(session, "(turn interrupted)")
@@ -3196,16 +3207,27 @@ class AgentLoop(Plugin, Loop):
     def _fill(self, session: Session, reason: str) -> None:
         """Answer every still-unanswered tool call with ``reason``.
 
-        Walking in order means an earlier round's unanswered calls fill first,
-        keeping the ledger in conversation order.
+        Answers are matched inside each assistant message's own run of
+        following tool replies, one reply per call: an id answered in an
+        earlier round never covers a call reusing it here. Walking in order
+        means an earlier round's unanswered calls fill first, keeping the
+        ledger in conversation order.
         """
-        answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
-        for message in list(session.messages):
+        messages = list(session.messages)
+        for index, message in enumerate(messages):
+            if not message.tool_calls:
+                continue
+            pending: list[str | None] = []
+            following = index + 1
+            while following < len(messages) and messages[following].role == "tool":
+                pending.append(messages[following].tool_call_id)
+                following += 1
             for call in message.tool_calls:
-                if call.id not in answered:
-                    session.append(
-                        msgspec.structs.replace(
-                            Message.tool(call.id, reason), timestamp=time.time()
-                        )
+                if call.id in pending:
+                    pending.remove(call.id)
+                    continue
+                session.append(
+                    msgspec.structs.replace(
+                        Message.tool(call.id, reason), timestamp=time.time()
                     )
-                    answered.add(call.id)
+                )
