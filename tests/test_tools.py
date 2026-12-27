@@ -867,6 +867,92 @@ async def test_a_sigterm_ignoring_child_is_force_killed_after_the_grace(tmp_path
 
 
 @pytest.mark.posix_only
+async def test_a_timed_out_command_does_not_stall_the_event_loop(tmp_path, monkeypatch):
+    """A child that traps SIGTERM holds the timeout in its grace window; the
+    loop keeps ticking while the kill waits that window out."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_KILL_GRACE", 0.6)
+    script = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    stalls: list[float] = []
+
+    async def ticker() -> None:
+        last = time.monotonic()
+        while True:
+            await anyio.sleep(0.02)
+            now = time.monotonic()
+            stalls.append(now - last)
+            last = now
+
+    out = ""
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(ticker)
+        try:
+            out = await builtin.RunCommand().run(
+                {"command": f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}", "timeout": 0.2}
+            )
+        finally:
+            tg.cancel_scope.cancel()
+
+    assert "timed out" in out
+    assert out.startswith("exit -9 ")
+    assert max(stalls) < 0.3, f"event loop stalled: {max(stalls):.2f}s"
+
+
+@pytest.mark.posix_only
+async def test_a_task_stop_does_not_stall_the_event_loop(tmp_path, monkeypatch):
+    """``task stop`` on a job that traps SIGTERM waits out the grace without
+    blocking the loop."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_KILL_GRACE", 0.6)
+    ready = tmp_path / "ready"
+    script = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        "time.sleep(30)\n"
+    )
+    out = await builtin.RunCommand().run(
+        {
+            "command": f"exec {shlex.quote(sys.executable)} -c {shlex.quote(script)}",
+            "background": True,
+        }
+    )
+    task_id = out.split()[1]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not ready.exists():
+        await anyio.sleep(0.02)
+    assert ready.exists(), "the child never installed its SIGTERM handler"
+    stalls: list[float] = []
+
+    async def ticker() -> None:
+        last = time.monotonic()
+        while True:
+            await anyio.sleep(0.02)
+            now = time.monotonic()
+            stalls.append(now - last)
+            last = now
+
+    stopped = ""
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(ticker)
+            try:
+                stopped = await builtin.Task().run({"action": "stop", "id": task_id})
+            finally:
+                tg.cancel_scope.cancel()
+    finally:
+        await builtin.CodingTools().teardown()
+
+    assert stopped == f"task {task_id}: stopped (exit -9)"
+    assert max(stalls) < 0.3, f"event loop stalled: {max(stalls):.2f}s"
+
+
+@pytest.mark.posix_only
 async def test_run_command_names_background_survivors_and_teardown_kills_them(
     tmp_path, monkeypatch
 ):
