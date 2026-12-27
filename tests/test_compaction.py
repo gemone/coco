@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 import pytest
 from coco.api.config import AppConfig
 from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
-from coco.api.models import Event, EventKind, ImagePart, Message, Provenance
+from coco.api.models import Event, EventKind, ImagePart, Message, Provenance, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, ModelSpec
 from coco.compaction import Compaction
@@ -400,6 +400,39 @@ async def test_auto_publishes_its_reserve_and_folds_on_pressure() -> None:
     assert out is not None
     assert out[0].text.endswith("the work so far")
     assert out[1:] == messages[-2:]
+
+
+async def test_an_overflow_fold_without_a_budget_folds_a_single_turn_transcript() -> None:
+    """An overflow call for a model with no declared window arrives without a
+    budget: a single human turn followed by tool rounds still folds into the
+    summary alone with one summarizing call, while the manual trigger on the
+    same transcript stays declined."""
+    messages = [
+        Message.human("do the task"),
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_file", arguments="{}"),)),
+        Message.tool("t1", "file contents"),
+        Message.agent("", tool_calls=(ToolCall(id="t2", name="run_tests", arguments="{}"),)),
+        Message.tool("t2", "tests pass"),
+        Message.agent("done"),
+    ]
+    config = AppConfig(plugin_config={"Compaction": {"auto": True}})
+    model = RecordingModel("the work so far")
+
+    out = await _fold(messages, model, config, trigger="overflow", budget=None)
+
+    assert out is not None
+    assert len(out) == 1, "the whole conversation folded into the summary alone"
+    assert out[0].text.startswith("[conversation summary]\n")
+    assert out[0].text.endswith("the work so far")
+    assert len(model.calls) == 1
+    assert model.calls[0][:-1] == messages
+
+    manual_model = RecordingModel()
+    assert (
+        await _fold(messages, manual_model, config, trigger="manual", budget=None)
+        is None
+    )
+    assert manual_model.calls == [], "manual keeps the keep_turns refusal"
 
 
 async def test_a_pressure_request_within_budget_declines() -> None:

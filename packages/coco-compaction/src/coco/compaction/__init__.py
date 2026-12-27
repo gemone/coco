@@ -37,6 +37,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import (
     TRIGGER_MANUAL,
+    TRIGGER_OVERFLOW,
     TRIGGER_PRESSURE,
     SessionSpec,
     hookimpl,
@@ -151,8 +152,9 @@ class Compaction(Plugin):
         ``pressure`` call whose conversation already estimates within the
         budget declines; an ``overflow`` call always folds (the estimate was
         wrong or the provider's limit is lower than declared), still honoring
-        a budget when one is given. Without a budget the standard
-        ``keep_turns`` fold applies.
+        a budget when one is given. Without a budget an ``overflow`` call
+        folds the whole conversation when it holds at most ``keep_turns``
+        turns; the other triggers apply the standard ``keep_turns`` fold.
 
         Each fold folds the old turns plus one instruction into one summary
         message: user role, ``[conversation summary]`` prefix, stamped with
@@ -201,9 +203,14 @@ class Compaction(Plugin):
         ]
         if limit is None:
             if len(starts) <= keep:
-                return None
-            # keep_turns 0 means fold everything: every user turn is old.
-            cut = starts[-keep] if keep else len(messages)
+                if trigger != TRIGGER_OVERFLOW:
+                    return None
+                # Without a budget an overflow fold only has the whole
+                # conversation as its prefix.
+                cut = len(messages)
+            else:
+                # keep_turns 0 means fold everything: every user turn is old.
+                cut = starts[-keep] if keep else len(messages)
             return await self._fold(messages, cut, model, spec)
         if not starts:
             return None
