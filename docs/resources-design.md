@@ -516,7 +516,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 
 ### UI 呈现清单
 
-呈现完全属于 UI 发行版：`coco.agent.presentation` 提供 UI 侧的视图数据模型与投影辅助，TUI 的清单在 `coco.agent.tui_presentation`，Flet 的清单在 `coco.flet.presentation`。每个清单把资源 kind（全称或本地名）映射到自己的视图声明：落点、组件、字段绑定、格式、标签、动作文案、色调与键位。资源定义、YAML 与 wire 均不含视图、落点、组件、标签、色调、键位或能力协商数据。
+呈现完全属于 UI 发行版：`coco.agent.presentation` 提供 UI 侧的视图数据模型、共享视图与动作表以及投影辅助，TUI 的清单在 `coco.agent.tui_presentation`（共享表加 TUI 专属 `ToolCall` inspector 视图），Flet 的清单在 `coco.flet.presentation`（共享表）。每个清单把资源 kind（全称或本地名）映射到自己的视图声明：落点、组件、字段绑定、格式、标签、动作文案、色调与键位。资源定义、YAML 与 wire 均不含视图、落点、组件、标签、色调、键位或能力协商数据。
 
 - UI 清单绑定只读普通 `Resource` 的 `spec` / `status` 字段，在 UI 进程内解析；格式词汇是闭集：`plain`、`markdown`、`code`、`diff`、`timestamp`、`duration`、`bytes`、`tokens`（`SCALAR_FORMATS` / `BODY_FORMATS` 划分标量显示与正文）；正文的代码语言或 diff 选择走独立的 `syntax` 字段/绑定（如 `format="code", syntax="{status.syntax}"`），语言名不作为 format。恰好一个占位符保留原值，混合模板按文本插值。条件只支持单路径真值或等值判断。
 - 集合视图把匹配资源按 `(namespace, name)` 排序后合成行，每行带身份、版本、`cells`、`values`、`current`；其他组件对每个资源各产出一份 UI 侧投影结果。`IntentReply.result`（如 `CommandResult`）与 `errors` 的呈现由 UI 决定。

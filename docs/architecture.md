@@ -94,6 +94,7 @@ packages/
       plugin.py             # Plugin 基类（provides / config_spec / stores / requires / wants / resource_files / migration_dir）
       context.py            # Context 协议（能力、钩子、资源接口：resources / register_resource_controller / list / watch / apply / request_resource_reconcile / set_resource_session / purge_resource_namespace）
       resources.py          # 资源契约：字段级定义、schema、实例、意图、结构化回执与领域结果、事件、控制器、ReconcileApi、ResourceApi
+      notices.py            # 通用发布辅助：publish_status（core/StatusItem 创建/同 spec 无操作/变更时按版本 patch）与 publish_notice（core/Notice，名带来源前缀与随机后缀）
       front.py              # UI 协议：RuntimeRef / FrontEvent / FrontSnapshot / DefinitionFrame / ResourceSnapshotFrame / ResourceEventFrame / IntentFrame / IntentReplyFrame / RuntimePort / RuntimeHost
       config.py             # 配置模型（msgspec，frozen；Section 基类与 core 节）
       tracing.py            # Trace 与 push / pop（因果链 + 流，ContextVar）
@@ -146,10 +147,10 @@ packages/
       plan.py               # plan-loop：结构化 YAML 计划、工作日志与 JSON 复核报告、固定 PLAN→EXECUTE→REVIEW 状态机（不实现 Loop）
       bridge.py             # trio 宿主与 TUI/GUI 线程的交接（行、取消、审批答复、资源意图与 ResourceCall、关闭）
       front.py              # 共享前端宿主 FrontHost：只提供 ResourceFront、启动快照、命令目录、资源意图服务器、事件分发与资源动作事件转接
-      presentation.py       # UI 侧清单模型与本地投影辅助（绑定、格式、条件）
-      tui_presentation.py   # TUI 自己的呈现清单：kind → 视图、动作标签与键位
+      presentation.py       # UI 侧清单模型、共享视图/动作表与本地投影辅助（绑定、格式、条件）
+      tui_presentation.py   # TUI 呈现清单：共享表加 TUI 专属视图（ToolCall inspector）
       front_kernel.py       # UI 侧资源内核 FrontKernel：按 runtime 保存定义/list-watch，用所持清单本地投影、跨 runtime 聚合、动作表单与意图构造
-      present.py            # 共享纯函数：字符数/耗时格式化、文件改动解析、动作标签与快捷键提示
+      present.py            # 共享纯函数：封闭格式值渲染、字符数/耗时格式化、文件改动解析、动作标签与快捷键提示
       tui_render.py         # TUI 通用呈现渲染器：surface/component → Rich/Textual、封闭格式与正文格式渲染
       uiconfig.py           # 共享 UI 配置：status.yaml、keymap.yaml 根级与 fronts 覆盖、gui.yaml 读取
       runtime/              # 本地/进程运行时宿主、RuntimeFrontHost、daemon 与 stdio wire 协议（字段级定义、资源快照/事件、意图与领域结果编解码）
@@ -302,7 +303,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 
 ### UI 呈现与独立进程协议
 
-- 呈现清单属于 UI 发行版：`coco.agent.presentation` 提供 UI 侧投影辅助，TUI 清单在 `coco.agent.tui_presentation`，Flet 清单在 `coco.flet.presentation`。清单把资源 kind 映射到视图落点、组件、字段绑定、格式、标签、动作文案、色调与键位；`coco-agent` 与 `coco-flet` 的渲染器只消费各自清单的投影结果。
+- 呈现清单属于 UI 发行版：`coco.agent.presentation` 提供共享的视图与动作表以及 UI 侧投影辅助，TUI 清单在 `coco.agent.tui_presentation`（共享表加 TUI 专属的 `ToolCall` inspector 视图），Flet 清单在 `coco.flet.presentation`（共享表）。清单把资源 kind 映射到视图落点、组件、字段绑定、格式、标签、动作文案、色调与键位；`coco-agent` 与 `coco-flet` 的渲染器只消费各自清单的投影结果。
 - `coco.agent.front_kernel.FrontKernel(manifest)` 是 UI 侧资源内核：按 runtime 保存定义帧、list 快照与 watch 增量，从资源推导 `ProjectionContext`，用所持清单本地投影 `KernelView`，按 kind 聚合 `items`（runtime 前缀身份），把动作输入 schema 生成通用表单并构造 `ResourceIntent`。`coco.agent.front.FrontHost` 只提供 `ResourceFront`；`_serve` 把 `IntentReply` 交回 UI，领域结果如 `CommandResult` 文本由 UI 决定呈现。
 - TUI（`coco.agent.tui` + `tui_render`）与 Flet（`coco.flet.controller` / `app` / `workbench` / `inbox` / `status`）各自从 manifest 投影并渲染 `list`、`form`、`detail`、`bar`、`inline`、`status`、`inspector`、`inbox`。正文按清单格式渲染为 plain / markdown / diff / code；UI 不依赖运行时节点树或能力协商。
 - 进程外 UI 经 `RuntimePort` 与 `coco.api.front` 协议帧接入：字段级 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame` 与 `FrontSnapshot.definitions`；wire 版本在每帧声明，帧只携带普通资源 data 与 UI 无关的动作载荷。UI 按 `resource_version` 游标重连重放，游标早于保留窗口时重新取全量快照。

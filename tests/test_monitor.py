@@ -17,7 +17,7 @@ from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
 from coco.api.models import Event, EventKind, Message, Session, ToolCall
 from coco.api.provider import ModelSpec
-from coco.monitor import MonitorConfig, MonitorModel, _GIVE_UP, _is_give_up, _verdict
+from coco.monitor import MonitorConfig, MonitorModel, _GIVE_UP, _clip, _is_give_up, _verdict
 
 from conftest import real_ctx
 
@@ -414,6 +414,17 @@ def test_a_reply_with_tool_calls_is_never_a_give_up():
     assert not _is_give_up(
         Message.agent("task incomplete", tool_calls=(ToolCall(id="t", name="x"),))
     )
+
+
+def test_clip_collapses_whitespace_and_counts_the_marker_inside_the_width():
+    """The monitor's clipping normalizes runs of whitespace before cutting,
+    and the cut keeps ``limit - len(marker)`` characters with the marker, so
+    the result never exceeds ``limit``."""
+    assert _clip("  a\n\tb   c  ", 20) == "a b c"
+    assert _clip("abcdefghij", 5) == "abcd…"
+    assert len(_clip("abcdefghij", 5)) == 5
+    assert _clip("a" * 6 + "   " + "b" * 6, 10) == "aaaaaa bb…"
+    assert _clip("abcdefghij", 1) == "…"
 
 
 def test_the_verdict_protocol_reads_the_first_line():

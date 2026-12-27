@@ -13,6 +13,8 @@ from coco.agent.front_kernel import FrontKernel
 from coco.agent.loop import AgentLoop
 from coco.agent.presentation import (
     BODY_FORMATS,
+    COMMON_ACTIONS,
+    COMMON_VIEWS,
     FORMATS,
     SCALAR_FORMATS,
     ProjectionContext,
@@ -319,3 +321,16 @@ def test_ui_manifests_use_closed_formats_with_a_separate_syntax_hint():
         tool = next(v for v in manifest.views_for("ToolCall") if v.name == "inline")
         assert tool.config["format"] == "code"
         assert tool.config["syntax"] == "{status.syntax}"
+
+
+def test_manifests_share_their_views_and_actions_from_the_common_tables():
+    """Both fronts build from the shared tables; the TUI adds its own ToolCall
+    inspector view on top, while the Flet manifest carries the common entry."""
+    assert set(COMMON_VIEWS) <= set(TUI_MANIFEST.views)
+    assert set(COMMON_VIEWS) <= set(FLET_MANIFEST.views)
+    assert dict(TUI_MANIFEST.actions) == dict(COMMON_ACTIONS)
+    assert dict(FLET_MANIFEST.actions) == dict(COMMON_ACTIONS)
+    assert TUI_MANIFEST.views_for("ToolCall") == COMMON_VIEWS["ToolCall"] + (
+        next(v for v in TUI_MANIFEST.views["ToolCall"] if v.name == "inspector"),
+    )
+    assert FLET_MANIFEST.views_for("ToolCall") == COMMON_VIEWS["ToolCall"]

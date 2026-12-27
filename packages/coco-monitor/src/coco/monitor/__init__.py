@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import contextlib
 import re
-import uuid
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any
 
@@ -42,8 +41,9 @@ from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message
+from coco.api.notices import publish_notice, publish_status
 from coco.api.provider import FacadePlugin, Model, ModelSpec, complete_with_policy
-from coco.api.resources import ResourceIntent
+from coco.api.text import clip
 
 #: The monitor's role. It judges, it does not work: no tools are offered, and
 #: the answer is a two-word protocol so the wrapper never has to parse prose.
@@ -115,8 +115,8 @@ def _is_give_up(reply: Message) -> bool:
 
 
 def _clip(text: str, limit: int) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[:limit] + "…"
+    """Whitespace collapsed, then cut to ``limit`` with the marker inside."""
+    return clip(" ".join(text.split()), limit)
 
 
 def _request(messages: Sequence[Message]) -> str:
@@ -177,60 +177,17 @@ _STATUS_ID = "monitor"
 
 
 async def _publish_status(ctx: Context, enabled: bool) -> None:
-    """Contribute the monitor's state as a generic status item."""
-    apply = getattr(ctx, "apply_resource_intent", None)
-    if apply is None:
-        return
-    spec = {
-        "id": _STATUS_ID,
-        "value": "on" if enabled else "off",
-        "active": enabled,
-    }
+    """Contribute the monitor's state as a generic status item, best effort."""
     try:
-        reply = await apply(
-            ResourceIntent(
-                op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
-            )
-        )
-        if reply.ok:
-            return
-        api = getattr(ctx, "resources", None)
-        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
-        if current is not None and dict(current.spec) != spec:
-            await apply(
-                ResourceIntent(
-                    op="patch",
-                    kind="core/StatusItem",
-                    name=_STATUS_ID,
-                    spec=spec,
-                    resource_version=current.metadata.resource_version,
-                )
-            )
+        await publish_status(ctx, _STATUS_ID, enabled)
     except Exception:
         return
 
 
 async def _publish_notice(ctx: Context, *, level: str, text: str) -> None:
     """Publish one generic notice through the resource API, best effort."""
-    apply = getattr(ctx, "apply_resource_intent", None)
-    if apply is None:
-        return
-    spec = {
-        "level": level,
-        "text": text,
-        "source": "monitor",
-        "session": None,
-        "dismissed": False,
-    }
     try:
-        await apply(
-            ResourceIntent(
-                op="create",
-                kind="core/Notice",
-                name=f"monitor-{uuid.uuid4().hex[:12]}",
-                spec=spec,
-            )
-        )
+        await publish_notice(ctx, "monitor", level, text)
     except Exception:
         return
 

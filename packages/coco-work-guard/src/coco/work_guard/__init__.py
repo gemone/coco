@@ -23,7 +23,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import TurnSnapshot, TurnSpec, TurnVerdict, hookimpl
 from coco.api.plugin import Plugin
-from coco.api.resources import ResourceIntent
+from coco.api.notices import publish_status
 
 #: One corrective message covers every trigger: the point is to change course,
 #: not to explain which counter crossed its line.
@@ -97,35 +97,9 @@ _STATUS_ID = "work-guard"
 
 
 async def _publish_status(ctx: Context, enabled: bool) -> None:
-    """Contribute the guard's status as a generic status item."""
-    apply = getattr(ctx, "apply_resource_intent", None)
-    if apply is None:
-        return
-    spec = {
-        "id": _STATUS_ID,
-        "value": "on" if enabled else "off",
-        "active": enabled,
-    }
+    """Contribute the guard's status as a generic status item, best effort."""
     try:
-        reply = await apply(
-            ResourceIntent(
-                op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
-            )
-        )
-        if reply.ok:
-            return
-        api = getattr(ctx, "resources", None)
-        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
-        if current is not None and dict(current.spec) != spec:
-            await apply(
-                ResourceIntent(
-                    op="patch",
-                    kind="core/StatusItem",
-                    name=_STATUS_ID,
-                    spec=spec,
-                    resource_version=current.metadata.resource_version,
-                )
-            )
+        await publish_status(ctx, _STATUS_ID, enabled)
     except Exception:
         return
 
