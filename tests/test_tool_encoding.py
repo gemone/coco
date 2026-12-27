@@ -291,11 +291,12 @@ async def test_crlf_file_reads_as_lf_and_edits_stay_crlf(tmp_path, monkeypatch):
     path = tmp_path / "crlf.txt"
     path.write_bytes(raw)
 
-    out = await builtin.ReadFile().run({"path": "crlf.txt"})
+    tool = builtin.ReadFile()
+    out = await tool.run({"path": "crlf.txt"})
     assert "\r" not in out
     assert out == f"one\ntwo\nthree\n{raw_footer(raw, 'one\ntwo\nthree\n')}"
 
-    repeat = await builtin.ReadFile().run({"path": "crlf.txt"})
+    repeat = await tool.run({"path": "crlf.txt"})
     assert repeat.startswith(
         f"(unchanged since your earlier read of crlf.txt: 3 lines, {len(raw)} bytes, sha256:"
     )
