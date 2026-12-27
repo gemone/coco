@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from coco.agent.bridge import Bridge
+from coco.agent.front import event_actions
 from coco.agent.loop import AgentLoop
 from coco.agent.tui import ChatApp
 from coco.agent.front_kernel import FrontKernel
@@ -16,6 +17,7 @@ from coco.agent.tui_presentation import TUI_MANIFEST
 from coco.agent.tui_render import plain_text, render_inline, render_inspector
 from coco.api.assembly import PluginSource
 from coco.api.front import DefinitionFrame, ResourceSnapshotFrame
+from coco.api.models import Event, EventKind
 from coco.api.resources import (
     CommandResult,
     IntentReply,
@@ -719,3 +721,144 @@ async def test_inline_resources_flow_into_transcript_and_update_in_place(
         assert text.count("tool read README.md") == 1
         assert "1 line" in text
         assert "running" not in text
+
+
+async def test_tui_restart_assistant_removes_the_discarded_live_block(tui_definitions):
+    """A retry after a discarded attempt drops the live block that attempt
+    grew, so the accepted reply's block stands alone."""
+    app = ChatApp(Bridge(), definitions=tui_definitions)
+    async with app.run_test() as pilot:
+        app.show_delta("old attempt ")
+        app.show_delta("<tool_call>x</tool_call>")
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "<tool_call>x</tool_call>" in text
+
+        app.restart_assistant()
+        await pilot.pause()
+        assert app._live_text == ""
+        assert app._live_block is None
+        assert app._transcript_blocks == []
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "<tool_call>" not in text
+
+        app.show_delta("done")
+        app.finish_assistant("done")
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert text.count("done") == 1
+        assert "old attempt" not in text
+        assert "<tool_call>" not in text
+
+
+def _dispatch(app: ChatApp, event: Event) -> None:
+    """Deliver one loop event through the shared mapping, as ChatUI does."""
+    for name, args in event_actions(event):
+        getattr(app, name)(*args)
+
+
+async def test_tui_live_block_discards_unparsed_tool_call_attempt(tui_definitions):
+    """The RETRY boundary drops the discarded attempt's live block, so the
+    accepted reply's block stands alone in the transcript."""
+    app = ChatApp(Bridge(), definitions=tui_definitions)
+    async with app.run_test() as pilot:
+        _dispatch(
+            app,
+            Event(kind=EventKind.TURN_STARTED, detail={"session": "s", "model": "m"}),
+        )
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.ASSISTANT_DELTA,
+                detail={"text": "Let me read the file: "},
+            ),
+        )
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.ASSISTANT_DELTA,
+                detail={"text": "<tool_call>read_file</tool_call>"},
+            ),
+        )
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "<tool_call>read_file</tool_call>" in text
+
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.RETRY,
+                detail={"reason": "unparsed_tool_call", "attempt": "1"},
+            ),
+        )
+        _dispatch(
+            app,
+            Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "done"}),
+        )
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.ASSISTANT_FINISHED,
+                detail={"reply": "done", "model": "m"},
+            ),
+        )
+        _dispatch(
+            app,
+            Event(kind=EventKind.TURN_FINISHED, detail={"reply": "done"}),
+        )
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert text.count("done") == 1
+        assert "<tool_call>" not in text
+        assert "Let me read the file" not in text
+
+
+async def test_tui_live_block_discards_finish_gate_rejection(tui_definitions):
+    """A finish-gate retry's rejected candidate is dropped from the live
+    block; the accepted reply never merges with it."""
+    app = ChatApp(Bridge(), definitions=tui_definitions)
+    async with app.run_test() as pilot:
+        _dispatch(
+            app,
+            Event(kind=EventKind.TURN_STARTED, detail={"session": "s", "model": "m"}),
+        )
+        _dispatch(
+            app,
+            Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "an answer"}),
+        )
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "an answer" in text
+
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.RETRY,
+                detail={"reason": "finish_gate", "attempt": "1"},
+            ),
+        )
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.ASSISTANT_DELTA,
+                detail={"text": "an answer with a source"},
+            ),
+        )
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.ASSISTANT_FINISHED,
+                detail={"reply": "an answer with a source", "model": "m"},
+            ),
+        )
+        _dispatch(
+            app,
+            Event(
+                kind=EventKind.TURN_FINISHED,
+                detail={"reply": "an answer with a source"},
+            ),
+        )
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert text.count("an answer with a source") == 1
+        assert "an answer" not in text.replace("an answer with a source", "")

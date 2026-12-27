@@ -292,6 +292,20 @@ class RuntimeViewState:
             done.finalize(reply)
             self.append(done)
 
+    def restart_assistant(self) -> None:
+        """Drop the live reply state when an attempt is restarted.
+
+        The discarded attempt's streamed block is removed so the next call
+        starts fresh; a live reasoning block is collapsed and kept as its
+        historical record, matching the transcript's reasoning blocks.
+        """
+        block, self.live = self.live, None
+        self.pending_live = ""
+        if block is not None and block in self.blocks:
+            self.blocks.remove(block)
+        if self.reasoning is not None:
+            self.collapse_reasoning()
+
     def show_assistant(self, text: str) -> None:
         block = AgentBlock(code_theme=self.code_theme, width=self.width)
         block.finalize(text)
@@ -494,6 +508,9 @@ class FletRuntimeView:
     def finish_assistant(self, reply: str) -> None:
         self._post(self._finish_assistant, reply)
 
+    def restart_assistant(self) -> None:
+        self._post(self._restart_assistant)
+
     def show_usage(self, detail: Mapping[str, object]) -> None:
         del detail
 
@@ -553,6 +570,9 @@ class FletRuntimeView:
 
     def _finish_assistant(self, reply: str) -> None:
         self.state.finish_assistant(reply)
+
+    def _restart_assistant(self) -> None:
+        self.state.restart_assistant()
 
     def _show_review(self, text: str) -> None:
         self.state.add_review(text)

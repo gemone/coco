@@ -487,13 +487,57 @@ async def test_line_ui_final_only_stdout_carries_the_replies_alone(capsys):
 
 async def test_line_ui_final_only_empty_reply_prints_nothing(capsys):
     """An empty ``TURN_FINISHED`` reply -- a failed or cancelled turn -- prints
-    nothing, even after deltas streamed."""
+    nothing, even after deltas have been buffered."""
     ui = LineUI(final_only=True)
     await ui._render(Event(kind=EventKind.TURN_STARTED))
     await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "partial"}))
     await ui._render(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
     await ui._render(Event(kind=EventKind.TURN_FINISHED, detail={"reply": ""}))
     assert capsys.readouterr().out == ""
+
+
+async def test_line_ui_unparsed_tool_call_retry_keeps_rejected_text_off_stdout(capsys):
+    """A discarded ``unparsed_tool_call`` attempt streams deltas, a correction
+    and a retry, then the accepted call finishes: stdout carries only the
+    accepted reply, never the rejected text glued ahead of it."""
+    rejected = Streamed(
+        Message.agent('Let me read the file: <tool_call>read_file</tool_call>'),
+        body("Let me read the file: ", "<tool_call>read_file</tool_call>"),
+    )
+    outcome = await scripted_turn(rejected, Streamed(Message.agent("done"), body("done")))
+    assert [e.detail for e in outcome.events if e.kind is EventKind.RETRY] == [
+        {"reason": "unparsed_tool_call", "attempt": "1"}
+    ]
+
+    ui = LineUI()
+    for event in outcome.events:
+        await ui._render(event)
+    captured = capsys.readouterr()
+    assert captured.out == "done\n"
+    assert "tool_call" not in captured.out
+
+
+async def test_line_ui_finish_gate_rejection_keeps_rejected_text_off_stdout(capsys):
+    """A reply the finish gate rejects is retried: stdout holds the accepted
+    answer alone, with the rejected candidate absent."""
+    FinishReview.corrections = ["quote the source"]
+    FinishReview.seen = []
+    outcome = await scripted_turn(
+        Streamed(Message.agent("an answer"), body("an answer")),
+        Streamed(Message.agent("an answer with a source"), body("an answer with a source")),
+        finish_plugins=(FinishReview,),
+        loop_config={"finish_retries": 2},
+    )
+    assert [e.detail for e in outcome.events if e.kind is EventKind.RETRY] == [
+        {"reason": "finish_gate", "attempt": "1"}
+    ]
+
+    ui = LineUI()
+    for event in outcome.events:
+        await ui._render(event)
+    captured = capsys.readouterr()
+    assert captured.out == "an answer with a source\n"
+    assert "an answer\n" not in captured.out
 
 
 def test_chat_final_only_flag_holds_stdout_to_the_replies(coco_home, monkeypatch):

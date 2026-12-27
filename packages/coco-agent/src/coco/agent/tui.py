@@ -654,6 +654,25 @@ class ChatApp(App[None]):
         if reply:
             self._append(Markdown(reply))
 
+    def restart_assistant(self) -> None:
+        """Drop the live reply state when an attempt is restarted.
+
+        A discarded attempt's deltas opened the live block (or its thinking);
+        the next call replaces them, so the rejected text never merges into
+        the committed reply. ``RETRY`` also marks rate-limit waits and
+        call-timeout retries, where the live state is empty or partial and
+        resetting it is the safe boundary.
+        """
+        self._reasoning_entry = None
+        block, self._live_block = self._live_block, None
+        self._live_text = ""
+        if block is not None:
+            for index in range(len(self._transcript_blocks) - 1, -1, -1):
+                if self._transcript_blocks[index] is block:
+                    del self._transcript_blocks[index]
+                    self._repaint_transcript()
+                    break
+
     def show_usage(self, detail: Mapping[str, object]) -> None:
         """Usage is displayed from projected resources; event detail is ignored."""
         del detail
@@ -671,9 +690,7 @@ class ChatApp(App[None]):
         return None
 
     def turn_started(self) -> None:
-        self._live_text = ""
-        self._live_block = None
-        self._reasoning_entry = None
+        self.restart_assistant()
         self._paint_status()
 
     def turn_finished(self) -> None:

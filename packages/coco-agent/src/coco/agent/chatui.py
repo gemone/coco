@@ -92,8 +92,8 @@ class ChatUI(FrontHost):
 
     def __init__(self) -> None:
         super().__init__()
-        #: Whether the current model call has streamed in line mode.
-        self._streamed = False
+        #: The body text buffered for the current model call in line mode.
+        self._streamed = ""
         #: The TUI's binding list; ``setup`` replaces it with ``keymap.yaml``'s
         #: overrides. Line mode never uses it.
         self._bindings: list[BindingType] = []
@@ -247,10 +247,13 @@ class ChatUI(FrontHost):
         arrives as deltas and is pinned by ``ASSISTANT_FINISHED``; ``TURN_FINISHED``
         only stops the ribbon. The TUI takes the ribbon's state per event
         (thinking, running, ready) and shows reasoning as a dim thinking block;
-        line mode streams only the body deltas to stdout and closes the line
-        once per call. With ``final_only`` line mode holds stdout to one block
-        per turn -- exactly ``TURN_FINISHED``'s reply -- and reasoning, deltas
-        and the per-call finish are suppressed; diagnostics keep to stderr."""
+        line mode buffers the body deltas of one model call and writes them to
+        stdout at its finish, so a discarded attempt never reaches stdout and
+        each committed call closes its line once. An empty finish closes a
+        discarded call and prints nothing. With ``final_only`` line mode
+        holds stdout to one block per turn -- exactly ``TURN_FINISHED``'s reply
+        -- and reasoning, deltas and the per-call finish are suppressed;
+        diagnostics keep to stderr."""
         detail = event.detail or {}
         tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
         if self._app is not None:
@@ -259,18 +262,19 @@ class ChatUI(FrontHost):
             return
 
         if event.kind is EventKind.TURN_STARTED:
-            self._streamed = False
+            self._streamed = ""
         elif event.kind is EventKind.ASSISTANT_DELTA:
             if not self.final_only:
-                typer.echo(detail["text"], nl=False)
-                self._streamed = True
+                self._streamed += detail["text"]
+        elif event.kind is EventKind.RETRY:
+            self._streamed = ""
         elif event.kind is EventKind.ASSISTANT_FINISHED:
-            if not self.final_only:
-                if self._streamed:
-                    typer.echo()
-                elif detail["reply"]:
-                    typer.echo(detail["reply"])
-                self._streamed = False
+            if not self.final_only and detail["reply"]:
+                # The committed call's authoritative reply; an empty finish
+                # closes a discarded call (a marker or rollback), so its
+                # buffered deltas never reach stdout.
+                typer.echo(self._streamed or detail["reply"])
+            self._streamed = ""
         elif tool_line:
             if event.kind is EventKind.TOOL_STARTED:
                 typer.echo(f"● {detail['tool']} {detail['args']}", err=True)
@@ -284,7 +288,7 @@ class ChatUI(FrontHost):
             # reply (a failed or cancelled turn) prints nothing.
             typer.echo(detail["reply"])
         # The default keeps ``TURN_FINISHED`` silent -- the reply already
-        # streamed or landed -- and reasoning has no line-mode branch:
+        # printed at its call's finish -- and reasoning has no line-mode branch:
         # thinking stays off stdout in either mode.
 
 

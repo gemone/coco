@@ -126,6 +126,12 @@ def event_actions(
             ("finish_assistant", (detail["reply"],)),
             ("show_usage", (detail,)),
         ]
+    if event.kind is EventKind.RETRY:
+        # An attempt boundary: the next call replaces whatever the live
+        # block still holds. ``RETRY`` also marks rate-limit waits and
+        # call-timeout retries, where the live state is empty or partial and
+        # resetting it is the safe boundary.
+        return [("restart_assistant", ())]
     if event.kind is EventKind.REVIEW:
         return [("show_review", (detail["text"],))]
     if tool_line:
@@ -177,6 +183,7 @@ class FrontHost(Plugin):
                 EventKind.TOOL_STARTED,
                 EventKind.TOOL_FINISHED,
                 EventKind.REVIEW,
+                EventKind.RETRY,
                 EventKind.TURN_FINISHED,
             ),
             capacity=1024,
