@@ -193,3 +193,17 @@ def test_the_token_estimate_keeps_cache_tokens_in_the_anchor():
         },
     )
     assert estimate_prompt_tokens([Message.human("hi"), reply]) == 1220 + estimate_message_tokens(reply)
+
+
+def test_the_content_only_estimate_ignores_recorded_usage():
+    """``anchored=False`` sums the calibrated per-message estimate and ignores
+    usage, for a list whose messages were re-ordered or folded after the calls
+    that reported it."""
+    reply = msgspec.structs.replace(
+        Message.agent("done"),
+        usage={"input_tokens": 5000, "output_tokens": 3},
+    )
+    messages = [Message.human("hi"), reply]
+    assert estimate_prompt_tokens(messages, anchored=False) == (
+        estimate_message_tokens(messages[0]) + estimate_message_tokens(messages[1])
+    )

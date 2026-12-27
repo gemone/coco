@@ -389,6 +389,42 @@ async def test_a_budget_aware_fold_drops_the_tail_until_the_result_fits() -> Non
     assert len(model.calls) == 2, "one call for the keep_turns cut, one for the whole fold"
 
 
+async def test_a_budget_fold_ignores_stale_usage_on_the_kept_tail() -> None:
+    """A kept-tail reply still carries the usage of its pre-fold call, whose
+    prompt size no longer describes the folded list. The budget check reads the
+    folded list content-only, so a summary plus the kept tail that fits the
+    budget is retained in one summarizing call instead of folding the whole
+    conversation."""
+    import msgspec
+
+    config = AppConfig(
+        plugin_config={"Compaction": {"auto": True, "keep_turns": 2, "reserve_tokens": 10}}
+    )
+    old = [Message.human("old " + "x" * 400) for _ in range(4)]
+    recent_user = Message.human("recent question")
+    recent_reply = msgspec.structs.replace(
+        Message.agent("recent answer"),
+        usage={"input_tokens": 100_000, "output_tokens": 20},
+    )
+    messages = [*old, recent_user, recent_reply]
+    model = RecordingModel("short summary")
+
+    out = await _fold(messages, model, config, trigger="pressure", budget=1000)
+
+    assert out is not None
+    assert len(out) == 4, "summary plus the kept tail, not the summary alone"
+    assert out[0].text.endswith("short summary")
+    assert out[1:] == [old[3], recent_user, recent_reply]
+    assert recent_reply in out[1:], "the usage-carrying kept reply survives the fold"
+    assert len(model.calls) == 1, "no second summarizing call for the whole conversation"
+    # The anchored estimate still carries the stale pre-fold prompt size; the
+    # content-only check is what fits the budget.
+    from coco.api.models import estimate_prompt_tokens
+
+    assert estimate_prompt_tokens(out) > 1000
+    assert estimate_prompt_tokens(out, anchored=False) <= 1000
+
+
 async def test_repeated_fold_feeds_the_earlier_summary_back_in() -> None:
     """A fold after an earlier fold keeps the prior summary as input: the
     second summarizing prompt starts with the previous [conversation summary]

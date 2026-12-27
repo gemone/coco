@@ -231,7 +231,10 @@ class Compaction(Plugin):
             if summary is None:
                 return folded
             folded = [summary, *messages[cut:]]
-            if estimate_prompt_tokens(folded) <= limit:
+            # Content-only: a kept-tail reply still carries the usage of its
+            # pre-fold call, and that stale anchor would read as the old
+            # prompt size and always overshoot the budget.
+            if estimate_prompt_tokens(folded, anchored=False) <= limit:
                 return folded
         return folded
 

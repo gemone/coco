@@ -49,7 +49,8 @@ least 0; default 8192) is the headroom the loop keeps below the model's
 context window while `auto` is on: it triggers pressure when the estimated
 prompt tokens cross `context_window - reserve_tokens` and passes that ceiling
 as the fold budget. With a budget the fold starts from `keep_turns` and,
-when the summary plus the kept tail still estimates over it, folds the whole
-conversation so only the summary remains.
+when the summary plus the kept tail still estimates over it -- measured from
+the folded list's content alone, since a kept reply's usage describes the
+pre-fold prompt -- folds the whole conversation so only the summary remains.
 
 Add `compaction` to a profile's plugin list to assemble it.

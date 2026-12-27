@@ -89,7 +89,9 @@ def estimate_message_tokens(message: Message) -> int:
     return tokens + MESSAGE_OVERHEAD_TOKENS
 
 
-def estimate_prompt_tokens(messages: Sequence[Message]) -> int:
+def estimate_prompt_tokens(
+    messages: Sequence[Message], *, anchored: bool = True
+) -> int:
     """Estimated prompt tokens for a conversation.
 
     Anchors on the most recent provider-reported prompt size: the last message
@@ -100,12 +102,20 @@ def estimate_prompt_tokens(messages: Sequence[Message]) -> int:
     estimate. Without any reported usage the whole list is estimated from
     content. This is the one estimate the context reminder and the automatic
     fold trigger share.
+
+    ``anchored=False`` estimates from content alone. A message's usage
+    describes the prompt of the call that produced it, so it stops being a
+    valid anchor once the conversation before that reply changed -- a kept
+    tail reply after a fold still carries the pre-fold prompt size. Checking a
+    folded list against a budget passes ``anchored=False`` so that stale
+    anchor is not counted.
     """
-    for index in range(len(messages) - 1, -1, -1):
-        anchored = usage_prompt_tokens(messages[index].usage)
-        if anchored > 0:
-            tail = sum(estimate_message_tokens(message) for message in messages[index:])
-            return anchored + tail
+    if anchored:
+        for index in range(len(messages) - 1, -1, -1):
+            anchor_tokens = usage_prompt_tokens(messages[index].usage)
+            if anchor_tokens > 0:
+                tail = sum(estimate_message_tokens(message) for message in messages[index:])
+                return anchor_tokens + tail
     return sum(estimate_message_tokens(message) for message in messages)
 
 
