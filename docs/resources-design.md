@@ -556,7 +556,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 | `RuntimeFrontHost` / `RuntimePort` / `FrontSnapshot` / `FrontEvent` | 保留事件与快照通道；份定义帧、资源快照/事件帧、意图、回执；移除 UI 能力、状态栏布局与视图引用数据 |
 | 会话存储与 `Sessions` 能力（`coco-sessions`） | 仍是转录与会话元数据权威源；`Session` 资源是投影，动作调用存储与驱动 |
 | 模型目录与配置层（`catalogue`、`provider` 节、`state.yaml`） | 仍是配置权威源；`Model` / `Provider` 资源是投影，动作写配置层并刷新 |
-| Profile 注册表与 `core.profile` | 保持不变；`Profile` 资源是投影，`select` 写配置并重启 |
+| Profile 注册表与 `core.profile` | 保持不变；`Profile` 资源是投影，`select` 在绑定切换回调的宿主里原地切换（`switch_profile`）并写配置，无切换回调时写配置并重启 |
 | `CommandsSpec` / `CommandPlugin` | 保持不变；`Command` 资源投影命令并提供 `invoke` |
 | `coco-skill`、`coco-auto-review`、`coco-tools` 后台任务 | 分别投影 `Skill`、`StatusItem` / `Notice`、`Task`；领域机制保持不变 |
 | 对话事件与账本、流式输出 | 保持现有总线与会话存储；由 UI 自行渲染 |

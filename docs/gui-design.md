@@ -106,7 +106,7 @@ GUI 收敛为单一会话工作区，打开后直接进入当前会话的工作�
 
 ### 5.4 浮层、动作表单与补全
 
-功能选择器由资源定义驱动：`Model`、`Session`、`Profile`、`Command` 各声明 `overlay` 的 `list` 视图，`list` 组件在输入卡内渲染为内联菜单（不打开模态对话框），`form` / `detail` 按通用对话框或视图表面渲染。`add model`、`add provider` 等动作的输入 schema 由 `FrontKernel.action_form` 投影为通用 `form` 视图，字段词汇沿用闭集（文本、枚举、必填、密钥掩码等）。模型列表列出当前目录中的模型并标记当前项；`Session` 列表列出已保存会话，其行选择与 kind 级 `new` 动作只提交意图，由运行时控制器事件驱动 `/sessions <id>` 发给驱动；profile 列表的 `select` 动作发出 `agent.profile.selected` 事件并由前端宿主转成 `/profile <name>`。
+功能选择器由资源定义驱动：`Model`、`Session`、`Profile`、`Command` 各声明 `overlay` 的 `list` 视图，`list` 组件在输入卡内渲染为内联菜单（不打开模态对话框），`form` / `detail` 按通用对话框或视图表面渲染。`add model`、`add provider` 等动作的输入 schema 由 `FrontKernel.action_form` 投影为通用 `form` 视图，字段词汇沿用闭集（文本、枚举、必填、密钥掩码等）。模型列表列出当前目录中的模型并标记当前项；`Session` 列表列出已保存会话，其行选择与 kind 级 `new` 动作只提交意图，由运行时控制器事件驱动 `/sessions <id>` 发给驱动；profile 列表的 `select` 动作在宿主运行时（`LocalRuntimeHost` 或进程 daemon）由控制器调用 `ctx.switch_profile(name)` 原地切换，成功回执带 `restart: false` 与提示文本，没有切换回调的终端路径才发出 `agent.profile.selected` 事件并由前端宿主转成 `/profile <name>`。
 
 `FrontController.trigger_action` 在动作有输入时打开通用表单，否则直接经 `submit_intent` 发送 `ResourceIntent`；`_apply_intent_reply` 把结构化错误留在表单并保留草稿，成功时关闭浮层并按 UI 决定呈现领域结果（例如 `CommandResult` 文本显示为 toast）。补全浮层仍为前端本地状态，由 `keymap.yaml` 与 `status.yaml` 的共享配置读取。
 
@@ -206,7 +206,7 @@ GUI 收敛为单一会话工作区，打开后直接进入当前会话的工作�
 
 - Flet 壳层由 `app.py`、`shell.py`、`editor.py`、`workbench.py`、`inbox.py`、`palette.py`、`view.py`、`controller.py`、`projects.py`、`theme.py`、`workspace.py`、`widgets.py`、`resource_views.py`、`status.py`、`blocks.py`、`composer.py`、`render.py`、`dialogs.py`、`components.py`、`icons.py`、`keys.py`、`config.py` 等模块组成；`workspace.py` 保存面板树、标签、焦点与分割比例状态，并提供标签移动、边缘拆分、面板合并与折叠、按目标面板打开文件/会话的操作；`app.py` 递归渲染面板树并实现四边面板停靠与内容拖动落点，`shell.py` 的 `build_pane_tabs` 与会话行生成带 `Draggable`/`DragTarget` 的拖动源，`editor.py` 文件树行与 `workbench.py` 输入框分别提供文件拖动源与放置目标；会话与文件都作为面板内的一等标签；共享视觉抽象位于 `icons.py`（语义字形/Material 图标与状态色调表）、`components.py`（徽标、图标徽标、卡片、空态、分隔条、停靠手柄）与 `dialogs.py`（响应式对话框边界与通用表单/菜单表面）。`coco gui` 使用标签式工作台前端（`FrontController` + `FletApp` + `RuntimeFrontHost`）。`panels.py`、`inspector.py` 与旧 `ToolBlock` / 审批 / 用量值逻辑已移除，旧呈现与面板契约不再被引用。
 - 原生窗口标题栏通过 `window.title_bar_hidden` 与 `window.frameless` 隐藏；应用栏提供关闭按钮。使用 sway 等自带服务端窗口装饰的合成器若仍显示标题栏，需要给 `app_id=com.appveyor.flet` 配置 `border none`。
-- 会话列表由 `Session` 资源投影提供，运行时端口不提供独立的历史会话目录接口。`Profile` 资源的 `select` 动作发出 `agent.profile.selected` 事件，由共享 `FrontHost` 转成 `/profile <name>` 发回驱动；profile 重启路径沿用驱动既有行为。
+- 会话列表由 `Session` 资源投影提供，运行时端口不提供独立的历史会话目录接口。`Profile` 资源的 `select` 动作在 Flet 的宿主运行时里由控制器调用 `ctx.switch_profile(name)` 原地切换 profile（进程不重启、运行时保持可用）；没有绑定切换回调的终端路径沿用 `agent.profile.selected` → `/profile <name>` 与驱动重启。
 - 小于 1280 宽度时右栏默认收起，按需切换显示；分屏在窄宽度下自动改为上下堆叠，保留两侧独立草稿与聚焦路由。
 - 工作区布局按项目保存在 `state.yaml` 的 `gui.workspace_layouts`：面板树、拆分比例、各面板标签顺序与活动标签、焦点面板、侧栏/上下文栏四边停靠、高度/宽度与显隐、侧栏模式。启动恢复时丢弃不存在的文件标签并弹出 toast 提示，无法匹配当前运行时的会话标签静默移除；畸形或空布局回退到默认会话面板。布局变化在渲染 tick 或关闭时写回，未变化时不重复写盘。
 - 状态条在会话工作台模式下按 runtime 分组拼接 `status` surface 段（多 runtime 时带 runtime 前缀），并按宽度依次加入项目名、待决定计数与 `Ctrl+K command` 提示；打开文件时显示文件路径与修改状态。运行中的 `Task` 不作独立任务计数，以 `inbox` 的 `decision` 视图进入待决定；auto-review 由 `core/StatusItem` 的 `status` 视图进入状态条，待决定计数对应 `inbox` 的 `decision` 过滤。Inspector 的内容完全由 `inspector` surface 投影聚合，无固定页签。
