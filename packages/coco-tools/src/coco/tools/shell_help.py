@@ -132,10 +132,10 @@ _COMMAND = re.compile(r"^[A-Za-z0-9_.:+-]+$")
 
 def _command_name(command: str) -> str:
     """The command as a page is named: a stripped bare word -- ``ls``,
-    ``git``, ``Get-ChildItem``. A path or a whole line is not one, and the
-    caller refuses it with the reason."""
+    ``git``, ``Get-ChildItem``. A path, a whole line or an option-like name is
+    not one, and the caller refuses it with the reason."""
     name = command.strip()
-    return name if _COMMAND.match(name) else ""
+    return name if name and not name.startswith("-") and _COMMAND.match(name) else ""
 
 
 def _tldr_urls(name: str, shell: str, base: str) -> list[str]:
@@ -173,7 +173,7 @@ def _local_bash(executable: str, name: str) -> str:
     if shutil.which("man") is not None:
         try:
             done = subprocess.run(
-                ["man", "-P", "cat", name],
+                ["man", "-P", "cat", "--", name],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
