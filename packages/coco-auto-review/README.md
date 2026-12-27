@@ -25,7 +25,11 @@ on screen.
 Deny semantics follow the loop's existing refusal path: the denial lands as
 the call's result text, `(auto-review denied: <reason>)`. TOOL_STARTED and
 TOOL_FINISHED events flow, the model reads the reason and adapts, the turn
-carries on.
+carries on. The `(auto-review denied`, `(auto-review escalated` and
+`(auto-review unavailable` wrappers belong to the shared
+`coco.api.hooks.TOOL_REFUSAL_PREFIXES`, so a refused call counts as no-info
+for the work guard, renders as a failed rail row and is not read as a file
+change.
 
 An `ask` verdict escalates to a human: the loop asks the operator through
 the gate, carrying the reviewer's reason -- and because review is the first

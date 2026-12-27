@@ -23,6 +23,7 @@ import anyio
 
 from coco.api.context import Context
 from coco.api.errors import ActionRejected, ResourceConflict
+from coco.api.hooks import TOOL_REFUSAL_PREFIXES
 from coco.api.models import Event, Session, ToolCall
 from coco.api.resources import ActionResult, ReconcileApi, Resource, ResourceIntent, ResourceRef
 
@@ -30,13 +31,9 @@ from coco.api.resources import ActionResult, ReconcileApi, Resource, ResourceInt
 #: operation it owns (the driver holds the cancel scope around the turn).
 TURN_CANCEL = "agent.turn.cancel"
 
-_TOOL_ERROR_PREFIXES = (
-    "(error: ",
-    "(invalid arguments: ",
-    "(unknown tool: ",
-    "(unknown task: ",
-    "(denied",
-)
+#: The shared refusal and failure wrappers, plus ``unknown task`` from the
+#: ``task`` tool's bad-id answer.
+_TOOL_ERROR_PREFIXES = (*TOOL_REFUSAL_PREFIXES, "(unknown task: ")
 
 _CHANGE_TOOLS = frozenset({"write_file", "edit_file"})
 

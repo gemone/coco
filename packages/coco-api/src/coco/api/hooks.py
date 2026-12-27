@@ -361,6 +361,24 @@ class WriteSpec:
         ...
 
 
+#: Result-text prefixes the loop wraps a refused or failed tool call in: a
+#: tool error, a malformed call, an unknown tool, a policy, command-rule, gate
+#: or auto-review refusal, a no-UI auto-review escalation or an unavailable
+#: reviewer. The loop's no-info and tool-error tables, the rail views, the
+#: resource projection and the presentation helpers all match against this
+#: tuple -- adding their own module-specific prefixes where they have any --
+#: so a new wrapper lands in every surface at once.
+TOOL_REFUSAL_PREFIXES: tuple[str, ...] = (
+    "(error:",
+    "(invalid arguments",
+    "(unknown tool",
+    "(denied",
+    "(auto-review denied",
+    "(auto-review escalated",
+    "(auto-review unavailable",
+)
+
+
 @dataclass(frozen=True)
 class ToolObservation:
     """One executed tool call, described for a turn guard.
@@ -373,18 +391,20 @@ class ToolObservation:
     ``duplicate_result`` says this ``result_digest`` already appeared earlier
     in the turn. ``no_info`` says the result carries no new information: it is
     an empty result, ``(no matches)``, no output, a timeout, invalid
-    arguments, an unknown tool, an error, or a refusal -- it deliberately does
-    not consider repeats, which ``duplicate_result`` judges. ``neutral`` says
-    the result is a tool-side rejection or failure -- invalid arguments, an
-    unknown tool, a tool error -- so a guard can tell a model stuck on the
-    tool surface from one repeating itself; the loop counts such a round as
-    no progress all the same, a model refused round after round is stuck
-    whatever the reason. ``unchanged`` says the result is the
-    unchanged-digest line of a repeat read -- the tool charged nothing for it
-    -- and a round of only unchanged reads neither grows nor resets the
-    no-progress streak: re-orienting is not a stall. ``ok`` is false for a
-    repeat, a duplicate result, a no-info result, a neutral result, and a
-    command that exited non-zero with no output beyond its exit line.
+    arguments, an unknown tool, an error, or a refusal -- the shared
+    :data:`TOOL_REFUSAL_PREFIXES`, including the auto-review denied, escalated
+    and unavailable wrappers -- it deliberately does not consider repeats,
+    which ``duplicate_result`` judges. ``neutral`` says the result is a
+    tool-side rejection or failure -- invalid arguments, an unknown tool, a
+    tool error -- so a guard can tell a model stuck on the tool surface from
+    one repeating itself; the loop counts such a round as no progress all the
+    same, a model refused round after round is stuck whatever the reason.
+    ``unchanged`` says the result is the unchanged-digest line of a repeat
+    read -- the tool charged nothing for it -- and a round of only unchanged
+    reads neither grows nor resets the no-progress streak: re-orienting is not
+    a stall. ``ok`` is false for a repeat, a duplicate result, a no-info
+    result, a neutral result, and a command that exited non-zero with no output
+    beyond its exit line.
     """
 
     tool: str

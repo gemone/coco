@@ -331,6 +331,32 @@ def test_run_command_refusals_take_the_shared_branch():
     assert (v.failed, v.meta, v.body) == (True, "denied: run_command by rule echo:*", None)
 
 
+def test_auto_review_refusals_take_the_shared_failed_branch():
+    denied = view(
+        "write_file",
+        {"path": "f.txt", "content": "hello"},
+        "(auto-review denied: too dangerous)",
+        0.1,
+    )
+    assert (denied.headline, denied.failed, denied.meta, denied.body) == (
+        "f.txt",
+        True,
+        "auto-review denied: too dangerous",
+        None,
+    )
+    escalated = view(
+        "read_file",
+        {"path": "f.txt"},
+        "(auto-review escalated: write_thing needs approval and no UI is attached)",
+    )
+    assert (escalated.failed, escalated.meta) == (
+        True,
+        "auto-review escalated: write_thing needs approval and no UI is attached",
+    )
+    unavailable = view("run_command", {"command": "ls"}, "(auto-review unavailable: boom)")
+    assert (unavailable.failed, unavailable.meta) == (True, "auto-review unavailable: boom")
+
+
 def test_run_command_views_name_the_directory_the_command_ran_in():
     """Every result carries ``(in <path>)`` on its head line: the view keeps
     the exit code on the rail and opens the fold with the directory -- a

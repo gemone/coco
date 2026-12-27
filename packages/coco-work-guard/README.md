@@ -17,6 +17,11 @@ the tool charged nothing for it -- but only for three reads of one call:
 beyond that a re-read loop is a loop, and the record counts again. A round
 whose every result is a refusal or an error counts as no progress like any
 empty round: a model refused round after round is stuck, whatever the reason.
+The refusal and error wrappers are the shared `coco.api.hooks.TOOL_REFUSAL_PREFIXES`
+-- `(error:`, `(invalid arguments`, `(unknown tool`, `(denied`, `(auto-review
+denied`, `(auto-review escalated` and `(auto-review unavailable` -- plus the
+timeout and legacy `(refused` markers, so an auto-review denial or a no-UI
+escalation grows the no-progress streak like a policy refusal does.
 
 | Signal | Nudge | Stop (after the nudge) |
 | --- | --- | --- |

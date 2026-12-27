@@ -1682,3 +1682,20 @@ async def test_cached_prompt_tokens_count_toward_session_usage_and_headroom(home
             )
             for record in records
         ] == [(100, 20), (150, 0)]
+
+
+def test_auto_review_wrappers_are_tool_errors_and_not_file_changes():
+    """The resource projection classifies the auto-review wrappers as tool
+    errors: a refused ToolCall fails, and a refused write is never a Change."""
+    from coco.agent.resources import _error_result, _file_change
+
+    for wrapper in ("denied", "escalated", "unavailable"):
+        result = f"(auto-review {wrapper}: reason)"
+        assert _error_result(result) is True
+        assert _file_change("write_file", {"path": "f.txt"}, f"{result}\n+hello") is None
+        assert _file_change("edit_file", {"path": "f.txt"}, f"{result}\n+hello") is None
+    assert _error_result("(unknown task: deadbeef)") is True
+    change = _file_change(
+        "write_file", {"path": "f.txt"}, "created f.txt (1 lines, 5 bytes)\n+hello"
+    )
+    assert change is not None and change[:3] == ("f.txt", "created", "+hello")
