@@ -15,7 +15,7 @@ Status: 已实现
 
 1. **资源只含数据与行为，呈现属于 UI。** TUI 的清单认识落点与组件词汇，不要求运行时发送视图或节点。
 2. **显示层永不权威。** 模型读到、账本保存、导出携带的始终是原路径的结果文本；`ToolCall`、`Change` 等资源只是领域数据与状态。
-3. **语义先于颜色。** 色调 `neutral` / `accent` / `success` / `warning` / `error` / `muted` 在 TUI 清单中映射；颜色只是 Rich 样式。
+3. **语义先于颜色。** 色调 `neutral` / `accent` / `success` / `warning` / `error` / `muted` 在 TUI 清单中映射，由解析后的主题给出 Rich 样式；无色终端下语义词保持不变。
 4. **UI 本地状态留在 UI 进程。** 搜索过滤、选中行、表单草稿、浮层开关、输入历史与未提交文本不进入资源存储或运行时协议。
 
 ## 布局
@@ -91,7 +91,7 @@ Status: 已实现
 
 | 归属 | 命令 | 路径 |
 |:---|:---|:---|
-| 前端本地 | `/quit` | 直接关闭桥与应用 |
+| 前端本地 | `/quit`、`/theme` | `/quit` 直接关闭桥与应用；`/theme` 列出或切换并持久化终端主题 |
 | 前端浮层 | 裸 `/model`、`/sessions`、`/profile`、`/commands` | 按 kind 打开 `Model`、`Session`、`Profile`、`Command` 资源的 `overlay` 列表视图，选中行动作经意图提交 |
 | `Command` 资源 | 参数化或插件命令 | 在 `Command` overlay 视图中按名匹配并提交 `invoke(arguments=...)` 动作；控制器发出 `agent.command.invoke` 事件，前端宿主转成 `/<name> <arguments>` 发给驱动 |
 | 驱动内置 | `/reload`、`/new`、`/sessions <id>`、`/compact`、`/profile <name>` 等 | 未命中前端或资源命令时把整行经桥发给驱动 |
@@ -129,7 +129,14 @@ Status: 已实现
 
 ## 视觉与降级
 
-色调经 Rich 样式映射：`accent` → cyan、`success` → green、`warning` → yellow、`error` → red、`muted` → dim；`neutral` 使用终端默认前景。颜色只用于状态与角色，正文默认前景；终端不支持颜色时文本与角色词仍承载语义。正文格式按清单选择：plain 文本、markdown 文本、diff 高亮或代码语言高亮；终端不支持的富形状由 TUI 自己按定义降级。
+颜色全部来自解析后的主题 `coco.agent.tui_theme.Theme`：六个语义色调（`neutral`、`accent`、`success`、`warning`、`error`、`muted`）、Textual 应用调色板（`surface` / `panel` / `primary` / `accent` / `text-muted`）与语法高亮主题名（`code` / `diff` 正文）。`tui_render` 与 `tui` 中的标题、标签、提示、错误、思考与通知样式都经该主题取色，没有任何写死的颜色名或固定语法主题。
+
+- **内置主题**：`dark`（原有配色：`accent` cyan、`success` green、`warning` yellow、`error` red、`muted` dim，`neutral` 用终端默认前景）与 `light`（浅底配色）。默认记忆值是 `system`；`system` 跟随 Textual 的明暗信号解析：`TEXTUAL_THEME` 指向的内置主题的明暗，其次是终端 `COLORFGBG` 背景字段，缺省按深色处理。
+- **选择与持久化**：选择写在 `state.yaml` 的 `chat.theme`（与 `chat.model`、`gui` 同文件，现有锁保护）。`coco agent --theme <name>` 只对本次运行生效，不写入状态；未知名称在启动前报错退出。
+- **命令**：`/theme` 报告当前主题与可用名称；`/theme <name>` 切换并持久化，未知名称报错且当前主题保持不变。切换即时重绘转写、表面区、状态带、提示前缀、代码与 diff 高亮以及 Textual 应用主题。
+- **自定义主题**：`<config home>/themes/*.yaml`，文件名为主题名。内容为 `tones: {neutral, accent, success, warning, error, muted}`（Rich 样式串，除 `neutral` 外必须带颜色）、`syntax: <Pygments 样式名或 ansi_dark/ansi_light>` 与可选 `surface: <颜色>`；`syntax` 的明暗底色决定派生调色板。加载时校验，非法或损坏的文件报告一次并忽略，不阻止前端启动。仅读取配置主目录下的主题文件，不读取项目目录。
+- **无颜色降级**：`NO_COLOR` 非空或控制台无颜色（`TERM=dumb` / `unknown` 或无色系统）时解析为无色主题：不输出颜色样式，但角色词与标签（`error`、工具名、字段名等）照常保留。
+- 颜色只用于状态与角色，正文默认前景；正文格式按清单选择：plain 文本、markdown 文本、diff 高亮或代码语言高亮；终端不支持的富形状由 TUI 自己按定义降级。
 
 ## 前端边界
 
@@ -141,6 +148,7 @@ Status: 已实现
 | 工具行、改动行、审批栏、选择器、状态段、收件箱与 Inspector 内容 | TUI 清单从普通资源字段本地投影；动作与表单回执走意图 |
 | 搜索文本、选中行、浮层开关、表单草稿、输入历史、未提交文本 | TUI 本地状态 |
 | `keymap.yaml`、`status.yaml` | UI 配置；只提供布局与键位覆盖 |
+| `chat.theme`、`--theme`、`<config home>/themes/*.yaml` | 终端前端本地主题状态与主题文件；其余前端不读 |
 | 对话账本、转录导出数据 | 会话存储与后端通道；TUI 只消费事件与原始文本 |
 
 ## 明确不做

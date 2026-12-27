@@ -11,13 +11,14 @@ scroll position stay here on the front.
 from __future__ import annotations
 
 import contextlib
+import re
 import time
 import types
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, ClassVar
 
-from coco.agent import keymap, statusbar
+from coco.agent import keymap, state, statusbar
 from coco.agent.bridge import Bridge
 from coco.agent.front_kernel import FrontKernel, KernelView
 from coco.agent.presentation import MISSING, result_message
@@ -25,8 +26,19 @@ from coco.agent.tui_render import (
     list_rows,
     render_status,
     render_view,
-    tone_style,
 )
+from coco.agent.tui_theme import (
+    DEFAULT_NAME,
+    PLAIN_TEXTUAL,
+    Theme,
+    ThemeError,
+    available_names,
+    colours_enabled,
+    load_custom_themes,
+    markdown_renderable,
+    resolve_theme,
+)
+from coco.api.errors import CocoError
 from coco.api.front import (
     DefinitionFrame,
     ResourceSnapshotFrame,
@@ -39,11 +51,11 @@ from coco.api.resources import (
     ResourceEvent,
     ResourceIntent,
 )
-from rich.markdown import Markdown
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.theme import Theme as TextualTheme
 from textual.widgets import Static, TextArea
 
 #: How close together two ctrl+c presses exit.
@@ -53,7 +65,26 @@ _EXIT_WINDOW = 1.5
 _FRONT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("export", "save the conversation transcript"),
     ("quit", "leave the session"),
+    ("theme", "list or switch the terminal theme"),
 )
+
+#: Characters kept in a registered Textual theme name.
+_THEME_NAME_SAFE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+class _Block:
+    """One transcript entry: a renderable factory restyled on a theme switch."""
+
+    def __init__(self, make: Callable[[], Any]) -> None:
+        self.make = make
+        self.renderable = make()
+
+    def refresh(self) -> Any:
+        self.renderable = self.make()
+        return self.renderable
+
+    def __rich_console__(self, console: Any, options: Any) -> Any:
+        yield from console.render(self.renderable, options)
 
 
 class ChatApp(App[None]):
@@ -96,10 +127,21 @@ class ChatApp(App[None]):
         resources: Sequence[Resource] = (),
         resource_version: int = 0,
         runtime: str = "local",
+        theme: str | None = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
         self._runtime = runtime
+        self._custom_themes, problems = load_custom_themes()
+        self._theme_problems = list(problems)
+        self._theme_name = theme or DEFAULT_NAME
+        try:
+            self._theme = self._resolve(self._theme_name)
+        except ThemeError as exc:
+            self._theme_problems.append(str(exc))
+            self._theme_name = DEFAULT_NAME
+            self._theme = self._resolve(self._theme_name)
+        self._apply_textual_theme()
         if action_keys is None:
             action_keys = {entry.action: entry.keys[0] for entry in keymap.DEFAULTS if entry.keys}
         self._action_keys: dict[str, str] = dict(action_keys)
@@ -135,14 +177,82 @@ class ChatApp(App[None]):
         self._overlay_row: tuple[str, str] | None = None
         self._inspector_open = False
         self._mounted = False
-        self._transcript_blocks: list[Any] = []
+        self._transcript_blocks: list[_Block] = []
         self._live_text = ""
-        self._live_block: Any = None
+        self._live_block: _Block | None = None
         self._reasoning_entry: dict[str, Any] | None = None
         self._reasoning_entries: list[dict[str, Any]] = []
         self._reasoning_expanded = False
         self._inline_views: dict[str, KernelView] = {}
-        self._inline_blocks: dict[str, Any] = {}
+        self._inline_blocks: dict[str, _Block] = {}
+
+    # -- theme --------------------------------------------------------------
+
+    def _plain_colours(self) -> bool:
+        if not colours_enabled():
+            return True
+        console = getattr(self, "console", None)
+        return console is not None and console.color_system is None
+
+    def _resolve(self, name: str) -> Theme:
+        return resolve_theme(
+            name, custom=self._custom_themes, plain=self._plain_colours()
+        )
+
+    def _apply_textual_theme(self) -> None:
+        theme = self._theme
+        if theme.plain:
+            self.theme = PLAIN_TEXTUAL[theme.dark]
+            return
+        textual_name = "coco-" + _THEME_NAME_SAFE.sub("-", theme.name).strip("-")
+        self.register_theme(
+            TextualTheme(
+                name=textual_name,
+                primary=theme.primary,
+                accent=theme.accent,
+                surface=theme.surface,
+                panel=theme.panel,
+                dark=theme.dark,
+                variables={"text-muted": theme.text_muted},
+            )
+        )
+        self.theme = textual_name
+
+    @property
+    def theme_name(self) -> str:
+        """The active preference name (a built-in or custom theme name)."""
+        return self._theme_name
+
+    @property
+    def active_theme(self) -> Theme:
+        """The resolved theme every renderer reads."""
+        return self._theme
+
+    def set_theme(self, name: str) -> bool:
+        """Switch and persist the terminal theme; unknown names keep the current one."""
+        try:
+            resolved = self._resolve(name)
+        except ThemeError as exc:
+            self._note(f"({exc})")
+            return False
+        self._theme_name = name
+        self._theme = resolved
+        self._apply_textual_theme()
+        try:
+            state.write_theme(name)
+        except (CocoError, OSError) as exc:
+            self._note(f"(cannot remember theme: {exc})")
+        for entry in self._transcript_blocks:
+            entry.refresh()
+        self.refresh_surfaces()
+        self._repaint_transcript()
+        return True
+
+    def _note(self, message: str) -> None:
+        if self._mounted:
+            self._append_text(message, "warning")
+        else:
+            self._notice = message
 
     @classmethod
     def configured(cls, bindings: Sequence[BindingType]) -> type[ChatApp]:
@@ -189,18 +299,28 @@ class ChatApp(App[None]):
     async def on_mount(self) -> None:
         self._mounted = True
         if self._notice:
-            self._append(Text(self._notice, style="yellow"))
+            self._append_text(self._notice, "warning")
+        for problem in self._theme_problems:
+            self._append_text(problem, "warning")
         self.refresh_surfaces()
         self.set_focus(self.query_one("#prompt-editor", TextArea))
         if self._on_ready is not None:
             self._on_ready()
 
-    def _append(self, renderable: Any) -> None:
+    def _append_text(self, text: str, tone: str = "neutral") -> None:
+        """Append a styled text block; the style follows the active theme."""
+        self._append_block(
+            _Block(
+                lambda text=text, tone=tone: Text(text, style=self._theme.tone(tone))
+            )
+        )
+
+    def _append_block(self, block: _Block) -> None:
         if not self._mounted:
             return
         transcript = self.query_one("#transcript", Static)
-        self._transcript_blocks.append(renderable)
-        transcript.update(renderable if len(self._transcript_blocks) == 1 else _join(self._transcript_blocks))
+        self._transcript_blocks.append(block)
+        transcript.update(block if len(self._transcript_blocks) == 1 else _join(self._transcript_blocks))
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
         with contextlib.suppress(Exception):
             scroll.scroll_end(animate=False)
@@ -239,13 +359,13 @@ class ChatApp(App[None]):
         if not reply.ok:
             self._form_error = reply.error or "the action was refused"
             self._render_overlay()
-            self._append(Text(self._form_error, style="red"))
+            self._append_text(self._form_error, "error")
             return
         self._form_error = ""
         self._form_values = {}
         message = result_message(reply.result)
         if message:
-            self._append(Text(message, style="cyan"))
+            self._append_text(message, "accent")
         if self._overlay is not None and self._overlay.view.component == "form":
             self.close_surface()
         self.refresh_surfaces()
@@ -272,7 +392,7 @@ class ChatApp(App[None]):
             old = entry.get("block")
             if old is None:
                 continue
-            replacement = self._reasoning_renderable(str(entry.get("text", "")))
+            replacement = _Block(partial(self._reasoning_renderable, str(entry.get("text", ""))))
             entry["block"] = replacement
             self._replace_block(old, replacement)
 
@@ -307,17 +427,22 @@ class ChatApp(App[None]):
             previous = self._inline_views.get(key)
             if previous is not None and previous.view == item.view:
                 continue
-            renderable = render_view(item.view, keys=self._action_keys)
+            view = item.view
+            block = _Block(
+                lambda view=view: render_view(
+                    view, keys=self._action_keys, theme=self._theme
+                )
+            )
             self._inline_views[key] = item
             if previous is None:
-                self._inline_blocks[key] = renderable
-                self._transcript_blocks.append(renderable)
+                self._inline_blocks[key] = block
+                self._transcript_blocks.append(block)
             else:
                 old = self._inline_blocks.get(key)
-                self._inline_blocks[key] = renderable
+                self._inline_blocks[key] = block
                 for index in range(len(self._transcript_blocks) - 1, -1, -1):
                     if self._transcript_blocks[index] is old:
-                        self._transcript_blocks[index] = renderable
+                        self._transcript_blocks[index] = block
                         break
             changed = True
         return changed
@@ -339,7 +464,7 @@ class ChatApp(App[None]):
         if self._inspector_open:
             shown = ("bar", "inspector", "toast", "inbox")
         blocks.extend(
-            render_view(item.view, keys=keys)
+            render_view(item.view, keys=keys, theme=self._theme)
             for surface in shown
             for item in self._kernel.views(runtime=self._runtime, surface=surface)
         )
@@ -407,11 +532,11 @@ class ChatApp(App[None]):
             return
         line = Text()
         for item in self._ordered_status():
-            rendered = render_status(item.view)
+            rendered = render_status(item.view, theme=self._theme)
             if not rendered.plain.strip():
                 continue
             if line.plain:
-                line.append("  ", style="dim")
+                line.append("  ", style=self._theme.tone("muted"))
             line.append_text(rendered)
         self.query_one("#status", Static).update(line)
 
@@ -419,7 +544,12 @@ class ChatApp(App[None]):
         if self._overlay is None:
             return Text("")
         view = self._overlay.view
-        renderable = render_view(view, keys=self._action_keys, search=self._overlay_filter)
+        renderable = render_view(
+            view,
+            keys=self._action_keys,
+            search=self._overlay_filter,
+            theme=self._theme,
+        )
         if view.component == "form" and (self._form_values or self._form_error):
             from coco.agent.tui_render import render_form
 
@@ -428,6 +558,7 @@ class ChatApp(App[None]):
                 keys=self._action_keys,
                 values=self._form_values,
                 error=self._form_error,
+                theme=self._theme,
             )
         return renderable
 
@@ -579,13 +710,20 @@ class ChatApp(App[None]):
 
     def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
         suffix = f" [{len(images)} image]" if images else ""
-        self._append(Text(chr(0x276F) + " " + text + suffix, style=tone_style("accent", "cyan")))
+        line = chr(0x276F) + " " + text + suffix
+        self._append_text(line, "accent")
 
     def show_assistant(self, text: str) -> None:
-        self._append(Markdown(text) if text else Text(""))
+        if not text:
+            self._append_block(_Block(Text))
+            return
+        self._append_block(_Block(lambda text=text: markdown_renderable(text, self._theme)))
+
+    def _live_markdown(self) -> Any:
+        return markdown_renderable(self._live_text, self._theme)
 
     def _reasoning_renderable(self, text: str) -> Text:
-        style = tone_style("muted", "dim") + " italic"
+        style = self._theme.with_attrs("muted", "italic")
         if self._reasoning_expanded:
             return Text(text, style=style)
         return Text(f"thinking · {len(text)} chars", style=style)
@@ -597,7 +735,9 @@ class ChatApp(App[None]):
             self._reasoning_entries.append(self._reasoning_entry)
         entry = self._reasoning_entry
         entry["text"] = str(entry["text"]) + text
-        replacement = self._reasoning_renderable(str(entry["text"]))
+        replacement = _Block(
+            partial(self._reasoning_renderable, str(entry["text"]))
+        )
         old = entry.get("block")
         entry["block"] = replacement
         if old is None:
@@ -613,11 +753,11 @@ class ChatApp(App[None]):
         self._reasoning_entry = None
         self._live_text += text
         if self._live_block is None:
-            self._live_block = Markdown(self._live_text)
+            self._live_block = _Block(self._live_markdown)
             self._transcript_blocks.append(self._live_block)
             self._repaint_transcript()
             return
-        replacement = Markdown(self._live_text)
+        replacement = _Block(self._live_markdown)
         self._replace_block(self._live_block, replacement)
         self._live_block = replacement
 
@@ -642,7 +782,9 @@ class ChatApp(App[None]):
         if self._live_block is not None:
             if reply:
                 self._live_text = reply
-                self._live_block = Markdown(reply)
+                self._live_block = _Block(
+                    lambda reply=reply: markdown_renderable(reply, self._theme)
+                )
                 self._transcript_blocks[-1] = self._live_block
                 self._repaint_transcript()
             else:
@@ -652,7 +794,7 @@ class ChatApp(App[None]):
             self._live_text = ""
             return
         if reply:
-            self._append(Markdown(reply))
+            self._append_block(_Block(lambda reply=reply: markdown_renderable(reply, self._theme)))
 
     def restart_assistant(self) -> None:
         """Drop the live reply state when an attempt is restarted.
@@ -678,7 +820,7 @@ class ChatApp(App[None]):
         del detail
 
     def show_review(self, text: str) -> None:
-        self._append(Text(text, style=tone_style("warning", "yellow")))
+        self._append_text(text, "warning")
 
     def show_tool(self, detail: Mapping[str, Any]) -> None:
         del detail
@@ -698,7 +840,7 @@ class ChatApp(App[None]):
 
     def show_notice(self, text: str) -> None:
         if self._mounted:
-            self._append(Text(text, style=tone_style("warning", "yellow")))
+            self._append_text(text, "warning")
         else:
             self._notice = text
 
@@ -739,6 +881,9 @@ class ChatApp(App[None]):
         if text.startswith("/"):
             name, _, arguments = text[1:].partition(" ")
             name, arguments = name.strip(), arguments.strip()
+            if name == "theme":
+                self._theme_command(arguments)
+                return
             if name in ("model", "sessions", "profile", "commands") and not arguments:
                 self.open_kind_surface(
                     {"model": "Model", "sessions": "Session", "profile": "Profile", "commands": "Command"}[
@@ -753,6 +898,18 @@ class ChatApp(App[None]):
         self._remember(text)
         self.show_user(text)
         self._bridge.send(text)
+
+    def _theme_command(self, arguments: str) -> None:
+        """``/theme`` reports the active theme; ``/theme <name>`` switches."""
+        names = ", ".join(available_names(self._custom_themes))
+        if not arguments:
+            self.show_notice(f"theme: {self._theme_name}; available: {names}")
+            return
+        if arguments not in available_names(self._custom_themes):
+            self.show_notice(f"unknown theme {arguments!r}; available: {names}")
+            return
+        if self.set_theme(arguments):
+            self.show_notice(f"theme: {self._theme_name}")
 
     def submit_command_resource(self, name: str, arguments: str) -> bool:
         """Submit a slash command through its ``Command`` resource action."""

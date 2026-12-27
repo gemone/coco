@@ -3,36 +3,33 @@
 The TUI renders views projected from the terminal manifest over plain resource
 fields: every surface and component maps to one generic renderer here.
 Formatting follows the manifest's closed format names; body text renders as
-plain, markdown, diff or code according to its format.
+plain, markdown, diff or code according to its format. Every style comes from
+the resolved :class:`coco.agent.tui_theme.Theme`.
 """
 
 from __future__ import annotations
 
 import io
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from coco.agent.front_kernel import action_hint
 from coco.agent.present import format_value
 from coco.agent.presentation import BODY_FORMATS, SCALAR_FORMATS, ProjectedView
+from coco.agent.tui_theme import Theme, default_theme, syntax_for
 from rich.console import Group
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-_TONE_STYLES: dict[str, str] = {
-    "neutral": "",
-    "accent": "cyan",
-    "success": "green",
-    "warning": "yellow",
-    "error": "red",
-    "muted": "dim",
-}
 
-
-def tone_style(tone: str, fallback: str = "") -> str:
-    return _TONE_STYLES.get(tone, fallback)
+def tone_style(tone: str, fallback: str = "", *, theme: Theme | None = None) -> str:
+    """The theme's Rich style for one semantic tone."""
+    chosen = default_theme() if theme is None else theme
+    if chosen.plain:
+        fallback = ""
+    return chosen.tone(tone, fallback)
 
 
 def plain_text(renderable: Any, *, width: int = 120) -> str:
@@ -50,8 +47,9 @@ def render_body(
     fmt: str = "plain",
     *,
     syntax: str = "",
-    muted: str = "dim",
+    muted: str | None = None,
     indent: str = "  │ ",
+    theme: Theme | None = None,
 ) -> list[Any]:
     """Render a body string in its closed manifest format.
 
@@ -61,27 +59,30 @@ def render_body(
     """
     if value is None or value == "":
         return []
+    chosen = default_theme() if theme is None else theme
     text = str(value)
     language = syntax.strip()
+    style = muted if muted is not None and not chosen.plain else chosen.tone("muted")
+    syntax_theme = syntax_for(chosen)
     if fmt == "diff" or language == "diff":
         return [
             Syntax(
                 text,
                 "diff",
-                theme="ansi_dark",
+                theme=syntax_theme,
                 word_wrap=True,
                 line_numbers=False,
                 padding=(0, 0, 0, 4),
             )
         ]
     if fmt == "markdown":
-        return [Text(text, style=muted)]
+        return [Text(text, style=style)]
     if fmt == "code":
         return [
             Syntax(
                 text,
                 language or "text",
-                theme="ansi_dark",
+                theme=syntax_theme,
                 word_wrap=True,
                 line_numbers=False,
                 padding=(0, 0, 0, 4),
@@ -93,13 +94,13 @@ def render_body(
             Syntax(
                 text,
                 fmt,
-                theme="ansi_dark",
+                theme=syntax_theme,
                 word_wrap=True,
                 line_numbers=False,
                 padding=(0, 0, 0, 4),
             )
         ]
-    return [Text(f"{indent}{line}", style=muted) for line in text.splitlines() or [""]]
+    return [Text(f"{indent}{line}", style=style) for line in text.splitlines() or [""]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,9 +140,16 @@ def list_rows(view: ProjectedView, search: str = "") -> tuple[RowPresentation, .
     return tuple(rows)
 
 
-def render_list(view: ProjectedView, *, keys: Mapping[str, str] | None = None, search: str = "") -> Any:
+def render_list(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    search: str = "",
+    theme: Theme | None = None,
+) -> Any:
     """A generic list surface: title, columns and filtered rows."""
     del keys
+    chosen = default_theme() if theme is None else theme
     table = Table(title=str(view.data.get("title", "")), show_lines=False)
     for column in view.data.get("columns", ()):
         table.add_column(str(column.get("label", "")))
@@ -153,8 +161,8 @@ def render_list(view: ProjectedView, *, keys: Mapping[str, str] | None = None, s
     if not list_rows(view, search):
         empty = str(view.data.get("empty", ""))
         return Group(
-            Text(str(view.data.get("title", "")), style="bold"),
-            Text(empty, style="dim"),
+            Text(str(view.data.get("title", "")), style=chosen.emphasis),
+            Text(empty, style=chosen.tone("muted")),
         )
     return table
 
@@ -169,9 +177,11 @@ def render_form(
     keys: Mapping[str, str] | None = None,
     values: Mapping[str, str] | None = None,
     error: str = "",
+    theme: Theme | None = None,
 ) -> Any:
     """A generic form: fields, prefilled values, the submit action and error."""
-    lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style="bold")]
+    chosen = default_theme() if theme is None else theme
+    lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style=chosen.emphasis)]
     body = view.data.get("body")
     if body:
         lines.append(Text(str(body)))
@@ -184,30 +194,36 @@ def render_form(
         lines.append(
             Text(
                 f"{label}: {shown or placeholder}",
-                style="red" if field.get("required") and not value else "",
+                style=chosen.tone("error") if field.get("required") and not value else "",
             )
         )
     submit = view.data.get("submit_action")
     if isinstance(submit, Mapping):
-        lines.append(Text(f"[{action_hint(submit, keys or {})}]", style="cyan"))
+        lines.append(Text(f"[{action_hint(submit, keys or {})}]", style=chosen.tone("accent")))
     if error:
-        lines.append(Text(error, style="red"))
+        lines.append(Text(error, style=chosen.tone("error")))
     return Group(*lines)
 
 
-def render_bar(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
+def render_bar(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    theme: Theme | None = None,
+) -> Any:
     """A generic docked bar: question, body and action buttons with hints."""
+    chosen = default_theme() if theme is None else theme
     lines: list[Any] = []
     question = str(view.data.get("question", "") or view.title)
     if question:
-        lines.append(Text(question, style="bold"))
+        lines.append(Text(question, style=chosen.emphasis))
     body = view.data.get("body")
     if body:
         lines.append(Text(str(body)))
     actions = [
         Text(
             f" {action_hint(action, keys or {})} ",
-            style=tone_style(str(action.get("tone", "neutral"))) or "",
+            style=tone_style(str(action.get("tone", "neutral")), theme=chosen),
         )
         for action in view.data.get("actions", ())
         if isinstance(action, Mapping)
@@ -234,25 +250,40 @@ def render_detail_sections(view: ProjectedView) -> tuple[Mapping[str, Any], ...]
     return tuple(sections)
 
 
-def render_detail(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
+def render_detail(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    theme: Theme | None = None,
+) -> Any:
     del keys
-    lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style="bold")]
+    chosen = default_theme() if theme is None else theme
+    lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style=chosen.emphasis)]
     for section in render_detail_sections(view):
         if section["title"]:
-            lines.append(Text(str(section["title"]), style="cyan"))
+            lines.append(Text(str(section["title"]), style=chosen.tone("accent")))
         for field in section["fields"]:
-            style = tone_style(str(field.get("tone", "neutral"))) or ""
+            style = tone_style(str(field.get("tone", "neutral")), theme=chosen)
             format_name = field["format"]
             if (format_name in BODY_FORMATS and format_name != "plain") or field["syntax"]:
-                lines.append(Text(f"{field['label']}:", style="cyan"))
-                lines.extend(render_body(field["value"], format_name, syntax=field["syntax"]))
+                lines.append(Text(f"{field['label']}:", style=chosen.tone("accent")))
+                lines.extend(
+                    render_body(
+                        field["value"], format_name, syntax=field["syntax"], theme=chosen
+                    )
+                )
                 continue
             value = format_value(field["value"], field["format"])
             lines.append(Text(f"{field['label']}: {value}", style=style))
     return Group(*lines)
 
 
-def render_inline(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
+def render_inline(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    theme: Theme | None = None,
+) -> Any:
     """A compact inline record: role/headline, meta and detail only.
 
     Tool output and diffs stay hidden by default; the ``inspector`` opened
@@ -260,6 +291,7 @@ def render_inline(view: ProjectedView, *, keys: Mapping[str, str] | None = None)
     output must not crowd the transcript out of the terminal.
     """
     del keys
+    chosen = default_theme() if theme is None else theme
     tone = str(view.data.get("tone", "neutral"))
     role = str(view.data.get("role", ""))
     headline = str(view.data.get("headline", ""))
@@ -272,21 +304,27 @@ def render_inline(view: ProjectedView, *, keys: Mapping[str, str] | None = None)
     meta = " · ".join(part for part in meta_parts if part)
     detail = str(view.data.get("detail", ""))
     failed = bool(view.data.get("failed", False))
-    style = "red" if failed else (tone_style(tone) or "")
+    style = chosen.tone("error") if failed else tone_style(tone, theme=chosen)
     lines: list[Any] = [Text(f"{role + ' ' if role else ''}{headline}", style=style)]
     if meta:
-        lines.append(Text(f"  {meta}", style="dim"))
+        lines.append(Text(f"  {meta}", style=chosen.tone("muted")))
     if detail:
-        lines.append(Text(f"  {detail}", style="dim"))
+        lines.append(Text(f"  {detail}", style=chosen.tone("muted")))
     return Group(*lines)
 
 
-def render_status(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
+def render_status(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    theme: Theme | None = None,
+) -> Any:
     del keys
+    chosen = default_theme() if theme is None else theme
     label = str(view.data.get("label", ""))
     value = format_value(view.data.get("value"), "plain")
     tone = str(view.data.get("tone", "neutral"))
-    style = tone_style(tone) or ""
+    style = tone_style(tone, theme=chosen)
     return Text(f"{label} {value}".strip(), style=style)
 
 
@@ -303,9 +341,15 @@ def inspector_fields(view: ProjectedView) -> tuple[Mapping[str, Any], ...]:
     )
 
 
-def render_inspector(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
+def render_inspector(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    theme: Theme | None = None,
+) -> Any:
     del keys
-    lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style="bold")]
+    chosen = default_theme() if theme is None else theme
+    lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style=chosen.emphasis)]
     for field in inspector_fields(view):
         format_name = field["format"]
         if (
@@ -313,24 +357,32 @@ def render_inspector(view: ProjectedView, *, keys: Mapping[str, str] | None = No
             or field["syntax"]
             or format_name not in SCALAR_FORMATS
         ):
-            lines.append(Text(f"{field['label']}:", style="cyan"))
-            lines.extend(render_body(field["value"], format_name, syntax=field["syntax"]))
+            lines.append(Text(f"{field['label']}:", style=chosen.tone("accent")))
+            lines.extend(
+                render_body(field["value"], format_name, syntax=field["syntax"], theme=chosen)
+            )
             continue
         lines.append(
             Text(
                 f"{field['label']}: {format_value(field['value'], field['format'])}",
-                style=tone_style(str(field.get("tone", "neutral"))) or "",
+                style=tone_style(str(field.get("tone", "neutral")), theme=chosen),
             )
         )
     lines.extend(Text(format_value(table, "plain")) for table in view.data.get("tables", ()))
     return Group(*lines)
 
 
-def render_inbox(view: ProjectedView, *, keys: Mapping[str, str] | None = None) -> Any:
+def render_inbox(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    theme: Theme | None = None,
+) -> Any:
+    chosen = default_theme() if theme is None else theme
     lines: list[Any] = [
         Text(
             f"{view.data.get('category', '')}: {view.data.get('title', '')}",
-            style="bold",
+            style=chosen.emphasis,
         ),
     ]
     summary = str(view.data.get("summary", ""))
@@ -338,11 +390,11 @@ def render_inbox(view: ProjectedView, *, keys: Mapping[str, str] | None = None) 
     if summary:
         lines.append(Text(summary))
     if detail and detail != summary:
-        lines.append(Text(detail, style="dim"))
+        lines.append(Text(detail, style=chosen.tone("muted")))
     actions = [
         Text(
             f" {action_hint(action, keys or {})} ",
-            style=tone_style(str(action.get("tone", "neutral"))) or "",
+            style=tone_style(str(action.get("tone", "neutral")), theme=chosen),
         )
         for action in view.data.get("actions", ())
         if isinstance(action, Mapping)
@@ -352,25 +404,32 @@ def render_inbox(view: ProjectedView, *, keys: Mapping[str, str] | None = None) 
     return Group(*lines)
 
 
-def render_view(view: ProjectedView, *, keys: Mapping[str, str] | None = None, search: str = "") -> Any:
+def render_view(
+    view: ProjectedView,
+    *,
+    keys: Mapping[str, str] | None = None,
+    search: str = "",
+    theme: Theme | None = None,
+) -> Any:
     """Render any projected component through its generic TUI renderer."""
+    chosen = default_theme() if theme is None else theme
     component = view.component
     if component == "list":
-        return render_list(view, keys=keys, search=search)
+        return render_list(view, keys=keys, search=search, theme=chosen)
     if component == "form":
-        return render_form(view, keys=keys)
+        return render_form(view, keys=keys, theme=chosen)
     if component == "detail":
-        return render_detail(view, keys=keys)
+        return render_detail(view, keys=keys, theme=chosen)
     if component == "bar":
-        return render_bar(view, keys=keys)
+        return render_bar(view, keys=keys, theme=chosen)
     if component == "inline":
-        return render_inline(view, keys=keys)
+        return render_inline(view, keys=keys, theme=chosen)
     if component == "status":
-        return render_status(view, keys=keys)
+        return render_status(view, keys=keys, theme=chosen)
     if component == "inspector":
-        return render_inspector(view, keys=keys)
+        return render_inspector(view, keys=keys, theme=chosen)
     if component == "inbox":
-        return render_inbox(view, keys=keys)
+        return render_inbox(view, keys=keys, theme=chosen)
     return Text(str(view.title))
 
 
