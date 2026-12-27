@@ -102,6 +102,9 @@ async def _fold(
     messages: list[Message],
     model: RecordingModel,
     config: AppConfig | None = None,
+    *,
+    trigger: str = "manual",
+    budget: int | None = None,
 ) -> Any:
     """One hook call through the relay inside a live assembly.
 
@@ -118,7 +121,11 @@ async def _fold(
         await asm.setup_all()
         try:
             for answer in ctx.hook.session_context(
-                messages=messages, model=model, spec=ModelSpec(id="m")
+                messages=messages,
+                model=model,
+                spec=ModelSpec(id="m"),
+                trigger=trigger,
+                budget=budget,
             ):
                 folded = await answer
                 if folded is not None:
@@ -310,3 +317,93 @@ async def test_keep_turns_zero_folds_everything() -> None:
     assert len(model.calls) == 1
     assert model.calls[0][:-1] == messages
     assert model.calls[0][-1].text == compaction_module._INSTRUCTION
+
+
+# --- automatic folding: auto gate, reserve, budget-aware folds, repeats ---------
+
+
+_AUTO = AppConfig(plugin_config={"Compaction": {"auto": True, "reserve_tokens": 10}})
+
+
+async def _reserve(config: AppConfig) -> list[int | None]:
+    """The reserve answers of the shipped strategy inside a live assembly."""
+    async with assembly(plan_of(Compaction, config=config), config=config) as (ctx, asm):
+        await asm.setup_all()
+        return list(ctx.hook.session_reserve())
+
+
+async def test_auto_is_off_by_default_and_declines_automatic_triggers() -> None:
+    """A default ``Compaction`` folds only a manual request: its reserve is
+    absent and the pressure and overflow triggers return ``None`` without
+    reaching the model."""
+    assert await _reserve(AppConfig()) == []
+    model = RecordingModel()
+    messages = _turns(3)
+    assert await _fold(messages, model, trigger="pressure", budget=1) is None
+    assert await _fold(messages, model, trigger="overflow") is None
+    assert model.calls == [], "auto off: no summarizing call for an automatic trigger"
+    # The manual request still folds, as it always has.
+    assert await _fold(messages, model) is not None
+    assert len(model.calls) == 1
+
+
+async def test_auto_publishes_its_reserve_and_folds_on_pressure() -> None:
+    """With auto on, the reserve is published for the loop's threshold and a
+    pressure request over the budget folds like the manual one: the summary
+    plus the kept tail fit the budget, so keep_turns is honored."""
+    assert await _reserve(_AUTO) == [10]
+    messages = [Message.human(f"turn {i} " + "x" * 100) for i in range(3)]
+    model = RecordingModel("the work so far")
+    out = await _fold(messages, model, _AUTO, trigger="pressure", budget=80)
+    assert out is not None
+    assert out[0].text.endswith("the work so far")
+    assert out[1:] == messages[-2:]
+
+
+async def test_a_pressure_request_within_budget_declines() -> None:
+    """A conversation already under the pressure budget is left alone."""
+    model = RecordingModel()
+    messages = _turns(3)
+    out = await _fold(messages, model, _AUTO, trigger="pressure", budget=10_000)
+    assert out is None
+    assert model.calls == []
+
+
+async def test_a_budget_aware_fold_drops_the_tail_until_the_result_fits() -> None:
+    """When summary plus the keep_turns tail still estimates over the budget,
+    the fold folds the kept turns in too: the answer is the summary alone,
+    and its prompt included every turn."""
+    config = AppConfig(
+        plugin_config={"Compaction": {"auto": True, "keep_turns": 2, "reserve_tokens": 10}}
+    )
+    messages = [Message.human("turn " + "x" * 400) for _ in range(4)]
+    model = RecordingModel("short summary")
+    # Summary estimate: 4 overhead + 4 prefix (14 chars)/ceil + 13 chars reply
+    # roughly 20 tokens; budget 30 fits the summary but not summary + a 100-token
+    # tail.
+    out = await _fold(messages, model, config, trigger="pressure", budget=30)
+    assert out is not None
+    assert len(out) == 1, "the kept tail was folded in too to meet the budget"
+    assert out[0].text.endswith("short summary")
+    assert messages[0] in model.calls[-1], "all turns were summarized"
+    assert len(model.calls) == 2, "one call for the keep_turns cut, one for the whole fold"
+
+
+async def test_repeated_fold_feeds_the_earlier_summary_back_in() -> None:
+    """A fold after an earlier fold keeps the prior summary as input: the
+    second summarizing prompt starts with the previous [conversation summary]
+    and the earlier summary is not counted as a kept user turn."""
+    config = AppConfig(plugin_config={"Compaction": {"keep_turns": 1}})
+    first = await _fold(_turns(4), RecordingModel("first summary"), config)
+    assert first is not None
+    assert first[0].text.endswith("first summary")
+    again = _turns(3)
+    messages = [first[0], *again]
+    model = RecordingModel("second summary")
+    out = await _fold(messages, model, config)
+    assert out is not None
+    prompt = model.calls[0]
+    assert prompt[0] is first[0], "the earlier summary is the first input item"
+    assert prompt[-1].text == compaction_module._INSTRUCTION
+    assert out[0].text.endswith("second summary")
+    assert out[1:] == again[-1:], "keep_turns counts real user turns only"

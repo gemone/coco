@@ -16,6 +16,8 @@ from coco.api.models import (
     Session,
     TextPart,
     ToolCall,
+    estimate_message_tokens,
+    estimate_prompt_tokens,
     usage_cache_creation_tokens,
     usage_cache_read_tokens,
     usage_prompt_tokens,
@@ -148,3 +150,46 @@ def test_usage_prompt_tokens_handles_both_cache_accounting_shapes():
     alias = {"input_tokens": 50, "output_tokens": 1, "cached_input_tokens": 30}
     assert usage_prompt_tokens(alias) == 50
     assert usage_cache_read_tokens(alias) == 30
+
+
+def test_the_token_estimate_is_calibrated_from_content_without_usage():
+    """With no provider usage every message contributes its content at the
+    calibrated ratio: text, tool-call names and arguments, image tokens, and
+    the per-message framing overhead."""
+    assert estimate_message_tokens(Message.human("")) == 4
+    assert estimate_message_tokens(Message.human("abcd")) == 5
+    assert estimate_message_tokens(Message.human("a" * 8)) == 6
+    assert estimate_message_tokens(Message.agent(
+        "", tool_calls=(ToolCall(id="c1", name="read", arguments="{}"),)
+    )) == 4 + (6 + 3) // 4
+    assert estimate_message_tokens(Message.human("x", images=(ImagePart(media_type="image/png", data="aGk="),))) == 4 + 1 + 1600
+    assert estimate_prompt_tokens([Message.human("abcd"), Message.agent("efgh")]) == 5 + 5
+
+
+def test_the_token_estimate_anchors_on_the_latest_reported_usage():
+    """A message carrying usage anchors the prompt it was answered with
+    (cache included), and the reply plus later messages add the calibrated
+    estimate on top."""
+    first = Message.human("an old message that is long " * 20)
+    reply = msgspec.structs.replace(
+        Message.agent("answer"),
+        usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90},
+    )
+    later = Message.human("next question")
+    estimate = estimate_prompt_tokens([first, reply, later])
+    assert estimate == 100 + estimate_message_tokens(reply) + estimate_message_tokens(later)
+
+
+def test_the_token_estimate_keeps_cache_tokens_in_the_anchor():
+    """An additive cache shape counts the cached prompt in the anchor, so a
+    cached provider conversation is not undercounted."""
+    reply = msgspec.structs.replace(
+        Message.agent("done"),
+        usage={
+            "input_tokens": 20,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 200,
+        },
+    )
+    assert estimate_prompt_tokens([Message.human("hi"), reply]) == 1220 + estimate_message_tokens(reply)

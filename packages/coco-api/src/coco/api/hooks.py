@@ -44,6 +44,13 @@ PLUGGY_PROJECT = "coco"
 hookspec = pluggy.HookspecMarker(PLUGGY_PROJECT)
 hookimpl = pluggy.HookimplMarker(PLUGGY_PROJECT)
 
+#: ``SessionSpec.session_context`` trigger values: an explicit ``/compact``,
+#: the pre-call token-pressure threshold, and a provider context-overflow
+#: failure about to be retried once.
+TRIGGER_MANUAL = "manual"
+TRIGGER_PRESSURE = "pressure"
+TRIGGER_OVERFLOW = "overflow"
+
 
 class SystemSpec:
     """Extension point: contribute to the turn's system prompt.
@@ -96,6 +103,22 @@ class SessionSpec:
     hook with no implementations means nothing modifies the context. The
     shipped strategy is compaction -- a summary standing in for the old
     turns -- but it is only one implementation.
+
+    ``trigger`` names why the context is being offered, one of
+    :data:`TRIGGER_MANUAL` (an explicit ``/compact``), :data:`TRIGGER_PRESSURE`
+    (the pre-call token estimate crossed the pressure threshold) or
+    :data:`TRIGGER_OVERFLOW` (a provider call was refused for exceeding the
+    context limit and is about to be retried once). ``budget`` is the target
+    prompt-token ceiling the replacement must fit under for
+    :data:`TRIGGER_PRESSURE` -- the model's context window minus the reserve --
+    and ``None`` when no budget applies (a manual fold). An implementation that
+    ignores ``trigger`` folds the same way for every caller; one that honors it
+    may decline every trigger except the one it is configured for. Both
+    parameters are declared without defaults, like ``review_finish``'s
+    ``closing``: pluggy drops a defaulted hookspec parameter, so a caller's
+    value never reaches an implementation that declares one with a default.
+    Implementations that declare only ``messages``, ``model`` and ``spec`` keep
+    working: pluggy hands each implementation only the parameters it declares.
     """
 
     @hookspec
@@ -104,8 +127,27 @@ class SessionSpec:
         messages: list[Message],
         model: Model,
         spec: ModelSpec,
+        trigger: str,  # no default: pluggy drops a defaulted hookspec param
+        budget: int | None,
     ) -> list[Message] | None:
         ...
+
+    @hookspec
+    def session_reserve(self) -> int | None:
+        """The headroom this strategy keeps below the context window, in tokens.
+
+        The loop asks every implementation before a model call: the largest
+        non-``None`` answer is the reserve it subtracts from the model's
+        ``context_window`` to get the pressure threshold and the ``budget``
+        handed to :meth:`session_context`. ``None`` declines: this strategy
+        asks for no automatic pressure trigger of its own, and the loop falls
+        back to the other implementations (0 when none answers, so the
+        trigger fires only at the window itself). The hook is synchronous and
+        pure configuration: it reads the strategy's resolved settings and
+        never I/O. A strategy whose automatic folding is disabled answers
+        ``None``; ``/compact`` still reaches :meth:`session_context` with
+        :data:`TRIGGER_MANUAL`, which every implementation receives.
+        """
 
 
 @dataclass(frozen=True)

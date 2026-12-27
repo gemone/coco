@@ -11,7 +11,17 @@ The hook is ``async``: it awaits the summarizing call directly, so the fold
 streams -- fragments reach the bus as ``ASSISTANT_DELTA`` events while the
 summary is being written -- and a failure raises instead of masquerading as a
 decline. ``None`` is the answer only for a conversation too short to be worth
-folding, or a reply too empty to summarize.
+folding, a reply too empty to summarize, or an automatic fold ``auto`` turns
+off.
+
+Automatic folds are opt-in: ``auto`` (default false) enables the ``pressure``
+and ``overflow`` triggers and publishes ``reserve_tokens`` through
+``session_reserve`` so the loop knows when pressure begins. With a budget
+handed in (pressure, or overflow with a known window) the fold is
+budget-aware: when keeping ``keep_turns`` turns would still leave the summary
+plus the tail over the budget, the fold drops additional turns until the
+result fits. A repeated fold feeds the earlier ``[conversation summary]``
+back in, so accumulated state survives.
 """
 
 from __future__ import annotations
@@ -25,8 +35,13 @@ import msgspec
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.hooks import SessionSpec, hookimpl
-from coco.api.models import Event, EventKind, Message, Provenance
+from coco.api.hooks import (
+    TRIGGER_MANUAL,
+    TRIGGER_PRESSURE,
+    SessionSpec,
+    hookimpl,
+)
+from coco.api.models import Event, EventKind, Message, Provenance, estimate_prompt_tokens
 from coco.api.plugin import Plugin
 from coco.api.provider import DeltaCoalescer, complete_with_policy
 
@@ -51,24 +66,51 @@ _FOLD_RETRIES = 2
 _FOLD_BASE_SECONDS = 2.0
 
 
+def _is_summary(message: Message) -> bool:
+    """Whether ``message`` is an earlier fold's summary, not an operator turn.
+
+    The summary rides as a user-role message under ``_SUMMARY_PREFIX`` with
+    ``AGENT`` provenance; it is conversation input to be folded into the next
+    summary, never one of the ``keep_turns`` kept verbatim or counted as a
+    turn.
+    """
+    return (
+        message.role == "user"
+        and message.provenance is Provenance.AGENT
+        and message.text.startswith(_SUMMARY_PREFIX)
+    )
+
+
 class CompactionConfig(Section, frozen=True):
     """The ``compaction`` section.
 
     ``keep_turns`` is the number of user turns kept verbatim after the
     summary (at least 0; default 2). A turn is every message from one user
     message up to the next; a conversation holding at most ``keep_turns``
-    turns is never folded, and ``0`` folds the whole conversation, so the
-    summary alone precedes the reply.
+    turns is never folded by a manual ``/compact``, and ``0`` folds the whole
+    conversation, so the summary alone precedes the reply.
+
+    ``auto`` (default false) enables automatic folding: the loop's pre-call
+    ``pressure`` trigger and its ``overflow`` recovery both ask this strategy,
+    and it declines them while ``auto`` is off; a manual ``/compact`` always
+    folds. ``reserve_tokens`` (at least 0; default 8192) is the headroom kept
+    free below the model's context window while ``auto`` is on: the loop
+    triggers when the estimated prompt tokens cross
+    ``context_window - reserve_tokens`` and passes that ceiling as the fold
+    budget, so the summary plus the kept tail fit it.
     """
 
     keep_turns: Annotated[int, msgspec.Meta(ge=0)] = 2
+    auto: bool = False
+    reserve_tokens: Annotated[int, msgspec.Meta(ge=0)] = 8192
 
 
 class Compaction(Plugin):
     """Provides the shipped compaction strategy for ``session_context``.
 
-    Provides no capability: it contributes one ``@hookimpl`` and reads its one
-    option, ``keep_turns`` -- the user turns kept verbatim after the summary.
+    Provides no capability: it contributes the ``session_context`` and
+    ``session_reserve`` hook implementations and reads its options --
+    ``keep_turns``, ``auto`` and ``reserve_tokens``.
     """
 
     config_spec = CompactionConfig
@@ -79,11 +121,22 @@ class Compaction(Plugin):
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point and this implementation, then read the
-        one option; the spec comes first or the core refuses the implementation."""
+        section; the spec comes first or the core refuses the implementation."""
         self._ctx = ctx
         ctx.register_hookspecs(SessionSpec)
         ctx.register_hooks(self)
         self._cfg = ctx.config(CompactionConfig)
+
+    @hookimpl
+    def session_reserve(self) -> int | None:
+        """The headroom this strategy asks the loop to keep below the window.
+
+        ``None`` while ``auto`` is off: automatic folding is disabled, so the
+        loop gets no pressure threshold from this strategy (the hook declines
+        pressure and overflow too). With ``auto`` on the configured
+        ``reserve_tokens`` applies.
+        """
+        return self._cfg.reserve_tokens if self._cfg.auto else None
 
     @hookimpl
     async def session_context(
@@ -91,92 +144,170 @@ class Compaction(Plugin):
         messages: list[Message],
         model: Model,
         spec: ModelSpec,
+        trigger: str,
+        budget: int | None,
     ) -> list[Message] | None:
-        """Fold all but the last ``keep_turns`` user turns into one summary.
+        """Fold old turns into one summary, budget-aware for automatic folds.
 
-        A turn is every message from one user message up to the next. When the
-        conversation holds at most ``keep_turns`` turns there is nothing to
-        fold and the hook declines. Otherwise the old turns plus one
-        instruction go to the model exactly once, and the answer becomes the
-        summary message: user role, ``[conversation summary]`` prefix, stamped
-        with the fold time, carrying the fold's thinking in ``reasoning`` --
-        the sink's full accumulation, exactly as the loop stamps a turn's
-        reply. The summary rides as user role so the provider and
-        the loop treat it as conversation input; provenance ``AGENT`` says an
-        agent authored it, not the human whose name it speaks with -- an audit
-        reading the transcript can tell the two apart. The trailing turns are
-        the very same ``Message`` structs, verbatim.
+        A turn is every message from one user message up to the next. For the
+        ``manual`` trigger (``/compact``) the fold keeps the last
+        ``keep_turns`` turns verbatim, ignores ``budget``, and declines when
+        the conversation holds at most ``keep_turns`` turns -- the behavior
+        the hook has always had.
 
-        The call is awaited directly -- the hook's own task, no worker thread
-        -- with the coalescing sink as ``on_delta``: the summary streams to
-        the bus while it is being written. The sink flushes when the call
-        returns; the fold ends with one empty-reply ``ASSISTANT_FINISHED``
-        however it lands -- decline, failure, success -- so the front closes
-        its live block. A provider failure propagates: the caller reports it
-        and the conversation stays as it was. ``None`` is the answer only when
-        there is nothing to fold or the reply is too empty to summarize.
+        The ``pressure`` and ``overflow`` triggers fold only while ``auto`` is
+        on. With a ``budget`` -- the prompt-token ceiling the folded list must
+        fit, the model's context window minus the reserve -- the fold is
+        budget-aware: it starts by keeping up to the last ``keep_turns`` turns
+        and, when the summary plus that tail still estimates over the budget,
+        folds the whole conversation so only the summary remains. A
+        ``pressure`` call whose conversation already estimates within the
+        budget declines; an ``overflow`` call always folds (the estimate was
+        wrong or the provider's limit is lower than declared), still honoring
+        a budget when one is given. Without a budget the standard
+        ``keep_turns`` fold applies.
+
+        Each fold folds the old turns plus one instruction into one summary
+        message: user role, ``[conversation summary]`` prefix, stamped with
+        the fold time, carrying the fold's thinking in ``reasoning``. A fold
+        after an earlier fold feeds the earlier summary in as conversation
+        input, so accumulated state survives repeated folds. The trailing
+        turns are the very same ``Message`` structs, verbatim.
+
+        The summarizing call is awaited directly -- the hook's own task, no
+        worker thread -- with the coalescing sink as ``on_delta``: the summary
+        streams to the bus while it is being written. The sink flushes when
+        the call returns; each summarizing call ends with one empty-reply
+        ``ASSISTANT_FINISHED`` however it lands -- decline, failure, success
+        -- so the front closes its live block. A provider failure propagates:
+        the caller reports it and the conversation stays as it was. ``None``
+        is the answer when there is nothing to fold, the reply is too empty to
+        summarize, or ``auto`` is off for an automatic trigger.
         """
-        # One causal chain for the fold's events: the bus keys delivery tasks
-        # by trace, so without a shared chain the streamed deltas and the
-        # closing finish race to the front.
+        if trigger != TRIGGER_MANUAL and not self._cfg.auto:
+            return None
         token = tracing.push(tracing.Trace("compact", "agent.compaction"))
         try:
-            keep = self._cfg.keep_turns
-            starts = [i for i, m in enumerate(messages) if m.role == "user"]
+            return await self._apply(messages, model, spec, trigger, budget)
+        finally:
+            tracing.pop(token)
+
+    async def _apply(
+        self,
+        messages: list[Message],
+        model: Model,
+        spec: ModelSpec,
+        trigger: str,
+        budget: int | None,
+    ) -> list[Message] | None:
+        # Manual keeps its historical behavior: keep_turns only, no budget.
+        limit = budget if trigger != TRIGGER_MANUAL else None
+        if trigger == TRIGGER_PRESSURE and limit is not None and estimate_prompt_tokens(messages) <= limit:
+            return None
+        keep = self._cfg.keep_turns
+        starts = [
+            i
+            for i, m in enumerate(messages)
+            if m.role == "user" and not _is_summary(m)
+        ]
+        if limit is None:
             if len(starts) <= keep:
                 return None
             # keep_turns 0 means fold everything: every user turn is old.
             cut = starts[-keep] if keep else len(messages)
-            prompt = [
-                *messages[:cut],
-                Message(role="user", content=_INSTRUCTION, provenance=Provenance.AGENT),
-            ]
-            ctx = self._ctx
-            assert ctx is not None, "the fold runs after setup held the context"
-            sink = DeltaCoalescer(ctx)
+            return await self._fold(messages, cut, model, spec)
+        if not starts:
+            return None
+        # Budget-aware: first try the standard cut; when the summary plus the
+        # kept tail still estimates over the budget, fold the whole
+        # conversation so only the summary remains.
+        kept = min(keep, len(starts) - 1)
+        candidates = [starts[-kept] if kept else len(messages)]
+        if kept and candidates[0] > 0:
+            candidates.append(len(messages))
+        folded: list[Message] | None = None
+        for cut in candidates:
+            summary = await self._summarize(messages[:cut], model, spec)
+            if summary is None:
+                return folded
+            folded = [summary, *messages[cut:]]
+            if estimate_prompt_tokens(folded) <= limit:
+                return folded
+        return folded
 
-            def announce(waits: int) -> None:
-                # Best-effort like the failure path: an event the bus refuses
-                # must never replace the call's own outcome.
-                with contextlib.suppress(Exception):
-                    ctx.emit(
-                        Event(
-                            kind=EventKind.RETRY,
-                            detail={"reason": "rate_limited", "attempt": str(waits)},
-                        )
+    async def _fold(
+        self,
+        messages: list[Message],
+        cut: int,
+        model: Model,
+        spec: ModelSpec,
+    ) -> list[Message] | None:
+        """The standard fold: summarize everything before ``cut``."""
+        summary = await self._summarize(messages[:cut], model, spec)
+        if summary is None:
+            return None
+        return [summary, *messages[cut:]]
+
+    async def _summarize(
+        self,
+        old: list[Message],
+        model: Model,
+        spec: ModelSpec,
+    ) -> Message | None:
+        """One summarizing model call over ``old``; ``None`` on an empty reply.
+
+        ``old`` is the conversation to summarize, the earlier summary included
+        when one is present. The instruction rides as the trailing user
+        message. The call streams through the bus and closes with one
+        empty-reply ``ASSISTANT_FINISHED``; a provider failure propagates.
+        """
+        prompt = [
+            *old,
+            Message(role="user", content=_INSTRUCTION, provenance=Provenance.AGENT),
+        ]
+        ctx = self._ctx
+        assert ctx is not None, "the fold runs after setup held the context"
+        sink = DeltaCoalescer(ctx)
+
+        def announce(waits: int) -> None:
+            # Best-effort like the failure path: an event the bus refuses
+            # must never replace the call's own outcome.
+            with contextlib.suppress(Exception):
+                ctx.emit(
+                    Event(
+                        kind=EventKind.RETRY,
+                        detail={"reason": "rate_limited", "attempt": str(waits)},
                     )
-
-            try:
-                reply = await complete_with_policy(
-                    model,
-                    prompt,
-                    spec=spec,
-                    on_delta=sink.feed,
-                    retries=_FOLD_RETRIES,
-                    base_seconds=_FOLD_BASE_SECONDS,
-                    on_wait=announce,
                 )
-            except BaseException:
-                # Best-effort: events the bus refuses must never replace
-                # the exception being unwound.
-                with contextlib.suppress(Exception):
-                    sink.flush()
-                with contextlib.suppress(Exception):
-                    ctx.emit(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
-                raise
-            sink.flush()
-            # The fold is over however it lands: the front's live block closes
-            # even when the answer declines.
-            ctx.emit(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
-            if not reply.text.strip():
-                return None
-            summary = Message(
-                role="user",
-                content=_SUMMARY_PREFIX + reply.text,
-                provenance=Provenance.AGENT,
-                reasoning=sink.reasoning or None,
-                timestamp=time.time(),
+
+        try:
+            reply = await complete_with_policy(
+                model,
+                prompt,
+                spec=spec,
+                on_delta=sink.feed,
+                retries=_FOLD_RETRIES,
+                base_seconds=_FOLD_BASE_SECONDS,
+                on_wait=announce,
             )
-            return [summary, *messages[cut:]]
-        finally:
-            tracing.pop(token)
+        except BaseException:
+            # Best-effort: events the bus refuses must never replace
+            # the exception being unwound.
+            with contextlib.suppress(Exception):
+                sink.flush()
+            with contextlib.suppress(Exception):
+                ctx.emit(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
+            raise
+        sink.flush()
+        # The fold is over however it lands: the front's live block closes
+        # even when the answer declines.
+        ctx.emit(Event(kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}))
+        if not reply.text.strip():
+            return None
+        return Message(
+            role="user",
+            content=_SUMMARY_PREFIX + reply.text,
+            provenance=Provenance.AGENT,
+            reasoning=sink.reasoning or None,
+            timestamp=time.time(),
+        )
