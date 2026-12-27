@@ -215,6 +215,27 @@ async def test_the_review_budget_is_bounded_and_resets_on_progress():
     assert len(inner.calls) == 6, "the review ran again after progress"
 
 
+async def test_progress_in_the_retry_after_a_direction_resets_the_budget():
+    """A tool-carrying reply returned by the post-direction retry counts as
+    progress: the next give-up in the same turn gets a fresh review."""
+    inner = ScriptedInner(
+        give_up(), monitor_says("CONTINUE: read /app/x"), working(),
+        give_up("still not complete"), monitor_says("ACCEPT"),
+    )
+    plugin, _ = await monitor(inner, {"max_retries": 1})
+
+    token = tracing.push(_turn_trace(Session(id="session-a"), 1))
+    try:
+        first = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+        second = await plugin.complete([Message.human("go")], spec=spec(), tools=_TOOLS)
+    finally:
+        tracing.pop(token)
+
+    assert first.tool_calls, "the retry carried the progress"
+    assert second.text == "still not complete"
+    assert len(inner.calls) == 5, "the second give-up was reviewed"
+
+
 async def test_the_review_budget_starts_fresh_in_a_new_session():
     """Two fresh sessions reach the same turn count; their trace identities
     are distinct, so the first session's exhausted budget does not cover the
