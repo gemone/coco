@@ -25,6 +25,7 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.errors import CONTEXT_OVERFLOW, CocoError, ProviderError
 from coco.api.hooks import (
+    TOOL_REFUSAL_PREFIXES,
     TRIGGER_OVERFLOW,
     TRIGGER_PRESSURE,
     CommandRuleSpec,
@@ -809,16 +810,10 @@ def _with_aliases(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     return resolved
 
 
-#: Result prefixes that carry no information for a turn guard: a refusal, a
-#: malformed call, a tool failure, or an empty output.
-_NO_INFO_PREFIXES = (
-    "(timed out",
-    "(invalid arguments",
-    "(unknown tool",
-    "(error:",
-    "(denied",
-    "(refused",
-)
+#: Result prefixes that carry no information for a turn guard: the shared
+#: refusal and failure wrappers (including the auto-review denied, escalated
+#: and unavailable results), plus the timeout and legacy refusal markers.
+_NO_INFO_PREFIXES = (*TOOL_REFUSAL_PREFIXES, "(timed out", "(refused")
 
 #: Whole results that carry no information: no matches or no output at all.
 _NO_INFO_RESULTS = ("(no matches)", "(no output)")
@@ -844,9 +839,10 @@ _UNCHANGED_EXEMPT = 3
 def _no_info(text: str) -> bool:
     """Whether the already-stripped ``result`` tells a turn guard nothing new.
 
-    Empty text, the loop's own refusal and failure markers, and a command that
-    ran to completion with no output (``run_command``'s bare ``exit 0``) are
-    all no-ops: another round repeating them has learned nothing.
+    Empty text, the loop's own refusal and failure markers -- the shared
+    ``TOOL_REFUSAL_PREFIXES`` plus a timeout or legacy refusal -- and a command
+    that ran to completion with no output (``run_command``'s bare ``exit 0``)
+    are all no-ops: another round repeating them has learned nothing.
     """
     if not text or text in _NO_INFO_RESULTS or text.startswith(_NO_INFO_PREFIXES):
         return True

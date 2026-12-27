@@ -14,6 +14,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from dataclasses import dataclass
 
+from coco.api.hooks import TOOL_REFUSAL_PREFIXES
+
 
 
 def char_count(count: int) -> str:
@@ -94,13 +96,14 @@ _CHANGE_TOOLS = frozenset({"write_file", "edit_file"})
 
 def file_change(detail: Mapping[str, str]) -> FileChange | None:
     """The change a finished ``write_file``/``edit_file`` result carries, or
-    None: an error, a one-line result without a patch, or arguments that do
-    not name a path are not changes to review."""
+    None: an error or refusal wrapper (``TOOL_REFUSAL_PREFIXES``), a one-line
+    result without a patch, or arguments that do not name a path are not
+    changes to review."""
     tool = detail.get("tool", "")
     result = detail.get("result")
     if tool not in _CHANGE_TOOLS or not result:
         return None
-    if result.startswith(("(error:", "(invalid arguments:", "(unknown tool:", "(denied")):
+    if result.startswith(TOOL_REFUSAL_PREFIXES):
         return None
     try:
         arguments = json.loads(detail.get("args", ""))

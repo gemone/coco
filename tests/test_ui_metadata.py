@@ -76,6 +76,27 @@ def test_ui_metadata_action_label_still_accepts_generic_actions():
     assert present.action_label({"label": "go"}, {"approve": "y"}) == "go"
 
 
+def test_file_change_ignores_auto_review_refusal_wrappers():
+    for result in (
+        "(auto-review denied: too dangerous)",
+        "(auto-review escalated: write_file needs approval and no UI is attached)",
+        "(auto-review unavailable: boom)",
+        "(denied: write_file)",
+    ):
+        detail = {"tool": "write_file", "args": '{"path": "f.txt"}', "result": f"{result}\n+hello"}
+        assert present.file_change(detail) is None
+    assert (
+        present.file_change(
+            {
+                "tool": "write_file",
+                "args": '{"path": "f.txt"}',
+                "result": "created f.txt (1 lines, 5 bytes)\n+hello",
+            }
+        )
+        is not None
+    )
+
+
 def test_list_rows_filter_locally_and_mark_current():
     view = _view(
         "list",

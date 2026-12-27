@@ -17,6 +17,14 @@ the parameters it uses -- pluggy hands each one its declared arguments -- so a
 zero-argument implementation against a hookspec that also names the session
 and the resolved model keeps working unchanged.
 
+`coco.api.hooks.TOOL_REFUSAL_PREFIXES` is the shared refusal and error
+vocabulary of tool result text: the wrappers the loop emits for a tool error,
+a malformed call, an unknown tool, a policy, command-rule, gate or auto-review
+refusal, and a no-UI escalation or unavailable reviewer. The loop's no-info
+and tool-error tables, the tool views, the resource projection and the
+presentation helpers all match against it and add only their own
+module-specific prefixes, so the surfaces cannot drift.
+
 The resource contract is field-only and presentation-free. `coco.api.resources`
 defines `ResourceDefinition` (plugin owner, local kind, scope and retention,
 normalized `SchemaSpec` / `FieldSpec`, `ActionSpec`, immutable paths,

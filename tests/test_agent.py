@@ -4962,6 +4962,25 @@ class Reviewer(Plugin):
         return Reviewer.verdict
 
 
+class PerCallReviewer(Plugin):
+    """A ``review_tool`` double whose denial reason names the call's own
+    arguments: every distinct call earns a fresh ``(auto-review denied: ...)``
+    text, so a refusal loop never repeats a result."""
+
+    provides = ()
+
+    calls: ClassVar[list[tuple[str, str, dict[str, Any]]]] = []
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(ToolReviewSpec)
+        ctx.register_hooks(self)
+
+    @hookimpl
+    async def review_tool(self, call, tool, arguments, model, spec):
+        PerCallReviewer.calls.append((call.id, tool.name, dict(arguments)))
+        return ToolVerdict("deny", f"would overwrite pre-existing state at x={arguments['x']}")
+
+
 class LaterReviewer(Reviewer):
     """A second ``review_tool`` implementation on the hookspec ``Reviewer``
     registered: it contributes only its implementation -- the spec is one

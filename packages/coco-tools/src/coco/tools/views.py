@@ -7,8 +7,9 @@ parsing the tool's own result shapes (an ``exit`` line, the repeat-read
 digest, the digest footer under a read or a write, the diff a write result
 carries, the ``(no matches)`` markers) out of the result the loop already
 delivered. A result no branch can read still returns a view -- the display
-layer never turns a result away -- and the loop's refusal wrappers turn
-into the failed rail with the reason as the status.
+layer never turns a result away -- and the loop's refusal wrappers (the
+shared refusal prefixes, including auto-review denied, escalated and
+unavailable) turn into the failed rail with the reason as the status.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from coco.api.hooks import hookimpl, hookspec
+from coco.api.hooks import TOOL_REFUSAL_PREFIXES, hookimpl, hookspec
 from coco.api.text import clip
 
 #: The neutral display data one tool call carries. Tool providers return it
@@ -57,16 +58,11 @@ class ToolDisplaySpec:
 #: own rail width.
 _HEADLINE_CHARS = 80
 
-#: The loop's refusal and failure wrappers. ``unknown task`` rides along:
-#: the ``task`` tool answers a bad id with it, and the rail should mark it
-#: the same way.
-_ERROR_PREFIXES = (
-    "(error: ",
-    "(invalid arguments: ",
-    "(unknown tool: ",
-    "(unknown task: ",
-    "(denied",
-)
+#: The shared refusal and failure wrappers -- including the auto-review
+#: denied, escalated and unavailable results -- plus ``unknown task``, which
+#: the ``task`` tool answers a bad id with: the rail should mark it the same
+#: way.
+_ERROR_PREFIXES = (*TOOL_REFUSAL_PREFIXES, "(unknown task: ")
 
 
 def _collapse(command: str) -> str:
@@ -76,10 +72,10 @@ def _collapse(command: str) -> str:
 
 
 def _error(result: str) -> tuple[str, bool]:
-    """(reason, True) when the result wears one of the loop's refusal
-    wrappers: the outer parens come off and the text inside is the reason a
-    failed rail names. ("", False) leaves the result to the tool's own
-    shapes."""
+    """(reason, True) when the result wears one of the refusal wrappers --
+    the shared refusal prefixes plus ``unknown task``: the outer parens come
+    off and the text inside is the reason a failed rail names. ("", False)
+    leaves the result to the tool's own shapes."""
     if result.startswith(_ERROR_PREFIXES):
         inner = result[1:-1] if result.endswith(")") else result[1:]
         return inner.strip(), True

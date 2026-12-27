@@ -207,6 +207,13 @@ deliberate change from the old prefix heuristics. Served calls name the
 servant tool, a background start names the task, a timeout carries its
 seconds and reads failed.
 
+Every tool view shares the refusal convention: a result wearing one of the
+shared `coco.api.hooks.TOOL_REFUSAL_PREFIXES` -- `(error:`, `(invalid
+arguments`, `(unknown tool`, `(denied`, plus the auto-review `(auto-review
+denied`, `(auto-review escalated` and `(auto-review unavailable` wrappers --
+or `task`'s `(unknown task: ` renders as a failed rail row with the wrapper's
+reason as the status and no folded body, whatever tool produced it.
+
 ## The web tools
 
 `web_fetch(url, render=false)` -- a read-only GET. trafilatura extracts the

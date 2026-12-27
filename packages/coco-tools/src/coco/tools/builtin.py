@@ -36,6 +36,7 @@ from coco.api.context import Context
 from coco.api.errors import ContractViolation
 from coco.api.files import atomic_write_bytes
 from coco.api.hooks import (
+    TOOL_REFUSAL_PREFIXES,
     CommandSpec,
     CommandVerdict,
     RoundCall,
@@ -129,7 +130,7 @@ def _changed_file(
     path, or a result with no patch below its head line."""
     if tool not in _CHANGE_TOOLS or not result:
         return None
-    if result.startswith(("(error:", "(invalid arguments:", "(unknown tool:", "(denied")):
+    if result.startswith(TOOL_REFUSAL_PREFIXES):
         return None
     try:
         parsed = json.loads(arguments)

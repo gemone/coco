@@ -68,6 +68,11 @@ def test_other_tools_and_failed_writes_are_not_changes() -> None:
             [
                 executed("read_file", '{"path": "a.py"}', "hello"),
                 executed("write_file", '{"path": "a.py"}', "(error: denied)"),
+                executed(
+                    "write_file",
+                    '{"path": "a.py"}',
+                    "(auto-review denied: too dangerous)\n+one",
+                ),
             ],
         )
         is None

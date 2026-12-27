@@ -46,12 +46,14 @@ from coco.provider_openai.convert_responses import ResponsesStreamAccumulator
 from coco.work_guard import _NUDGE_TEXT, WorkGuard
 from test_agent import (
     FinishReview,
+    PerCallReviewer,
     RecordingGuard,
     ScriptedModel,
     Streamed,
     StrictTool,
     StrictTools,
     ThingTool,
+    WriteTool,
     scripted_turn,
 )
 from test_sessions_store import _lines, store_dir, store_for
@@ -1554,6 +1556,44 @@ async def test_refusal_only_rounds_reach_the_shipped_guard():
     ]
     assert outcome.session.messages[-1].content == "landed"
     assert _NUDGE_TEXT not in [m.content for m in outcome.session.messages], "never landed"
+
+
+async def test_auto_review_denials_with_per_call_reasons_reach_the_shipped_guard():
+    """An auto-review ``deny`` is a refusal like a policy deny: distinct calls
+    with fresh per-call reasons are each no-info, so the shipped guard nudges
+    after the second and stops after the third."""
+    PerCallReviewer.calls = []
+    WriteTool.ran_with = []
+    outcome = await scripted_turn(
+        *(Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id=f"t{n}", name="write_thing", arguments=json.dumps({"x": n})),
+            ),
+        ) for n in (1, 2, 3)),
+        Message.agent("landed"),
+        loop_config={"permissions": {"write_thing": "allow"}},
+        review=PerCallReviewer,
+        guard=SilentGuard,
+        system_plugins=[WorkGuard],
+        plugin_config={"system-0": {"min_stop_seconds": 0, "min_stop_rounds": 0}},
+    )
+
+    assert outcome.failure is None
+    assert [m.content for m in outcome.session.messages[2:-1:2]] == [
+        "(auto-review denied: would overwrite pre-existing state at x=1)",
+        "(auto-review denied: would overwrite pre-existing state at x=2)",
+        "(auto-review denied: would overwrite pre-existing state at x=3)",
+    ]
+    assert WriteTool.ran_with == [], "the denied calls never ran"
+    assert [s.no_progress_streak for s in SilentGuard.snapshots] == [1, 2, 3]
+    assert [s.observations[-1].no_info for s in SilentGuard.snapshots] == [True, True, True]
+    assert [s.observations[-1].ok for s in SilentGuard.snapshots] == [False, False, False]
+    assert ScriptedModel.messages_seen[2][-1].text == _NUDGE_TEXT, "the nudge rode the third call"
+    guards = [e for e in outcome.events if e.kind is EventKind.GUARD]
+    assert [(e.detail or {})["action"] for e in guards] == ["nudge", "stop"]
+    assert [(e.detail or {})["reason"] for e in guards] == ["no_progress", "no_progress_stop"]
+    assert outcome.session.messages[-1].content == "landed"
 
 
 async def test_a_productive_round_between_refusals_resets_the_streak():
