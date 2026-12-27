@@ -90,11 +90,14 @@ redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is a
 command and the directory it will run in; the first verdict wins, so a
 deployment's own policy overrides the built-in rules.
 `intercept_commands: false` in the `tools` config section turns interception
-off. The policy is a bash tokenizer, so on
-another shell it declines everything: the shell is the `coco.api.shells`
-contract's to name -- the platform's default (bash, PowerShell on Windows),
-or `COCO_SHELL` when a session says otherwise (a family name such as
-`zsh`/`pwsh`, or the executable's path, e.g. `/opt/pwsh-bin-7.6/pwsh`).
+off. The policy is a bash tokenizer and covers the whole `bash` family the
+`coco.api.shells` contract names -- `bash`, `zsh`, `sh`, `dash`, `ksh` and
+`ash` all fold to family `bash`, so `COCO_SHELL=zsh` behaves like `bash` --
+while the PowerShell family declines everything. The shell is the
+`coco.api.shells` contract's to name -- the platform's default (bash,
+PowerShell on Windows), or `COCO_SHELL` when a session says otherwise (a
+family name such as `zsh`/`pwsh`, or the executable's path, e.g.
+`/opt/pwsh-bin-7.6/pwsh`).
 Shell names are matched on the case-folded basename with a trailing `.exe`
 dropped; on Windows a configured executable is checked against `PATHEXT`,
 and an unconfigured PowerShell falls back to `pwsh` when `powershell` is
@@ -112,9 +115,10 @@ invoked view -- a leading call or dot-source operator and the first token's
 quotes stripped. `run_command`'s description reads the same contract: the tool names the
 shell it will start -- the configured path when there is one -- and its
 common commands and documentation lookup follow that shell -- `cat`, `ls`,
-`curl`, `man`/`--help`/`help` and the heredoc/`cd` refusals under bash;
-`Get-Content`, `Get-ChildItem`, `Invoke-WebRequest`, `Set-Content`,
-`Get-Help` and a `Set-Location` note under PowerShell.
+`curl`, `man`/`--help`/`help` and the heredoc/`cd`/write refusals under bash;
+`Get-Content`, `Get-ChildItem`, `Invoke-WebRequest`, `write_file`/`edit_file`
+guidance for file writes and here-strings, `cwd` guidance for `cd` and
+`Set-Location`, and `Get-Help` under PowerShell.
 
 `shell_help(command)` looks a command up in the session's shell: the
 machine's own help first -- `help` for a bash builtin, `man` for a program,

@@ -24,6 +24,7 @@ import anyio
 import pytest
 from coco.api.config import AppConfig
 from coco.api.errors import ConfigError
+from coco.api.hooks import CommandVerdict
 from coco.api.models import Session
 from coco.api.provider import ModelSpec
 from coco.api.tools import Tool
@@ -1132,14 +1133,49 @@ def test_the_command_policy_stays_out_of_everything_else(command):
     assert builtin._command_policy(command) is None
 
 
-def test_the_command_policy_declines_on_a_non_bash_shell(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The steering policy is a bash tokenizer (shlex); with the platform
-    speaking PowerShell it declines everything -- the loop's rules and the
-    reviewer still apply there."""
-    monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "powershell")
+@pytest.mark.parametrize(
+    "shell",
+    [None, "bash", "zsh", "sh", "dash", "ksh", "ash"],
+)
+def test_the_command_policy_covers_the_bash_family(
+    monkeypatch: pytest.MonkeyPatch, shell: str | None
+) -> None:
+    """The policy is a bash tokenizer (shlex) and covers the whole ``bash``
+    family: ``zsh``, ``sh``, ``dash``, ``ksh`` and ``ash`` fold to family
+    ``bash`` and get the same verdicts as ``bash`` -- ``COCO_SHELL=zsh``
+    behaves like ``bash``."""
+    if shell is None:
+        monkeypatch.delenv("COCO_SHELL", raising=False)
+        monkeypatch.setattr("os.name", "posix")
+        assert builtin.shell_name() == "bash"
+    else:
+        monkeypatch.setenv("COCO_SHELL", shell)
+
+    assert builtin._command_policy("cat notes.txt") == CommandVerdict(
+        "serve", "read_file", {"path": "notes.txt"}
+    )
+    assert builtin._command_policy("echo hi > out.txt") == CommandVerdict(
+        "deny", reason="shell file writes are intercepted: use write_file on out.txt"
+    )
+    assert builtin._command_policy("cd /tmp") == CommandVerdict(
+        "deny", reason="run_command runs in cwd — set it instead of cd"
+    )
+
+
+@pytest.mark.parametrize("shell", ["powershell", "pwsh", "/opt/pwsh-bin-7.6/pwsh"])
+def test_the_command_policy_declines_on_powershell(
+    monkeypatch: pytest.MonkeyPatch, shell: str
+) -> None:
+    """The steering policy is a bash tokenizer (shlex); on the PowerShell
+    family every name folds to it and the policy declines everything -- the
+    loop's rules and the reviewer still apply there."""
+    monkeypatch.setenv("COCO_SHELL", shell)
     assert builtin._command_policy("cat notes.txt") is None
     assert builtin._command_policy("cat << EOF > f.txt") is None
     assert builtin._command_policy("sed -i 's/x/y/' notes.txt && cat notes.txt") is None
+    assert builtin._command_policy("echo hi > out.txt") is None
+    assert builtin._command_policy("cd /tmp") is None
+    assert builtin._command_policy("Set-Content x y") is None
 
 
 # --- reader variants and chains -----------------------------------------------

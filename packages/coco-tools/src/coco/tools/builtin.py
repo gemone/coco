@@ -911,10 +911,13 @@ def _command_policy(command: str, base: Path | None = None) -> CommandVerdict | 
     run it in ``base`` (the working tree when ``None``): a ``cp``/``mv``
     target resolves there, as the subprocess will.
 
-    The policy is a bash tokenizer (``shlex``), so on any other shell it
-    declines everything -- the loop's rules and the reviewer still apply. A
-    heredoc or here-string is denied first: an input-fed interpreter or
-    writer is exactly the escape hatch the dedicated tools exist to close --
+    The policy is a bash tokenizer (``shlex``) and covers the whole ``"bash"``
+    family from ``coco.api.shells`` -- ``bash``, ``zsh``, ``sh``, ``dash``,
+    ``ksh`` and ``ash`` all fold to ``shell_name() == "bash"`` and keep these
+    rules, so ``COCO_SHELL=zsh`` behaves like ``bash``. The PowerShell family
+    declines everything -- the loop's rules and the reviewer still apply
+    there. A heredoc or here-string is denied first: an input-fed interpreter
+    or writer is exactly the escape hatch the dedicated tools exist to close --
     the content goes into a file through ``write_file``, the command then
     runs the file. The line is then split on the shell's separators and
     every segment judged (``_judge``): a directory change is denied with
@@ -2152,21 +2155,23 @@ def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
 
 #: What ``run_command``'s description says about one shell family: how the
 #: family is named, the common commands the dedicated tools answer, how a
-#: directory change reads there, and how to look a command up. Keyed by
-#: ``coco.api.shells``'s family names -- the same names the invocation row
-#: carries -- so the prompt names no shell the runner does not start. The rows
-#: differ where the shells do: a bash line reads with ``cat`` and ``ls``, a
-#: PowerShell one with ``Get-Content`` and ``Get-ChildItem``; only bash's
-#: policy intercepts the write and directory spellings it names, so the
-#: PowerShell row speaks of the dedicated tools' ownership instead of a
-#: refusal. The documentation row is how the shell itself answers "what does
-#: this do": ``man``/``--help``/``help`` under bash, ``Get-Help`` (and the
-#: about_ topics) under PowerShell.
+#: directory change reads there, how the ``cwd`` parameter asks for it, and
+#: how to look a command up. Keyed by ``coco.api.shells``'s family names --
+#: the same names the invocation row carries -- so the prompt names no shell
+#: the runner does not start. The rows differ where the shells do: a bash line
+#: reads with ``cat`` and ``ls``, a PowerShell one with ``Get-Content`` and
+#: ``Get-ChildItem``; only bash's policy intercepts the write and directory
+#: spellings it names, so the PowerShell row states the dedicated-tool
+#: preference as guidance and names no refusal there or in ``cwd_note``. The
+#: documentation row is how the shell itself answers "what does this do":
+#: ``man``/``--help``/``help`` under bash, ``Get-Help`` (and the about_
+#: topics) under PowerShell.
 @dataclass(frozen=True)
 class _ShellPrompt:
     name: str
     commands: str
     directory: str
+    cwd_note: str
     docs: str
 
 
@@ -2182,6 +2187,7 @@ _SHELL_PROMPTS: Mapping[str, _ShellPrompt] = MappingProxyType(
                 "write_file, edit with edit_file, then run the file."
             ),
             directory="a cd, pushd or popd segment is refused",
+            cwd_note="Set it instead of cd -- a cd segment is refused",
             docs=(
                 "look a command up with man <command> or <command> --help, "
                 "and a shell builtin with help <builtin>"
@@ -2190,13 +2196,14 @@ _SHELL_PROMPTS: Mapping[str, _ShellPrompt] = MappingProxyType(
         "powershell": _ShellPrompt(
             name="PowerShell",
             commands=(
-                "Get-Content and Select-String over files go through "
-                "read_file, Get-ChildItem through glob, Invoke-WebRequest "
-                "through web_fetch; a file write (Set-Content, Add-Content, "
-                "Out-File, Tee-Object, >, >>) or a here-string (@'...'@) "
-                "belongs to write_file or edit_file, then the file runs."
+                "use read_file for Get-Content and Select-String over files, "
+                "glob for Get-ChildItem, web_fetch for Invoke-WebRequest, and "
+                "write_file or edit_file for file writes (Set-Content, "
+                "Add-Content, Out-File, Tee-Object, >, >>) or a here-string "
+                "(@'...'@), then run the file."
             ),
-            directory="a cd or Set-Location segment is not how a directory is declared",
+            directory="a directory is declared with cwd, not with a cd or Set-Location segment",
+            cwd_note="Set it instead of cd or Set-Location",
             docs=(
                 "look a command up with Get-Help <command> -Full, list a "
                 "cmdlet's parameters with Get-Help <command> -Parameter *, "
@@ -2227,8 +2234,9 @@ def _run_description(prompt: _ShellPrompt, executable: str = "") -> str:
         f"{prompt.directory}, and every result carries (in <path>). "
         "Foreground runs default to 60 s and cap at 180 s; a timeout kills "
         "the process group and keeps the partial output -- for longer work "
-        "pass background=true and read the task with the task tool. The "
-        f"dedicated tools answer the rest: {prompt.commands} To {prompt.docs}. "
+        "pass background=true and read the task with the task tool. "
+        f"Prefer the dedicated tools for the common work: {prompt.commands} "
+        f"To {prompt.docs}. "
         "Each output stream is clipped past 30000 characters."
     )
 
@@ -2255,6 +2263,8 @@ class RunCommand:
     across directories is separate calls, each with its own ``cwd``.
     The directory is resolved before the policy reads the line, and handed
     to it: a ``cp``/``mv`` target is judged where the shell will find it.
+    The refusal of a directory change is the bash-family policy's; the
+    PowerShell family declines every command and keeps the guidance only.
 
     ``work_path``, ``workdir`` and ``pwd`` are declared aliases of ``cwd``
     (``aliases``, the ``Tool`` contract): a weak free model sent ``workdir``
@@ -2320,9 +2330,9 @@ class RunCommand:
                         "the directory the command runs in: an existing "
                         "directory inside the working tree or the system temp "
                         "directory (~ expanded); empty runs in the working "
-                        "tree. Set it instead of cd -- a cd segment is "
-                        "refused (\"src\" runs the command in <tree>/src); "
-                        "work_path, workdir and pwd are accepted as aliases"
+                        f"tree. {shell.cwd_note} (\"src\" runs the command "
+                        "in <tree>/src); work_path, workdir and pwd are "
+                        "accepted as aliases"
                     ),
                 },
             },
