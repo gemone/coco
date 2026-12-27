@@ -376,7 +376,7 @@ class MonitorModel(FacadePlugin):
         )
         await self._notice(level="info", text=f"monitor direction: {direction}")
         try:
-            return await complete_with_policy(
+            reply = await complete_with_policy(
                 self._inner(),
                 [
                     *messages,
@@ -391,4 +391,7 @@ class MonitorModel(FacadePlugin):
             )
         except Exception:
             return reply
+        if reply.tool_calls:
+            self._set_reviews(turn, 0)
+        return reply
 
