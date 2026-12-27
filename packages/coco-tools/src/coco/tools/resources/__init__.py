@@ -102,13 +102,15 @@ class TaskController:
 
     async def reconcile(self, resource: Resource, api: ReconcileApi) -> None:
         name = resource.metadata.name
-        status = self._status.get(name)
-        if status is None:
-            info = self._source.get(name)
-            if info is None:
-                return
+        info = self._source.get(name)
+        if info is not None:
             status = _status_for(self._source, info)
             self._status[name] = status
+        else:
+            # Keep the last snapshot once the source forgets a finished task.
+            status = self._status.get(name)
+            if status is None:
+                return
         await api.status(dict(status))
 
     async def on_action(
