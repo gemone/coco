@@ -91,4 +91,7 @@ never enters the authoritative reply and is never persisted or sent back.
 `stream` stays reserved -- the adapter sets it itself. One async SDK client
 is cached per endpoint, credential and header set, and a rotated credential
 rebuilds it. The client sends the default user agent `coco/<version>`; a
-spec's `headers` override it. Errors raise `ProviderError`, naming the adapter.
+spec's `headers` override it. Errors raise `ProviderError`, naming the adapter;
+a prompt over the model's context limit -- HTTP 400 or 413, a structured error
+code, or a message saying the prompt is too long / exceeds the context window
+-- carries the normalized reason `context_overflow`.

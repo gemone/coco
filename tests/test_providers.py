@@ -18,7 +18,7 @@ from coco.agent.capabilities import Loop, Toolset
 from coco.api import BackgroundTasks, ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
-from coco.api.errors import RATE_LIMITED, SERVER, ProviderError
+from coco.api.errors import CONTEXT_OVERFLOW, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import ImagePart, Message, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import (
@@ -891,6 +891,122 @@ async def test_a_429_during_stream_iteration_raises_quota_exceeded(coco_home, mo
     with pytest.raises(ProviderError) as exc:
         await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
     assert exc.value.reason == RATE_LIMITED
+
+
+class _StatusError(Exception):
+    """A refusal carrying the HTTP status and structured body an SDK exposes."""
+
+    def __init__(
+        self, message: str, *, status_code: int, code: str = "", error_type: str = ""
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code or None
+        self.type = error_type or None
+        self.body = {
+            "type": "error",
+            "error": {
+                "type": error_type or "invalid_request_error",
+                "code": code or None,
+                "message": message,
+            },
+        }
+
+
+@pytest.mark.parametrize(
+    ("plugin_cls", "refusal"),
+    [
+        (
+            AnthropicModel,
+            _StatusError(
+                "prompt is too long: 213456 tokens > 200000 maximum",
+                status_code=400,
+                error_type="invalid_request_error",
+            ),
+        ),
+        (
+            OpenAIModel,
+            _StatusError(
+                "This model's maximum context length is 128000 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            ),
+        ),
+        (
+            OpenAIResponsesModel,
+            _StatusError(
+                "input exceeds the context window",
+                status_code=400,
+                code="context_length_exceeded",
+            ),
+        ),
+        # A gateway that spells the condition only in the message, no code.
+        (
+            AnthropicModel,
+            _StatusError("request exceeds the maximum context length", status_code=400),
+        ),
+    ],
+    ids=["anthropic-message", "openai-chat-code", "openai-responses-code", "anthropic-text"],
+)
+async def test_a_context_overflow_refusal_is_classified(plugin_cls, refusal, coco_home, monkeypatch):
+    """A prompt over the model's context limit is its own normalized reason in
+    every adapter -- distinct from auth, billing, rate-limit and server -- so
+    the loop can fold and retry without parsing the message text."""
+    _, model, _ = await set_up(plugin_cls, monkeypatch)
+    monkeypatch.setattr(plugin_cls, "_client_for", lambda self, spec: _refusing_client(refusal))
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert exc.value.reason == CONTEXT_OVERFLOW
+    assert exc.value.status == 400
+    assert isinstance(exc.value.__cause__, _StatusError)
+
+
+async def test_a_context_overflow_message_without_a_status_is_classified(coco_home, monkeypatch):
+    """A gateway that reports the overflow only as text still yields the reason."""
+    _, model, _ = await set_up(OpenAIModel, monkeypatch)
+    refusal = RuntimeError("This model's maximum context length is 128000 tokens")
+    monkeypatch.setattr(OpenAIModel, "_client_for", lambda self, spec: _refusing_client(refusal))
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert exc.value.reason == CONTEXT_OVERFLOW
+
+
+@pytest.mark.parametrize("plugin_cls", [OpenAIModel, OpenAIResponsesModel, AnthropicModel])
+async def test_an_ordinary_bad_request_is_not_a_context_overflow(plugin_cls, coco_home, monkeypatch):
+    """An unrelated HTTP 400 -- an invalid parameter, say -- keeps the
+    unclassified reason; overflow classification never swallows it."""
+    _, model, _ = await set_up(plugin_cls, monkeypatch)
+    refusal = _StatusError("invalid parameter: temperature must be positive", status_code=400)
+    monkeypatch.setattr(plugin_cls, "_client_for", lambda self, spec: _refusing_client(refusal))
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
+
+    assert exc.value.reason is None
+
+
+async def test_a_responses_stream_overflow_event_is_classified(coco_home, monkeypatch):
+    """A ``response.failed`` stream event naming the overflow carries the
+    reason too, so a streamed overflow recovers like a buffered one."""
+    event = {
+        "type": "response.failed",
+        "response": {
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "Your input exceeds the context window",
+            }
+        },
+    }
+    _, model, _ = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=[event])
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
+
+    assert exc.value.reason == CONTEXT_OVERFLOW
 
 
 # --- streaming -----------------------------------------------------------------

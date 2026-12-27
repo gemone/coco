@@ -11,13 +11,20 @@ network.
 
 import contextlib
 import importlib.metadata
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, Never
 
 import anyio
 lazy import anthropic
 from coco.api.context import Context
-from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
+from coco.api.errors import (
+    AUTH,
+    BILLING,
+    CONTEXT_OVERFLOW,
+    RATE_LIMITED,
+    SERVER,
+    ProviderError,
+)
 from coco.api.models import Message
 from coco.api.provider import (
     CACHE_RESERVED_PARAMS,
@@ -80,7 +87,7 @@ def _status_of(exc: Exception) -> int | None:
 
 def _reason_of(status: int | None, exc: Exception) -> str | None:
     """The normalized failure category. Status first; a gateway that spells a
-    rate-limit signal in the message without a status still yields one."""
+    signal in the message without a status still yields one."""
     if status == 429:
         return RATE_LIMITED
     if status == 402:
@@ -89,10 +96,56 @@ def _reason_of(status: int | None, exc: Exception) -> str | None:
         return AUTH
     if status is not None and status >= 500:
         return SERVER
-    text = str(exc).lower()
+    code, message = _error_fields(exc)
+    text = f"{message} {exc!s}".lower()
+    if code.lower() in _OVERFLOW_CODES or any(marker in text for marker in _OVERFLOW_MARKERS):
+        return CONTEXT_OVERFLOW
     if "quota" in text or "rate limit" in text or "rate_limit" in text:
         return RATE_LIMITED
     return None
+
+
+#: Structured error codes an Anthropic-compatible endpoint uses for a prompt
+#: that exceeds the model's context window.
+_OVERFLOW_CODES = frozenset(
+    {
+        "context_length_exceeded",
+        "context_overflow",
+        "prompt_too_long",
+        "request_too_large",
+    }
+)
+
+#: Message fragments that name the same condition when the endpoint carries no
+#: structured code (or spells it only in ``error.message``).
+_OVERFLOW_MARKERS = (
+    "prompt is too long",
+    "context_length_exceeded",
+    "context length",
+    "maximum context length",
+    "too many tokens",
+    "input is too long",
+    "reduce the length of the messages",
+    "exceeds the context window",
+)
+
+
+def _error_fields(exc: Exception) -> tuple[str, str]:
+    """The structured error code and message the SDK exception carries.
+
+    ``APIStatusError.body`` holds the decoded JSON body; the error detail sits
+    under ``error`` with a ``type`` (Anthropic's structured code) and a
+    ``message``. A gateway that nests a ``code`` instead is read the same way.
+    """
+    body = getattr(exc, "body", None)
+    if isinstance(body, Mapping):
+        nested = body.get("error")
+        error: Mapping[str, Any] = nested if isinstance(nested, Mapping) else body
+        code = error.get("code") or error.get("type") or ""
+        message = error.get("message") or ""
+        return str(code), str(message)
+    code = getattr(exc, "code", None) or getattr(exc, "type", None) or ""
+    return str(code), ""
 
 
 def _raise(label: str, exc: Exception) -> Never:

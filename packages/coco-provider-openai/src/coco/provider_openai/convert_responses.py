@@ -17,7 +17,7 @@ subset of ``input_tokens``). A reply without either keeps the fields ``None``
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import msgspec
@@ -25,6 +25,24 @@ from coco.api.errors import ProviderError
 from coco.api.models import CACHE_READ_INPUT_TOKENS, ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
+
+from coco.provider_openai.overflow import error_fields, overflow_reason
+
+
+def _stream_overflow_reason(event: Mapping[str, Any]) -> str | None:
+    """``context_overflow`` when a stream failure event names one.
+
+    An ``error`` event carries the code and message itself; a
+    ``response.failed`` event nests them under ``response.error``. Anything the
+    stream did not spell as an overflow passes through with no reason.
+    """
+    payload: Any = event
+    if event.get("type") == "response.failed":
+        response = event.get("response")
+        if isinstance(response, Mapping):
+            payload = response
+    code, message = error_fields(payload)
+    return overflow_reason(code, f"{message} {event!r}")
 
 
 def _assistant_text(message: Message) -> str:
@@ -204,7 +222,11 @@ class ResponsesStreamAccumulator:
             except (KeyError, TypeError) as exc:
                 raise ProviderError(f"openai-responses: unexpected stream event: {event!r}") from exc
         elif kind in {"error", "response.failed"}:
-            raise ProviderError(f"openai-responses: stream failed: {event!r}")
+            reason = _stream_overflow_reason(event)
+            raise ProviderError(
+                f"openai-responses: stream failed: {event!r}",
+                reason=reason,
+            )
         return ()
 
     def message(self) -> Message:
