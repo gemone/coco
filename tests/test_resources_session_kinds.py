@@ -213,6 +213,65 @@ def test_projection_is_identical_across_ui_manifests():
     assert tui_view.data["duration"] == 0.25
 
 
+def test_session_list_marks_only_the_active_session_current():
+    defs = all_definitions()
+    sessions = [
+        Resource(
+            kind=defs["Session"].type,
+            metadata=ObjectMeta(namespace="sessions", name=name, resource_version=1),
+            spec={"title": name},
+            status={"title": name, "model": model},
+        )
+        for name, model in (
+            ("sess-a", "local/fast"),
+            ("sess-b", "local/slow"),
+            ("sess-c", "local/fast"),
+        )
+    ]
+    context = ProjectionContext(session="sess-b", model="local/fast")
+    rows = project(TUI_MANIFEST, defs["Session"], sessions, context)[0].data["rows"]
+    assert {row["name"]: row["current"] for row in rows} == {
+        "sess-a": False,
+        "sess-b": True,
+        "sess-c": False,
+    }
+
+    catalog = {
+        definition.kind: definition
+        for definition in load_plugin_resources(
+            PluginSource(key="agent-loop", cls=AgentLoop, version="0.1.0")
+        ).definitions
+    }
+    model = Resource(
+        kind=catalog["Model"].type,
+        metadata=ObjectMeta(name="local/fast", resource_version=1),
+        spec={"provider": "local", "name": "fast", "wire_id": "echo-1", "type": "echo"},
+    )
+    profiles = [
+        Resource(
+            kind=catalog["Profile"].type,
+            metadata=ObjectMeta(name=name, resource_version=1),
+            spec={"name": name, "summary": ""},
+            status={"current": name == "code"},
+        )
+        for name in ("default", "code")
+    ]
+    model_rows = project(
+        TUI_MANIFEST, catalog["Model"], [model], context
+    )[0].data["rows"]
+    assert [row["current"] for row in model_rows] == [True]
+    profile_rows = project(
+        TUI_MANIFEST,
+        catalog["Profile"],
+        profiles,
+        ProjectionContext(profile="code"),
+    )[0].data["rows"]
+    assert {row["name"]: row["current"] for row in profile_rows} == {
+        "code": True,
+        "default": False,
+    }
+
+
 def test_task_and_approval_inbox_views_project_the_declared_surface():
     defs = all_definitions()
     approval = Resource(
