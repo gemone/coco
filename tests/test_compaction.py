@@ -319,6 +319,48 @@ async def test_keep_turns_zero_folds_everything() -> None:
     assert model.calls[0][-1].text == compaction_module._INSTRUCTION
 
 
+async def test_a_registered_context_message_is_not_a_turn() -> None:
+    """A conversation at keep_turns human turns carrying a registered context
+    message declines; one turn over, the fold cuts only at a human turn so the
+    context message stays inside the summarized section."""
+    context = Message.context("[project memory]\nrepo notes")
+    at_line = [
+        Message.human("turn 1"),
+        context,
+        Message.agent("reply 1"),
+        Message.human("turn 2"),
+        Message.agent("reply 2"),
+    ]
+    model = RecordingModel()
+    assert await _fold(at_line, model) is None
+    assert model.calls == []
+
+    messages = [*at_line, Message.human("turn 3"), Message.agent("reply 3")]
+    out = await _fold(messages, RecordingModel())
+    assert out is not None
+    assert out[1:] == messages[3:], "the cut lands on human turn 2, past the context message"
+    assert out[1] is messages[3]
+
+
+async def test_a_prior_summary_is_not_counted_as_a_turn() -> None:
+    """A ledger starting with a prior summary and keep_turns human turns
+    declines without a model call; one turn over, the cut lands on the last
+    human turn, not on the summary or the reply."""
+    config = AppConfig(plugin_config={"Compaction": {"keep_turns": 1}})
+    first = await _fold(_turns(3), RecordingModel("first summary"), config)
+    assert first is not None
+    messages = [first[0], Message.human("turn 3"), Message.agent("reply 3")]
+    model = RecordingModel("second summary")
+    assert await _fold(messages, model, config) is None, "summary + 1 human turn is at the fold line"
+    assert model.calls == []
+
+    messages.append(Message.human("turn 4"))
+    out = await _fold(messages, RecordingModel("second summary"), config)
+    assert out is not None
+    assert out[1:] == messages[3:], "keep_turns=1 keeps human turn 4 only"
+    assert out[1] is messages[3]
+
+
 # --- automatic folding: auto gate, reserve, budget-aware folds, repeats ---------
 
 
