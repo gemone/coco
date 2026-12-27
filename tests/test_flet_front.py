@@ -2688,6 +2688,61 @@ def test_runtime_view_outbox_coalesces_stream_chunks_and_keeps_order():
     assert reasoning.result == "think hard"
 
 
+def test_runtime_view_restart_discards_the_live_block():
+    """The RETRY boundary removes a rejected attempt's streamed block before
+    the replacement call streams, so the two never merge."""
+    registry = ProjectRegistry.load(initial_root="/tmp", profile="agent")
+    controller = FrontController(config=GuiConfig(theme="dark"), registry=registry)
+    dispatcher = Dispatcher()
+    dispatcher.bind(ImmediateLoop())
+    ref = RuntimeRef(runtime="rt-1", profile="agent")
+    view = FletRuntimeView(ref, FakePort(ref), controller, dispatcher=dispatcher)
+    view.configure(FrontSnapshot(ref=ref))
+    view.turn_started()
+    view.show_delta("rejected attempt")
+    assert view.state.live is not None
+
+    view.restart_assistant()
+    assert view.state.live is None
+    assert view.state.pending_live == ""
+    assert not [b for b in view.state.blocks if isinstance(b, AgentBlock)]
+
+    view.show_delta("accepted")
+    view.finish_assistant("accepted")
+    agent_blocks = [b for b in view.state.blocks if isinstance(b, AgentBlock)]
+    assert [block.text for block in agent_blocks] == ["accepted"]
+
+
+def test_runtime_view_restart_collapses_reasoning_and_clears_pending_flush():
+    """A retry after reasoning keeps the thinking as a collapsed historical
+    block, while the rejected body's buffered chunk is discarded."""
+    registry = ProjectRegistry.load(initial_root="/tmp", profile="agent")
+    controller = FrontController(config=GuiConfig(theme="dark"), registry=registry)
+    dispatcher = Dispatcher()
+    dispatcher.bind(ImmediateLoop())
+    ref = RuntimeRef(runtime="rt-1", profile="agent")
+    view = FletRuntimeView(ref, FakePort(ref), controller, dispatcher=dispatcher)
+    view.configure(FrontSnapshot(ref=ref))
+    view.turn_started()
+    view.show_reasoning("first thought")
+    assert view.state.reasoning is not None
+    view.show_delta("rejected body")
+    assert view.state.reasoning is None
+    assert view.state.pending_live == "rejected body"
+
+    view.restart_assistant()
+    assert view.state.live is None
+    assert view.state.pending_live == ""
+    reasoning = [b for b in view.state.blocks if isinstance(b, ReasoningBlock)]
+    assert reasoning and reasoning[-1].result == "first thought"
+    assert not [b for b in view.state.blocks if isinstance(b, AgentBlock)]
+
+    view.show_delta("accepted body")
+    view.finish_assistant("accepted body")
+    agent_blocks = [b for b in view.state.blocks if isinstance(b, AgentBlock)]
+    assert [block.text for block in agent_blocks] == ["accepted body"]
+
+
 @pytest.mark.anyio
 async def test_resources_configure_model_tasks_commands_status_and_inspector(tmp_path):
     session = _session_resource(

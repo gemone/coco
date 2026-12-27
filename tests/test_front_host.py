@@ -21,6 +21,8 @@ from coco.api.errors import CocoError
 from coco.api.models import Event, EventKind
 from coco.api.resources import CommandResult, IntentReply, ResourceIntent
 from coco.api.sessions import SessionInfo
+from coco.core.bus import EventBus
+from conftest import assembly, plan_of
 
 pytestmark = pytest.mark.anyio
 
@@ -96,6 +98,26 @@ def test_event_actions_map_conversation_events_to_generic_calls():
     assert detail(Event(kind=EventKind.TURN_FINISHED, detail={"reply": "done"})) == [
         ("turn_finished", ())
     ]
+    assert detail(
+        Event(kind=EventKind.RETRY, detail={"reason": "unparsed_tool_call", "attempt": "1"})
+    ) == [("restart_assistant", ())]
+
+
+async def test_front_host_delivers_retry_events():
+    """``RETRY`` reaches the front as an explicit attempt boundary, so the live
+    reply state resets before the replacement call streams."""
+    bus = EventBus()
+    async with assembly(plan_of(Host), bus=bus) as (ctx, asm):
+        await asm.setup_all()
+        front = cast(Host, ctx.try_select(ResourceFront, "ui"))
+        ctx.emit(
+            Event(
+                kind=EventKind.RETRY,
+                detail={"reason": "rate_limited", "attempt": "1"},
+            )
+        )
+        await bus.drain()
+    assert [event.kind for event in front.seen_events] == [EventKind.RETRY]
 
 
 def test_session_list_and_labels(coco_home):

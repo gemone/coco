@@ -81,9 +81,9 @@ Status: 已实现
 对话内容继续走总线事件通道：
 
 - 用户块在提交时以 `❯ 文本` 追加，带图时显示 `[N image]`；对话区显示的是本轮输入文本，模型看到的是附件解析后的消息。
-- `ASSISTANT_DELTA` 把分片追加到当前实时 Markdown 块，`finish_assistant` 用 `ASSISTANT_FINISHED` 的权威回复定稿或移除空块；`show_assistant` / 历史加载同样以 Rich Markdown 渲染；`TURN_STARTED` / `TURN_FINISHED` 更新回合状态。
+- `ASSISTANT_DELTA` 把分片追加到当前实时 Markdown 块，`finish_assistant` 用 `ASSISTANT_FINISHED` 的权威回复定稿或移除空块；`RETRY` 是尝试边界，`restart_assistant` 丢弃被拒绝尝试的实时块并清空实时状态，下一个调用从新块开始；`show_assistant` / 历史加载同样以 Rich Markdown 渲染；`TURN_STARTED` / `TURN_FINISHED` 更新回合状态。
 - `ASSISTANT_REASONING` 分片累积到同一个折叠块：默认只显示 `thinking · N chars` 摘要，`ctrl+t` 展开或收起全部思考正文；`REVIEW` 以警告色追加；`show_notice` 追加通知行。
-- 行模式（`coco chat`）不开启 Textual：正文分片直接写 stdout（`--final-only` 只在 `TURN_FINISHED` 写权威回复），工具轨迹、审查与通知写 stderr；行模式提供总是拒绝的 `ApprovalSeat`，没有提示表面时审批被拒绝并作为工具结果返回。
+- 行模式（`coco chat`）不开启 Textual：不写正文分片，每次模型调用只在 `ASSISTANT_FINISHED` 写出权威回复（`--final-only` 只在 `TURN_FINISHED` 写权威回复），被丢弃的尝试不落 stdout，工具轨迹、审查与通知写 stderr；行模式提供总是拒绝的 `ApprovalSeat`，没有提示表面时审批被拒绝并作为工具结果返回。
 
 工具行、改动行与用量 / 状态段不经事件直接渲染：loop 投影控制器把 `ToolCall.status`、`Change.spec`、`SessionUsage.status` 与 `Turn.status` 写入资源，TUI 从本地清单投影渲染；`TOOL_STARTED` / `TOOL_FINISHED` 仍发事件，仅触发通知与重绘。`inline` 资源视图在资源首次到达时按时间顺序追加为对话区块，资源状态修改时在原位置替换该块，资源删除或条件失效（如通知已 dismiss）时移除，因此工具与改动事件出现在对话流中而不是从底部冒出。详细工具标题、元信息、纯文本 body 与 syntax 由工具数据提供者经 `ToolDisplay` 交给投影控制器，无提供者的工具使用通用行；inline 只显示标题/元信息/细节，完整 body 默认隐藏并留在 `ctrl+o` 的 inspector 里查看。
 
