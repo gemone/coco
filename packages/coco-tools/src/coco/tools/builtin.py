@@ -1203,40 +1203,12 @@ def _settle(error: BaseException | None, notes: list[str]) -> None:
     raise error
 
 
-#: What this process last handed back per file: the raw-byte digest, the
-#: decoded line count and the raw byte count.
+#: How many resolved paths one ``ReadFile`` remembers, each with its
+#: raw-byte digest, decoded line count and raw byte count.
 #: A repeat read of an unchanged file answers with a one-line digest instead
 #: of the whole text -- the model already has it -- and ``force=true``
 #: restores the full read after a compaction dropped it from context.
-_last_reads: dict[str, tuple[str, int, int]] = {}
-_reads_lock = threading.Lock()
 _READS_REMEMBERED = 512
-
-
-def _repeat_read(path: Path, raw: bytes, text: str) -> str | None:
-    """The digest line for a repeat read of unchanged bytes, else ``None``.
-
-    The cache key is the raw-byte digest, so a change that decodes to the same
-    text (an added BOM, say) still counts as a fresh read. Remembers this read
-    either way: the next identical read short-circuits. The cache is the
-    process's, which is the session's scope in every drive that runs one
-    conversation per process.
-    """
-    digest = _digest(raw)
-    entry = (digest, _lines(text), len(raw))
-    key = str(path)
-    with _reads_lock:
-        previous = _last_reads.get(key)
-        _last_reads[key] = entry
-        while len(_last_reads) > _READS_REMEMBERED:
-            _last_reads.pop(next(iter(_last_reads)))
-    if previous is None or previous[0] != digest:
-        return None
-    lines, size = previous[1], previous[2]
-    return (
-        f"(unchanged since your earlier read of {path.name}: {lines} lines, "
-        f"{size} bytes, sha256:{digest}; pass force=true to read it again)"
-    )
 
 
 class ReadFile:
@@ -1253,6 +1225,8 @@ class ReadFile:
     def __init__(self, root: Path | None = None) -> None:
         self.name = "read_file"
         self._root = root
+        self._reads: dict[str, tuple[str, int, int]] = {}
+        self._reads_lock = threading.Lock()
         self.description = (
             "Read one text file under the working tree, or use the same call "
             "to search it for a regular expression (pattern), list a directory "
@@ -1339,7 +1313,7 @@ class ReadFile:
         full = not {"offset", "limit"} & arguments.keys()
         if full and not arguments.get("force"):
             repeat = await anyio.to_thread.run_sync(
-                _repeat_read, path, decoded.raw, text
+                self._repeat_read, path, decoded.raw, text
             )
             if repeat is not None:
                 return repeat
@@ -1359,6 +1333,33 @@ class ReadFile:
             # an overwrite is checked against.
             out += ("\n" if out else "") + _digest_line(text, decoded.raw)
         return out
+
+    def _repeat_read(self, path: Path, raw: bytes, text: str) -> str | None:
+        """The digest line for a repeat read of unchanged bytes, else ``None``.
+
+        The memory belongs to this instance, so one session's reads never
+        short-circuit another's. The key is the resolved path -- the same key
+        the write locks use, so two spellings or a symlink of one file share
+        an entry -- and the cache is keyed on the raw-byte digest, so a change
+        that decodes to the same text (an added BOM, say) still counts as a
+        fresh read. Remembers this read either way: the next identical read
+        short-circuits.
+        """
+        digest = _digest(raw)
+        entry = (digest, _lines(text), len(raw))
+        key = str(path.resolve())
+        with self._reads_lock:
+            previous = self._reads.get(key)
+            self._reads[key] = entry
+            while len(self._reads) > _READS_REMEMBERED:
+                self._reads.pop(next(iter(self._reads)))
+        if previous is None or previous[0] != digest:
+            return None
+        lines, size = previous[1], previous[2]
+        return (
+            f"(unchanged since your earlier read of {path.name}: {lines} lines, "
+            f"{size} bytes, sha256:{digest}; pass force=true to read it again)"
+        )
 
     @staticmethod
     def _slice(lines: list[str], arguments: Mapping[str, Any]) -> list[str]:

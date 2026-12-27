@@ -2640,6 +2640,45 @@ async def test_a_paged_read_is_never_short_circuited(tmp_path, monkeypatch):
     assert await tool.run({"path": "f.txt", "offset": 2, "limit": 1}) == "2"
 
 
+async def test_a_second_reader_instance_reads_the_full_text(tmp_path):
+    """The repeat-read memory belongs to the instance: another session's
+    ``ReadFile`` for the same root still receives the text and digest footer
+    on its first read."""
+    (tmp_path / "notes.md").write_text("line one\nline two\n")
+    first, second = builtin.ReadFile(root=tmp_path), builtin.ReadFile(root=tmp_path)
+
+    text = "line one\nline two\n"
+    assert await first.run({"path": "notes.md"}) == f"{text}{footer(text)}"
+    assert await second.run({"path": "notes.md"}) == f"{text}{footer(text)}"
+
+
+async def test_repeat_reads_share_an_entry_across_path_spellings_within_an_instance(
+    tmp_path,
+):
+    """The key is the resolved path, so another spelling or a symlink of the
+    same file is a repeat read within one instance, not a fresh one."""
+    (tmp_path / "notes.md").write_text("alpha\nbeta\n")
+    (tmp_path / "sub").mkdir()
+    symlink_or_skip(tmp_path / "link.md", tmp_path / "notes.md")
+    tool = builtin.ReadFile(root=tmp_path)
+
+    first = await tool.run({"path": "notes.md"})
+    assert first == f"alpha\nbeta\n{footer('alpha\nbeta\n')}"
+
+    spelled = await tool.run({"path": "sub/../notes.md"})
+    assert spelled.startswith(
+        "(unchanged since your earlier read of notes.md: 2 lines, 11 bytes, sha256:"
+    )
+    linked = await tool.run({"path": "link.md"})
+    assert linked.startswith(
+        "(unchanged since your earlier read of link.md: 2 lines, 11 bytes, sha256:"
+    )
+    absolute = await tool.run({"path": str(tmp_path / "notes.md")})
+    assert absolute.startswith(
+        "(unchanged since your earlier read of notes.md: 2 lines, 11 bytes, sha256:"
+    )
+
+
 async def test_the_assembly_serves_tool_views():
     """``CodingTools.setup`` declares the tool-view spec and registers the
     module's views beside the tools: the assembled relay answers with a
