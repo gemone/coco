@@ -77,6 +77,19 @@ def test_resolve_builtins_system_and_custom(coco_home):
         resolve_theme("nope", custom=themes)
 
 
+def test_system_resolution_follows_the_environment(monkeypatch):
+    monkeypatch.delenv("TEXTUAL_THEME", raising=False)
+    monkeypatch.delenv("COLORFGBG", raising=False)
+    assert resolve_theme("system") == DARK
+    monkeypatch.setenv("COLORFGBG", "0;15")
+    assert resolve_theme("system") == LIGHT
+    monkeypatch.delenv("COLORFGBG", raising=False)
+    monkeypatch.setenv("TEXTUAL_THEME", "textual-light")
+    assert resolve_theme("system") == LIGHT
+    monkeypatch.setenv("TEXTUAL_THEME", "textual-dark")
+    assert resolve_theme("system") == DARK
+
+
 def test_invalid_custom_files_are_reported_once_and_ignored(coco_home):
     directory = coco_home / "themes"
     directory.mkdir()

@@ -238,7 +238,7 @@ def resolve_theme(
     if name in BUILTIN_THEMES:
         base = BUILTIN_THEMES[name]
     elif name == "system":
-        mode = detected if detected in ("dark", "light") else ("light" if detect_dark() else "dark")
+        mode = detected if detected in ("dark", "light") else ("dark" if detect_dark() else "light")
         base = BUILTIN_THEMES[mode]
     elif name in themes:
         base = themes[name]
