@@ -1529,6 +1529,72 @@ async def test_task_events_project_into_resources_and_inbox_views(homes):
         )
 
 
+async def test_task_reconcile_refreshes_log_tail_from_source():
+    class FakeSource:
+        def __init__(self) -> None:
+            self.lines = ["boot"]
+            self.known = True
+
+        def get(self, task_id: str) -> TaskInfo | None:
+            if task_id != "t1" or not self.known:
+                return None
+            return TaskInfo(
+                id="t1",
+                command="pytest -q",
+                state="running",
+                started_at=100.0,
+            )
+
+        def logs(self, task_id: str, tail: int | None = None) -> str:
+            del task_id, tail
+            return "\n".join(self.lines)
+
+        def stop(self, task_id: str) -> bool:
+            del task_id
+            return False
+
+    class FakeCtx:
+        def request_resource_reconcile(
+            self, kind: str, namespace: str = "", name: str = ""
+        ) -> None:
+            del kind, namespace, name
+
+        async def apply_resource_intent(self, intent: Any) -> IntentReply:
+            return IntentReply(request_id=intent.request_id, ok=True)
+
+    class FakeApi:
+        def __init__(self, resource: Resource) -> None:
+            self.resource = resource
+            self.written: list[Mapping[str, Any]] = []
+
+        async def status(self, status: Mapping[str, Any]) -> Resource:
+            self.written.append(dict(status))
+            return self.resource
+
+        async def apply(self, intent: ResourceIntent) -> IntentReply:
+            return IntentReply(request_id=intent.request_id, ok=True)
+
+    source = FakeSource()
+    controller = TaskController(cast(Context, FakeCtx()), "tools/Task", source)
+    resource = Resource(
+        kind="tools/Task",
+        metadata=ObjectMeta(namespace="rt", name="t1", resource_version=1),
+        spec={"command": "pytest -q", "cwd": "", "session": ""},
+    )
+    api = FakeApi(resource)
+    started = source.get("t1")
+    assert started is not None
+    await controller.handle_event(started)
+
+    source.lines += ["step 1", "step 2"]
+    await controller.reconcile(resource, api)
+    assert api.written[-1]["log_tail"] == "boot\nstep 1\nstep 2"
+
+    source.known = False
+    await controller.reconcile(resource, api)
+    assert api.written[-1]["log_tail"] == "boot\nstep 1\nstep 2"
+
+
 async def test_task_controller_stop_success_and_unknown_action():
     class FakeSource:
         stopped = False
