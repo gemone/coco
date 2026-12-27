@@ -418,6 +418,39 @@ async def test_mounted_tui_status_bar_is_projection_and_statusitem_driven(
         assert "ctx 12/100" not in surfaces
 
 
+async def test_mounted_tui_status_bar_shows_the_selected_model_before_the_first_turn(
+    tui_definitions,
+):
+    """Startup with ``--model`` reports the run's selection before any turn
+    lands in a ``Session`` resource; with no selection the model segment is
+    absent instead of naming a configured model."""
+    selected = ChatApp(
+        Bridge(),
+        definitions=tui_definitions,
+        resources=_models(tui_definitions),
+        resource_version=2,
+    )
+    selected.show_model("local/fast")
+    async with selected.run_test() as pilot:
+        await pilot.pause()
+        status = str(selected.query_one("#status").render())
+        assert "model local / fast (echo-1)" in status
+        assert "echo-2" not in status
+
+    unselected = ChatApp(
+        Bridge(),
+        definitions=tui_definitions,
+        resources=_models(tui_definitions),
+        resource_version=2,
+    )
+    async with unselected.run_test() as pilot:
+        await pilot.pause()
+        status = str(unselected.query_one("#status").render())
+        assert "model" not in status
+        assert "echo-1" not in status
+        assert "echo-2" not in status
+
+
 async def test_mounted_tui_renders_status_bar_overlay_and_notice(tui_definitions):
     profile = _def(tui_definitions, "Profile")
     resources = (
@@ -451,7 +484,7 @@ async def test_mounted_tui_renders_status_bar_overlay_and_notice(tui_definitions
         surfaces = app.query_one("#surfaces").render()
         assert surfaces is not None
         status = app.query_one("#status").render()
-        assert "model" in str(status)
+        assert "model" not in str(status)
 
 
 async def test_tui_slash_command_uses_command_resource_and_local_builtins(

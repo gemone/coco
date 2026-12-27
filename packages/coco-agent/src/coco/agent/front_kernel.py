@@ -94,6 +94,7 @@ class _RuntimeState:
     session: str = ""
     project: str = ""
     profile: str = ""
+    run_model: str | None = None
     snapshot: FrontSnapshot | None = None
 
 
@@ -199,13 +200,28 @@ class FrontKernel:
     def set_profile(self, runtime: str, profile: str) -> None:
         self._state(runtime).profile = profile
 
+    def set_model(self, runtime: str, model: str | None) -> None:
+        """Record the run's selected model reported by the driver.
+
+        ``None`` records that the run has no selection; an unset value keeps
+        the session resource's model in effect.
+        """
+        self._state(runtime).run_model = "" if model is None else model
+
     # -- projection contexts -------------------------------------------------
 
     def context(self, runtime: str) -> ProjectionContext:
-        """The projection context read from runtime resources."""
+        """The projection context read from runtime resources.
+
+        A run-level model reported by the driver (``set_model``) wins when it
+        names a projected ``Model`` resource; an explicit ``None`` clears the
+        model. Otherwise the active ``Session`` resource's model applies.
+        """
         state = self._state(runtime)
         session = state.session
-        model = ""
+        session_model = ""
+        run_model = state.run_model
+        run_model_known = False
         profile = state.profile
         for resource in state.resources.values():
             definition = self.definition(runtime, resource.kind)
@@ -215,7 +231,10 @@ class FrontKernel:
                 if not session or resource.metadata.name == session:
                     candidate = resource.status.get("model")
                     if isinstance(candidate, str) and candidate:
-                        model = candidate
+                        session_model = candidate
+            elif definition.kind == "Model":
+                if run_model and resource.metadata.name == run_model:
+                    run_model_known = True
             elif (
                 definition.kind == "Profile"
                 and resource.status.get("current") is True
@@ -223,6 +242,12 @@ class FrontKernel:
                 candidate = resource.spec.get("name") or resource.metadata.name
                 if isinstance(candidate, str) and candidate:
                     profile = candidate
+        if run_model == "":
+            model = ""
+        elif run_model and run_model_known:
+            model = run_model
+        else:
+            model = session_model
         return ProjectionContext(session=session, model=model, profile=profile)
 
     # -- projection and aggregation -----------------------------------------
