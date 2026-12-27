@@ -361,15 +361,6 @@ async def _run(
     )
 
 
-#: Public seams for another front distribution (the Flet GUI): it runs the
-#: same drive on its own thread, catches the profile restart and re-execs the
-#: same command line.
-ProfileRestart = _ProfileRestart
-run_front = _run
-restart = _restart
-restart_argv = _restart_argv
-
-
 def _ui_factory(ui: type[FrontHost], theme: str) -> Callable[[], FrontHost]:
     """Build the front plugin with a one-run terminal theme."""
 

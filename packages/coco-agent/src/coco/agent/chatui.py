@@ -82,7 +82,7 @@ class ChatUI(FrontHost):
 
     provides = ((ApprovalSeat, "ui"), (ResourceFront, "ui"))
 
-    #: ``"auto"``, ``"tui"``, ``"gui"`` or ``"line"``; see the class docstring.
+    #: ``"auto"``, ``"tui"`` or ``"line"``; see the class docstring.
     front: ClassVar[FrontMode] = "auto"
 
     #: Whether stdout carries only each turn's authoritative reply (the print

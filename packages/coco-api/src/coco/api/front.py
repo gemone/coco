@@ -1,7 +1,7 @@
 """Contracts between a UI and one or more live agent runtimes.
 
-A runtime is one assembly in a project. A UI may attach to one runtime (TUI,
-line mode) or several (the Flet session workbench). The protocol is
+A runtime is one assembly in a project. A UI may attach to one runtime or
+several across a project. The protocol is
 serializable and toolkit-neutral: runtimes exchange resource definitions
 (schema and actions), resource snapshots and deltas, intents, action results,
 conversation events, approvals and runtime identity. Layout, formatting,

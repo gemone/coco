@@ -1,12 +1,11 @@
-"""The front kernel shared by the TUI, line mode and the Flet GUI.
+"""The front kernel shared by the TUI and line mode.
 
 A front is the consumer side of the resource layer: it receives a runtime's
 resource definitions, lists and watches resources, projects views with
 :func:`coco.api.resources.project`, and sends intents back. This module holds
 the toolkit-neutral plumbing: the startup snapshot, the command catalogue,
 conversation-event dispatch, the approval seat's ``always`` memory, the
-resource intent server, and the thread handoff. Widgets belong to the TUI or
-the Flet controller.
+resource intent server, and the thread handoff. Widgets belong to the TUI.
 """
 
 from __future__ import annotations
@@ -32,9 +31,9 @@ from coco.api.plugin import Plugin
 from coco.api.resources import IntentReply, Resource, ResourceDefinition, ResourceIntent
 from coco.core.config import load
 
-#: The front contract: the automatic tty probe, the TUI-only entry, the GUI
-#: entry and the print entry.
-FrontMode = Literal["auto", "tui", "gui", "line"]
+#: The front contract: the automatic tty probe, the TUI-only entry and the
+#: print entry.
+FrontMode = Literal["auto", "tui", "line"]
 
 # The bus event kinds a resource controller emits for the driver to enact.
 _RESOURCE_ACTION_KINDS = (
@@ -153,7 +152,7 @@ class FrontHost(Plugin):
 
     provides = ((ResourceFront, "ui"),)
 
-    #: Whether the front keeps a live session (TUI, GUI) or is line mode.
+    #: Whether the front keeps a live session (TUI) or is line mode.
     interactive: bool = True
 
     #: The front identifier used by configuration and capabilities.

@@ -197,8 +197,8 @@ runtimes: `RuntimeRef`, `FrontEvent`, `ApprovalRequest`, `FrontSnapshot`
 (identity, tasks, context window and field-level `definitions`),
 `RuntimePort`, `RuntimeHost`, `FrontPort`, and protocol frames
 `DefinitionFrame`, `ResourceSnapshotFrame`, `ResourceEventFrame`,
-`IntentFrame` and `IntentReplyFrame`. A UI may attach one runtime (TUI) or
-several (the Flet workbench); each runtime keeps its own resource list-watch
+`IntentFrame` and `IntentReplyFrame`. A UI may attach to one runtime or
+several; each runtime keeps its own resource list-watch
 channel, approval, model and task state. `RuntimePort` exposes the resource
 channel through `resources`, `resource_definitions()`, `list_resources()`,
 `watch_resources()` and `apply_resource_intent()`; wire frames carry only

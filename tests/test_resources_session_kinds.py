@@ -25,7 +25,6 @@ from coco.api.provider import Delta, DeltaKind, ModelSpec
 from coco.compaction import Compaction
 from coco.agent.presentation import ProjectionContext, project
 from coco.agent.tui_presentation import TUI_MANIFEST
-from coco.flet.presentation import FLET_MANIFEST
 from coco.api.resources import (
     ActionResult,
     IntentReply,
@@ -138,22 +137,21 @@ def test_catalog_definitions_declare_scope_retention_views_and_actions():
     # Definitions are field-only; UI manifests own the inbox declarations.
     for kind in defs:
         assert not hasattr(defs[kind], "views")
-    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
-        for kind in ("Approval", "Task"):
-            assert any(
-                view.surface == "inbox"
-                for view in manifest.views_for(defs[kind].type)
-            ), kind
-        turn_inbox = [
-            view
-            for view in manifest.views_for(defs["Turn"].type)
-            if view.surface == "inbox"
-        ]
-        assert len(turn_inbox) == 1
-        condition = turn_inbox[0].when
-        assert condition is not None
-        assert condition.path == "status.state"
-        assert condition.equals == "error"
+    for kind in ("Approval", "Task"):
+        assert any(
+            view.surface == "inbox"
+            for view in TUI_MANIFEST.views_for(defs[kind].type)
+        ), kind
+    turn_inbox = [
+        view
+        for view in TUI_MANIFEST.views_for(defs["Turn"].type)
+        if view.surface == "inbox"
+    ]
+    assert len(turn_inbox) == 1
+    condition = turn_inbox[0].when
+    assert condition is not None
+    assert condition.path == "status.state"
+    assert condition.equals == "error"
     # Turn carries active state only; streaming prose never enters its schema.
     turn_spec = {field.name for field in defs["Turn"].schema.spec}
     turn_status = {field.name for field in defs["Turn"].schema.status}
@@ -183,7 +181,7 @@ def test_catalog_definitions_declare_scope_retention_views_and_actions():
     }
 
 
-def test_projection_is_identical_across_ui_manifests():
+def test_projection_of_tool_call_view():
     defs = all_definitions()
     tool_call = Resource(
         kind=defs["ToolCall"].type,
@@ -201,16 +199,14 @@ def test_projection_is_identical_across_ui_manifests():
         },
     )
     context = ProjectionContext(session="s1", model="m", profile="p")
-    tui_view = project(TUI_MANIFEST, defs["ToolCall"], [tool_call], context)[0]
-    gui_view = project(FLET_MANIFEST, defs["ToolCall"], [tool_call], context)[0]
-    assert tui_view == gui_view
-    assert tui_view.surface == "inline"
-    assert tui_view.data["headline"] == "edit a.py"
-    assert tui_view.data["body"] == "--- a\n+++ b\n+new"
-    assert tui_view.data["format"] == "code"
-    assert tui_view.data["syntax"] == "diff"
-    assert tui_view.data["failed"] is False
-    assert tui_view.data["duration"] == 0.25
+    view = project(TUI_MANIFEST, defs["ToolCall"], [tool_call], context)[0]
+    assert view.surface == "inline"
+    assert view.data["headline"] == "edit a.py"
+    assert view.data["body"] == "--- a\n+++ b\n+new"
+    assert view.data["format"] == "code"
+    assert view.data["syntax"] == "diff"
+    assert view.data["failed"] is False
+    assert view.data["duration"] == 0.25
 
 
 def test_task_and_approval_inbox_views_project_the_declared_surface():

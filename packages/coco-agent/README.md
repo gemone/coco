@@ -510,7 +510,7 @@ in-process runtime thread; `ProcessRuntimeHost` starts
 `python -m coco.agent.runtime.daemon` and multiplexes runtimes over
 newline-delimited JSON stdio frames. Both attach a `RuntimeFrontHost` to the
 drive and forward the same semantic `RuntimeView` calls. Project lists are
-front-owned: the Flet front persists its `ProjectRegistry` in `state.yaml`.
+front-owned.
 Session records carry optional `project`, `cwd` and
 `model` metadata so a project-scoped front can group conversations without
 guessing and each conversation keeps its selected model across switches.

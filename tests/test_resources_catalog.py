@@ -27,7 +27,6 @@ from coco.api.models import Event
 from coco.api.plugin import Plugin
 from coco.agent.presentation import ProjectionContext, project
 from coco.agent.tui_presentation import TUI_MANIFEST
-from coco.flet.presentation import FLET_MANIFEST
 from coco.api.resources import (
     ObjectMeta,
     Resource,
@@ -121,7 +120,7 @@ def test_catalog_definitions_match_the_prd_table():
     } <= {field.name for field in model.schema.spec}
     assert any(
         view.surface == "status"
-        for view in FLET_MANIFEST.views_for(model.type)
+        for view in TUI_MANIFEST.views_for(model.type)
     )
     assert {action.name for action in model.actions} == {"select", "set-effort"}
     select = model.action("select")
@@ -191,8 +190,6 @@ def test_catalog_views_project_deterministically():
     )
     context = ProjectionContext(session="s1", model="local/fast", profile="default")
     tui = project(TUI_MANIFEST, defs["Model"], [model], context)
-    gui = project(FLET_MANIFEST, defs["Model"], [model], context)
-    assert tui == gui
     by_surface = {view.surface: view for view in tui}
     assert by_surface["overlay"].component == "list"
     row = by_surface["overlay"].data["rows"][0]

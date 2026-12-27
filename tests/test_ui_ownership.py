@@ -36,7 +36,6 @@ from coco.core.resources.definitions import (
     load_plugin_resources,
 )
 from coco.core.yaml import write_yaml
-from coco.flet.presentation import FLET_MANIFEST
 from coco.sessions import SessionStore
 from coco.skill import Skills
 from coco.tools.builtin import CodingTools
@@ -112,15 +111,14 @@ def test_builtin_and_shipped_definitions_are_presentation_free():
 
 def test_each_ui_manifest_covers_every_shipped_kind_and_action():
     definitions = _shipped_definitions()
-    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
-        for definition in definitions:
-            assert manifest.views_for(definition.type), definition.type
-            for action in definition.actions:
-                table = manifest._table(manifest.actions, definition.type)
-                assert action.name in table, (definition.type, action.name)
+    for definition in definitions:
+        assert TUI_MANIFEST.views_for(definition.type), definition.type
+        for action in definition.actions:
+            table = TUI_MANIFEST._table(TUI_MANIFEST.actions, definition.type)
+            assert action.name in table, (definition.type, action.name)
 
 
-def test_same_plain_resource_projects_in_each_ui_process():
+def test_same_plain_resource_projects_in_the_ui_process():
     definitions = {item.kind: item for item in _shipped_definitions()}
     model = definitions["Model"]
     from coco.api.resources import ObjectMeta, Resource
@@ -140,8 +138,6 @@ def test_same_plain_resource_projects_in_each_ui_process():
     )
     context = ProjectionContext(model="local/fast")
     tui = project(TUI_MANIFEST, model, [resource], context)
-    flet = project(FLET_MANIFEST, model, [resource], context)
-    assert tui == flet
     rows = next(view for view in tui if view.component == "list").data["rows"]
     assert rows[0]["values"]["model"] == "local / fast (echo-1)"
 
@@ -257,7 +253,7 @@ async def test_out_of_process_ui_projects_resources_and_replays_cursor(homes):
         resources, version = await _wait_until(ready_snapshot)
         # The UI process builds its own kernel and projects locally from the
         # definitions and plain resources it received over the wire.
-        kernel = FrontKernel(FLET_MANIFEST)
+        kernel = FrontKernel(TUI_MANIFEST)
         kernel.configure("ui-process", snapshot)
         kernel.apply_snapshot(
             ResourceSnapshotFrame(runtime="ui-process", resources=resources, resource_version=version)
@@ -316,50 +312,38 @@ def test_ui_manifests_use_closed_formats_with_a_separate_syntax_hint():
                 found |= formats(item)
         return found
 
-    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
-        for views in manifest.views.values():
-            for view in views:
-                assert formats(dict(view.config)) <= set(FORMATS), view.name
-        tool = next(v for v in manifest.views_for("ToolCall") if v.name == "inline")
-        assert tool.config["format"] == "code"
-        assert tool.config["syntax"] == "{status.syntax}"
+    for views in TUI_MANIFEST.views.values():
+        for view in views:
+            assert formats(dict(view.config)) <= set(FORMATS), view.name
+    tool = next(v for v in TUI_MANIFEST.views_for("ToolCall") if v.name == "inline")
+    assert tool.config["format"] == "code"
+    assert tool.config["syntax"] == "{status.syntax}"
 
 
 def test_manifests_share_their_views_and_actions_from_the_common_tables():
-    """Both fronts build from the shared tables; the TUI adds its own ToolCall
-    inspector view on top, while the Flet manifest carries the common entry."""
+    """The TUI builds from the shared tables and adds its own ToolCall
+    inspector view on top."""
     assert set(COMMON_VIEWS) <= set(TUI_MANIFEST.views)
-    assert set(COMMON_VIEWS) <= set(FLET_MANIFEST.views)
     assert dict(TUI_MANIFEST.actions) == dict(COMMON_ACTIONS)
-    assert dict(FLET_MANIFEST.actions) == dict(COMMON_ACTIONS)
     assert TUI_MANIFEST.views_for("ToolCall") == COMMON_VIEWS["ToolCall"] + (
         next(v for v in TUI_MANIFEST.views["ToolCall"] if v.name == "inspector"),
     )
-    assert FLET_MANIFEST.views_for("ToolCall") == COMMON_VIEWS["ToolCall"]
 
 
-def test_mutating_one_front_manifest_leaves_the_shared_tables_and_the_other_intact():
-    """Each manifest owns fresh mapping proxies over the shared tables: a
-    front's manifest rejects mutation, and neither shares its mutable dicts
-    with the other front or the shared module-level tables."""
+def test_mutating_the_front_manifest_leaves_the_shared_tables_intact():
+    """The manifest owns fresh mapping proxies over the shared tables: it
+    rejects mutation, and does not share its mutable dicts with the
+    module-level tables."""
     approval = dict(TUI_MANIFEST.actions["Approval"])
     with pytest.raises(TypeError):
         cast("Any", TUI_MANIFEST.actions["Approval"])["allow"] = ActionPresentation("other")
     with pytest.raises(TypeError):
-        cast("Any", FLET_MANIFEST.actions["Approval"])["allow"] = ActionPresentation("other")
-    with pytest.raises(TypeError):
         cast("Any", TUI_MANIFEST.actions)["NewKind"] = MappingProxyType({})
-    with pytest.raises(TypeError):
-        cast("Any", FLET_MANIFEST.actions)["NewKind"] = MappingProxyType({})
     with pytest.raises(TypeError):
         cast("Any", COMMON_ACTIONS["Approval"])["allow"] = ActionPresentation("other")
     with pytest.raises(TypeError):
         cast("Any", COMMON_ACTIONS)["NewKind"] = MappingProxyType({})
     with pytest.raises(TypeError):
         cast("Any", TUI_MANIFEST.views)["NewKind"] = ()
-    with pytest.raises(TypeError):
-        cast("Any", FLET_MANIFEST.views)["NewKind"] = ()
-    assert TUI_MANIFEST.actions["Approval"] is not FLET_MANIFEST.actions["Approval"]
     assert TUI_MANIFEST.actions["Approval"] is not COMMON_ACTIONS["Approval"]
     assert dict(TUI_MANIFEST.actions["Approval"]) == approval
-    assert dict(FLET_MANIFEST.actions["Approval"]) == approval

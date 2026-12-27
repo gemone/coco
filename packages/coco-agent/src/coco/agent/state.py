@@ -99,7 +99,7 @@ def read_theme() -> str | None:
 
 
 def write_theme(name: str | None) -> None:
-    """Remember the terminal theme name, preserving ``chat.model`` and ``gui``.
+    """Remember the terminal theme name, preserving other sections.
 
     File errors reach the caller: a theme that cannot be remembered still
     applies for the running session, and the caller decides how loudly to say so.
@@ -111,23 +111,4 @@ def write_theme(name: str | None) -> None:
             section.pop(_THEME_KEY, None)
         else:
             section[_THEME_KEY] = name
-        write_yaml(state_file(), raw)
-
-
-def read_gui() -> dict[str, Any]:
-    """The ``gui`` preference section (theme, window geometry), or an empty
-    mapping when absent or malformed. Interface state lives beside the chat
-    selection without overwriting it."""
-    section = _read().get("gui")
-    return dict(section) if isinstance(section, dict) else {}
-
-
-def write_gui(values: dict[str, Any]) -> None:
-    """Persist the ``gui`` preference section, preserving the chat section."""
-    with _lock:
-        raw = _read()
-        if values:
-            raw["gui"] = dict(values)
-        else:
-            raw.pop("gui", None)
         write_yaml(state_file(), raw)

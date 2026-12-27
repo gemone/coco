@@ -12,7 +12,6 @@ from coco.agent.front import event_actions
 from coco.agent.loop import AgentLoop
 from coco.agent.tui import ChatApp
 from coco.agent.front_kernel import FrontKernel
-from coco.agent.presentation import ProjectionContext, project
 from coco.agent.tui_presentation import TUI_MANIFEST
 from coco.agent.tui_render import plain_text, render_inline, render_inspector
 from coco.api.assembly import PluginSource
@@ -545,13 +544,7 @@ def test_renderer_reads_plain_tool_body_and_its_format(tui_definitions):
     assert projected.view.data["body"] == "--- a\n+++ b\n+new"
     assert projected.view.data["format"] == "code"
     assert projected.view.data["syntax"] == "diff"
-    gui = project(
-        __import__("coco.flet.presentation", fromlist=["FLET_MANIFEST"]).FLET_MANIFEST,
-        tool_call,
-        [resource],
-        ProjectionContext(),
-    )[0]
-    assert gui.data["body"] == projected.view.data["body"]
+    assert projected.view.data["body"] == "--- a\n+++ b\n+new"
 
 
 def test_turn_cancel_action_is_sent_through_the_resource_channel(tui_definitions):

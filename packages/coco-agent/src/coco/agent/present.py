@@ -1,8 +1,8 @@
 """Formatting and presentation helpers shared by every front.
 
 These are pure functions over display data: counts, durations, file-change
-extraction from a tool result, and action-label formatting. The TUI and GUI
-call the same helpers so the two fronts agree on wording and math.
+extraction from a tool result, and action-label formatting. Fronts call the
+same helpers so they agree on wording and math.
 """
 
 from __future__ import annotations

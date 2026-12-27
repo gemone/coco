@@ -24,7 +24,8 @@ from coco.agent.tui_theme import (
     load_custom_themes,
     resolve_theme,
 )
-from coco.core.yaml import write_yaml
+from coco.core.paths import state_file
+from coco.core.yaml import read_yaml, write_yaml
 
 pytestmark = pytest.mark.anyio
 
@@ -144,13 +145,16 @@ def test_no_color_emits_no_colour_and_keeps_semantic_words(monkeypatch):
     assert "\x1b[" not in output
 
 
-def test_state_theme_persists_beside_model_and_gui(coco_home):
+def test_state_theme_persists_beside_model_and_legacy_gui(coco_home):
     state.write_selection("local/fast")
-    state.write_gui({"theme": "light"})
+    raw = read_yaml(state_file(), what="state")
+    raw["gui"] = {"theme": "light"}
+    write_yaml(state_file(), raw)
     state.write_theme("ocean")
     assert state.read_theme() == "ocean"
     assert state.read_selection() == "local/fast"
-    assert state.read_gui() == {"theme": "light"}
+    after = read_yaml(state_file(), what="state")
+    assert after["gui"] == {"theme": "light"}
     state.write_theme(None)
     assert state.read_theme() is None
     assert state.read_selection() == "local/fast"

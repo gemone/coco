@@ -33,7 +33,6 @@ from coco.api.resources import (
     ResourceIntent,
     ResourceRef,
 )
-from coco.flet.presentation import FLET_MANIFEST
 from coco.core.paths import config_file
 from coco.core.resources.definitions import load_plugin_resources
 from coco.core.yaml import read_yaml, write_yaml
@@ -175,15 +174,15 @@ def test_kernel_projects_context_and_manifest_views_from_plain_fields():
     directed = kernel.views(runtime="r1", surface="status", kind=model.type)
     assert directed[0].data["value"] == "local / fast (echo-1)"
     assert projected.identity.startswith("r1:")
-    # Both UI manifests project the same plain body; presentation stays UI-side.
+    # The UI manifest projects the plain body; presentation stays UI-side.
     resource = kernel.resource("r1", tool_call.type, "s1", "c1")
     assert resource is not None
-    gui = project(
-        FLET_MANIFEST, tool_call, [resource], ProjectionContext(session="s1")
+    plain = project(
+        TUI_MANIFEST, tool_call, [resource], ProjectionContext(session="s1")
     )[0]
-    assert gui.data["body"] == "+new"
-    assert gui.data["format"] == "code"
-    assert gui.data["syntax"] == "diff"
+    assert plain.data["body"] == "+new"
+    assert plain.data["format"] == "code"
+    assert plain.data["syntax"] == "diff"
 
 
 def test_ui_manifest_formatting_stays_on_the_ui_side():
@@ -206,10 +205,9 @@ def test_ui_manifest_formatting_stays_on_the_ui_side():
         },
     )
     tui = project(TUI_MANIFEST, tool_call, [resource], ProjectionContext())[0]
-    gui = project(FLET_MANIFEST, tool_call, [resource], ProjectionContext())[0]
-    assert tui.data["format"] == gui.data["format"] == "code"
-    assert tui.data["syntax"] == gui.data["syntax"] == "python"
-    assert tui.data["body"] == gui.data["body"] == "x = 1"
+    assert tui.data["format"] == "code"
+    assert tui.data["syntax"] == "python"
+    assert tui.data["body"] == "x = 1"
 
 
 def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
