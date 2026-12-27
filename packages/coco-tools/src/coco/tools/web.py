@@ -50,10 +50,49 @@ _BRAVE_ENV = "BRAVE_API_KEY"
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 
+def _checked_url(url: object) -> str:
+    """The URL when it is an HTTP(S) address with a host; anything else --
+    another scheme, a missing host, an unparseable address -- raises."""
+    if not isinstance(url, str):
+        raise ValueError(f"web_fetch: URL must be a string, got {type(url).__name__}")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError as exc:
+        raise ValueError(f"web_fetch: invalid URL {url!r}: {exc}") from exc
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        raise ValueError(
+            f"web_fetch: only http:// and https:// URLs are supported, got {url!r}"
+        )
+    return url
+
+
+class _HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows redirects only to checked HTTP(S) URLs.
+
+    urllib's own handler allows redirects to ``ftp:``, and the default opener
+    installs ``file:``, ``data:`` and ``ftp:`` handlers beside the HTTP ones;
+    this refuses any redirect target outside HTTP(S), mirroring the check on
+    the initial URL.
+    """
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = headers.get("location") or headers.get("uri")
+        if location:
+            _checked_url(urllib.parse.urljoin(req.full_url, location))
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_HTTP_OPENER = urllib.request.build_opener(_HttpOnlyRedirects)
+
+
 def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
     """The page body as text; connection and HTTP failures name the URL."""
+    checked = _checked_url(url)
     request = urllib.request.Request(
-        url,
+        checked,
         headers={
             "User-Agent": _USER_AGENT,
             "Accept": _ACCEPT,
@@ -62,7 +101,7 @@ def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with _HTTP_OPENER.open(request, timeout=30) as response:
             return response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         raise ValueError(f"{url}: HTTP {exc.code}") from exc
@@ -107,8 +146,9 @@ def _title(body: str) -> str:
 
 def _playwright_html(url: str) -> str:
     """The page after JavaScript runs; the error names how to enable it."""
+    checked = _checked_url(url)
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import Error as PlaywrightError, Response, sync_playwright
     except ImportError as exc:
         raise ValueError(
             "web_fetch render=true needs the render extra: sync with "
@@ -118,8 +158,49 @@ def _playwright_html(url: str) -> str:
         browser = playwright.chromium.launch()
         try:
             page = browser.new_page(user_agent=_USER_AGENT)
-            page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            refused: list[str] = []
+
+            def check_redirect(response: Response) -> None:
+                location = response.headers.get("location")
+                if (
+                    response.status not in (301, 302, 303, 307, 308)
+                    or not location
+                ):
+                    return
+                target = urllib.parse.urljoin(response.url, location)
+                try:
+                    _checked_url(target)
+                except ValueError:
+                    refused.append(target)
+
+            page.on("response", check_redirect)
+            try:
+                page.goto(checked, wait_until="domcontentloaded", timeout=45_000)
+            except PlaywrightError as exc:
+                if refused:
+                    raise ValueError(
+                        f"web_fetch: redirect to {refused[0]!r} refused: only "
+                        "http:// and https:// URLs are supported"
+                    ) from exc
+                if "ERR_UNSAFE_REDIRECT" in str(exc):
+                    raise ValueError(
+                        f"web_fetch: {url} redirects to a URL that is not http:// "
+                        "or https://; only those are supported"
+                    ) from exc
+                raise
             page.wait_for_timeout(800)
+            if refused:
+                raise ValueError(
+                    f"web_fetch: redirect to {refused[0]!r} refused: only "
+                    "http:// and https:// URLs are supported"
+                )
+            try:
+                _checked_url(page.url)
+            except ValueError as exc:
+                raise ValueError(
+                    f"web_fetch: {url} navigated to {page.url!r}; only http:// "
+                    "and https:// URLs are supported"
+                ) from exc
             return page.content()
         finally:
             browser.close()
@@ -178,7 +259,7 @@ class WebFetchTool:
         self.read_only = True
 
     async def run(self, arguments: Mapping[str, Any]) -> str:
-        url = arguments["url"]
+        url = _checked_url(arguments["url"])
         rendered = bool(arguments.get("render", False))
         body = await anyio.to_thread.run_sync(
             self._render if rendered else self._fetch, url
