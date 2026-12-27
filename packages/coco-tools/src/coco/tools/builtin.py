@@ -772,12 +772,12 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
         if written is None:
             return None
         return _write_denied(written)
-    if fed:
-        return None
     operands = _operands(rest)
     write = _write_verdict(head, rest, operands, piped, base)
     if write is not None:
         return write
+    if fed:
+        return None
     if piped and not operands:
         return None
     plain = not any(operand.startswith(("/", "~")) for operand in operands)
