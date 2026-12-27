@@ -125,14 +125,14 @@ Status: 已实现
 | `ctrl+p` / `ctrl+n` | 输入历史上一条 / 下一条 |
 | 键位动作 `quit` | 默认不绑键；可在 `keymap.yaml` 绑定 |
 
-动作按钮上的键位提示由 `action_hint(action, keys)` 依据清单动作的 `key` 与当前键位表生成；同一动作在 TUI 与 GUI 的键位可以不同。
+动作按钮上的键位提示由 `action_hint(action, keys)` 依据清单动作的 `key` 与当前键位表生成。
 
 ## 视觉与降级
 
 颜色全部来自解析后的主题 `coco.agent.tui_theme.Theme`：六个语义色调（`neutral`、`accent`、`success`、`warning`、`error`、`muted`）、Textual 应用调色板（`surface` / `panel` / `primary` / `accent` / `text-muted`）与语法高亮主题名（`code` / `diff` 正文）。`tui_render` 与 `tui` 中的标题、标签、提示、错误、思考与通知样式都经该主题取色，没有任何写死的颜色名或固定语法主题。
 
 - **内置主题**：`dark`（原有配色：`accent` cyan、`success` green、`warning` yellow、`error` red、`muted` dim，`neutral` 用终端默认前景）与 `light`（浅底配色）。默认记忆值是 `system`；`system` 跟随 Textual 的明暗信号解析：`TEXTUAL_THEME` 指向的内置主题的明暗，其次是终端 `COLORFGBG` 背景字段，缺省按深色处理。
-- **选择与持久化**：选择写在 `state.yaml` 的 `chat.theme`（与 `chat.model`、`gui` 同文件，现有锁保护）。`coco agent --theme <name>` 只对本次运行生效，不写入状态；未知名称在启动前报错退出。
+- **选择与持久化**：选择写在 `state.yaml` 的 `chat.theme`（与 `chat.model` 同文件，现有锁保护）。`coco agent --theme <name>` 只对本次运行生效，不写入状态；未知名称在启动前报错退出。
 - **命令**：`/theme` 报告当前主题与可用名称；`/theme <name>` 切换并持久化，未知名称报错且当前主题保持不变。切换即时重绘转写、表面区、状态带、提示前缀、代码与 diff 高亮以及 Textual 应用主题。
 - **自定义主题**：`<config home>/themes/*.yaml`，文件名为主题名。内容为 `tones: {neutral, accent, success, warning, error, muted}`（Rich 样式串，除 `neutral` 外必须带颜色）、`syntax: <Pygments 样式名或 ansi_dark/ansi_light>` 与可选 `surface: <颜色>`；`syntax` 的明暗底色决定派生调色板。加载时校验，非法或损坏的文件报告一次并忽略，不阻止前端启动。仅读取配置主目录下的主题文件，不读取项目目录。
 - **无颜色降级**：`NO_COLOR` 非空或控制台无颜色（`TERM=dumb` / `unknown` 或无色系统）时解析为无色主题：不输出颜色样式，但角色词与标签（`error`、工具名、字段名等）照常保留。

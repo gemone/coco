@@ -1,9 +1,8 @@
 """Shared UI configuration and front capabilities.
 
-Both the TUI and the Flet GUI load the same status layout and action
-vocabulary; each front layers its own ``fronts.<id>`` keymap overrides and
-front-specific settings on top. This module keeps the shared loaders and the
-enumerations of what a front may configure.
+The terminal front loads the status layout and action vocabulary; a front
+layers its own ``fronts.<id>`` keymap overrides on top. This module keeps the
+shared loaders and the enumerations of what a front may configure.
 """
 
 from __future__ import annotations
@@ -11,15 +10,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from typing import Any
-
-from coco.agent import keymap, state, statusbar
-from coco.api.errors import CocoError
-from coco.core.paths import gui_file
-from coco.core.yaml import read_yaml
+from coco.agent import keymap, statusbar
 
 #: The configurable actions, in the order they appear in the front's keymap
-#: table. Both fronts reference these names from projected action keys and gesture
+#: table. Fronts reference these names from projected action keys and gesture
 #: handlers.
 ACTION_NAMES: tuple[str, ...] = tuple(entry.action for entry in keymap.DEFAULTS)
 
@@ -40,32 +34,6 @@ def key_overrides(
     return keymap.read_actions(path, front=front)
 
 
-def gui_config_path() -> Path:
-    """Where the GUI's own settings live."""
-    return gui_file()
-
-
-def read_gui_file(path: Path | None = None) -> tuple[Any, tuple[str, ...]]:
-    """The raw ``gui.yaml`` table and any read problem; a missing file is an
-    empty table with no problem."""
-    target = path or gui_file()
-    try:
-        raw = read_yaml(target, what="gui")
-    except (CocoError, OSError) as exc:
-        return {}, (f"cannot read {target}: {exc}",)
-    return raw, ()
-
-
-def read_gui_preferences() -> dict[str, Any]:
-    """Runtime GUI preferences persisted in ``state.yaml``."""
-    return state.read_gui()
-
-
-def write_gui_preferences(values: dict[str, Any]) -> None:
-    """Persist runtime GUI preferences without touching the chat section."""
-    state.write_gui(values)
-
-
 def resolve_keys(
     defaults: Mapping[str, Sequence[str]],
     overrides: Mapping[str, Sequence[str]],
@@ -81,11 +49,7 @@ def resolve_keys(
 __all__ = [
     "ACTION_NAMES",
     "STATUS_SEGMENTS",
-    "gui_config_path",
     "key_overrides",
-    "read_gui_file",
-    "read_gui_preferences",
     "resolve_keys",
     "status_layout",
-    "write_gui_preferences",
 ]

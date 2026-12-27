@@ -30,7 +30,6 @@ from coco.api.assembly import PluginSource
 from coco.api.front import DefinitionFrame, ResourceSnapshotFrame
 from coco.api.resources import ObjectMeta, Resource, ResourceIntent
 from coco.core.resources.definitions import load_plugin_resources
-from coco.flet.presentation import FLET_MANIFEST
 from coco.sessions import SessionStore
 from coco.tools.builtin import CodingTools
 
@@ -73,12 +72,10 @@ def _resource(
 
 def _view(definition: Any, resources: list[Resource], surface: str, view: str) -> Any:
     context = ProjectionContext()
-    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
-        views = project(manifest, definition, resources, context)
-        found = next(item for item in views if item.view == view)
-        assert found.surface == surface
-        return found
-    raise AssertionError("unreachable")
+    views = project(TUI_MANIFEST, definition, resources, context)
+    found = next(item for item in views if item.view == view)
+    assert found.surface == surface
+    return found
 
 
 def test_old_panel_module_and_contracts_are_retired():
@@ -91,33 +88,33 @@ def test_old_panel_module_and_contracts_are_retired():
 
 def test_functional_surfaces_are_declared_in_ui_manifests():
     definitions = _definitions()
-    for manifest in (TUI_MANIFEST, FLET_MANIFEST):
-        for definition in definitions:
-            assert not hasattr(definition, "views")
-        approval = _definition(definitions, "Approval")
-        assert {item.name for item in manifest.views_for(approval.type)} >= {
-            "bar",
-            "inbox",
-            "inspector",
-        }
-        session = _definition(definitions, "Session")
+    manifest = TUI_MANIFEST
+    for definition in definitions:
+        assert not hasattr(definition, "views")
+    approval = _definition(definitions, "Approval")
+    assert {item.name for item in manifest.views_for(approval.type)} >= {
+        "bar",
+        "inbox",
+        "inspector",
+    }
+    session = _definition(definitions, "Session")
+    assert any(
+        item.name == "list" and item.surface == "overlay"
+        for item in manifest.views_for(session.type)
+    )
+    for kind in ("Model", "Profile", "Command"):
+        definition = _definition(definitions, kind)
         assert any(
-            item.name == "list" and item.surface == "overlay"
-            for item in manifest.views_for(session.type)
+            item.name == "overlay" and item.surface == "overlay"
+            for item in manifest.views_for(definition.type)
         )
-        for kind in ("Model", "Profile", "Command"):
-            definition = _definition(definitions, kind)
-            assert any(
-                item.name == "overlay" and item.surface == "overlay"
-                for item in manifest.views_for(definition.type)
-            )
-        task = _definition(definitions, "Task")
-        assert any(item.surface == "inbox" for item in manifest.views_for(task.type))
-        usage = _definition(definitions, "SessionUsage")
-        assert any(item.surface == "inspector" for item in manifest.views_for(usage.type))
-        assert any(item.surface == "status" for item in manifest.views_for(usage.type))
-        turn = _definition(definitions, "Turn")
-        assert any(item.surface == "status" for item in manifest.views_for(turn.type))
+    task = _definition(definitions, "Task")
+    assert any(item.surface == "inbox" for item in manifest.views_for(task.type))
+    usage = _definition(definitions, "SessionUsage")
+    assert any(item.surface == "inspector" for item in manifest.views_for(usage.type))
+    assert any(item.surface == "status" for item in manifest.views_for(usage.type))
+    turn = _definition(definitions, "Turn")
+    assert any(item.surface == "status" for item in manifest.views_for(turn.type))
 
 
 def test_approval_bar_and_inbox_project_for_the_generic_renderer():

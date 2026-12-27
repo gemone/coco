@@ -142,11 +142,6 @@ def status_file() -> Path:
     return config_home() / "status.yaml"
 
 
-def gui_file() -> Path:
-    """The desktop front's own settings, kept apart from configuration."""
-    return config_home() / "gui.yaml"
-
-
 def keyfile() -> Path:
     """The machine-local key that decrypts ``enc:`` credential values."""
     return config_home() / ".keyfile"

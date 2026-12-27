@@ -1,10 +1,10 @@
 """A toolkit-neutral runtime-side front over the shared :class:`FrontHost`.
 
-The GUI and the process worker both need the same drive-facing plumbing:
+Hosts and the process worker need the same drive-facing plumbing:
 ``FrontHost`` provides the resource front marker, events are mapped by
-``event_actions``, and a view object receives semantic calls.  A local Flet
-controller implements that view and marshals to the UI thread itself; the
-process worker implements the same methods by writing wire frames.
+``event_actions``, and a view object receives semantic calls.  A local host
+implements that view and marshals to the UI thread itself; the process worker
+implements the same methods by writing wire frames.
 """
 
 from __future__ import annotations

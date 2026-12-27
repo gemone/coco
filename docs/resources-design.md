@@ -7,7 +7,7 @@ Status: 已实现
 
 ## 定位与判据
 
-核心只承载资源机制与契约（定义加载与静态校验、存储、watch、调谐、动作分发与迁移调度）；业务资源 kind 由所属插件以 YAML 声明定义、以 Python 实现控制器，资源状态由控制器经 reconcile / status / 动作维护。资源契约只有字段与动作，不含视图定义、UI 节点树或能力描述；TUI 与 Flet 各自拥有呈现清单与渲染器，只经资源协议消费定义、list-watch 数据并回发意图。核心内置通用通知与状态 kind（`core/Notice`、`core/StatusItem`），供插件与控制器经资源 API 发布，本身也只含领域字段。
+核心只承载资源机制与契约（定义加载与静态校验、存储、watch、调谐、动作分发与迁移调度）；业务资源 kind 由所属插件以 YAML 声明定义、以 Python 实现控制器，资源状态由控制器经 reconcile / status / 动作维护。资源契约只有字段与动作，不含视图定义、UI 节点树或能力描述；TUI 拥有呈现清单与渲染器，只经资源协议消费定义、list-watch 数据并回发意图。核心内置通用通知与状态 kind（`core/Notice`、`core/StatusItem`），供插件与控制器经资源 API 发布，本身也只含领域字段。
 
 判据沿用核心判据：
 
@@ -19,7 +19,7 @@ Status: 已实现
 
 ```mermaid
 flowchart LR
-    front[TUI / Flet 独立 UI 进程] -->|资源协议 list / watch| api
+    front[TUI 独立 UI 进程] -->|资源协议 list / watch| api
     front -->|ResourceIntent| api
     pkg[插件包<br/>YAML 定义 + 迁移目录 + 控制器] -->|发现与规划期加载| api
 
@@ -133,7 +133,7 @@ actions:
   remove: {}
 ```
 
-定义只声明资源字段与动作输入；视图布局、字段标签、动作文案、键位与颜色由各 UI 发行版的呈现清单（如 `coco.agent.tui_presentation` 与 `coco.flet.presentation`）声明。
+定义只声明资源字段与动作输入；视图布局、字段标签、动作文案、键位与颜色由各 UI 发行版的呈现清单（`coco.agent.tui_presentation`）声明。
 
 schema 字段词汇保持闭集，与配置字段规约同源：
 
@@ -516,11 +516,11 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 
 ### UI 呈现清单
 
-呈现完全属于 UI 发行版：`coco.agent.presentation` 提供 UI 侧的视图数据模型、共享视图与动作表以及投影辅助，TUI 的清单在 `coco.agent.tui_presentation`（共享表加 TUI 专属 `ToolCall` inspector 视图），Flet 的清单在 `coco.flet.presentation`（共享表）。每个清单把资源 kind（全称或本地名）映射到自己的视图声明：落点、组件、字段绑定、格式、标签、动作文案、色调与键位。资源定义、YAML 与 wire 均不含视图、落点、组件、标签、色调、键位或能力协商数据。
+呈现完全属于 UI 发行版：`coco.agent.presentation` 提供 UI 侧的视图数据模型、共享视图与动作表以及投影辅助，TUI 的清单在 `coco.agent.tui_presentation`（共享表加 TUI 专属 `ToolCall` inspector 视图）。每个清单把资源 kind（全称或本地名）映射到自己的视图声明：落点、组件、字段绑定、格式、标签、动作文案、色调与键位。资源定义、YAML 与 wire 均不含视图、落点、组件、标签、色调、键位或能力协商数据。
 
 - UI 清单绑定只读普通 `Resource` 的 `spec` / `status` 字段，在 UI 进程内解析；格式词汇是闭集：`plain`、`markdown`、`code`、`diff`、`timestamp`、`duration`、`bytes`、`tokens`（`SCALAR_FORMATS` / `BODY_FORMATS` 划分标量显示与正文）；正文的代码语言或 diff 选择走独立的 `syntax` 字段/绑定（如 `format="code", syntax="{status.syntax}"`），语言名不作为 format。恰好一个占位符保留原值，混合模板按文本插值。条件只支持单路径真值或等值判断。
 - 集合视图把匹配资源按 `(namespace, name)` 排序后合成行，每行带身份、版本、`cells`、`values`、`current`；其他组件对每个资源各产出一份 UI 侧投影结果。`IntentReply.result`（如 `CommandResult`）与 `errors` 的呈现由 UI 决定。
-- TUI（`coco.agent.tui` + `tui_render`）与 Flet（`coco.flet`）各自持有 `FrontKernel(manifest)`：按 runtime 保存定义帧、list 快照、watch 增量与上下文，`views` / `aggregate` / `items` 本地投影出带 runtime 前缀身份的视图，`action_form` 从动作输入 schema 生成通用表单。搜索文本、选中行、草稿、折叠、滚动与打开的浮层等状态留在 UI 进程。
+- TUI（`coco.agent.tui` + `tui_render`）持有 `FrontKernel(manifest)`：按 runtime 保存定义帧、list 快照、watch 增量与上下文，`views` / `aggregate` / `items` 本地投影出带 runtime 前缀身份的视图，`action_form` 从动作输入 schema 生成通用表单。搜索文本、选中行、草稿、折叠、滚动与打开的浮层等状态留在 UI 进程。
 - 资源只经运行时协议进入 UI：定义（字段与动作输入 schema）、资源快照、list/watch 增量、意图、动作结果、对话事件、审批与 runtime 身份。`coco.api.front` 定义 `RuntimeRef`、`FrontEvent`、`ApprovalRequest`、`FrontSnapshot`（仅含身份、任务、上下文窗口与字段级定义）、`RuntimePort` / `RuntimeHost` / `FrontPort`，以及 `DefinitionFrame`、`ResourceSnapshotFrame`、`ResourceEventFrame`、`IntentFrame`、`IntentReplyFrame`。`RuntimePort` 暴露 `resources`、`resource_definitions()`、`list_resources()`、`watch_resources()`、`apply_resource_intent()`。
 - 进程运行时（`coco.agent.runtime.daemon` + `ProcessRuntimeHost`）经换行分隔 JSON 与 UI 进程通信，wire 版本在每帧 `wire` 字段声明；帧只携带字段级定义、普通资源 metadata/spec/status、意图与动作结果。runtime 不知道附着 UI 的工具包、布局或能力；多个 UI 可各自消费同一 runtime 的资源通道独立呈现。
 - 断线重连按资源版本游标恢复：先以 `list(kind, namespace, since)` 取回游标之后变更的实例，再以 `watch(..., since=cursor)` 续订增量；核心运行时对早于保留窗口的游标抛 `ResourceCursorExpired`，调用方重新取全量快照并以新版本续订；进程端口对游标之前缺失的事件从当前快照合成增量补放。资源实例以 `resource_version` 全局单调递增。
@@ -538,10 +538,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 | 审批、通知与状态条目 | `Approval`、`Notice`、`StatusItem` 与 `Turn` / `SessionUsage` 等资源字段；UI 自己的清单决定落点与样式，动作经意图提交 |
 | 视图布局、格式、标签、色调、键位、导航、状态栏组合 | 各 UI 发行版的呈现清单与渲染器 |
 | 草稿、输入历史、选中行、过滤文本、滚动位置、打开的浮层 | UI 进程本地状态 |
-| 编辑器标签、文件内容、diff 基线、LSP 诊断、文件树 | GUI 前端本地或宿主状态 |
-| 笔记、工作区布局与停靠、主题、语言、窗口偏好 | GUI 前端本地状态与自身状态文件 |
 | `keymap.yaml`、`status.yaml` 布局 | UI 配置；标准段值由 UI 清单从资源投影 |
-| 项目注册表 | GUI 宿主状态（`ProjectRegistry` 与 `state.yaml`）；资源目录不含项目 kind |
 | runtime 身份、`FrontSnapshot`、`FrontEvent`、跨进程 wire 帧 | 运行时协议信封：字段级定义、资源快照/增量、意图、动作结果与对话事件 |
 
 ## 与现有机制的关系
@@ -569,7 +566,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 - 不引入模板表达式、CEL 或任意求值器；UI 清单的绑定限于路径插值、封闭格式与单字段条件。
 - 不提供运行时按功能编写的控件或面板注册；新增界面由各 UI 发行版自己的呈现清单与渲染器完成。
 - 资源存储不承载流式 token 增量、正文与思考片段；这些继续走总线事件与会话账本。
-- 编辑器、工作区布局、笔记、草稿、键位、状态带布局与视图定义属于 UI 进程或其宿主状态，不进入资源层。
+- UI 本地状态：草稿、键位、状态带布局与视图定义属于 UI 进程或其宿主状态，不进入资源层。
 - SQL 迁移只在隔离数据库内执行，不向插件开放核心资源库的任意 DDL 或跨表访问。
 - 不提供跨网络多租户 API 服务；资源接口只服务 runtime 端口与本地 IPC。
 
@@ -590,7 +587,7 @@ WHERE kind = 'Bookmark' AND json_extract(spec, '$.url') IS NOT NULL;
 | 显式降级 | 实例 `schema_version` 高于当前定义 `version` 时，区间 `(定义, 实例]` 的配对 down 按 PEP 440 降序、up 文件逆序执行；有 down 待跑时不以当前 schema 校验通过为前置，终验通过单事务写回打戳；缺 down 或失败整组回滚并隔离 |
 | SQL 隔离 | SQL 只看到并改写隔离库的 `resources` 表；新增、删除与改写结果经当前 schema 校验后单事务写回 |
 | 迁移留痕 | `migrations` 按 `direction`（up / down）记录校验和；已应用文件被修改时报错并跳过 |
-| 字段契约与 UI 独立 | `coco-api` 不导出视图/UI 节点/能力类型；TUI 与 Flet 各自的清单从普通字段本地投影；资源 YAML 与 wire 不含呈现数据 |
+| 字段契约与 UI 独立 | `coco-api` 不导出视图/UI 节点/能力类型；TUI 的清单从普通字段本地投影；资源 YAML 与 wire 不含呈现数据 |
 | 领域存储权威 | 转录、trace、记忆正文仍写入所属插件存储；资源层不写这些文件 |
 | 聚合无专用 kind | 收件箱、Inspector 与状态条由 UI 清单从资源字段本地投影并跨 runtime 聚合 |
-| 前端本地状态不落资源 | 草稿、编辑器、工作区、笔记与项目注册表不出现在资源存储中 |
+| 前端本地状态不落资源 | 草稿、键位与状态带布局不出现在资源存储中 |

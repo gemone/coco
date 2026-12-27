@@ -8,6 +8,7 @@ root installs every package, so only this check sees the gap.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import tomllib
 from importlib.metadata import entry_points
@@ -70,3 +71,12 @@ def test_the_shipping_distribution_depends_on_every_plugin_the_profile_lists(pro
 
     assert not unknown, f"{profile_file.name} names plugins nothing provides: {unknown}"
     assert not missing, f"{owner} must depend on the plugins its profile lists: {missing}"
+
+
+def test_the_flet_front_is_absent_from_the_workspace():
+    """The desktop front is gone: no ``gui`` command entry point, and neither
+    the Flet package nor the old ``coco.flet`` module is importable."""
+    commands = {point.name for point in entry_points(group="coco.commands")}
+    assert "gui" not in commands
+    assert importlib.util.find_spec("flet") is None
+    assert importlib.util.find_spec("coco.flet") is None

@@ -4,7 +4,7 @@ Covers the declaration and controller of the ``Skill`` kind in ``coco-skill``
 and the status/report migration of the workflow extensions: each plugin
 contributes generic ``core/StatusItem`` / ``core/Notice`` resources through
 the resource API, keeps its own domain storage authoritative, and projects the
-same views for every front.
+same views for the terminal front.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from coco.api.plugin import Plugin
 from coco.api.provider import Model, ModelSpec
 from coco.agent.presentation import ProjectionContext, project
 from coco.agent.tui_presentation import TUI_MANIFEST
-from coco.flet.presentation import FLET_MANIFEST
 from coco.api.resources import ResourceIntent
 from coco.core.bus import EventBus
 from coco.core.discovery import PluginSource
@@ -295,9 +294,9 @@ async def test_skill_catalog_refreshes_when_a_new_skill_appears(
 # --- generic surface projection --------------------------------------------
 
 
-def test_status_item_and_notice_project_identically_in_every_front() -> None:
-    """StatusItem and Notice are plain domain resources; TUI and GUI
-    manifests project the same views from fields and their own presentation."""
+def test_status_item_and_notice_project_for_the_terminal_front() -> None:
+    """StatusItem and Notice are plain domain resources; the TUI manifest
+    projects views from their fields."""
     from coco.agent.presentation import project
     from coco.api.resources import ObjectMeta, Resource
     from coco.core.resources.definitions import builtin_definitions
@@ -312,12 +311,6 @@ def test_status_item_and_notice_project_identically_in_every_front() -> None:
     status_tui = project(
         TUI_MANIFEST, definitions["StatusItem"], [item], ProjectionContext()
     )
-    status_gui = project(
-        FLET_MANIFEST, definitions["StatusItem"], [item], ProjectionContext()
-    )
-    assert [(v.view, v.surface, v.component, dict(v.data)) for v in status_tui] == [
-        (v.view, v.surface, v.component, dict(v.data)) for v in status_gui
-    ]
     status = next(view for view in status_tui if view.view == "status")
     assert status.surface == "status"
     assert status.data["label"] == "auto-review"
@@ -347,12 +340,6 @@ def test_status_item_and_notice_project_identically_in_every_front() -> None:
     notice_tui = project(
         TUI_MANIFEST, definitions["Notice"], [notice], ProjectionContext()
     )
-    notice_gui = project(
-        FLET_MANIFEST, definitions["Notice"], [notice], ProjectionContext()
-    )
-    assert [(v.view, v.surface, dict(v.data)) for v in notice_tui] == [
-        (v.view, v.surface, dict(v.data)) for v in notice_gui
-    ]
     inline = next(view for view in notice_tui if view.view == "inline")
     assert inline.surface == "inline"
     assert inline.data["headline"] == notice.spec["text"]

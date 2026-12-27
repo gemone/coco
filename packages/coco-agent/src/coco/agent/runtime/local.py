@@ -1,9 +1,9 @@
 """In-process runtime host: one assembly per runtime, each in its own thread.
 
-A local runtime runs the same agent drive as ``coco agent`` / ``coco gui`` but
-is driven through a :class:`RuntimePort` instead of a single global session.
-The front view is supplied by the host (the Flet controller or a test stub);
-the runtime-side plugin is :class:`RuntimeFrontHost`.
+A local runtime runs the same agent drive as ``coco agent`` but is driven
+through a :class:`RuntimePort` instead of a single global session. The front
+view is supplied by the host (a UI controller or a test stub); the
+runtime-side plugin is :class:`RuntimeFrontHost`.
 """
 
 from __future__ import annotations
