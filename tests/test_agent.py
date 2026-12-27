@@ -7,6 +7,7 @@ bus -- and the tests pin that the wiring holds end to end.
 
 import base64
 import gc
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -4679,6 +4680,31 @@ class RuleHook(FacadePlugin):
         return RuleHook.verdict
 
 
+class LeftoverRule(FacadePlugin):
+    """A second ``command_rule`` implementation that holds the coroutine it
+    hands pluggy, so a test can assert the walk closed the one it never
+    awaited. Registered before ``RuleHook``, pluggy delivers it after."""
+
+    provides = ()
+
+    pending: ClassVar[Any] = None
+    reached: ClassVar[bool] = False
+
+    async def setup(self, ctx):
+        ctx.register_hookspecs(CommandRuleSpec)
+        ctx.register_hooks(self)
+
+    async def _answer(self, command: str) -> ToolVerdict | None:
+        LeftoverRule.reached = True
+        return ToolVerdict("allow", "too late")
+
+    @hookimpl
+    @inspect.markcoroutinefunction
+    def command_rule(self, command: str):
+        LeftoverRule.pending = coroutine = self._answer(command)
+        return coroutine
+
+
 async def test_a_path_scoped_allow_rule_needs_its_directory():
     """``{command: "rm:*", path: "/tmp"}`` admits ``rm`` only inside /tmp:
     ``cd /tmp && rm x`` walks the cd and lands in scope -- the rule is the
@@ -4853,6 +4879,41 @@ async def test_a_failing_rule_hook_reports_and_steps_aside():
         gate_answer=False,
     )
 
+    assert CommandTool.ran_with == []
+    reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert reviews[0] == {"call": "t1", "text": "command rule hook failed: hook exploded"}
+    assert outcome.session.messages[2].content == "(denied by operator)"
+
+
+async def test_a_failing_rule_hook_closes_the_coroutines_it_leaves_behind():
+    """An implementation that raises leaves every later-delivered coroutine
+    unawaited; the walk closes them on its way out, so collection emits no
+    ``RuntimeWarning`` and the fail-open report still lands."""
+    LeftoverRule.pending = None
+    LeftoverRule.reached = False
+    RuleHook.failure = ProviderError("hook exploded")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            outcome = await scripted_turn(
+                Message.agent(
+                    "",
+                    tool_calls=(ToolCall(id="t1", name="run_command", arguments='{"command": "make world"}'),),
+                ),
+                Message.agent("done"),
+                system_plugins=(LeftoverRule, RuleHook),
+                tool_plugin=CommandTools,
+                gate=True,
+                gate_answer=False,
+            )
+            gc.collect()
+    finally:
+        RuleHook.failure = None
+
+    pending = LeftoverRule.pending
+    assert pending is not None, "the second implementation was reached for its coroutine"
+    assert pending.cr_frame is None, "the leftover coroutine was closed, not dropped"
+    assert not LeftoverRule.reached, "the leftover coroutine never ran"
     assert CommandTool.ran_with == []
     reviews = [e.detail for e in outcome.events if e.kind is EventKind.REVIEW]
     assert reviews[0] == {"call": "t1", "text": "command rule hook failed: hook exploded"}
