@@ -90,7 +90,7 @@ class ChatUI(FrontHost):
     #: other front keeps it off.
     final_only: bool = False
 
-    def __init__(self) -> None:
+    def __init__(self, *, theme: str | None = None) -> None:
         super().__init__()
         #: The TUI's binding list; ``setup`` replaces it with ``keymap.yaml``'s
         #: overrides. Line mode never uses it.
@@ -98,6 +98,9 @@ class ChatUI(FrontHost):
         #: The bar's segment layout; ``setup`` replaces it with ``status.yaml``'s
         #: sides. Line mode never uses it.
         self._status: tuple[tuple[str, ...], tuple[str, ...]] = statusbar.DEFAULTS
+        #: The theme name for this run only (``coco agent --theme``); ``None``
+        #: uses the remembered theme in ``state.yaml``. Never persisted.
+        self._theme: str | None = theme
 
     async def _start(self, ctx: Context) -> None:
         front = self._front(ctx)
@@ -165,6 +168,7 @@ class ChatUI(FrontHost):
             definitions=definitions,
             resources=resources,
             resource_version=version,
+            theme=self._selection_theme(),
         )
         self._bridge = bridge
         self._app = app
@@ -181,6 +185,14 @@ class ChatUI(FrontHost):
         )
         self._thread.start()
         ctx.on_shutdown(self._join)
+
+    def _selection_theme(self) -> str:
+        """The theme for this run: the flag when given, else the remembered one."""
+        if self._theme is not None:
+            return self._theme
+        from coco.agent import state
+
+        return state.read_theme() or "system"
 
     def _on_resource_event(self, event: ResourceEvent) -> None:
         """Forward one committed resource delta to the TUI thread."""

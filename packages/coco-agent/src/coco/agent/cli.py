@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, Protocol, cast
 
@@ -57,6 +57,13 @@ RESUME = typer.Option(None, "--resume", help="Resume a saved session by id prefi
 #: ``--model <provider>/<model>``: the run's selection, not remembered.
 MODEL = typer.Option(None, "--model", help="provider/model for this run only; not remembered.")
 
+#: ``--theme <name>``: the terminal theme for this run only, not remembered.
+THEME = typer.Option(
+    None,
+    "--theme",
+    help="terminal theme (dark, light, system, or a custom theme name) for this run only; not remembered.",
+)
+
 #: ``--ephemeral``: a conversation that reads and writes no session.
 EPHEMERAL = typer.Option(
     False, "--ephemeral", help="Keep the conversation in memory: resume nothing, persist nothing."
@@ -81,6 +88,7 @@ def agent(
     new: bool = NEW,
     resume: str | None = RESUME,
     model: str | None = MODEL,
+    theme: str | None = THEME,
 ) -> None:
     """Open the interactive terminal front; it requires a tty.
 
@@ -89,13 +97,41 @@ def agent(
     variable picks the model for this run only; ``--model`` wins. A fresh
     session starts by default; ``--resume <prefix>`` picks a stored one,
     ``--new`` is the same fresh start stated explicitly, and ``/sessions``
-    lists or switches. Off a tty this entry fails and points at ``coco chat``.
+    lists or switches. ``--theme <name>`` picks the terminal theme for this run
+    only; without it the remembered theme (default ``system``) applies, and
+    ``/theme <name>`` switches and remembers. Off a tty this entry fails and
+    points at ``coco chat``.
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         # Checked before assembly so the refusal is the CLI's own message, not
         # a plugin-setup wrapper.
         _fail(CocoError(NEEDS_TERMINAL))
-    _launch(profile, new=new, resume=resume, model=model, resume_latest=False, ui=AgentUI)
+    if theme is not None:
+        problem = _theme_problem(theme)
+        if problem is not None:
+            _fail(CocoError(problem))
+    _launch(
+        profile, new=new, resume=resume, model=model, theme=theme, resume_latest=False, ui=AgentUI
+    )
+
+
+def _theme_problem(name: str) -> str | None:
+    """Why a ``--theme`` name cannot be used, or ``None`` when it resolves."""
+    from coco.agent.tui_theme import (
+        ThemeError,
+        available_names,
+        load_custom_themes,
+        resolve_theme,
+    )
+
+    custom, _problems = load_custom_themes()
+    if name not in available_names(custom):
+        return f"unknown theme {name!r}; available: {', '.join(available_names(custom))}"
+    try:
+        resolve_theme(name, custom=custom)
+    except ThemeError as exc:
+        return str(exc)
+    return None
 
 
 def chat(
@@ -223,6 +259,7 @@ def _launch(
     resume: str | None,
     ui: type[FrontHost],
     model: str | None = None,
+    theme: str | None = None,
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
@@ -242,6 +279,7 @@ def _launch(
                 resume=resume,
                 ui=ui,
                 model=model,
+                theme=theme,
                 ephemeral=ephemeral,
                 final_only=final_only,
                 resume_latest=resume_latest,
@@ -266,6 +304,7 @@ async def _run(
     resume: str | None = None,
     ui: type[FrontHost] = ChatUI,
     model: str | None = None,
+    theme: str | None = None,
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
@@ -298,7 +337,12 @@ async def _run(
             raise CocoError(str(exc)) from exc
     plugins = _provider_plugins(config, profile)
     key = f"ui:{ui.__name__}"
-    plugins[key] = Discovered(key=key, cls=ui, dist="coco-agent")
+    plugins[key] = Discovered(
+        key=key,
+        cls=ui,
+        dist="coco-agent",
+        factory=_ui_factory(ui, theme) if theme is not None else None,
+    )
     await run_session(
         config,
         profile=profile,
@@ -322,6 +366,15 @@ ProfileRestart = _ProfileRestart
 run_front = _run
 restart = _restart
 restart_argv = _restart_argv
+
+
+def _ui_factory(ui: type[FrontHost], theme: str) -> Callable[[], FrontHost]:
+    """Build the front plugin with a one-run terminal theme."""
+
+    def build() -> FrontHost:
+        return cast(Any, ui)(theme=theme)
+
+    return build
 
 
 def _provider_plugins(

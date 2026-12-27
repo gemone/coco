@@ -15,6 +15,7 @@ from coco.core.yaml import read_yaml, write_yaml
 
 _SECTION = "chat"
 _KEY = "model"
+_THEME_KEY = "theme"
 
 #: Writers run on different threads -- the front appends a prompt while the
 #: drive remembers a model switch -- so one read-modify-write at a time keeps
@@ -85,6 +86,31 @@ def write_selection(selection: str | None) -> None:
             section.pop(_KEY, None)
         else:
             section[_KEY] = selection
+        write_yaml(state_file(), raw)
+
+
+def read_theme() -> str | None:
+    """The remembered terminal theme name, or ``None``."""
+    section = _read().get(_SECTION)
+    if not isinstance(section, dict):
+        return None
+    value = section.get(_THEME_KEY)
+    return value if isinstance(value, str) and value else None
+
+
+def write_theme(name: str | None) -> None:
+    """Remember the terminal theme name, preserving ``chat.model`` and ``gui``.
+
+    File errors reach the caller: a theme that cannot be remembered still
+    applies for the running session, and the caller decides how loudly to say so.
+    """
+    with _lock:
+        raw = _read()
+        section = _section(raw)
+        if name is None:
+            section.pop(_THEME_KEY, None)
+        else:
+            section[_THEME_KEY] = name
         write_yaml(state_file(), raw)
 
 
