@@ -30,6 +30,8 @@ from coco.agent.loop import (
     _UNPARSED_NUDGE,
     _UNPARSED_REPLY_MARKER,
     _WORK_GUARD_STOP,
+    _failed_exit,
+    _no_info,
 )
 from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.hooks import TurnSnapshot, TurnVerdict, hookimpl
@@ -1447,6 +1449,41 @@ async def test_a_failed_exit_without_output_is_no_progress():
     assert outcome.failure is None
     assert [s.no_progress_streak for s in StreakGuard.snapshots] == [1, 2]
     assert StreakGuard.snapshots[0].observations[-1].ok is False
+
+
+NOTICE = "(timeout capped at 1s of the requested 300s; use background=true for longer runs)"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "exit 0",
+        "exit 0 (in /work)",
+        f"{NOTICE}\nexit 0 (in /work)",
+    ],
+)
+def test_a_silent_successful_exit_is_no_info(result):
+    assert _no_info(result) is True
+    assert _failed_exit(result) is False
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "exit 1",
+        "exit 1 (in /work)",
+        f"{NOTICE}\nexit 1 (in /work)",
+    ],
+)
+def test_a_silent_failed_exit_is_no_progress(result):
+    assert _no_info(result) is False
+    assert _failed_exit(result) is True
+
+
+def test_an_exit_zero_in_output_is_not_the_status_line():
+    assert _no_info("stdout:\nexit 0") is False
+    assert _no_info("exit 0 (in /work)\nstdout:\nexit 0") is False
+    assert _failed_exit("exit 1 (in /work)\nstderr:\nfailed") is False
 
 
 async def test_tool_rejections_count_as_no_progress():
