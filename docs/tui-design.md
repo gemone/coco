@@ -37,7 +37,7 @@ Status: 已实现
 
 `ChatUI._start_tui` 从核心取得 `ctx.resource_definitions()` 与 `ctx.list_resources()`，把定义与快照交给 `ChatApp`；`ChatApp` 用 `FrontKernel(TUI_MANIFEST)` 接收 `DefinitionFrame` 与 `ResourceSnapshotFrame`，并经 `ctx.watch_resources(handler, since=version)` 订阅增量。`on_resource_event` 在应用线程调用 `kernel.apply_resource_event` 后重绘表面。
 
-`FrontKernel.context(runtime)` 从 `Session.status.model` 与 `Profile.status.current` 推导 `ProjectionContext`；`kernel.views(...)` 用 TUI 清单在本地投影普通资源字段，产出带 runtime 身份的 `KernelView`。
+`FrontKernel.context(runtime)` 从驱动经 `set_model` 报告的本次运行所选模型（须对应已投影的 `Model` 资源）、`Session.status.model` 与 `Profile.status.current` 推导 `ProjectionContext`；驱动未报告选择时以 `Session.status.model` 为准，显式报告无选择时模型为空；`kernel.views(...)` 用 TUI 清单在本地投影普通资源字段，产出带 runtime 身份的 `KernelView`。
 
 ### 落点
 
@@ -104,7 +104,7 @@ Status: 已实现
 
 状态值全部来自 TUI 清单对 `status` 视图的本地投影：
 
-- `_status_views` 先按 `(kind, label)` 对投影分组；同组多个资源按 `ProjectionContext` 中的当前模型 / profile 选取对应资源。
+- `_status_views` 先按 `(kind, label)` 对投影分组；同组多个资源按 `ProjectionContext` 中的当前模型 / profile 选取对应资源，未匹配时非 `Model` 组回退到最后一个，`Model` 组不输出（未选中的已配置模型不显示为当前）。
 - `_ordered_status` 先按 `status.yaml` 的标签顺序取匹配视图；额外 status 视图按清单定义的 `order` 追加。
 - `_paint_status` 对每个选定视图调用 `render_status` 逐段拼接到 `#status`；没有视图的槽位不显示。
 - `Turn` 提供 `state`、`SessionUsage` 提供 `ctx` / `tok`、`Model` 提供 `model`；扩展插件贡献的 `core/StatusItem` 字段为 `id / value / active`，由 TUI 清单映射成状态带显示与顺序。

@@ -483,9 +483,10 @@ class ChatApp(App[None]):
     def _status_views(self) -> tuple[KernelView, ...]:
         """Project status views, one per label, current model/profile first.
 
-        Mirrors the GUI status selection: a per-resource status view group
-        (every model's label, for example) keeps the view whose resource name
-        matches the projection context, falling back to the last one.
+        A per-resource status view group (every model's label, for example)
+        keeps the view whose resource name matches the projection context;
+        other groups fall back to their last view. A ``Model`` group has no
+        fallback: an unselected configured model is not reported as active.
         """
         raw = self._kernel.views(runtime=self._runtime, surface="status")
         context = self._kernel.context(self._runtime)
@@ -502,11 +503,15 @@ class ChatApp(App[None]):
         selected: list[KernelView] = []
         for key in order:
             group = groups[key]
-            if len(group) == 1:
+            is_model = _kind_matches(group[0].kind, "Model")
+            if len(group) == 1 and not is_model:
                 selected.append(group[0])
                 continue
             matched = [item for item in group if item.name in preferred]
-            selected.append(matched[0] if matched else group[-1])
+            if matched:
+                selected.append(matched[0])
+            elif not is_model:
+                selected.append(group[-1])
         return tuple(selected)
 
     def _ordered_status(self) -> tuple[KernelView, ...]:
@@ -845,7 +850,7 @@ class ChatApp(App[None]):
             self._notice = text
 
     def show_model(self, selection: str | None) -> None:
-        del selection
+        self._kernel.set_model(self._runtime, selection)
         self._paint_status()
 
     def set_model_labels(self, labels: Mapping[str, str]) -> None:
