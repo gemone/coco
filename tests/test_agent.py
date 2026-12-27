@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import tempfile
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType, SimpleNamespace
@@ -3398,11 +3398,16 @@ async def test_a_broken_system_contributor_fails_the_turn():
 
 
 class GuidedTools(ThingTools):
-    """A tool plugin that also explains how its tools are used."""
+    """A tool plugin that explains each of its tools, dropping the lines of
+    tools absent from the effective toolset."""
 
     @hookimpl
-    def tool_guidance(self) -> tuple[str, ...]:
-        return ("use the thing",)
+    def tool_guidance(self, tools: Collection[str]) -> tuple[str, ...]:
+        return tuple(
+            line
+            for name, line in (("read_thing", "use read_thing"), ("write_thing", "use write_thing"))
+            if name in tools
+        )
 
 
 async def test_tool_guidance_joins_the_system_prompt():
@@ -3413,12 +3418,40 @@ async def test_tool_guidance_joins_the_system_prompt():
     )
     system = ScriptedModel.specs_seen[-1].system or ""
     assert "BASE RULES" in system
-    assert system.endswith("# tool guidance\n\nuse the thing")
+    assert system.endswith("# tool guidance\n\nuse read_thing\nuse write_thing")
 
     await scripted_turn(
         Message.agent("ok"), tool_plugin=ThingTools, system_plugins=(BaseSystem,)
     )
     assert "# tool guidance" not in (ScriptedModel.specs_seen[-1].system or "")
+
+
+async def test_tool_guidance_drops_excluded_tools():
+    """A tool plugin sees the effective tool names, so the guidance naming an
+    excluded tool is dropped while the remaining tools' guidance stays."""
+    await scripted_turn(
+        Message.agent("ok"),
+        tool_plugin=GuidedTools,
+        system_plugins=(BaseSystem,),
+        loop_config={"tools_exclude": ["write_thing"]},
+    )
+
+    system = ScriptedModel.specs_seen[-1].system or ""
+    assert system.endswith("# tool guidance\n\nuse read_thing")
+    assert "write_thing" not in system
+
+
+async def test_tool_guidance_heading_is_omitted_when_all_guided_tools_are_excluded():
+    """With every guided tool excluded, no guidance line survives and the
+    heading is left out."""
+    await scripted_turn(
+        Message.agent("ok"),
+        tool_plugin=GuidedTools,
+        system_plugins=(BaseSystem,),
+        loop_config={"tools_exclude": ["read_thing", "write_thing"]},
+    )
+
+    assert ScriptedModel.specs_seen[-1].system == "BASE RULES"
 
 
 async def test_tool_guidance_can_be_switched_off():
@@ -3735,6 +3768,7 @@ async def test_tool_hooks_receive_the_turn_context():
     outcome = await scripted_turn(Message.agent("done"), tool_plugin=ContextTools)
 
     assert ContextTools.contexts == [
+        ("tools", "t", "scripted"),
         ("guidance", "t", "scripted"),
         ("tools", "t", "scripted"),
     ]

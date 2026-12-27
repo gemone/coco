@@ -36,9 +36,10 @@ the core never imports.
   The toolset is aggregated fresh each round from every `tools` contributor,
   then filtered by name: `tools_exclude` is the profile's way to remove a
   tool a listed plugin contributes without dropping the plugin, and a name
-  nothing contributes is ignored. The same profiles that unload tools can set
-  `tool_guidance: false` when the contributed guidance would still name a
-  tool the model can no longer call.
+  nothing contributes is ignored. `tool_guidance` contributors receive the
+  effective tool names after the filter, so guidance for a removed tool is
+  left out while guidance for the remaining tools stays; when no guidance line
+  survives, the `# tool guidance` heading is omitted.
 
   The shell is the platform's (`coco.api.shells`: bash, PowerShell on Windows),
   or `COCO_SHELL`'s when a session says otherwise -- a family name such as

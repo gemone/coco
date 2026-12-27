@@ -2906,6 +2906,19 @@ async def test_repeat_reads_share_an_entry_across_path_spellings_within_an_insta
     )
 
 
+async def test_coding_tools_guidance_only_names_tools_in_the_effective_toolset():
+    """The built-in guidance emits one line per remaining tool, omitting the
+    excluded tools' lines."""
+    plugin = builtin.CodingTools()
+
+    lines = plugin.tool_guidance(tools=frozenset({"read_file", "run_command"}))
+
+    assert len(lines) == 2
+    assert any("read_file" in line for line in lines)
+    assert any("run_command" in line for line in lines)
+    assert not any("write_file" in line or "edit_file" in line for line in lines)
+
+
 async def test_the_assembly_serves_tool_views():
     """``CodingTools.setup`` declares the tool-view spec and registers the
     module's views beside the tools: the assembled relay answers with a

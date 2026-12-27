@@ -1185,9 +1185,10 @@ class LoopConfig(Section, frozen=True):
     unknown tool. Exclusion hides the tool from the model; another tool's
     internal use of it is untouched -- ``run_command`` keeps serving reads
     through its own file tools whatever the model is shown. ``tool_guidance``
-    (default true) controls the ``# tool
-    guidance`` fragment; false leaves the contributed lines out, for a
-    profile whose removed tools the guidance would otherwise still name.
+    (default true) controls the ``# tool guidance`` fragment; contributors
+    receive the effective tool names after ``tools_exclude``, so guidance for
+    an excluded tool is left out and no heading appears when no line survives.
+    False leaves the contributed lines out entirely.
     """
 
     max_rounds: Annotated[int, msgspec.Meta(ge=1)] = 40
@@ -2691,6 +2692,11 @@ class AgentLoop(Plugin, Loop):
         the loop stores neither, exactly as it stores no other per-turn state.
         The working directory is the turn's root: the process runs in the
         directory the driver was launched from.
+
+        ``tool_guidance`` implementations receive the effective tool names
+        after ``tools_exclude``, so guidance for an excluded tool can be left
+        out; the surviving lines join into the final ``# tool guidance``
+        fragment, and no fragment is added when none survives.
         """
         caller = getattr(ctx.hook, "system_context", None)
         root = getattr(ctx, "root", None)
@@ -2703,9 +2709,12 @@ class AgentLoop(Plugin, Loop):
         )
         guidance = getattr(ctx.hook, "tool_guidance", None)
         if guidance is not None and self._tool_guidance:
+            tool_names = frozenset(
+                tool.name for tool in self._toolset(ctx, session, spec)
+            )
             lines = [
                 line
-                for batch in guidance(session=session, spec=spec)
+                for batch in guidance(session=session, spec=spec, tools=tool_names)
                 for line in batch
                 if line.strip()
             ]
