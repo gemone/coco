@@ -143,6 +143,57 @@ def test_appended_record_bytes_are_lf_only(tmp_path):
     assert data.count(b"\n") == 2
 
 
+def test_a_torn_multibyte_line_is_skipped_and_later_records_survive(tmp_path):
+    """A tail cut inside a UTF-8 character does not break load, pending or the
+    next append: the torn line stays isolated on its own unreadable line."""
+    store = Store(tmp_path)
+    store.load()
+    store.append([_record("first"), _record("café", ts=2.0)])
+    raw = store.records_path.read_bytes()
+    cut = raw.index(b"\xc3") + 1
+    store.records_path.write_bytes(raw[:cut])
+
+    store.append([_record("next", ts=3.0)])
+    data = store.records_path.read_bytes()
+    assert b"\r" not in data, "records.jsonl stays LF-only on every platform"
+    lines = data.split(b"\n")
+    assert lines[0] + b"\n" == raw[: raw.index(b"\n") + 1]
+    assert lines[1] == raw[raw.index(b"\n") + 1 : cut]
+    assert json.loads(lines[2].decode("utf-8"))["text"] == "next"
+    assert data.endswith(b"\n")
+    assert data.count(b"\n") == 3
+
+    restarted = Store(tmp_path)
+    restarted.load()
+    assert [
+        record.text for _, record in restarted.pending(max_chars=10_000)
+    ] == ["first", "next"]
+
+
+def test_the_record_cap_folds_around_a_torn_multibyte_line(tmp_path):
+    """Crossing max_records rewrites the file from the decodable lines, so a
+    torn line is dropped instead of blocking the fold."""
+    store = Store(tmp_path, max_records=3)
+    store.load()
+    store.append([_record("first"), _record("café", ts=2.0)])
+    raw = store.records_path.read_bytes()
+    store.records_path.write_bytes(raw[: raw.index(b"\xc3") + 1])
+
+    assert store.append([_record("after", ts=3.0), _record("tail", ts=4.0)]) == 2
+    assert [line["text"] for line in store._lines()] == ["first", "after", "tail"]
+    data = store.records_path.read_bytes()
+    assert b"\r" not in data
+    assert data.count(b"\n") == 3
+
+    restarted = Store(tmp_path, max_records=3)
+    restarted.load()
+    assert [record.text for _, record in restarted.pending(max_chars=10_000)] == [
+        "first",
+        "after",
+        "tail",
+    ]
+
+
 def test_a_failed_append_leaves_the_store_state_consistent_and_retries(tmp_path):
     store = Store(tmp_path)
     store.load()

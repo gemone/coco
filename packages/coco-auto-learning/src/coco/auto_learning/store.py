@@ -271,16 +271,21 @@ class Store:
         atomic_write(self.state_path, json.dumps(state, ensure_ascii=False, indent=2))
 
     def _lines(self) -> list[dict[str, Any]]:
-        """Every decodable record line, oldest first."""
+        """Every decodable record line, oldest first.
+
+        Reads raw bytes and decodes each line on its own, so a torn line --
+        including one cut inside a multi-byte UTF-8 character -- is skipped
+        instead of aborting the scan.
+        """
         try:
-            text = self.records_path.read_text(encoding="utf-8")
+            data = self.records_path.read_bytes()
         except OSError:
             return []
         lines: list[dict[str, Any]] = []
-        for line in text.splitlines():
+        for raw in data.splitlines():
             try:
-                decoded = json.loads(line)
-            except ValueError:
+                decoded = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
                 continue
             if isinstance(decoded, dict):
                 lines.append(decoded)
@@ -345,18 +350,18 @@ class Store:
         return len(fresh)
 
     def _append_raw(self, payload: str) -> None:
-        """One append-mode write. A torn tail from a crashed append is
-        newline-terminated first, so the fresh line never concatenates onto
-        it."""
+        """One append-mode write in bytes. A torn tail from a crashed append
+        is newline-terminated first, so the fresh line never concatenates onto
+        it even when the tail cuts a multi-byte character."""
         self.records_path.parent.mkdir(parents=True, exist_ok=True)
-        torn = ""
+        torn = b""
         if self.records_path.exists() and self.records_path.stat().st_size:
             with self.records_path.open("rb") as handle:
                 handle.seek(-1, 2)
                 if handle.read(1) != b"\n":
-                    torn = "\n"
-        with self.records_path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(torn + payload)
+                    torn = b"\n"
+        with self.records_path.open("ab") as handle:
+            handle.write(torn + payload.encode("utf-8"))
 
     def pending(self, *, max_chars: int) -> list[tuple[int, Record]]:
         """Records newer than the summary cursor, oldest first, bounded.
