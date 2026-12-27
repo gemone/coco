@@ -35,6 +35,7 @@ from coco.api.tools import Tool, ToolPlugin
 from coco.api.yaml import dumps
 from coco.core.bus import EventBus
 from coco.core.resolve import solve
+from coco.tools.builtin import ReadFile
 
 from conftest import assembly, entry
 from test_agent import (
@@ -100,7 +101,7 @@ async def plan_assembly(
     *,
     loop_config: dict[str, Any] | None = None,
     plan_config: dict[str, Any] | None = None,
-    reader: bool = True,
+    reader: bool | Tool = True,
 ) -> AsyncGenerator[tuple[Context, Outcome, Any]]:
     """Assemble ``agent-loop`` + ``plan-loop`` + tool stubs over a live bus.
 
@@ -110,7 +111,8 @@ async def plan_assembly(
     plugin passes ``{"enabled": False}``. The loop's ``finish_retries``
     defaults to the minimum the auto plan flow needs (``2 + 2*review_rounds``).
     ``reader=False`` omits the path-reading stub to exercise measurement
-    without a content head.
+    without a content head; a ``Tool`` is contributed as the reader in place
+    of the stub.
     """
     ScriptedModel.script = []
     ScriptedModel.specs_seen = []
@@ -146,8 +148,20 @@ async def plan_assembly(
         "command-tools": entry("command-tools", CommandTools),
         "agent-audit": entry("agent-audit", Audit),
     }
-    if reader:
-        found["plan-reader"] = entry("plan-reader", PlanReaderTools)
+    if isinstance(reader, bool):
+        if reader:
+            found["plan-reader"] = entry("plan-reader", PlanReaderTools)
+    else:
+        tool = reader
+
+        class FixedReaderTools(ToolPlugin):
+            """Contributes one given tool as the harness's reader."""
+
+            @hookimpl
+            def tools(self) -> list[Tool]:
+                return [tool]
+
+        found["plan-reader"] = entry("plan-reader", FixedReaderTools)
     plan_cfg = {"enabled": True, **(plan_config or {})}
     loop_cfg = {"finish_retries": 6, **(loop_config or {})}
     app = AppConfig(
@@ -2224,6 +2238,50 @@ async def test_the_reviewer_sees_the_files_the_turn_wrote(tmp_path, monkeypatch)
     evidence = [e for e in outcome.events if e.kind == "plan-loop.review_evidence"]
     assert len(evidence) == 1
     assert detail(evidence[0])["paths"] == ["out.txt"]
+
+
+async def test_the_review_reads_past_a_repeat_read_digest(tmp_path, monkeypatch):
+    """The harness asks a reader that declares ``force`` for the full text, so
+    a file the turn already read reaches the reviewer as text, not a digest."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml()
+    path = tmp_path / "out.txt"
+    path.write_text("the written artifact\n")
+    reader = ReadFile(root=tmp_path)
+    first = await reader.run({"path": "out.txt"})
+    assert "the written artifact" in first
+    assert "unchanged since your earlier read" in await reader.run({"path": "out.txt"})
+
+    try:
+        async with plan_assembly(
+            loop_config={"permissions": {"write_thing": "allow"}}, reader=reader
+        ) as (_ctx, outcome, run):
+            await run(
+                text(plan),
+                tool_call("t1", "write_thing", '{"path": "out.txt"}'),
+                text("done"),
+                text(
+                    report_json(
+                        plan,
+                        artifacts=[
+                            {
+                                "path": "out.txt",
+                                "exists": True,
+                                "size": path.stat().st_size,
+                                "limit": None,
+                                "status": "pass",
+                            }
+                        ],
+                    )
+                ),
+            )
+    finally:
+        ThingTool.result = "the content"
+
+    assert outcome.session.messages[-1].text == "done"
+    review_prompt = ScriptedModel.messages_seen[-1][-1].text
+    assert "the written artifact" in review_prompt
+    assert "unchanged since your earlier read" not in review_prompt
 
 
 # -- the closing review --------------------------------------------------------
