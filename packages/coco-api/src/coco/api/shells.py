@@ -288,11 +288,29 @@ def substitution_end(command: str, index: int) -> int:
     """The index just past the ``)`` closing the ``$(`` at ``index``.
 
     The substitution is scanned as its own shell context: a quote inside it
-    holds its span, a nested ``$()`` closes on its own ``)``, and a
-    backslash takes the next character with it. An unterminated substitution
-    runs to the end of ``command``.
+    holds its span, a backtick substitution is opaque, a nested ``$()``
+    closes on its own ``)``, and a backslash takes the next character with
+    it. An unterminated substitution runs to the end of ``command``.
     """
     return _substitution(command, index)[0]
+
+
+def _backtick_end(command: str, index: int) -> int:
+    """The index just past the backtick closing the span that opens at
+    ``index``; a backslash takes the next character with it, so an escaped
+    backtick stays inside and an escaped quote is text. An unterminated
+    span runs to the end of ``command``."""
+    size = len(command)
+    end = index + 1
+    while end < size:
+        here = command[end]
+        end += 1
+        if here == "\\" and end < size:
+            end += 1
+            continue
+        if here == "`":
+            break
+    return end
 
 
 def _substitution(command: str, index: int) -> tuple[int, bool]:
@@ -305,6 +323,9 @@ def _substitution(command: str, index: int) -> tuple[int, bool]:
         char = command[end]
         if char == "\\" and end + 1 < size:
             end += 2
+            continue
+        if char == "`":
+            end = _backtick_end(command, end)
             continue
         if char == "$" and end + 1 < size and command[end + 1] == "'":
             end += 2
@@ -341,8 +362,9 @@ def _substitution(command: str, index: int) -> tuple[int, bool]:
 
 def _double_quoted_end(command: str, index: int) -> int:
     """The index just past the ``"`` closing the bash double-quoted span at
-    ``index``; a nested ``$()`` is scanned in its own context, so a quote
-    inside it does not close the span."""
+    ``index``; a nested ``$()`` is scanned in its own context and a backtick
+    substitution is opaque, so a quote inside either does not close the
+    span."""
     size = len(command)
     end = index + 1
     while end < size:
@@ -353,6 +375,9 @@ def _double_quoted_end(command: str, index: int) -> int:
             continue
         if here == '"':
             break
+        if here == "`":
+            end = _backtick_end(command, end - 1)
+            continue
         if here == "$" and end < size and command[end] == "(":
             end = _substitution(command, end - 1)[0]
     return end

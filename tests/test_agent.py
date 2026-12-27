@@ -5087,6 +5087,10 @@ async def test_the_splitter_keeps_quoted_escaped_and_opaque_parts(monkeypatch: p
         'echo "$(printf "%s" "\'")"',
         "rm -rf /",
     ]
+    assert _subcommands('echo "$(echo "`echo ")"`")" ; rm -rf /') == [
+        'echo "$(echo "`echo ")"`")"',
+        "rm -rf /",
+    ]
 
 
 class Reviewer(Plugin):
