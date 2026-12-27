@@ -61,6 +61,7 @@ from coco.api.shells import (
     family,
     invoked_views,
     shell_name,
+    substitution_end,
     work_dir,
     working_root,
 )
@@ -453,6 +454,11 @@ def _bash_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
                     current.append(command[index : index + 2])
                     index += 2
                     continue
+                if char == '"' and command.startswith("$(", index):
+                    end = substitution_end(command, index)
+                    current.append(command[index:end])
+                    index = end
+                    continue
                 here = command[index]
                 current.append(here)
                 index += 1
@@ -461,13 +467,7 @@ def _bash_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
             at_token_start = False
             continue
         if command.startswith("$(", index):
-            depth, end = 1, index + 2
-            while end < size and depth:
-                if command[end] == "(":
-                    depth += 1
-                elif command[end] == ")":
-                    depth -= 1
-                end += 1
+            end = substitution_end(command, index)
             current.append(command[index:end])
             index = end
             at_token_start = False

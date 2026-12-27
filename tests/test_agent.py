@@ -4696,6 +4696,24 @@ def test_ansi_c_quoting_does_not_hide_a_chained_command(
     assert loop._command_verdict("echo $'it\\'s; x'", cwd=Path.cwd()) == ("allow", "echo:*")
 
 
+def test_a_quote_inside_a_substitution_does_not_hide_a_chained_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``$(...)`` body is scanned as its own quote context: a quote inside
+    it does not close the surrounding double-quoted span, so the ``;`` after
+    the span starts a new subcommand, the hidden ``rm`` meets the deny rule,
+    and the visible ``echo`` never auto-allows the line."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    command = 'echo "$(printf "%s" "\'")" ; rm -rf /'
+    loop = AgentLoop()
+    loop._shell = "bash"
+    loop._allows = ()
+    loop._denies = (CommandRule(command="rm:*"),)
+    assert loop._command_verdict(command, cwd=Path.cwd()) == ("deny", "rm:*")
+    loop._denies = ()
+    assert loop._command_verdict(command, cwd=Path.cwd()) is None
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -5065,6 +5083,10 @@ async def test_the_splitter_keeps_quoted_escaped_and_opaque_parts(monkeypatch: p
     assert _subcommands("ls |#c\npwd") == ["ls", "pwd"]
     assert _subcommands("echo a#b") == ["echo a#b"]
     assert _subcommands("echo $(rm x) | head") == ["echo $(rm x)", "head"]
+    assert _subcommands('echo "$(printf "%s" "\'")" ; rm -rf /') == [
+        'echo "$(printf "%s" "\'")"',
+        "rm -rf /",
+    ]
 
 
 class Reviewer(Plugin):
