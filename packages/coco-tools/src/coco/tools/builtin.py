@@ -1855,13 +1855,20 @@ def _kill_group(pid: int, proc: Any = None) -> None:
 async def _kill_group_async(pid: int, proc: Any = None) -> None:
     """``_kill_group`` without blocking the event loop: the grace wait polls
     with ``anyio.sleep``; Windows runs the blocking ``taskkill`` in a worker
-    thread."""
+    thread. A cancelled caller skips the rest of the grace, still sends
+    ``SIGKILL`` to the survivors, then re-raises."""
     if _WINDOWS:
         await anyio.to_thread.run_sync(_kill_group, pid, proc)
         return
     _signal_group(pid, signal.SIGTERM)
-    if await _await_group_gone_async(pid, proc):
-        return
+    try:
+        if await _await_group_gone_async(pid, proc):
+            return
+    except BaseException:
+        # Cancellation must not leave a SIGTERM-trapping group behind: the
+        # synchronous kill had no checkpoint in the grace window.
+        _signal_group(pid, signal.SIGKILL)
+        raise
     _signal_group(pid, signal.SIGKILL)
 
 
@@ -1938,22 +1945,30 @@ def _signal_job(job: _Job, lock: threading.Lock) -> bool:
     unknown or already gone."""
     with lock:
         if job.stopping:
-            return _job_running(job)
-        if not _job_running(job):
+            if not _job_running(job):
+                return False
+            retry = True
+        elif not _job_running(job):
             return False
-        job.stopped = True
-        job.stop_done = threading.Event()
-        job.stopping = True
+        else:
+            job.stopped = True
+            job.stop_done = threading.Event()
+            job.stopping = True
+            retry = False
     # POSIX sends SIGTERM with a plain syscall; Windows runs taskkill, which
-    # blocks, so its whole stop runs on the escalation thread.
+    # blocks, so its whole stop runs on the escalation thread. A stop asked
+    # again while the escalation is in flight re-sends SIGTERM.
     if not _WINDOWS:
         _signal_group(job.proc.pid, signal.SIGTERM)
+    if retry:
+        return True
 
     def escalate() -> None:
         try:
             if _WINDOWS:
                 _request_group_exit(job.proc.pid, job.proc)
             _escalate_group(job.proc.pid, job.proc)
+            _await_job_reaped(job)
             if job.on_escalated is not None:
                 job.on_escalated()
         finally:
@@ -1962,6 +1977,14 @@ def _signal_job(job: _Job, lock: threading.Lock) -> bool:
 
     threading.Thread(target=escalate, daemon=True).start()
     return True
+
+
+def _await_job_reaped(job: _Job) -> None:
+    """Wait briefly for ``job``'s process to be reaped so the event posted
+    after the escalation carries its exit code instead of ``running``."""
+    deadline = time.monotonic() + _KILL_GRACE
+    while _job_running(job) and time.monotonic() < deadline:
+        time.sleep(_KILL_POLL)
 
 
 def _start_job(command: str, cwd: Path) -> _Job:

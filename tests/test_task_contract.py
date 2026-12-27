@@ -129,6 +129,8 @@ async def test_task_service_stop_returns_promptly_and_kills_after_the_grace(
         assert kinds.index("tools.task.updated") < (
             kinds.index("tools.task.finished") if "tools.task.finished" in kinds else len(kinds)
         )
+        updated_state = next(state for kind, state in events if kind == "tools.task.updated")
+        assert updated_state == "stopped"
     finally:
         await service.teardown()
 

@@ -953,6 +953,90 @@ async def test_a_task_stop_does_not_stall_the_event_loop(tmp_path, monkeypatch):
 
 
 @pytest.mark.posix_only
+async def test_a_cancelled_kill_group_async_still_sigkills_the_group(tmp_path, monkeypatch):
+    """Cancellation inside the grace window must not leave a SIGTERM-ignoring
+    group alive: the async kill still sends SIGKILL before re-raising."""
+    import os
+    import signal
+
+    import anyio
+
+    monkeypatch.setattr(builtin, "_KILL_GRACE", 5.0)
+    child_pid_file = tmp_path / "child.pid"
+    script = (
+        "import signal, subprocess, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "child = subprocess.Popen(['/bin/sleep', '30'])\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(30)\n"
+    )
+    proc = builtin.subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=builtin.subprocess.DEVNULL,
+        stderr=builtin.subprocess.DEVNULL,
+        **builtin._spawn_kwargs(),
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not child_pid_file.exists():
+            await anyio.sleep(0.02)
+        child_pid = int(child_pid_file.read_text())
+        with anyio.move_on_after(0.3):
+            await builtin._kill_group_async(proc.pid, proc)
+        # The scope cancelled the grace wait; the group must be SIGKILLed.
+        deadline = time.monotonic() + 5
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            await anyio.sleep(0.02)
+        assert not alive, "the child survived a cancelled _kill_group_async"
+        assert proc.wait(5) == -signal.SIGKILL
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(5)
+
+
+@pytest.mark.posix_only
+async def test_a_cancelled_run_command_timeout_still_kills_its_group(tmp_path, monkeypatch):
+    """Cancelling the caller during the timeout's grace window kills the
+    process group instead of leaving it running."""
+    import os
+
+    import anyio
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_KILL_GRACE", 5.0)
+    child_pid_file = tmp_path / "child.pid"
+    script = (
+        "import signal, subprocess, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "child = subprocess.Popen(['/bin/sleep', '30'])\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(30)\n"
+    )
+    with anyio.move_on_after(1.2):
+        await builtin.RunCommand().run(
+            {"command": f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}", "timeout": 0.4}
+        )
+    child_pid = int(child_pid_file.read_text())
+    deadline = time.monotonic() + 5
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        await anyio.sleep(0.02)
+    assert not alive, "the child survived a cancelled run_command timeout"
+
+
+@pytest.mark.posix_only
 async def test_run_command_names_background_survivors_and_teardown_kills_them(
     tmp_path, monkeypatch
 ):
