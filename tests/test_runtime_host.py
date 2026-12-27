@@ -14,8 +14,9 @@ from coco.agent.runtime.local import LocalRuntimeHost
 from coco.agent.runtime.process import ProcessRuntimeHost
 from coco.api.assembly import AssemblyRequest, ProjectRef
 from coco.api.config import AppConfig
+from coco.api.resources import ResourceIntent
 from coco.core.paths import config_file
-from coco.core.yaml import write_yaml
+from coco.core.yaml import read_yaml, write_yaml
 
 pytestmark = pytest.mark.anyio
 
@@ -180,6 +181,97 @@ async def test_local_runtime_host_honours_external_profile_files(tmp_path, coco_
     assert snapshot.ref.profile == "custom"
     await port.close()
     await host.close()
+
+
+async def _wait_for_profile(resources: Any, name: str) -> Any:
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        for resource in resources.list()[0]:
+            if resource.kind.endswith("/Profile") and resource.metadata.name == name:
+                return resource
+        await anyio.sleep(0.05)
+    raise AssertionError(f"no Profile resource {name!r}")
+
+
+async def test_local_runtime_profile_select_switches_in_place(tmp_path, coco_home):
+    write_yaml(config_file(), _config().plugin_config)
+    views: list[CapturingView] = []
+
+    def factory(ref: Any, port: Any) -> RuntimeView:
+        view = CapturingView(ref, port)
+        views.append(view)
+        return cast(RuntimeView, view)
+
+    profiles = coco_home / "profiles"
+    profiles.mkdir()
+    (profiles / "switched.yaml").write_text(
+        "plugins: [tools, agent-loop, sessions, compaction, clock, context, "
+        "auto-review, agent-echo, agent-commands, trace, skill]\n",
+        encoding="utf-8",
+    )
+    (profiles / "broken.yaml").write_text("plugins: [missing-plugin]\n", encoding="utf-8")
+    request = AssemblyRequest(
+        profile="echo",
+        project=ProjectRef(key="project", root=tmp_path, name="project"),
+        config=_config(),
+        runtime_id="switch-1",
+    )
+    host = LocalRuntimeHost(factory)
+    port = await host.create(request)
+    try:
+        await port.start()
+        resource = await _wait_for_profile(port.resources, "switched")
+        reply = await port.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=resource.metadata.namespace,
+                name=resource.metadata.name,
+                action="select",
+            )
+        )
+        assert reply.ok and reply.result["restart"] is False
+        assert read_yaml(config_file())["core"]["profile"] == "switched"
+        assert port.state == "idle"
+        assert any(
+            item.kind == "Skill" for item in port.resources.definitions()
+        ), "the new profile's plugin was set up in place"
+
+        await port.send("/model local/fast")
+        await anyio.sleep(0.1)
+        await port.send("hello")
+        args = await _wait_for(views[0], "finish_assistant")
+        assert args and "echo: hello" in str(args[0])
+        assert port.state == "idle"
+
+        failed = await port.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=resource.metadata.namespace,
+                name="broken",
+                action="select",
+            )
+        )
+        assert not failed.ok and failed.error_code == "rejected"
+        assert read_yaml(config_file())["core"]["profile"] == "switched"
+        assert port.state == "idle"
+        await port.send("still alive")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            replies = [
+                payload for name, payload in views[0].calls if name == "finish_assistant"
+            ]
+            if len(replies) >= 2 and "still alive" in str(replies[-1]):
+                break
+            await anyio.sleep(0.05)
+        else:
+            raise AssertionError(
+                f"runtime stopped after the failed switch: {port.state!r}"
+            )
+    finally:
+        await port.close()
+        await host.close()
 
 
 async def test_process_runtime_host_starts_the_daemon(tmp_path, coco_home):

@@ -353,6 +353,26 @@ class Context(Protocol):
         """
         ...
 
+    def can_switch_profile(self) -> bool:
+        """Whether this runtime can switch profiles in place.
+
+        True when the context is hosted by a runtime that bound a profile
+        switcher; outside plugin setup ``switch_profile`` is then callable.
+        The terminal CLI runs without a switcher and restarts the process
+        instead.
+        """
+        ...
+
+    async def switch_profile(self, profile: str) -> Any:
+        """Switch the live runtime to ``profile``; returns the new plan.
+
+        Available to a driver outside plugin setup; a runtime host binds the
+        callback. Planning or setup failures leave the previous assembly in
+        place (a failed added plugin is rolled back and removed plugins are
+        restored) and raise a ``CocoError``.
+        """
+        ...
+
     async def purge_resource_namespace(self, namespace: str) -> None:
         """Delete every session-retention row in ``namespace`` and broadcast it."""
         ...

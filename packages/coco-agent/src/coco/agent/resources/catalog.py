@@ -542,6 +542,36 @@ class ProfileController(_CatalogController):
             raise ActionRejected(
                 f"profile {name!r} does not exist; available: {known}"
             )
+        if ctx.can_switch_profile():
+            try:
+                await ctx.switch_profile(name)
+            except (CocoError, OSError) as exc:
+                raise ActionRejected(str(exc)) from None
+            try:
+                _remember_profile(name)
+            except (CocoError, OSError) as exc:
+                raise ActionRejected(f"cannot save profile: {exc}") from None
+            # The switched-to profile may not install agent-loop, taking this
+            # catalog and its resource kinds down with it.
+            present = ctx.resource_definition(self._catalog.kind["Profile"]) is not None
+            if present:
+                await self._catalog.sync()
+            return ActionResult(
+                result={
+                    "profile": name,
+                    "restart": False,
+                    "message": f"switched to profile {name!r}",
+                },
+                resources=(
+                    ResourceRef(
+                        kind=resource.kind,
+                        namespace=resource.metadata.namespace,
+                        name=name,
+                    ),
+                )
+                if present
+                else (),
+            )
         try:
             _remember_profile(name)
         except (CocoError, OSError) as exc:

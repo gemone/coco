@@ -550,6 +550,10 @@ class RealContext(Context):
         """Attach the hosted runtime's profile-switch callback."""
         self._profile_switcher = switcher
 
+    def can_switch_profile(self) -> bool:
+        """Whether a profile switcher is bound: ``switch_profile`` is callable."""
+        return self._profile_switcher is not None
+
     async def switch_profile(self, profile: str) -> Plan:
         """Switch the live runtime to ``profile`` and return the new plan.
 
