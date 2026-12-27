@@ -206,7 +206,7 @@ class _LearnCommand:
     async def run(self, ctx: Context, arguments: str) -> str | None:
         text = arguments.strip()
         if text:
-            return self._plugin._record(text)
+            return self._plugin._record(text, ctx.active_session or "")
         report = await self._plugin._guarded("learn", force=True)
         pending = report.get("records", 0)
         notes = report.get("notes", 0)
@@ -325,8 +325,9 @@ class AutoLearning(Plugin):
         self._state: dict[str, Any] = {}
         self._memory = ""
         #: Decisions registered mid-session, held until the next turn's hook
-        #: can put them into history.
-        self._pending: list[str] = []
+        #: can put them into history, keyed by the active session namespace
+        #: that recorded them (``""`` when none was active).
+        self._pending: dict[str, list[str]] = {}
         #: Session messages already turned into records, by identity, so the
         #: per-turn capture does not rescan a long conversation.
         self._seen_users: set[str] = set()
@@ -381,9 +382,10 @@ class AutoLearning(Plugin):
         The full memory enters when the ledger does not carry its frame --
         recognized by absence, so a resumed or late-joined session gets it too
         -- and never again while that message stays in the ledger. A decision
-        recorded with ``/learn <text>`` waits in ``_pending`` and rides the
-        next turn as a small update. Capture runs regardless of registration:
-        the record log is what the next initialization reads.
+        recorded with ``/learn <text>`` waits in ``_pending`` under the
+        recording session and rides that session's next turn as a small
+        update; another session never drains it. Capture runs regardless of
+        registration: the record log is what the next initialization reads.
         """
         self._capture(session)
         if not self._cfg.register:
@@ -399,11 +401,11 @@ class AutoLearning(Plugin):
             if text:
                 # The full memory already carries every recorded decision; an
                 # update on the next turn would repeat them.
-                self._pending.clear()
+                self._pending.pop(session.id, None)
                 return [Message.context(text)]
-        if self._pending:
-            text = memory.update(self._pending)
-            self._pending.clear()
+        entries = self._pending.pop(session.id, None)
+        if entries:
+            text = memory.update(entries)
             if text:
                 return [Message.context(text)]
         return None
@@ -618,14 +620,16 @@ class AutoLearning(Plugin):
 
     # -- the commands --------------------------------------------------------
 
-    def _record(self, text: str) -> str:
+    def _record(self, text: str, session: str = "") -> str:
         """Record one decision now: the log, the memory, and the next turn.
 
         An explicit decision must not wait for a model pass -- the operator
         said it, so it is durable immediately -- and it registers into the
-        conversation with the next message through ``_pending``. A command's
-        failure is a report, never a dead drive: the drive dispatches commands
-        without a guard of its own.
+        recording session's conversation with the next message through
+        ``_pending`` keyed by that session. Without an active session it is
+        queued under the empty namespace, which no named session drains. A
+        command's failure is a report, never a dead drive: the drive
+        dispatches commands without a guard of its own.
         """
         assert self._store is not None
         try:
@@ -643,7 +647,7 @@ class AutoLearning(Plugin):
             self._store.write_memory(self._memory)
         except OSError as exc:
             return f"cannot record the decision: {exc}"
-        self._pending.append(record.text)
+        self._pending.setdefault(session, []).append(record.text)
         self._emit(RECORDED, {"notes": 1, "chars": len(record.text)})
         return "recorded; it joins the conversation with your next message"
 
