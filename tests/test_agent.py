@@ -487,7 +487,7 @@ async def test_line_ui_final_only_stdout_carries_the_replies_alone(capsys):
 
 async def test_line_ui_final_only_empty_reply_prints_nothing(capsys):
     """An empty ``TURN_FINISHED`` reply -- a failed or cancelled turn -- prints
-    nothing, even after deltas have been buffered."""
+    nothing, even after deltas streamed."""
     ui = LineUI(final_only=True)
     await ui._render(Event(kind=EventKind.TURN_STARTED))
     await ui._render(Event(kind=EventKind.ASSISTANT_DELTA, detail={"text": "partial"}))
@@ -538,6 +538,65 @@ async def test_line_ui_finish_gate_rejection_keeps_rejected_text_off_stdout(caps
     captured = capsys.readouterr()
     assert captured.out == "an answer with a source\n"
     assert "an answer\n" not in captured.out
+
+
+async def test_line_ui_prints_the_committed_reply_when_a_strict_correction_is_unusable(
+    capsys,
+):
+    """A strict-final retry that streams text but comes back unusable leaves
+    the verbose reply to commit; line mode prints that reply, never the
+    discarded retry's streamed text."""
+    outcome = await scripted_turn(
+        Streamed(Message.agent("first\nsecond"), body("first\nsecond")),
+        Streamed(
+            Message.agent("garbage<tool_call>x</tool_call>"),
+            body("garbage<tool_call>x</tool_call>"),
+        ),
+        loop_config={"strict_final_answer": True},
+    )
+    assert outcome.session.messages[-1].text == "first\nsecond", "the verbose reply commits"
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes[-1].detail == {"reply": "first\nsecond", "model": "scripted"}
+    assert [e.detail for e in outcome.events if e.kind is EventKind.RETRY] == [
+        {"reason": "final_answer_multiline", "attempt": "1"}
+    ]
+
+    ui = LineUI()
+    for event in outcome.events:
+        await ui._render(event)
+    captured = capsys.readouterr()
+    assert captured.out == "first\nsecond\n"
+    assert "tool_call" not in captured.out
+
+
+async def test_line_ui_prints_the_committed_capilogue_reply_when_a_strict_correction_is_unusable(
+    capsys,
+):
+    """The closing round's strict-final retry can also stream text and come
+    back unusable while the original reply commits; line mode prints the
+    committed reply, not the discarded retry."""
+    closing = Message.agent("**80**\n\n- 72 caiman")
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("", tool_calls=(ToolCall(id="t2", name="read_thing"),)),
+        Message.agent("", tool_calls=(ToolCall(id="t3", name="read_thing"),)),
+        Streamed(closing, body("**80**\n\n- 72 caiman")),
+        Streamed(
+            Message.agent("garbage<tool_call>x</tool_call>"),
+            body("garbage<tool_call>x</tool_call>"),
+        ),
+        loop_config={"max_rounds": 2, "strict_final_answer": True},
+    )
+    assert outcome.session.messages[-1].text == "**80**\n\n- 72 caiman"
+    finishes = [e for e in outcome.events if e.kind is EventKind.ASSISTANT_FINISHED]
+    assert finishes[-1].detail == {"reply": "**80**\n\n- 72 caiman", "model": "scripted"}
+
+    ui = LineUI()
+    for event in outcome.events:
+        await ui._render(event)
+    captured = capsys.readouterr()
+    assert captured.out.endswith("**80**\n\n- 72 caiman\n")
+    assert "tool_call" not in captured.out
 
 
 def test_chat_final_only_flag_holds_stdout_to_the_replies(coco_home, monkeypatch):

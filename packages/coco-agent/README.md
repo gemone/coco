@@ -165,11 +165,11 @@ the core never imports.
   action chords are remapped through `keymap.yaml` root/`fronts.tui`
   overrides, and unknown actions or bad values are reported at startup and
   ignored. Everywhere else it is line mode: stdin lines, no prompt surface,
-  approvals refused; body deltas are buffered per model call and written to
-  stdout at its finish, so a discarded attempt never reaches stdout and each
-  committed call closes its line once, and reasoning stays off stdout. A
-  `RETRY` event marks an attempt boundary: the TUI drops its live block and
-  line mode clears its buffer before the replacement call streams. The driver
+  approvals refused; body deltas are not printed, and each model call writes
+  only its authoritative reply at `ASSISTANT_FINISHED`, so a discarded
+  attempt never reaches stdout and each committed call closes its line once,
+  and reasoning stays off stdout. A `RETRY` event marks an attempt boundary:
+  the TUI drops its live block before the replacement call streams. The driver
   injects it through `run_session`'s `extra` parameter, which registers it
   under the driver's own key and distribution name.
 - Runtime controllers project sessions, models, providers, profiles and
