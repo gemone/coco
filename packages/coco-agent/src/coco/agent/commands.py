@@ -37,7 +37,7 @@ _CLEAR = "-"
 #: plugin command: projected as ``Command`` resources alongside plugin commands.
 RUNTIME_COMMANDS: tuple[tuple[str, str], ...] = (
     ("model", "switch the model, or pick one"),
-    ("profile", "switch the active profile (restarts the session)"),
+    ("profile", "switch the active profile"),
     ("changes", "review the files changed this turn"),
     ("reload", "reload config and credentials"),
     ("new", "start a fresh session"),
