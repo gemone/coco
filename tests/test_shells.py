@@ -596,8 +596,9 @@ def test_the_docs_row_is_the_shell_s_own_lookup(monkeypatch: pytest.MonkeyPatch)
 
 async def test_the_run_command_prompt_speaks_the_platform_shell(monkeypatch: pytest.MonkeyPatch) -> None:
     """The description and the ``command`` parameter name the shell the
-    runner will actually start: bash's common commands on POSIX,
-    PowerShell's cmdlets on Windows, and no shell the platform does not run."""
+    runner will actually start: bash's common commands and refusals on POSIX,
+    PowerShell's cmdlets and dedicated-tool guidance on Windows, and no shell
+    the platform does not run -- nor a refusal the policy cannot issue."""
     from coco.tools import builtin
 
     monkeypatch.setattr("coco.tools.builtin.shell_name", lambda: "bash")
@@ -607,6 +608,7 @@ async def test_the_run_command_prompt_speaks_the_platform_shell(monkeypatch: pyt
     assert "cat, head, tail and grep" in bash.description
     assert "ls through glob" in bash.description
     assert "cd, pushd or popd segment is refused" in bash.description
+    assert "a cd segment is refused" in bash.parameters["properties"]["cwd"]["description"]
     assert "man <command>" in bash.description
     assert "Get-Help" not in bash.description
     assert "Get-ChildItem" not in bash.description
@@ -616,10 +618,15 @@ async def test_the_run_command_prompt_speaks_the_platform_shell(monkeypatch: pyt
     monkeypatch.setattr("coco.tools.builtin.shell_executable", lambda: "pwsh")
     ps = builtin.RunCommand()
     assert "with PowerShell" in ps.description
-    assert "Get-Content and Select-String" in ps.description
-    assert "Get-ChildItem through glob" in ps.description
-    assert "Invoke-WebRequest through web_fetch" in ps.description
+    assert "use read_file for Get-Content and Select-String" in ps.description
+    assert "glob for Get-ChildItem" in ps.description
+    assert "web_fetch for Invoke-WebRequest" in ps.description
+    assert "write_file or edit_file" in ps.description
     assert "Set-Content" in ps.description
+    assert "a directory is declared with cwd, not with a cd or Set-Location segment" in ps.description
+    assert "Set it instead of cd or Set-Location" in ps.parameters["properties"]["cwd"]["description"]
+    assert "refused" not in ps.description
+    assert "refused" not in ps.parameters["properties"]["cwd"]["description"]
     assert "Get-Help <command> -Full" in ps.description
     assert "man page" in ps.description
     assert "heredoc input are refused" not in ps.description
@@ -630,6 +637,58 @@ async def test_the_run_command_prompt_speaks_the_platform_shell(monkeypatch: pyt
         assert "180 s" in description
         assert "background=true" in description
         assert "30000 characters" in description
+
+
+@pytest.mark.parametrize(
+    ("shell", "family"),
+    [
+        (None, "bash"),
+        ("bash", "bash"),
+        ("zsh", "bash"),
+        ("powershell", "powershell"),
+    ],
+)
+def test_the_run_command_prompt_matches_the_command_policy(
+    monkeypatch: pytest.MonkeyPatch, shell: str | None, family: str
+) -> None:
+    """The description's refusal claims and the built-in policy speak for
+    the same shell scope: the whole ``bash`` family (unset, ``bash``, ``zsh``)
+    keeps the policy and its refusal wording, while the PowerShell family
+    declines everything and its prompt names only guidance, never a refusal."""
+    from coco.tools import builtin
+
+    if shell is None:
+        monkeypatch.delenv("COCO_SHELL", raising=False)
+    else:
+        monkeypatch.setenv("COCO_SHELL", shell)
+    monkeypatch.setattr("os.name", "posix")
+    monkeypatch.setattr("coco.tools.builtin.shell_executable", lambda: "")
+    tool = builtin.RunCommand()
+    description = tool.description
+    cwd_description = tool.parameters["properties"]["cwd"]["description"]
+
+    write_claim = "shell file writes" in description and "refused" in description
+    cd_claim = "segment is refused" in description or "segment is refused" in cwd_description
+    heredoc_claim = "heredoc input are refused" in description
+
+    write = builtin._command_policy("echo hi > out.txt")
+    cd = builtin._command_policy("cd /tmp")
+    heredoc = builtin._command_policy("cat << EOF > f.txt")
+    write_denied = write is not None and write.action == "deny"
+    cd_denied = cd is not None and cd.action == "deny"
+    heredoc_denied = heredoc is not None and heredoc.action == "deny"
+
+    assert write_claim == write_denied == (family == "bash")
+    assert cd_claim == cd_denied == (family == "bash")
+    assert heredoc_claim == heredoc_denied == (family == "bash")
+    if family == "powershell":
+        assert "refused" not in description
+        assert "refused" not in cwd_description
+        assert builtin._command_policy("Set-Content x y") is None
+        assert builtin._command_policy("Set-Location x") is None
+    else:
+        assert "Set-Content" not in description
+        assert "Set-Location" not in description
 
 
 def test_the_prompt_names_a_configured_shell_path(monkeypatch: pytest.MonkeyPatch) -> None:
