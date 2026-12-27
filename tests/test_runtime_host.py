@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -199,10 +200,44 @@ async def test_process_runtime_host_starts_the_daemon(tmp_path, coco_home):
         assert snapshot.ref.runtime == "process-1"
         assert snapshot.definitions
         assert views and views[0].configured is snapshot
+        assert host._proc is not None and host._proc.stdout is not None
+        assert isinstance(host._proc.stdout, io.BufferedReader)
         await port.send("/model local/fast")
         await anyio.sleep(0.1)
         await port.send("hello process")
         args = await _wait_for(views[0], "finish_assistant")
         assert args and "echo: hello process" in str(args[0])
+    finally:
+        await host.close()
+
+
+async def test_process_runtime_host_dispatches_every_frame(tmp_path, coco_home):
+    write_yaml(config_file(), _config().plugin_config)
+    views: list[CapturingView] = []
+
+    def factory(ref: Any, port: Any) -> RuntimeView:
+        view = CapturingView(ref, port)
+        views.append(view)
+        return cast(RuntimeView, view)
+
+    host = ProcessRuntimeHost(factory)
+    port = await host.create(_request(tmp_path, "process-frames"))
+    try:
+        await port.start()
+        await port.send("/model local/fast")
+        await anyio.sleep(0.1)
+        messages = [f"frame {index}" for index in range(5)]
+        for message in messages:
+            await port.send(message)
+        deadline = time.monotonic() + 8.0
+        replies: list[Any] = []
+        while time.monotonic() < deadline:
+            replies = [args[0] for name, args in views[0].calls if name == "finish_assistant"]
+            if len(replies) >= len(messages):
+                break
+            await anyio.sleep(0.05)
+        assert len(replies) == len(messages)
+        for message, reply in zip(messages, replies, strict=True):
+            assert f"echo: {message}" in str(reply)
     finally:
         await host.close()

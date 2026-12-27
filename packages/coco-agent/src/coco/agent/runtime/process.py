@@ -338,7 +338,6 @@ class ProcessRuntimeHost:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=None,
-                bufsize=0,
                 env=self._env,
             )
             self._reader = threading.Thread(
