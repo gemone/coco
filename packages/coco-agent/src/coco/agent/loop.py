@@ -3227,6 +3227,11 @@ class AgentLoop(Plugin, Loop):
         caller = getattr(ctx.hook, "command_rule", None)
         if caller is None:
             return None
+        # One coroutine per implementation, in pluggy's delivery order; the
+        # while pops off what it awaits, so the finally closes whatever a
+        # failure leaves behind -- a coroutine nobody awaits warns on
+        # collection. Cancellation at the await is the turn watcher's, and the
+        # finally runs on its way out too.
         answers = list(caller(command=command))
         try:
             while answers:
@@ -3238,6 +3243,9 @@ class AgentLoop(Plugin, Loop):
         except Exception as exc:
             self._report_review(ctx, call, f"command rule hook failed: {exc}")
             return None
+        finally:
+            for leftover in answers:
+                leftover.close()
         if verdict.verdict == "deny":
             reason = f": {verdict.reason}" if verdict.reason else ""
             return f"(denied: {call.name} by hook{reason})"
