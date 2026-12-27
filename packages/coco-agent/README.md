@@ -321,8 +321,8 @@ the core never imports.
   `folded N -> M messages`, lands a compact line through the store, and
   replays the folded transcript on the front. After each turn, and once at
   startup, the drive estimates the conversation's prompt tokens
-  (`estimate_prompt_tokens`, with the same `usage_anchor_from` rule: a loaded
-  session anchors only on messages appended after its last compact line)
+  (`estimate_prompt_tokens`, with the same `usage_anchor_from` rule: the
+  store persists the boundary on every landing line and restores it on load)
   against the selection's `meta.context_window`
   and reports once per crossing -- `context ~N% of window — consider
   /compact`; no metadata, no reminder.

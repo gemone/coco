@@ -290,8 +290,9 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
     #: :func:`estimate_prompt_tokens`: 0 for a ledger never folded; the
     #: folded length after a fold replaces the messages, because the kept
     #: messages still carry the usage of calls made over the pre-fold prompt.
-    #: Replies appended later sit at or past it and anchor normally. Derived
-    #: on load from the transcript's last compact line.
+    #: Replies appended later sit at or past it and anchor normally. The
+    #: session store persists the value on every landing line and restores it
+    #: on load.
     usage_anchor_from: int = 0
 
     def append(self, message: Message) -> None:

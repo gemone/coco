@@ -2464,6 +2464,7 @@ async def test_the_context_reminder_ignores_usage_predating_the_last_fold(
                 usage={"input_tokens": 5000, "output_tokens": 20},
             ),
         ],
+        usage_anchor_from=2,
     )
     store = SessionStore()
     await set_up(store, "sessions")

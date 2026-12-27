@@ -4,7 +4,10 @@ Sessions live as one ``{id}.jsonl`` per conversation -- a JSON-lines turn log.
 Writing appends one line per landing, so a turn costs its own size to land, not
 the conversation's; reading folds the lines back into a conversation: turn
 lines accumulate their messages, a compact line replaces the accumulated list,
-and a torn line is skipped. ``msgspec.convert`` rebuilds each message against
+and a torn line is skipped. Every landing records the session's
+``usage_anchor_from`` boundary, which load restores; a transcript written
+before the field falls back to the last compact line's payload length.
+``msgspec.convert`` rebuilds each message against
 the real ``Message`` struct, so a line that does not match the contract is
 corrupt, not creative.
 
@@ -35,7 +38,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
@@ -421,8 +424,8 @@ class _Fold(NamedTuple):
     turn or compact line, the decodable line count, optional project/model
     metadata carried by the latest conversation line, an optional title
     override landed by a rename, and the first index whose usage can anchor a
-    prompt estimate -- the length of the last compact line's payload, since
-    those messages were already on the ledger that line folded."""
+    prompt estimate -- the last landing line's persisted boundary, or the
+    compact payload's length for a transcript that predates the field."""
 
     messages: list[Message]
     updated: str | None
@@ -432,6 +435,15 @@ class _Fold(NamedTuple):
     model: str = ""
     title: str = ""
     usage_anchor_from: int = 0
+
+
+def _anchor_from(line: Mapping[str, Any], length: int) -> int | None:
+    """The boundary a landing line persists, clamped to the landed list, or
+    ``None`` when the line predates the field."""
+    raw = line.get("usage_anchor_from")
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        return None
+    return max(0, min(raw, length))
 
 
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
@@ -478,12 +490,17 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
             messages.extend(
                 _messages(line.get("messages"), assets_dir, resolve_assets=resolve_assets)
             )
+            anchor = _anchor_from(line, len(messages))
+            if anchor is not None:
+                usage_anchor_from = anchor
         elif kind == "compact":
             messages = _messages(line.get("messages"), assets_dir, resolve_assets=resolve_assets)
-            # A compact landing re-lands the list after a fold: every message
-            # in it predates that fold, so its usage cannot anchor a later
-            # estimate. Messages on turn lines after it can.
-            usage_anchor_from = len(messages)
+            # The landing records its own boundary -- the compact payload's
+            # unused tail or a fold from a shorter source can carry messages
+            # whose usage still anchors. A transcript written before the field
+            # falls back to treating the whole payload as pre-fold.
+            anchor = _anchor_from(line, len(messages))
+            usage_anchor_from = len(messages) if anchor is None else anchor
         elif kind == "title":
             raw_title = line.get("title")
             if isinstance(raw_title, str) and raw_title:
@@ -539,6 +556,8 @@ class SessionStore(Plugin):
     added, or a compact line carrying the whole list when the caller declares
     the landing a fold (``turn_done(..., compact=True)``, the output of a
     compaction or trim pass; a shortened list lands compact even undeclared).
+    Each landing line carries the session's ``usage_anchor_from``, restored on
+    load.
     ``updated`` stamps every landing and is what the listing and ``latest``
     sort by; ``created`` is the begin line's stamp, written once.
 
@@ -755,6 +774,7 @@ class SessionStore(Plugin):
         if assets_dir.resolve() != expected:
             raise ValueError(f"session {session.id!r} escapes the assets directory")
         landed = session.messages if folded else session.messages[live.messages :]
+        anchor = max(0, min(session.usage_anchor_from, len(session.messages)))
         line = {
             "seq": live.lines,
             "kind": "compact" if folded else "turn",
@@ -762,6 +782,7 @@ class SessionStore(Plugin):
             "project": session.project,
             "cwd": session.cwd,
             "model": session.model,
+            "usage_anchor_from": anchor,
             "messages": [
                 _raw(message, assets_dir, reasoning_path, seq=live.lines, index=index)
                 for index, message in enumerate(landed)

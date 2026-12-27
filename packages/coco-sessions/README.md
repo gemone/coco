@@ -5,9 +5,10 @@ The coco session store: every conversation lands on disk as one JSONL turn log
 pruned to a rolling window. Model reasoning is stored separately in a
 `{id}.reasoning.jsonl` sidecar (full text, one line per call); the turn line
 keeps only `reasoning_chars`, so the ledger carries the conversation body.
-`SessionStore.reasoning()` reads the sidecar back. Depends only on `coco-api` -- the `Sessions`
-capability -- and registers through the same `coco.plugins` entry point any
-third-party store would use.
+`SessionStore.reasoning()` reads the sidecar back. Every landing line also
+carries the session's `usage_anchor_from` boundary, restored on load. Depends
+only on `coco-api` -- the `Sessions` capability -- and registers through the
+same `coco.plugins` entry point any third-party store would use.
 
 ## Configuration
 
