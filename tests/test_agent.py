@@ -3689,6 +3689,27 @@ async def test_a_finish_rejection_restarts_the_strict_final_pass():
     ]
 
 
+async def test_a_committed_tool_round_restarts_the_strict_final_pass():
+    """A tool round from a strict corrective call is progress: the pass
+    re-arms, so a later wrapped candidate earns its own bare-form correction
+    and the bare answer commits."""
+    outcome = await scripted_turn(
+        Message.agent("first\nsecond"),
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing"),)),
+        Message.agent("third\nfourth"),
+        Message.agent("final"),
+        loop_config={"strict_final_answer": True},
+    )
+
+    assert outcome.session.messages[-1].text == "final"
+    reasons = [
+        e.detail.get("reason")
+        for e in outcome.events
+        if e.kind is EventKind.CORRECTION and e.detail
+    ]
+    assert reasons == ["final_answer_multiline", "final_answer_multiline"]
+
+
 async def test_the_capilogue_close_is_offered_to_the_finish_gate():
     """A turn that spends its round budget closes with one tool-less call; the
     closing answer is offered to the gate with ``closing=True`` and commits
