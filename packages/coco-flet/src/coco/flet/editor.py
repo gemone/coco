@@ -934,6 +934,7 @@ class EditorView:
         on_send_annotations: Callable[[list[Annotation], str | None], Any] | None = None,
         annotations: list[Annotation] | None = None,
         on_notes_changed: Callable[[], None] | None = None,
+        on_close: Callable[[str], Any] | None = None,
     ) -> None:
         self.path = path
         self.buffer = buffer
@@ -946,6 +947,7 @@ class EditorView:
         self.on_send_annotation = on_send_annotation
         self.on_send_annotations = on_send_annotations
         self._on_notes_changed = on_notes_changed
+        self.on_close = on_close
         self.available_width: int | None = None
         self.annotations: list[Annotation] = (
             annotations if annotations is not None else []
@@ -1735,7 +1737,7 @@ class EditorView:
                 ),
                 widgets.icon_button(
                     "close",
-                    lambda: self.controller.close_file(self.path),
+                    self._close,
                     tokens,
                     tooltip=t("关闭文件"),
                     size=14,
@@ -1748,6 +1750,12 @@ class EditorView:
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             scroll=ft.ScrollMode.AUTO,
         )
+
+    def _close(self) -> None:
+        if self.on_close is not None:
+            self.on_close(self.path)
+        else:
+            self.controller.close_file(self.path)
 
     def _changed(self, event: Any = None) -> None:
         value = self._editor.value

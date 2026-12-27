@@ -1236,7 +1236,7 @@ class FletApp:
         if tab.kind == "session":
             self.controller.close_tab(tab.ref)
         else:
-            self.controller.close_file(tab.ref)
+            self._close_file(tab.ref)
 
     def _toggle_split(self) -> None:
         controller = self.controller
@@ -2045,9 +2045,15 @@ class FletApp:
                 on_send_annotations=self._send_annotations_to_composer,
                 annotations=self._notes_store.notes_for(path),
                 on_notes_changed=self._save_notes,
+                on_close=self._close_file,
             )
             self._editors[path] = view
         return view
+
+    def _close_file(self, path: str) -> None:
+        self.controller.close_file(path)
+        if self._lsp is not None:
+            self._lsp.close_document(path)
 
     def _open_file(self, path: str) -> None:
         self._buffer_for(path)
@@ -2281,9 +2287,7 @@ class FletApp:
         prefix = target + os.sep
         for open_path in list(self.controller.open_files):
             if open_path == target or open_path.startswith(prefix):
-                self.controller.close_file(open_path)
-                if self._lsp is not None:
-                    self._lsp.close_document(open_path)
+                self._close_file(open_path)
                 self._buffers.pop(open_path, None)
                 self._editors.pop(open_path, None)
         if self._notes_store.drop_paths(
