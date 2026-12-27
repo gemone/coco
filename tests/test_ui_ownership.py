@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 
 import anyio
@@ -13,8 +14,11 @@ from coco.agent.front_kernel import FrontKernel
 from coco.agent.loop import AgentLoop
 from coco.agent.presentation import (
     BODY_FORMATS,
+    COMMON_ACTIONS,
+    COMMON_VIEWS,
     FORMATS,
     SCALAR_FORMATS,
+    ActionPresentation,
     ProjectionContext,
     project,
 )
@@ -319,3 +323,43 @@ def test_ui_manifests_use_closed_formats_with_a_separate_syntax_hint():
         tool = next(v for v in manifest.views_for("ToolCall") if v.name == "inline")
         assert tool.config["format"] == "code"
         assert tool.config["syntax"] == "{status.syntax}"
+
+
+def test_manifests_share_their_views_and_actions_from_the_common_tables():
+    """Both fronts build from the shared tables; the TUI adds its own ToolCall
+    inspector view on top, while the Flet manifest carries the common entry."""
+    assert set(COMMON_VIEWS) <= set(TUI_MANIFEST.views)
+    assert set(COMMON_VIEWS) <= set(FLET_MANIFEST.views)
+    assert dict(TUI_MANIFEST.actions) == dict(COMMON_ACTIONS)
+    assert dict(FLET_MANIFEST.actions) == dict(COMMON_ACTIONS)
+    assert TUI_MANIFEST.views_for("ToolCall") == COMMON_VIEWS["ToolCall"] + (
+        next(v for v in TUI_MANIFEST.views["ToolCall"] if v.name == "inspector"),
+    )
+    assert FLET_MANIFEST.views_for("ToolCall") == COMMON_VIEWS["ToolCall"]
+
+
+def test_mutating_one_front_manifest_leaves_the_shared_tables_and_the_other_intact():
+    """Each manifest owns fresh mapping proxies over the shared tables: a
+    front's manifest rejects mutation, and neither shares its mutable dicts
+    with the other front or the shared module-level tables."""
+    approval = dict(TUI_MANIFEST.actions["Approval"])
+    with pytest.raises(TypeError):
+        cast("Any", TUI_MANIFEST.actions["Approval"])["allow"] = ActionPresentation("other")
+    with pytest.raises(TypeError):
+        cast("Any", FLET_MANIFEST.actions["Approval"])["allow"] = ActionPresentation("other")
+    with pytest.raises(TypeError):
+        cast("Any", TUI_MANIFEST.actions)["NewKind"] = MappingProxyType({})
+    with pytest.raises(TypeError):
+        cast("Any", FLET_MANIFEST.actions)["NewKind"] = MappingProxyType({})
+    with pytest.raises(TypeError):
+        cast("Any", COMMON_ACTIONS["Approval"])["allow"] = ActionPresentation("other")
+    with pytest.raises(TypeError):
+        cast("Any", COMMON_ACTIONS)["NewKind"] = MappingProxyType({})
+    with pytest.raises(TypeError):
+        cast("Any", TUI_MANIFEST.views)["NewKind"] = ()
+    with pytest.raises(TypeError):
+        cast("Any", FLET_MANIFEST.views)["NewKind"] = ()
+    assert TUI_MANIFEST.actions["Approval"] is not FLET_MANIFEST.actions["Approval"]
+    assert TUI_MANIFEST.actions["Approval"] is not COMMON_ACTIONS["Approval"]
+    assert dict(TUI_MANIFEST.actions["Approval"]) == approval
+    assert dict(FLET_MANIFEST.actions["Approval"]) == approval

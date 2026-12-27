@@ -36,7 +36,7 @@ from coco.core.context import RealContext
 from coco.core.plan import plan_for
 from coco.provider_anthropic.convert import from_messages_response, to_messages, to_tools
 from coco.provider_anthropic.provider import AnthropicModel
-from coco.provider_openai.convert import from_chat_completion, to_chat_messages, to_chat_tools
+from coco.provider_openai.convert import _usage_from, from_chat_completion, to_chat_messages, to_chat_tools
 from coco.provider_openai.convert_responses import (
     from_responses_response,
     to_responses_input,
@@ -1823,6 +1823,91 @@ async def test_openai_responses_parses_cached_tokens_streaming(coco_home, monkey
         "output_tokens": 5,
         "cache_read_input_tokens": 80,
     }
+
+
+def test_the_shared_usage_helper_reads_both_openai_key_families():
+    """Chat Completions and Responses usage share one parser: each key family
+    normalizes to the same ``input_tokens`` / ``output_tokens`` keys."""
+    assert _usage_from(
+        {"prompt_tokens": 100, "completion_tokens": 5},
+        "prompt_tokens",
+        "completion_tokens",
+        "prompt_tokens_details",
+        "input_tokens_details",
+    ) == {"input_tokens": 100, "output_tokens": 5}
+    assert _usage_from(
+        {"input_tokens": 100, "output_tokens": 5},
+        "input_tokens",
+        "output_tokens",
+        "input_tokens_details",
+        "prompt_tokens_details",
+    ) == {"input_tokens": 100, "output_tokens": 5}
+
+
+def test_the_shared_usage_helper_reads_each_detail_table():
+    """A cached-token count is read from either detail table, the first one
+    present winning, and an unreadable one is skipped."""
+    for detail_key in ("prompt_tokens_details", "input_tokens_details"):
+        raw = {
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            detail_key: {"cached_tokens": 80},
+        }
+        assert _usage_from(
+            raw,
+            "prompt_tokens",
+            "completion_tokens",
+            "prompt_tokens_details",
+            "input_tokens_details",
+        ) == {"input_tokens": 100, "output_tokens": 5, "cache_read_input_tokens": 80}
+    assert _usage_from(
+        {
+            "input_tokens": 100,
+            "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": "bad"},
+            "prompt_tokens_details": {"cached_tokens": 80},
+        },
+        "input_tokens",
+        "output_tokens",
+        "input_tokens_details",
+        "prompt_tokens_details",
+    ) == {"input_tokens": 100, "output_tokens": 5, "cache_read_input_tokens": 80}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "not-a-mapping",
+        [],
+        {},
+        {"prompt_tokens": 100},
+        {"prompt_tokens": "bad", "completion_tokens": 5},
+        {"prompt_tokens": 100, "completion_tokens": None},
+        {"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": "bad"},
+        {"prompt_tokens": 100, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": "bad"}},
+    ],
+)
+def test_the_shared_usage_helper_answers_none_on_malformed_input(raw: Any):
+    """Absent or malformed usage never fails a reply: the helper answers
+    ``None`` (and detail tables that are not mappings are ignored)."""
+    expected = (
+        {"input_tokens": 100, "output_tokens": 5}
+        if isinstance(raw, dict)
+        and raw.get("prompt_tokens") == 100
+        and raw.get("completion_tokens") == 5
+        else None
+    )
+    assert (
+        _usage_from(
+            raw,
+            "prompt_tokens",
+            "completion_tokens",
+            "prompt_tokens_details",
+            "input_tokens_details",
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize("plugin_cls", (OpenAIModel, OpenAIResponsesModel))

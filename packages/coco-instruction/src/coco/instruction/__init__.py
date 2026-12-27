@@ -37,7 +37,7 @@ from coco.api.hooks import RoundCall, SystemSpec, TurnNotesSpec, hookimpl
 from coco.api.models import Event, EventKind, Session
 from coco.api.plugin import Plugin
 from coco.api.provider import ModelSpec
-from coco.api.resources import ResourceIntent
+from coco.api.notices import publish_status
 from coco.api.yaml import YAMLTextError, loads
 
 #: What precedes the files, so the model knows how to read them.
@@ -350,33 +350,9 @@ async def _settle(ctx: Context, kind: str, name: str) -> None:
 
 
 async def _publish_status(ctx: Context) -> None:
-    """Contribute this plugin's status item through the resource API."""
-    apply = getattr(ctx, "apply_resource_intent", None)
-    if apply is None:
-        return
-    spec = {
-        "id": _STATUS_ID,
-        "value": "on",
-        "active": True,
-    }
-    reply = await apply(
-        ResourceIntent(
-            op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
-        )
-    )
-    if not reply.ok:
-        api = getattr(ctx, "resources", None)
-        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
-        if current is not None and dict(current.spec) != spec:
-            await apply(
-                ResourceIntent(
-                    op="patch",
-                    kind="core/StatusItem",
-                    name=_STATUS_ID,
-                    spec=spec,
-                    resource_version=current.metadata.resource_version,
-                )
-            )
+    """Contribute this plugin's status item through the resource API, then
+    wait for it to land."""
+    await publish_status(ctx, _STATUS_ID, True)
     await _settle(ctx, "core/StatusItem", _STATUS_ID)
 
 

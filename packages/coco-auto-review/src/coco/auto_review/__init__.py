@@ -49,7 +49,6 @@ from __future__ import annotations
 
 import json
 import re
-import uuid
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
@@ -60,9 +59,9 @@ from coco.api.context import Context
 from coco.api.errors import ConfigError
 from coco.api.hooks import ToolReviewSpec, ToolVerdict, hookimpl
 from coco.api.models import Message, Provenance
+from coco.api.notices import publish_notice, publish_status
 from coco.api.plugin import Plugin
 from coco.api.provider import complete_with_policy
-from coco.api.resources import ResourceIntent
 from coco.api.review import ReviewGuard
 from coco.api.shells import Segment, invoked_views, segments, shell_name
 from coco.api.text import digest
@@ -352,60 +351,17 @@ _STATUS_ID = "auto-review"
 
 
 async def _publish_status(ctx: Context, enabled: bool) -> None:
-    """Contribute the reviewer's badge as a generic status item."""
-    apply = getattr(ctx, "apply_resource_intent", None)
-    if apply is None:
-        return
-    spec = {
-        "id": _STATUS_ID,
-        "value": "on" if enabled else "off",
-        "active": enabled,
-    }
+    """Contribute the reviewer's badge as a generic status item, best effort."""
     try:
-        reply = await apply(
-            ResourceIntent(
-                op="create", kind="core/StatusItem", name=_STATUS_ID, spec=spec
-            )
-        )
-        if reply.ok:
-            return
-        api = getattr(ctx, "resources", None)
-        current = api.get("core/StatusItem", "", _STATUS_ID) if api is not None else None
-        if current is not None and dict(current.spec) != spec:
-            await apply(
-                ResourceIntent(
-                    op="patch",
-                    kind="core/StatusItem",
-                    name=_STATUS_ID,
-                    spec=spec,
-                    resource_version=current.metadata.resource_version,
-                )
-            )
+        await publish_status(ctx, _STATUS_ID, enabled)
     except Exception:
         return
 
 
 async def _publish_notice(ctx: Context, *, level: str, text: str) -> None:
     """Publish one generic notice through the resource API, best effort."""
-    apply = getattr(ctx, "apply_resource_intent", None)
-    if apply is None:
-        return
-    spec = {
-        "level": level,
-        "text": text,
-        "source": "auto-review",
-        "session": None,
-        "dismissed": False,
-    }
     try:
-        await apply(
-            ResourceIntent(
-                op="create",
-                kind="core/Notice",
-                name=f"auto-review-{uuid.uuid4().hex[:12]}",
-                spec=spec,
-            )
-        )
+        await publish_notice(ctx, "auto-review", level, text)
     except Exception:
         return
 

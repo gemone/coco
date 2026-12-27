@@ -22,10 +22,11 @@ from typing import Any
 
 import msgspec
 from coco.api.errors import ProviderError
-from coco.api.models import CACHE_READ_INPUT_TOKENS, ContentPart, ImagePart, Message, ToolCall
+from coco.api.models import ContentPart, ImagePart, Message, ToolCall
 from coco.api.provider import Delta, DeltaKind
 from coco.api.tools import Tool
 
+from coco.provider_openai.convert import _usage_from
 from coco.provider_openai.overflow import error_fields, overflow_reason
 
 
@@ -142,33 +143,14 @@ def from_responses_response(response: dict[str, Any]) -> Message:
 
 
 def _usage(raw: Any) -> dict[str, int] | None:
-    """The wire usage, kept under its ``input_tokens``/``output_tokens`` keys
-    plus ``cache_read_input_tokens`` when
-    ``input_tokens_details.cached_tokens`` reports the cached subset. Absent or
-    malformed input answers ``None`` -- the audit rides on the reply, it never
-    fails one."""
-    if not isinstance(raw, dict):
-        return None
-    try:
-        usage = {
-            "input_tokens": int(raw["input_tokens"]),
-            "output_tokens": int(raw["output_tokens"]),
-        }
-    except (KeyError, TypeError, ValueError):
-        return None
-    for key in ("input_tokens_details", "prompt_tokens_details"):
-        details = raw.get(key)
-        if not isinstance(details, dict):
-            continue
-        cached = details.get("cached_tokens")
-        if cached is None:
-            continue
-        try:
-            usage[CACHE_READ_INPUT_TOKENS] = int(cached)
-            break
-        except (TypeError, ValueError):
-            continue
-    return usage
+    """Responses usage: ``input_tokens``/``output_tokens``."""
+    return _usage_from(
+        raw,
+        "input_tokens",
+        "output_tokens",
+        "input_tokens_details",
+        "prompt_tokens_details",
+    )
 
 
 def _finish_reason(response: dict[str, Any], calls: bool) -> str | None:

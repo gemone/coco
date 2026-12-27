@@ -110,8 +110,24 @@ def from_chat_completion(response: dict[str, Any]) -> Message:
     )
 
 
-def _cached_tokens(raw: dict[str, Any], *detail_keys: str) -> int | None:
-    """The cached-input count nested under one of the token-detail tables."""
+def _usage_from(
+    raw: Any, input_key: str, output_key: str, *detail_keys: str
+) -> dict[str, int] | None:
+    """Wire usage normalized to ``input_tokens``/``output_tokens`` plus
+    ``cache_read_input_tokens`` when a token-detail table reports
+    ``cached_tokens``. Both OpenAI key families (``prompt_tokens`` /
+    ``completion_tokens`` and ``input_tokens`` / ``output_tokens``) share this.
+    Absent or malformed input answers ``None`` -- the audit rides on the reply,
+    it never fails one."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        usage = {
+            "input_tokens": int(raw[input_key]),
+            "output_tokens": int(raw[output_key]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
     for key in detail_keys:
         details = raw.get(key)
         if not isinstance(details, dict):
@@ -120,32 +136,22 @@ def _cached_tokens(raw: dict[str, Any], *detail_keys: str) -> int | None:
         if cached is None:
             continue
         try:
-            return int(cached)
+            usage[CACHE_READ_INPUT_TOKENS] = int(cached)
+            break
         except (TypeError, ValueError):
             continue
-    return None
+    return usage
 
 
 def _usage(raw: Any) -> dict[str, int] | None:
-    """The wire usage, normalized: ``prompt_tokens``/``completion_tokens``
-    rename into ``input_tokens``/``output_tokens``. OpenAI reports cached
-    tokens as a subset of ``prompt_tokens``; when
-    ``prompt_tokens_details.cached_tokens`` is present it lands under
-    ``cache_read_input_tokens``. Absent or malformed input answers ``None`` --
-    the audit rides on the reply, it never fails one."""
-    if not isinstance(raw, dict):
-        return None
-    try:
-        usage = {
-            "input_tokens": int(raw["prompt_tokens"]),
-            "output_tokens": int(raw["completion_tokens"]),
-        }
-    except (KeyError, TypeError, ValueError):
-        return None
-    cached = _cached_tokens(raw, "prompt_tokens_details", "input_tokens_details")
-    if cached is not None:
-        usage[CACHE_READ_INPUT_TOKENS] = cached
-    return usage
+    """Chat Completions usage: ``prompt_tokens``/``completion_tokens``."""
+    return _usage_from(
+        raw,
+        "prompt_tokens",
+        "completion_tokens",
+        "prompt_tokens_details",
+        "input_tokens_details",
+    )
 
 
 class ChatStreamAccumulator:
