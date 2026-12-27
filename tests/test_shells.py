@@ -476,6 +476,16 @@ def test_an_arithmetic_expansion_blanks_whole() -> None:
     assert [s.text for s in segments("echo $((1 && 2)) && echo done")] == ["echo $", "echo done"]
 
 
+def test_a_quote_inside_a_substitution_does_not_swallow_the_chain() -> None:
+    """A ``$(...)`` body is its own quote context: a quote inside it neither
+    closes the surrounding double-quoted span nor opens an outer one, so the
+    ``;`` after the substitution still cuts the line."""
+    command = 'echo "$(printf "%s" "\'")" ; rm -rf /'
+    assert [s.text for s in segments(command)] == ['echo "$(printf "%s" "\'")"', "rm -rf /"]
+    assert _subcommands(command) == ['echo "$(printf "%s" "\'")"', "rm -rf /"]
+    assert blanked(command) == "echo " + " " * (len(command) - len("echo ") - len(" ; rm -rf /")) + " ; rm -rf /"
+
+
 def test_blanked_names_the_quotes_it_reads_as_text() -> None:
     """``quotes`` selects which quote characters are text: the default reads
     both, a subset leaves the others in place while still holding their span

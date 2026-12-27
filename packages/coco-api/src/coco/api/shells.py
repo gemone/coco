@@ -284,15 +284,117 @@ _LIKEN: Mapping[str, re.Pattern[str]] = {
 TOKEN_BREAKS = frozenset(";&|()<>{}")
 
 
+def substitution_end(command: str, index: int) -> int:
+    """The index just past the ``)`` closing the ``$(`` at ``index``.
+
+    The substitution is scanned as its own shell context: a quote inside it
+    holds its span, a backtick substitution is opaque, a nested ``$()``
+    closes on its own ``)``, and a backslash takes the next character with
+    it. An unterminated substitution runs to the end of ``command``.
+    """
+    return _substitution(command, index)[0]
+
+
+def _backtick_end(command: str, index: int) -> int:
+    """The index just past the backtick closing the span that opens at
+    ``index``; a backslash takes the next character with it, so an escaped
+    backtick stays inside and an escaped quote is text. An unterminated
+    span runs to the end of ``command``."""
+    size = len(command)
+    end = index + 1
+    while end < size:
+        here = command[end]
+        end += 1
+        if here == "\\" and end < size:
+            end += 1
+            continue
+        if here == "`":
+            break
+    return end
+
+
+def _substitution(command: str, index: int) -> tuple[int, bool]:
+    """``(end, closed)`` for the ``$(`` at ``index``: the index just past
+    its closing ``)`` and whether that ``)`` was found."""
+    size = len(command)
+    end = index + 2
+    depth = 1
+    while end < size and depth:
+        char = command[end]
+        if char == "\\" and end + 1 < size:
+            end += 2
+            continue
+        if char == "`":
+            end = _backtick_end(command, end)
+            continue
+        if char == "$" and end + 1 < size and command[end + 1] == "'":
+            end += 2
+            while end < size:
+                here = command[end]
+                end += 1
+                if here == "\\" and end < size:
+                    end += 1
+                    continue
+                if here == "'":
+                    break
+            continue
+        if char == "'":
+            end += 1
+            while end < size:
+                here = command[end]
+                end += 1
+                if here == "'":
+                    break
+            continue
+        if char == '"':
+            end = _double_quoted_end(command, end)
+            continue
+        if char == "$" and end + 1 < size and command[end + 1] == "(":
+            end = _substitution(command, end)[0]
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        end += 1
+    return end, depth == 0
+
+
+def _double_quoted_end(command: str, index: int) -> int:
+    """The index just past the ``"`` closing the bash double-quoted span at
+    ``index``; a nested ``$()`` is scanned in its own context and a backtick
+    substitution is opaque, so a quote inside either does not close the
+    span."""
+    size = len(command)
+    end = index + 1
+    while end < size:
+        here = command[end]
+        end += 1
+        if here == "\\" and end < size:
+            end += 1
+            continue
+        if here == '"':
+            break
+        if here == "`":
+            end = _backtick_end(command, end - 1)
+            continue
+        if here == "$" and end < size and command[end] == "(":
+            end = _substitution(command, end - 1)[0]
+    return end
+
+
 def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     """``command``'s characters with what the shell takes as text -- the
     spans ``quotes`` opens, the body of a bash ``((...))`` arithmetic
-    expansion, a comment -- replaced by spaces. ``quotes`` names the quote
-    characters read as text; a quote outside it still holds its span
-    together (a ``'`` inside ``"…"`` opens nothing). An unquoted ``#`` at a
-    word start (line start, after whitespace, or after a token-breaking
-    character such as ``;``, ``|`` or ``&``) begins a comment to the end of
-    its line; ``echo a#b`` keeps its ``#`` as text.
+    expansion, the body of a bash ``$(...)`` command substitution, a
+    comment -- replaced by spaces. ``quotes`` names the quote characters read
+    as text; a quote outside it still holds its span together (a ``'``
+    inside ``"…"`` opens nothing). A ``$(...)`` is scanned as its own
+    context: its body is blanked by its own quote rules, and a quote inside
+    it never opens or closes an outer span. An unquoted ``#`` at a word start
+    (line start, after whitespace, or after a token-breaking character such
+    as ``;``, ``|`` or ``&``) begins a comment to the end of its line;
+    ``echo a#b`` keeps its ``#`` as text.
 
     ``shell`` selects the family's lexing: bash reads ``\\`` as the escape,
     a double-quoted ``\\"`` as an escaped quote, and a ``$'...'`` ANSI-C
@@ -340,10 +442,20 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
                 if char == '"' and here == "\\" and end < size:
                     end += 1
                     continue
+                if char == '"' and here == "$" and end < size and command[end] == "(":
+                    end = substitution_end(command, end - 1)
+                    continue
                 if here == char:
                     break
             if char in quotes:
                 blank(index, end)
+            index = end
+            at_token_start = False
+            continue
+        if command.startswith("$(", index) and not command.startswith("$((", index):
+            end, closed = _substitution(command, index)
+            stop = end - 1 if closed else end
+            chars[index + 2 : stop] = list(blanked(command[index + 2 : stop], quotes, shell))
             index = end
             at_token_start = False
             continue
