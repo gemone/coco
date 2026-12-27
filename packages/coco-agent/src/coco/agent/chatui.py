@@ -275,6 +275,10 @@ class ChatUI(FrontHost):
                 typer.echo(f"  └ {detail['result']}", err=True)
         elif event.kind is EventKind.REVIEW:
             typer.echo(detail["text"], err=True)
+        elif event.kind is EventKind.NOTICE:
+            # A user-visible notice from the loop (an automatic fold): stderr
+            # in line mode, so stdout stays the replies alone.
+            typer.echo(detail["text"], err=True)
         elif event.kind is EventKind.TURN_FINISHED and self.final_only and detail.get("reply"):
             # ``--final-only``: stdout carries exactly this -- the turn's
             # authoritative reply -- and nothing streamed before it; an empty

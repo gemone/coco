@@ -599,6 +599,22 @@ async def test_line_ui_prints_the_committed_capilogue_reply_when_a_strict_correc
     assert "tool_call" not in captured.out
 
 
+async def test_line_ui_renders_a_notice_on_stderr(capsys):
+    """A ``NOTICE`` event -- the loop's automatic-fold notice -- reaches line
+    mode's stderr and leaves stdout the reply alone, in both modes."""
+    for final_only in (False, True):
+        ui = LineUI(final_only=final_only)
+        await ui._render(
+            Event(
+                kind=EventKind.NOTICE,
+                detail={"text": "context compacted automatically (pressure): 3 -> 2 messages"},
+            )
+        )
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "context compacted automatically (pressure): 3 -> 2 messages" in captured.err
+
+
 def test_chat_final_only_flag_holds_stdout_to_the_replies(coco_home, monkeypatch):
     """`--final-only` keeps stdout to the authoritative per-turn replies over
     two streamed turns: nothing else reaches stdout, stderr keeps the status
@@ -2390,7 +2406,13 @@ async def test_the_drive_awaits_the_answers_until_one_folds():
 
     messages = [Message.human("one"), Message.human("two")]
     folded: list[Message] | None = None
-    for answer in pm.hook.session_context(messages=messages, model=None, spec=ModelSpec(id="m")):
+    for answer in pm.hook.session_context(
+        messages=messages,
+        model=None,
+        spec=ModelSpec(id="m"),
+        trigger="manual",
+        budget=None,
+    ):
         folded = await answer
         if folded is not None:
             break
@@ -2424,12 +2446,12 @@ async def test_compact_without_the_store_reports_the_plugin(coco_home, monkeypat
 
 
 async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeypatch, tmp_path):
-    """The estimate is the conversation's character total against the
+    """The estimate is the conversation's prompt tokens against the
     selection's ``context_window`` metadata: a resumed session over the line
     reports at startup, a turn that keeps it over the line stays quiet, and a
     session without the metadata never reports."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    await seed_session(tmp_path, "seed01", "opener", "y" * 70)
+    await seed_session(tmp_path, "seed01", "opener", "y" * 300)
     remember(coco_home, "local/fast")
     windowed = AppConfig(
         plugin_config={
@@ -2451,7 +2473,7 @@ async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeyp
     )
     assert RecordingChannel.reports == [
         "resumed seed01 — opener",
-        "context ~76% of window — consider /compact",
+        "context ~85% of window — consider /compact",
     ]
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 3, "the turn ran on the resumed history plus the question"
@@ -2470,7 +2492,7 @@ async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_pa
     reminder: the next crossing reports again, and the fold itself is silent
     about the window it just relieved."""
     monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
-    await seed_session(tmp_path, "seed01", "opener", "y" * 70, "third opener")
+    await seed_session(tmp_path, "seed01", "opener", "y" * 300, "third opener")
     remember(coco_home, "local/fast")
     Folding.calls = []
     Folding.declines = False
@@ -2488,7 +2510,7 @@ async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_pa
     )
 
     await run_drive(
-        ["/compact", "z" * 75],
+        ["/compact", "z" * 300],
         config=windowed,
         monkeypatch=monkeypatch,
         store=True,
@@ -2497,9 +2519,9 @@ async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_pa
 
     assert RecordingChannel.reports == [
         "resumed seed01 — opener",
-        "context ~88% of window — consider /compact",
+        "context ~92% of window — consider /compact",
         "folded 3 -> 1 messages",
-        "context ~87% of window — consider /compact",
+        "context ~86% of window — consider /compact",
     ]
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 2, "the turn ran on the folded history plus the question"
@@ -3071,6 +3093,9 @@ async def scripted_turn(
     history_seed: Sequence[Message] = (),
     bus: EventBus | None = None,
     session_cwd: str = "",
+    context_window: int | None = None,
+    extra_plugins: Mapping[str, type[Plugin]] | None = None,
+    session_messages: Sequence[Message] = (),
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
     ``tool_plugin`` swaps the stub toolset for a custom one, ``review`` joins
@@ -3133,11 +3158,14 @@ async def scripted_turn(
         found[f"history-{index}"] = entry(f"history-{index}", plugin)
     for index, plugin in enumerate(finish_plugins):
         found[f"finish-{index}"] = entry(f"finish-{index}", plugin)
+    for key, plugin in (extra_plugins or {}).items():
+        found[key] = entry(key, plugin)
     app = AppConfig(
         plugin_config={"agent-loop": dict(loop_config or {}), **(plugin_config or {})}
     )
     plan = solve(list(found), found, app, "p")
     outcome = TurnOutcome(Session(id="t", cwd=session_cwd), events, None)
+    outcome.session.messages.extend(session_messages)
     outcome.session.append(Message.human("hi"))
     outcome.session.messages.extend(history_seed)
     bus = bus if bus is not None else EventBus()
@@ -3145,8 +3173,23 @@ async def scripted_turn(
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
         await asm.setup_all()
         loop = ctx.select(Loop)
+        run_turn = cast(Any, loop).run_turn
         try:
-            await loop.run_turn(ctx, outcome.session, model=ScriptedModel(), spec=ModelSpec(id="scripted"))
+            if context_window is None:
+                await run_turn(
+                    ctx,
+                    outcome.session,
+                    model=ScriptedModel(),
+                    spec=ModelSpec(id="scripted"),
+                )
+            else:
+                await run_turn(
+                    ctx,
+                    outcome.session,
+                    model=ScriptedModel(),
+                    spec=ModelSpec(id="scripted"),
+                    context_window=context_window,
+                )
         except anyio.get_cancelled_exc_class():
             raise
         except BaseException as exc:

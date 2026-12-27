@@ -87,6 +87,9 @@ def test_event_actions_map_conversation_events_to_generic_calls():
     assert detail(Event(kind=EventKind.REVIEW, detail={"text": "look"})) == [
         ("show_review", ("look",))
     ]
+    assert detail(
+        Event(kind=EventKind.NOTICE, detail={"text": "context compacted automatically"})
+    ) == [("show_notice", ("context compacted automatically",))]
     tool = Event(kind=EventKind.TOOL_STARTED, detail={"tool": "read_file", "args": "{}"})
     calls = detail(tool)
     assert calls[0][0] == "show_tool"
