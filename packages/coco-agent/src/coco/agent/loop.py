@@ -1965,10 +1965,12 @@ class AgentLoop(Plugin, Loop):
                 # budget re-arms, so the guard tracks attempt pairs rather
                 # than the whole turn. Consecutive failures still close the
                 # turn -- the retries get no further chance within the pair.
-                # The finish gate's budget re-arms with it, so a later
-                # candidate answer is judged afresh.
+                # The finish gate's budget re-arms with it, and the
+                # strict-final pass too, so a later candidate answer is
+                # judged afresh.
                 retries = 0
                 finish_used = 0
+                final_retry = False
                 if guard_active:
                     # A turn waiting on a background job is working, not
                     # stuck: its streak neither grows nor resets, and the calls
