@@ -4,7 +4,10 @@ The fetcher is injected, so no test touches the network; trafilatura runs for
 real on hand-written HTML.
 """
 
+import http.client
+import io
 import sys
+import urllib.request
 
 import pytest
 from coco.api.config import AppConfig
@@ -218,6 +221,40 @@ async def test_the_key_precedence_inline_then_credential_then_env(coco_home, mon
     assert await resolved_key(coco_home, section, monkeypatch, env) == expected
 
 
+async def test_non_http_urls_are_refused_before_any_fetch_or_render():
+    """Only http(s) URLs with a host reach the fetcher or the renderer: a
+    file:// URL would read a local file and a data: URL would return carried
+    content, both of them under a tool that promises HTTP(S)."""
+    calls: list[str] = []
+    tool = WebFetchTool(
+        fetch=lambda url: calls.append(url) or ARTICLE,
+        render=lambda url: calls.append(url) or ARTICLE,
+    )
+
+    for url in ("file:///etc/passwd", "data:text/plain,secret"):
+        for render in (False, True):
+            with pytest.raises(ValueError, match="only http:// and https://"):
+                await tool.run({"url": url, "render": render})
+
+    assert calls == []
+
+
+async def test_a_redirect_to_another_scheme_is_refused():
+    """urllib's redirect handler refuses a Location outside HTTP(S)."""
+    headers = http.client.HTTPMessage()
+    headers["Location"] = "file:///etc/passwd"
+    handler = web_module._HttpOnlyRedirects()
+
+    with pytest.raises(ValueError, match="only http:// and https://"):
+        handler.http_error_302(
+            urllib.request.Request("https://example.com/"),
+            io.BytesIO(),
+            302,
+            "Found",
+            headers,
+        )
+
+
 async def test_the_fetch_presents_a_browser_reader(monkeypatch):
     """A reader's UA and language: the tool UA met DuckDuckGo's bot challenge
     and localized search pages, so the default request must not look like a
@@ -234,11 +271,11 @@ async def test_the_fetch_presents_a_browser_reader(monkeypatch):
         def read(self):
             return b"ok"
 
-    def urlopen(request, timeout):
+    def open(request, timeout=None):
         seen["headers"] = request.headers
         return Response()
 
-    monkeypatch.setattr(web_module.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(web_module._HTTP_OPENER, "open", open)
 
     assert web_module._http_get("https://example.com") == "ok"
     headers = seen["headers"]

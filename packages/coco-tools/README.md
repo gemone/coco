@@ -216,8 +216,11 @@ reason as the status and no folded body, whatever tool produced it.
 
 ## The web tools
 
-`web_fetch(url, render=false)` -- a read-only GET. trafilatura extracts the
-page's main content and renders it as Markdown, so what lands in the model's
+`web_fetch(url, render=false)` -- a read-only GET. Only `http://` and `https://`
+addresses with a host are accepted: another scheme (`file:`, `data:`, `ftp:`),
+a missing host, or a redirect to a non-HTTP(S) target is refused before any
+fetch or render, on both the GET and the `render=true` paths. trafilatura
+extracts the page's main content and renders it as Markdown, so what lands in the model's
 context is a few thousand readable characters instead of a 260k-character tag
 soup; the page's `<title>` leads the result as a `<title>…</title>` line when
 the page has one (a page without one gets no line). When the page yields no
