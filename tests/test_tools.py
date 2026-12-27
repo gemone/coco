@@ -13,6 +13,8 @@ checked against what was asked for. No model, no loop.
 
 import hashlib
 import os
+import shlex
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -456,7 +458,7 @@ async def test_a_background_command_ignores_the_foreground_cap(tmp_path, monkeyp
     task_id = out.split()[1]
 
     stopped = await builtin.Task().run({"action": "stop", "id": task_id})
-    assert stopped == f"task {task_id}: stopped (exit -9)"
+    assert stopped == f"task {task_id}: stopped (exit -15)"
 
 
 async def test_coding_tools_reads_the_timeout_cap_from_its_config_section():
@@ -819,6 +821,51 @@ async def test_a_timed_out_command_takes_its_children_with_it(tmp_path, monkeypa
 
 
 @pytest.mark.posix_only
+async def test_a_timed_out_command_gets_a_graceful_sigterm_window(tmp_path, monkeypatch):
+    """A timeout sends SIGTERM to the group first, so a child's handler runs
+    and its exit code is the graceful one, not SIGKILL's -9."""
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / "handled.txt"
+    script = (
+        "import signal, sys, time\n"
+        "def stop(signum, frame):\n"
+        f"    open({str(marker)!r}, 'w').write('handled')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    out = await builtin.RunCommand().run(
+        {"command": f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}", "timeout": 0.5}
+    )
+
+    assert "timed out" in out
+    assert out.startswith("exit 0 ")
+    assert marker.read_text() == "handled"
+
+
+@pytest.mark.posix_only
+async def test_a_sigterm_ignoring_child_is_force_killed_after_the_grace(tmp_path, monkeypatch):
+    """A child that ignores SIGTERM still gets SIGKILL once the grace window
+    ends, and the timeout does not wait past that bound."""
+    monkeypatch.chdir(tmp_path)
+    script = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    started = time.monotonic()
+    out = await builtin.RunCommand().run(
+        {"command": f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}", "timeout": 0.5}
+    )
+
+    assert "timed out" in out
+    assert out.startswith("exit -9 ")
+    assert time.monotonic() - started < 5.0
+
+
+@pytest.mark.posix_only
 async def test_run_command_names_background_survivors_and_teardown_kills_them(
     tmp_path, monkeypatch
 ):
@@ -882,10 +929,10 @@ async def test_a_background_command_reports_running_and_stops(tmp_path, monkeypa
     assert "bg-up" in logs
 
     stopped = await task.run({"action": "stop", "id": task_id})
-    assert stopped == f"task {task_id}: stopped (exit -9)"
+    assert stopped == f"task {task_id}: stopped (exit -15)"
 
     status = await task.run({"action": "status", "id": task_id})
-    assert f"task {task_id}: exited -9 after " in status
+    assert f"task {task_id}: exited -15 after " in status
 
 
 async def test_a_finished_background_command_reports_exit_zero_and_logs(

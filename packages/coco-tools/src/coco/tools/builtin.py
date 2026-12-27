@@ -102,6 +102,12 @@ _FOREGROUND_CAP = 180.0
 #: How long ``run_command`` waits for its drains after the shell exits; a
 #: background child holding the pipe must not hold the result.
 _DRAIN_GRACE = 0.2
+#: How long ``_kill_group`` gives a process group to exit after ``SIGTERM``
+#: before escalating to ``SIGKILL``.
+_KILL_GRACE = 1.0
+#: How often ``_kill_group`` checks whether the group is still alive while it
+#: waits out ``_KILL_GRACE``.
+_KILL_POLL = 0.05
 #: The most diff lines one ``write_file``/``edit_file`` result carries; the
 #: rest fold into a count.
 _DIFF_LINES = 30
@@ -1717,8 +1723,35 @@ def _background_note(pgid: int) -> str:
     return f"background: {len(members)} process(es) still running (pids {pids})"
 
 
+def _group_gone(pid: int, proc: Any) -> bool:
+    """Whether the process group has exited, after letting ``proc`` reap its
+    leader so a zombie does not keep ``killpg(0)`` answering alive."""
+    if proc is not None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            poll = getattr(proc, "poll", None)
+            if poll is not None:
+                poll()
+            else:
+                _ = proc.returncode
+    return not _group_alive(pid)
+
+
+def _await_group_gone(pid: int, proc: Any) -> bool:
+    """Wait at most ``_KILL_GRACE`` for the group to exit; True when it did."""
+    deadline = time.monotonic() + _KILL_GRACE
+    while True:
+        if _group_gone(pid, proc):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_KILL_POLL)
+
+
 def _kill_group(pid: int, proc: Any = None) -> None:
-    """Kill ``pid``'s process tree: POSIX kills the process group; Windows
+    """Kill ``pid``'s process tree after a bounded graceful window.
+
+    POSIX sends ``SIGTERM`` to the process group, waits at most ``_KILL_GRACE``
+    for it to exit, then sends ``SIGKILL`` to anything that survives. Windows
     runs ``taskkill /F /T`` and falls back to ``proc.kill()`` when given."""
     if _WINDOWS:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -1733,13 +1766,17 @@ def _kill_group(pid: int, proc: Any = None) -> None:
                 proc.kill()
         return
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        os.killpg(pid, signal.SIGTERM)
+    if _await_group_gone(pid, proc):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, signal.SIGKILL)
 
 
 def _kill_tree(proc: Any) -> None:
-    """Kill the command's whole process tree; on POSIX the group is its
-    session, on Windows ``taskkill /T`` walks it and ``proc.kill()`` backs up
-    the leader."""
+    """Kill the command's whole process tree after the graceful window; on
+    POSIX the group is its session, on Windows ``taskkill /F /T`` walks it
+    and ``proc.kill()`` backs up the leader."""
     _kill_group(proc.pid, proc)
 
 
