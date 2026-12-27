@@ -69,10 +69,8 @@ with runtime-prefixed identities; `bar`, `overlay`, `inline`, `toast`,
 shared generic renderers. Editor tabs, file buffers, diff baselines, LSP state,
 notes, workspace layout, theme/language/window preferences, drafts, form
 drafts and keymap/status layouts stay in front-local state and host config
-rather than resources. The legacy single-session `FletUI` plugin
-(`coco.flet.front`, backed by `session.py`) remains registered as the
-`coco.plugins` `flet-ui` entry point and provides the `ResourceFront` marker;
-`coco gui` uses the tabbed workbench front.
+rather than resources. `coco gui` runs the tabbed workbench front
+(`FrontController` + `FletApp` + `RuntimeFrontHost`).
 
 The sidebar switches between `会话` (projects/sessions), `文件` (project file
 tree) and `笔记` (cross-file notes). Clicking a file opens or activates a file

@@ -162,8 +162,8 @@ packages/
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, web-fetch, agent-loop, sessions, compaction, instruction, skill, browser, auto-learning, clock, context, auto-review, agent-commands, trace, work-guard, plan-loop]
       profiles/echo.yaml    # agent 的插件列表加 agent-echo，但不含 work-guard；work-guard 在 agent 与 code profile 里（测试与开发）
-  coco-flet/                # 发行版：Flet 桌面 GUI 前端（插件 flet-ui、命令 coco gui），资源消费者
-    src/coco/flet/          # cli / front / app / theme / shell / workspace / editor / code_editor / lsp / workbench / inbox / palette / view / controller / projects / keys / config / session / render / resource_views / status / blocks / composer / icons / components / dialogs / widgets / i18n / syntax
+  coco-flet/                # 发行版：Flet 桌面 GUI 前端（命令 coco gui），资源消费者
+    src/coco/flet/          # cli / app / theme / shell / workspace / editor / code_editor / lsp / workbench / inbox / palette / view / controller / projects / keys / config / render / resource_views / status / blocks / composer / icons / components / dialogs / widgets / i18n / syntax
   coco-flet-editor/         # Flutter 扩展 coco_editor（自研代码编辑器控件，随 flet build 编译进客户端）
   coco-provider-openai/     # 发行版：Chat Completions 与 Responses 双适配器（convert.py / convert_responses.py，官方 SDK）
   coco-provider-anthropic/  # 发行版：Messages API（convert.py，官方 SDK）

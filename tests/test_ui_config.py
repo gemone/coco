@@ -275,15 +275,3 @@ def test_translation_lookup_and_formatting():
         assert i18n.t("missing {value}", value=3) == "missing 3"
     finally:
         i18n.set_language("zh")
-
-
-def test_flet_front_plugin_inherits_resource_front_only():
-    from coco.agent.capabilities import ResourceFront
-    from coco.agent.front import FrontHost
-    from coco.flet.front import FletUI
-
-    assert FletUI.provides == ((ResourceFront, "ui"),)
-    assert FletUI.provides == FrontHost.provides
-    assert FletUI.setup is FrontHost.setup
-    assert not hasattr(FletUI, "_always_session")
-    assert not hasattr(FletUI, "_ask_ui")

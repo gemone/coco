@@ -20,7 +20,6 @@ from typing import Any, cast
 import anyio
 import flet as ft
 import pytest
-from coco.agent.bridge import Bridge
 from coco.agent.front_kernel import action_hint
 from coco.agent.loop import AgentLoop
 from coco.api.assembly import PluginSource, ProjectRef
@@ -47,7 +46,6 @@ from coco.flet.controller import FrontController, LaunchOptions
 from coco.flet.keys import GUI_DEFAULTS
 from coco.flet.palette import palette_items
 from coco.flet.projects import ProjectRegistry
-from coco.flet.session import FletSession, activate, current_session, deactivate
 from coco.flet.view import Dispatcher, FletRuntimeView
 from coco.flet.workspace import Pane, SplitNode, Workspace
 from coco.sessions import SessionStore
@@ -4190,60 +4188,7 @@ async def test_boot_failure_sets_notice_and_closes_window(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_legacy_session_schedule_and_shared_front_compat(coco_home):
-    from coco.core.bus import EventBus
-    from coco.flet.front import FletUI
-    from conftest import assembly, plan_of
-
-    bridge = Bridge()
-    session = FletSession(bridge)
-    session.loop = ImmediateLoop()
-    app = RecordingApp()
-    session.app = app
-    activate(session)
-    try:
-        async with assembly(plan_of(FletUI), bus=EventBus()) as (ctx, asm):
-            await asm.setup_all()
-            from coco.agent.capabilities import ResourceFront
-
-            assert ctx.try_select(ResourceFront, "ui") is not None
-            ui = ctx.select(ResourceFront)
-            assert isinstance(ui, FletUI)
-            assert app.calls and app.calls[0][0] == "configure"
-            await ui._on_event(Event(kind=EventKind.TURN_STARTED))
-            assert app.calls[-1] == ("turn_started", {})
-    finally:
-        deactivate(session)
-
-
-class RecordingApp:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    def configure(self, **kwargs: Any) -> None:
-        self.calls.append(("configure", kwargs))
-
-    def request_close(self) -> None:
-        pass
-
-    def turn_started(self) -> None:
-        self.calls.append(("turn_started", {}))
-
-
-@pytest.mark.anyio
-async def test_session_schedule_queues_before_loop_and_flushes_on_bind():
-    session = FletSession(Bridge())
-    seen: list[str] = []
-    session.schedule(seen.append, "early")
-    assert seen == []
-    session.bind(SimpleNamespace(), ImmediateLoop())
-    assert seen == ["early"]
-    session.close_from_ui()
-    session.schedule(seen.append, "late")
-    assert seen == ["early"]
-
-
-def test_workspace_snapshot_round_trip_filters_missing_and_malformed():
+async def test_workspace_snapshot_round_trip_filters_missing_and_malformed():
     workspace = Workspace()
     workspace.sync_sessions(["r1"], "r1", {"r1": "Chat"})
     workspace.open_file("/proj/a.py")
@@ -4971,13 +4916,6 @@ def test_shared_action_button_hint_reads_the_front_keymap():
     assert action_hint(action, {"approve": "y"}) == "allow (y)"
     assert action_hint(action, {}) == "allow"
     assert action_hint({"name": "allow", "label": "allow (y)", "key": "approve"}, {"approve": "y"}) == "allow (y)"
-
-
-def test_flet_ui_requires_an_active_session():
-    from coco.api.errors import CocoError
-
-    with pytest.raises(CocoError):
-        current_session()
 
 
 def test_gui_defaults_keep_existing_actions_and_add_ab_actions():

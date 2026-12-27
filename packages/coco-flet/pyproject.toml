@@ -19,9 +19,6 @@ dependencies = [
 [project.optional-dependencies]
 desktop = ["flet-desktop>=1.1.4,<2"]
 
-[project.entry-points."coco.plugins"]
-flet-ui = "coco.flet.front:FletUI"
-
 [project.entry-points."coco.commands"]
 gui = "coco.flet.cli:register"
 
