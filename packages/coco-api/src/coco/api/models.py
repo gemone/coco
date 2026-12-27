@@ -90,28 +90,32 @@ def estimate_message_tokens(message: Message) -> int:
 
 
 def estimate_prompt_tokens(
-    messages: Sequence[Message], *, anchored: bool = True
+    messages: Sequence[Message], *, anchored: bool = True, anchor_from: int = 0
 ) -> int:
     """Estimated prompt tokens for a conversation.
 
     Anchors on the most recent provider-reported prompt size: the last message
-    carrying ``usage`` with a positive :func:`usage_prompt_tokens` gives the
-    full prompt the call that answered it received (system prompt, tools and
-    cache included). That call's prompt covered the messages before the reply;
-    the reply itself and every later message add the calibrated per-message
-    estimate. Without any reported usage the whole list is estimated from
-    content. This is the one estimate the context reminder and the automatic
-    fold trigger share.
+    at or after ``anchor_from`` carrying ``usage`` with a positive
+    :func:`usage_prompt_tokens` gives the full prompt the call that answered
+    it received (system prompt, tools and cache included). That call's prompt
+    covered the messages before the reply; the reply itself and every later
+    message add the calibrated per-message estimate. Without any reported
+    usage the whole list is estimated from content. This is the one estimate
+    the context reminder and the automatic fold trigger share.
 
-    ``anchored=False`` estimates from content alone. A message's usage
-    describes the prompt of the call that produced it, so it stops being a
-    valid anchor once the conversation before that reply changed -- a kept
-    tail reply after a fold still carries the pre-fold prompt size. Checking a
-    folded list against a budget passes ``anchored=False`` so that stale
-    anchor is not counted.
+    A message's usage describes the prompt of the call that produced it, so
+    it stops being a valid anchor once the conversation before that reply
+    changed -- a kept tail reply after a fold still carries the pre-fold
+    prompt size. ``anchor_from`` excludes the indices before it as anchors:
+    :attr:`Session.usage_anchor_from` names the first message appended after
+    the last fold, and callers estimating a session pass it. A raw list
+    starts at 0.
+
+    ``anchored=False`` estimates from content alone; checking a folded list
+    against a budget passes it so that a stale anchor is never counted.
     """
     if anchored:
-        for index in range(len(messages) - 1, -1, -1):
+        for index in range(len(messages) - 1, max(anchor_from, 0) - 1, -1):
             anchor_tokens = usage_prompt_tokens(messages[index].usage)
             if anchor_tokens > 0:
                 tail = sum(estimate_message_tokens(message) for message in messages[index:])
@@ -282,10 +286,29 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
     project: str = ""
     cwd: str = ""
     model: str = ""
+    #: The first index of ``messages`` whose ``usage`` can anchor
+    #: :func:`estimate_prompt_tokens`: 0 for a ledger never folded; the
+    #: folded length after a fold replaces the messages, because the kept
+    #: messages still carry the usage of calls made over the pre-fold prompt.
+    #: Replies appended later sit at or past it and anchor normally. The
+    #: session store persists the value on every landing line and restores it
+    #: on load.
+    usage_anchor_from: int = 0
 
     def append(self, message: Message) -> None:
         """Append. Returns nothing: every call site already holds the message."""
         self.messages.append(message)
+
+    def apply_fold(self, folded: Sequence[Message]) -> None:
+        """Replace the ledger with a folded list.
+
+        The kept messages still carry the ``usage`` of calls made over the
+        pre-fold ledger, so none of them may anchor the prompt-size estimate;
+        only messages appended after the fold can. ``usage`` itself stays on
+        the messages as audit data.
+        """
+        self.messages[:] = folded
+        self.usage_anchor_from = len(self.messages)
 
     def fork(self) -> Session:
         """An in-memory clone: a new session owning a copy of this history.
@@ -304,6 +327,7 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
             project=self.project,
             cwd=self.cwd,
             model=self.model,
+            usage_anchor_from=self.usage_anchor_from,
         )
 
 

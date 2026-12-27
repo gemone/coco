@@ -2446,6 +2446,65 @@ async def test_compact_without_the_store_reports_the_plugin(coco_home, monkeypat
     assert RecordingChannel.reports == ["sessions plugin is not in this profile"]
 
 
+async def test_the_context_reminder_ignores_usage_predating_the_last_fold(
+    coco_home, monkeypatch, tmp_path
+):
+    """A session loaded from a compact landing keeps the usage of its
+    pre-fold replies as audit data. The reminder reads the prompt size from
+    content there instead of the pre-fold anchor, so a fold that relieved the
+    window shows the relieved percentage and a session below the line stays
+    silent."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    session = Session(
+        id="seed01",
+        messages=[
+            Message.human("opener"),
+            replace(
+                Message.agent("y" * 300),
+                usage={"input_tokens": 5000, "output_tokens": 20},
+            ),
+        ],
+        usage_anchor_from=2,
+    )
+    store = SessionStore()
+    await set_up(store, "sessions")
+    store.turn_done(session, compact=True)
+    remember(coco_home, "local/fast")
+    windowed = AppConfig(
+        plugin_config={
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "wire-fast", "meta": {"context_window": 100}}},
+                }
+            }
+        }
+    )
+
+    await run_drive([], config=windowed, monkeypatch=monkeypatch, store=True)
+
+    assert RecordingChannel.reports == [
+        "resumed seed01 — opener",
+        "context ~85% of window — consider /compact",
+    ]
+
+    # Below the line after the fold: the stale pre-fold size must not cross
+    # it either.
+    calm = AppConfig(
+        plugin_config={
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "wire-fast", "meta": {"context_window": 1000}}},
+                }
+            }
+        }
+    )
+    await run_drive([], config=calm, monkeypatch=monkeypatch, store=True)
+
+    assert RecordingChannel.reports == ["resumed seed01 — opener"]
+
+
 async def test_the_context_reminder_reports_once_per_crossing(coco_home, monkeypatch, tmp_path):
     """The estimate is the conversation's prompt tokens against the
     selection's ``context_window`` metadata: a resumed session over the line
@@ -2526,6 +2585,75 @@ async def test_a_fold_rearms_the_context_reminder(coco_home, monkeypatch, tmp_pa
     ]
     [(_session, count, _wire)] = RecordingLoop.turns
     assert count == 2, "the turn ran on the folded history plus the question"
+
+
+async def test_the_reminder_after_a_manual_compact_drops_the_pre_fold_usage(
+    coco_home, monkeypatch, tmp_path
+):
+    """A kept-tail reply's usage describes the pre-fold prompt. Right after
+    ``/compact`` the reminder must read the folded list content-only instead
+    of still reporting the pre-fold percentage."""
+
+    class KeptTail(Plugin):
+        """Folds to the last message only, keeping its usage-carrying reply."""
+
+        provides = ()
+
+        async def setup(self, ctx):
+            ctx.register_hookspecs(SessionSpec)
+            ctx.register_hooks(self)
+
+        @hookimpl
+        async def session_context(self, messages, model, spec):
+            return list(messages[-1:])
+
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    session = Session(
+        id="seed01",
+        messages=[
+            Message.human("opener"),
+            Message.human("second opener"),
+            replace(
+                Message.agent("recent answer"),
+                usage={"input_tokens": 5000, "output_tokens": 20},
+            ),
+        ],
+    )
+    store = SessionStore()
+    await set_up(store, "sessions")
+    store.turn_done(session)
+    remember(coco_home, "local/fast")
+    windowed = AppConfig(
+        plugin_config={
+            "provider": {
+                "local": {
+                    "type": "echo",
+                    "model": {"fast": {"id": "wire-fast", "meta": {"context_window": 100}}},
+                }
+            }
+        }
+    )
+
+    await run_drive(
+        ["/compact"],
+        config=windowed,
+        monkeypatch=monkeypatch,
+        store=True,
+        extra={"kept-tail": entry("kept-tail", KeptTail)},
+    )
+
+    # At startup the anchored estimate is 5000 + the reply's own estimate
+    # (5008 tokens => 5008%); after the fold only content counts, below 70%,
+    # so the post-fold check is silent.
+    assert RecordingChannel.reports == [
+        "resumed seed01 — opener",
+        "context ~5008% of window — consider /compact",
+        "folded 3 -> 1 messages",
+    ]
+    kept = RecordingChannel.history[-1]
+    assert [m.text for m in kept] == ["recent answer"]
+    assert kept[0].usage == {"input_tokens": 5000, "output_tokens": 20}
+    assert RecordingChannel.history[0] == session.messages
 
 
 async def test_the_loop_stamps_the_reply_and_the_tool_results():

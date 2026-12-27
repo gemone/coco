@@ -23,7 +23,15 @@ import coco.sessions as sessions_module
 from coco.core import paths
 from coco.api.config import AppConfig
 from coco.api.errors import CocoError, ConfigError
-from coco.api.models import ImagePart, Message, Session, TextPart, ToolCall
+from coco.api.models import (
+    ImagePart,
+    Message,
+    Session,
+    TextPart,
+    ToolCall,
+    estimate_message_tokens,
+    estimate_prompt_tokens,
+)
 from coco.api.sessions import Sessions
 from coco.sessions import SessionStore
 from coco.core.context import RealContext
@@ -1170,6 +1178,191 @@ async def test_a_compact_landing_splits_reasoning_too(data_home):
     assert "reasoning" not in lines[-1]["messages"][-1]
     sidecar = _lines(store_dir(data_home) / f"{session.id}.reasoning.jsonl")
     assert [entry["text"] for entry in sidecar] == ["first", "folded"]
+
+
+async def test_a_loaded_compact_landing_excludes_its_usage_from_anchoring(data_home):
+    """A compact landing re-lands the list after a fold: the usage kept on
+    its messages is still persisted and loaded as audit data, but only
+    messages appended on later turn lines can anchor a prompt estimate."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("first"))
+    session.append(replace(Message.agent("reply"), usage={"input_tokens": 5000, "output_tokens": 9}))
+    store.turn_done(session)
+
+    folded = Session(
+        id=session.id,
+        messages=[
+            Message.human("summary"),
+            replace(Message.agent("kept"), usage={"input_tokens": 4000, "output_tokens": 9}),
+        ],
+        usage_anchor_from=2,
+    )
+    store.turn_done(folded, compact=True)
+
+    loaded = store.load(session.id)
+    assert loaded.usage_anchor_from == 2, "both compact-landed messages predate the fold"
+    assert loaded.messages[1].usage == {"input_tokens": 4000, "output_tokens": 9}
+
+    loaded.append(
+        replace(Message.agent("fresh"), usage={"input_tokens": 300, "output_tokens": 4})
+    )
+    store.turn_done(loaded)
+
+    resumed = store.load(session.id)
+    assert resumed.usage_anchor_from == 2, "the turn line's message can anchor"
+    assert resumed.messages[-1].usage == {"input_tokens": 300, "output_tokens": 4}
+
+
+async def test_a_turn_only_session_anchors_from_the_start(data_home):
+    """Without a compact landing every loaded message can anchor."""
+    stored = await store_for()
+    session = Session(id="cli")
+    stored.begin(session)
+    session.append(Message.human("first"))
+    session.append(replace(Message.agent("reply"), usage={"input_tokens": 50, "output_tokens": 9}))
+    stored.turn_done(session)
+
+    loaded = stored.load(session.id)
+    assert loaded.usage_anchor_from == 0
+    assert loaded.messages[-1].usage == {"input_tokens": 50, "output_tokens": 9}
+
+
+async def test_fork_and_load_preserve_a_usage_boundary(data_home):
+    """A folded source session forked through the store keeps its usage
+    boundary: the fork lands with it and a reload does not let the kept
+    tail's pre-fold usage anchor again."""
+    stored = await store_for()
+    source = Session(id="cli")
+    stored.begin(source)
+    source.append(Message.human("old"))
+    source.append(Message.human("recent question"))
+    source.append(replace(Message.agent("kept"), usage={"input_tokens": 5000, "output_tokens": 9}))
+    source.apply_fold(
+        [Message.human("[conversation summary]\nsum"), Message.human("recent question"),
+         replace(Message.agent("kept"), usage={"input_tokens": 5000, "output_tokens": 9})]
+    )
+    stored.turn_done(source, compact=True)
+
+    forked = stored.fork(source)
+    assert forked.usage_anchor_from == 3
+    reloaded = stored.load(forked.id)
+    assert reloaded.usage_anchor_from == 3
+    assert estimate_prompt_tokens(
+        reloaded.messages, anchor_from=reloaded.usage_anchor_from
+    ) == sum(estimate_message_tokens(m) for m in reloaded.messages)
+
+
+async def test_adopt_and_load_preserve_a_usage_boundary(data_home):
+    """``adopt`` lands the source boundary on disk: a target reloaded after
+    the commit keeps the same boundary, whether the landing shrank the list
+    or not."""
+    stored = await store_for()
+    target = Session(id="cli")
+    stored.begin(target)
+    target.append(Message.human("old"))
+    target.append(Message.human("recent question"))
+    target.append(replace(Message.agent("kept"), usage={"input_tokens": 5000, "output_tokens": 9}))
+    target.apply_fold(
+        [Message.human("[conversation summary]\nsum"), Message.human("recent question"),
+         replace(Message.agent("kept"), usage={"input_tokens": 5000, "output_tokens": 9})]
+    )
+    stored.turn_done(target, compact=True)
+    target.append(replace(Message.agent("fresh"), usage={"input_tokens": 200, "output_tokens": 4}))
+    stored.turn_done(target)
+    assert target.usage_anchor_from == 3
+
+    branch = stored.fork(target)
+    stored.adopt(branch, target)
+    reloaded = stored.load(target.id)
+    assert reloaded.usage_anchor_from == 3
+    assert estimate_prompt_tokens(
+        reloaded.messages, anchor_from=reloaded.usage_anchor_from
+    ) == 200 + estimate_message_tokens(reloaded.messages[-1])
+
+    # An adopted source whose boundary is smaller than its payload lands as a
+    # compact line on a longer target; reload keeps the explicit boundary, so
+    # the post-fold reply still anchors.
+    source = Session(
+        id="other",
+        messages=[
+            *reloaded.messages[:2],
+            replace(Message.agent("after fold"), usage={"input_tokens": 150, "output_tokens": 3}),
+        ],
+        usage_anchor_from=2,
+    )
+    stored.adopt(source, target)
+    loaded = stored.load(target.id)
+    assert loaded.usage_anchor_from == 2
+    assert len(loaded.messages) == 3
+    assert estimate_prompt_tokens(
+        loaded.messages, anchor_from=loaded.usage_anchor_from
+    ) == 150 + estimate_message_tokens(loaded.messages[-1])
+
+
+async def test_a_compact_landing_persists_an_explicit_boundary_smaller_than_its_payload(data_home):
+    """A compact landing carries its session boundary explicitly: a boundary
+    smaller than the payload survives reload, and replies after it anchor."""
+    stored = await store_for()
+    session = Session(id="cli")
+    stored.begin(session)
+    session.append(Message.human("summary turn"))
+    session.append(replace(Message.agent("kept"), usage={"input_tokens": 5000, "output_tokens": 9}))
+    session.append(replace(Message.agent("post-fold"), usage={"input_tokens": 80, "output_tokens": 4}))
+    session.usage_anchor_from = 2
+    stored.turn_done(session, compact=True)
+
+    lines = _lines(store_dir(data_home) / f"{session.id}.jsonl")
+    assert lines[-1]["kind"] == "compact"
+    assert lines[-1]["usage_anchor_from"] == 2
+
+    loaded = stored.load(session.id)
+    assert loaded.usage_anchor_from == 2
+    assert estimate_prompt_tokens(
+        loaded.messages, anchor_from=loaded.usage_anchor_from
+    ) == 80 + estimate_message_tokens(loaded.messages[-1])
+
+
+async def test_a_legacy_compact_line_without_a_boundary_falls_back_to_its_payload_length(data_home):
+    """A compact line written before the boundary field reads as fully
+    pre-fold: the fallback is the payload length, so kept usage does not
+    anchor until a later turn line records a fresh boundary."""
+    stored = await store_for()
+    path = store_dir(data_home) / "legacy.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"seq": 0, "kind": "begin", "id": "legacy", "created": "2024-01-01 09:00:00"})
+        + "\n"
+        + json.dumps(
+            {
+                "seq": 1,
+                "kind": "compact",
+                "updated": "2024-01-01 09:01:00",
+                "messages": [
+                    {"role": "user", "provenance": "human", "content": "hello"},
+                    {
+                        "role": "assistant",
+                        "provenance": "agent",
+                        "content": "kept",
+                        "usage": {"input_tokens": 5000, "output_tokens": 9},
+                    },
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = stored.load("legacy")
+    assert loaded.usage_anchor_from == 2
+    assert loaded.messages[-1].usage == {"input_tokens": 5000, "output_tokens": 9}
+
+    loaded.append(replace(Message.agent("fresh"), usage={"input_tokens": 60, "output_tokens": 2}))
+    stored.turn_done(loaded)
+    resumed = stored.load("legacy")
+    assert resumed.usage_anchor_from == 2
 
 
 async def test_dropping_a_session_removes_its_reasoning_sidecar(data_home):
