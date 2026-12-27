@@ -1680,6 +1680,27 @@ def test_the_command_policy_judges_the_head_behind_a_stream_redirect(tmp_path, m
         assert guidance in verdict.reason, command
 
 
+def test_the_command_policy_judges_a_writer_behind_an_input_redirect(tmp_path, monkeypatch):
+    """An input redirect feeds stdin, it does not hide the command: the
+    writer behind ``< /dev/null`` is denied like the bare one, naming its
+    replacement, while a fed reader is neither served nor refused."""
+    monkeypatch.chdir(tmp_path)
+    for command, guidance in [
+        ("tee out.txt < /dev/null", "use write_file on out.txt"),
+        ("sed -i s/a/b/ f.txt < /dev/null", "use edit_file on f.txt for an exact-match replacement"),
+        ("dd of=out.txt < /dev/null", "use write_file on out.txt"),
+        ("sort -o out.txt in.txt < /dev/null", "use write_file on out.txt"),
+        ("perl -pi -e 's/a/b/' f.txt < /dev/null", "edit_file"),
+        ("""python3 -c "open('f','w')" < /dev/null""", "write files with write_file"),
+    ]:
+        verdict = builtin._command_policy(command)
+        assert verdict is not None and verdict.action == "deny", command
+        assert guidance in verdict.reason, command
+    assert builtin._command_policy("cat notes.txt < /dev/null") is None
+    calls, _ = served(builtin._command_policy("cat notes.txt"))
+    assert calls == [("read_file", {"path": "notes.txt"})]
+
+
 def test_the_command_policy_reads_every_write_redirect_spelling(tmp_path, monkeypatch):
     """``2>&1``, ``>|``, ``&>`` and ``&>>`` are the write redirect with a
     stream moved along or the clobber forced: the line is not cut at their
