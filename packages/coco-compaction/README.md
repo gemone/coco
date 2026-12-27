@@ -21,10 +21,12 @@ implementation of the same hook.
 
 The hook carries the trigger (`manual` from `/compact`, `pressure` from the
 loop's pre-call token estimate, `overflow` when a provider refused a call for
-exceeding the context limit) and, for pressure, the target prompt-token budget
-the folded list must fit. A fold after an earlier fold feeds the previous
-`[conversation summary]` back in as input, so accumulated state survives
-repeated folds; the summary is never counted as one of the kept user turns.
+exceeding the context limit) and the target prompt-token budget the folded
+list must fit -- for `pressure` and for `overflow` when the model declares a
+window; an `overflow` fold without a declared window passes no budget. A fold
+after an earlier fold feeds the previous `[conversation summary]` back in as
+input, so accumulated state survives repeated folds; the summary is never
+counted as one of the kept user turns.
 
 ## Configuration
 
@@ -54,5 +56,7 @@ as the fold budget. With a budget the fold starts from `keep_turns` and,
 when the summary plus the kept tail still estimates over it -- measured from
 the folded list's content alone, since a kept reply's usage describes the
 pre-fold prompt -- folds the whole conversation so only the summary remains.
+Without a budget an `overflow` fold with at most `keep_turns` turns folds the
+whole conversation; the other triggers keep the `keep_turns` refusal.
 
 Add `compaction` to a profile's plugin list to assemble it.

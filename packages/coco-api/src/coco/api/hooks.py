@@ -109,16 +109,18 @@ class SessionSpec:
     (the pre-call token estimate crossed the pressure threshold) or
     :data:`TRIGGER_OVERFLOW` (a provider call was refused for exceeding the
     context limit and is about to be retried once). ``budget`` is the target
-    prompt-token ceiling the replacement must fit under for
-    :data:`TRIGGER_PRESSURE` -- the model's context window minus the reserve --
-    and ``None`` when no budget applies (a manual fold). An implementation that
-    ignores ``trigger`` folds the same way for every caller; one that honors it
-    may decline every trigger except the one it is configured for. Both
-    parameters are declared without defaults, like ``review_finish``'s
-    ``closing``: pluggy drops a defaulted hookspec parameter, so a caller's
-    value never reaches an implementation that declares one with a default.
-    Implementations that declare only ``messages``, ``model`` and ``spec`` keep
-    working: pluggy hands each implementation only the parameters it declares.
+    prompt-token ceiling the replacement must fit under -- the model's context
+    window minus the reserve -- for :data:`TRIGGER_PRESSURE` and
+    :data:`TRIGGER_OVERFLOW` when the model declares a window, and ``None``
+    when no budget applies (a manual fold, or an overflow fold for a model
+    without a declared window). An implementation that ignores ``trigger``
+    folds the same way for every caller; one that honors it may decline every
+    trigger except the one it is configured for. Both parameters are declared
+    without defaults, like ``review_finish``'s ``closing``: pluggy drops a
+    defaulted hookspec parameter, so a caller's value never reaches an
+    implementation that declares one with a default. Implementations that
+    declare only ``messages``, ``model`` and ``spec`` keep working: pluggy
+    hands each implementation only the parameters it declares.
     """
 
     @hookspec
