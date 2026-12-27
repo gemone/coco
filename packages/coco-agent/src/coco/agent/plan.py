@@ -44,6 +44,7 @@ from typing import Annotated, Any, Literal
 import anyio
 import msgspec
 from coco.agent.capabilities import Loop, Toolset
+from coco.agent.command_result import parse_exit_header
 from coco.api.commands import CommandsSpec
 from coco.api.config import Section
 from coco.api.context import Context
@@ -1003,50 +1004,14 @@ def _stat_path(path: str) -> tuple[bool | None, int | None]:
     return True, info.st_size
 
 
-_CHECK_EXIT_LINE = re.compile(r"^exit (-?\d+)(?: \(in .*\))?$")
-_CHECK_TIMEOUT_CAP_NOTICE = re.compile(r"^\(timeout capped at [^)]*\)$")
-_CHECK_HEADER_END = ("stdout:", "stderr:")
-
-
 def _check_exit(raw: str) -> tuple[int | None, str]:
     """A command result's header exit code and the output left without it.
 
-    Only the header before the first ``stdout:``/``stderr:`` section is
-    consulted: its first non-empty line may be the ``exit <n>`` line, or a
-    timeout-cap notice followed by that line. An ``exit 0`` printed by the
-    command itself lives in an output section and never sets the status.
+    The header grammar lives in ``command_result.parse_exit_header``: only the
+    header before the first ``stdout:``/``stderr:`` section sets the status,
+    and an ``exit 0`` printed by the command itself never does.
     """
-    lines = raw.splitlines()
-    header_end = len(lines)
-    for index, line in enumerate(lines):
-        if line in _CHECK_HEADER_END:
-            header_end = index
-            break
-    header = [
-        (index, line)
-        for index, line in enumerate(lines[:header_end])
-        if line.strip()
-    ]
-    if not header:
-        return None, raw
-    exit_position: int | None = None
-    match: re.Match[str] | None = None
-    index, line = header[0]
-    match = _CHECK_EXIT_LINE.match(line)
-    if match is not None:
-        exit_position = index
-    elif _CHECK_TIMEOUT_CAP_NOTICE.match(line) and len(header) > 1:
-        index, line = header[1]
-        match = _CHECK_EXIT_LINE.match(line)
-        if match is not None:
-            exit_position = index
-    if match is None or exit_position is None:
-        return None, raw
-    output = "\n".join(
-        lines[:exit_position] + lines[exit_position + 1 :]
-    ).strip()
-    return int(match.group(1)), output
-
+    return parse_exit_header(raw)
 
 def _synthesize_plan_coverage(
     plan: _Plan,

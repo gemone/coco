@@ -142,6 +142,7 @@ packages/
   coco-agent/               # 发行版 coco-agent：应用层，全部以扩展接入
     src/coco/agent/
       capabilities.py       # Loop / Toolset / ResourceFront + 内部 DriverChannel / ApprovalSeat——应用自己的能力
+      command_result.py     # run_command 结果头解析：可选 timeout-cap 通知 + exit <n> (in <path>)，仅取首个 stdout:/stderr: 之前；loop 与 plan 共用
       loop.py               # agent-loop：工具回合循环（审批串行、执行并行、账本按调用序）；注册资源控制器并投影 Turn/Approval/ToolCall/Change/SessionUsage/UsageRecord/Model/Provider/Profile/Command
       resources/            # 资源定义 YAML（turn/approval/tool_call/change/session_usage/usage_record/model/provider/profile/command）与投影控制器（AgentProjection / CatalogProjection）
       plan.py               # plan-loop：结构化 YAML 计划、工作日志与 JSON 复核报告、固定 PLAN→EXECUTE→REVIEW 状态机（不实现 Loop）

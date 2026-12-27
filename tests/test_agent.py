@@ -968,9 +968,10 @@ def test_the_loop_observes_a_call_command_for_the_guard():
     is what the verification-loop rule reads; other calls carry nothing."""
     loop = AgentLoop()
     call = ToolCall(id="c1", name="run_command", arguments='{"command": "pytest -q"}')
-    observed = loop._observe([(call, "exit 0")], {}, set(), {})
+    observed = loop._observe([(call, "exit 0 (in /tmp/work)")], {}, set(), {})
 
     assert observed[0].command == "pytest -q"
+    assert observed[0].no_info is True
 
     read = ToolCall(id="c2", name="read_file", arguments='{"path": "index.html"}')
     assert loop._observe([(read, "hello")], {}, set(), {})[0].command == ""

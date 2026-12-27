@@ -18,6 +18,7 @@ from typing import Annotated, Any, Literal
 import anyio
 
 from coco.agent.capabilities import ApprovalSeat, Loop, ResourceFront, Toolset
+from coco.agent.command_result import parse_exit_header
 from coco.agent.resources import AgentProjection
 from coco.agent.resources.catalog import CatalogProjection
 from coco.api import tracing
@@ -841,12 +842,15 @@ def _no_info(text: str) -> bool:
 
     Empty text, the loop's own refusal and failure markers -- the shared
     ``TOOL_REFUSAL_PREFIXES`` plus a timeout or legacy refusal -- and a command
-    that ran to completion with no output (``run_command``'s bare ``exit 0``)
-    are all no-ops: another round repeating them has learned nothing.
+    that ran to completion with no output (``run_command``'s ``exit 0`` header,
+    with or without the timeout-cap notice and the `` (in <path>)`` suffix,
+    and the bare legacy form) are all no-ops: another round repeating them has
+    learned nothing.
     """
     if not text or text in _NO_INFO_RESULTS or text.startswith(_NO_INFO_PREFIXES):
         return True
-    return text == "exit 0"
+    exit_code, output = parse_exit_header(text)
+    return exit_code == 0 and not output
 
 
 def _neutral(text: str) -> bool:
@@ -857,20 +861,15 @@ def _neutral(text: str) -> bool:
 
 def _failed_exit(text: str) -> bool:
     """Whether the already-stripped ``result`` is a command run that exited
-    non-zero with no output beyond its exit line.
+    non-zero with no output beyond its exit header.
 
-    A failed command that printed something taught the turn something: its
-    new output is progress even though the exit was non-zero.
+    The header may carry the timeout-cap notice before the exit line and the
+    `` (in <path>)`` suffix after it. A failed command that printed something
+    taught the turn something: its new output is progress even though the
+    exit was non-zero.
     """
-    head, sep, rest = text.partition("\n")
-    fields = head.split()
-    if len(fields) < 2 or fields[0] != "exit":
-        return False
-    try:
-        code = int(fields[1])
-    except ValueError:
-        return False
-    return code != 0 and not (sep and rest.strip())
+    exit_code, output = parse_exit_header(text)
+    return exit_code is not None and exit_code != 0 and not output
 
 
 #: A final reply is judged by its shape, not its wording: one short line with
