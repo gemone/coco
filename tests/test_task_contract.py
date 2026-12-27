@@ -83,6 +83,100 @@ async def test_task_service_stops_a_live_job(tmp_path, monkeypatch):
         assert info is not None and info.state in {"stopped", "exited"}
 
 
+@pytest.mark.posix_only
+async def test_task_service_stop_returns_promptly_and_kills_after_the_grace(
+    tmp_path, monkeypatch
+):
+    """``stop`` is synchronous on the loop thread: it sends SIGTERM and returns
+    at once, and a SIGTERM-ignoring group is SIGKILLed after the grace, with
+    TASK_UPDATED posted after the escalation."""
+    import shlex
+    import sys
+
+    monkeypatch.setattr(builtin, "_KILL_GRACE", 0.6)
+    events: list[tuple[str, str]] = []
+    service = builtin._TaskService(emit=lambda kind, info: events.append((kind, info.state)))
+    ready = tmp_path / "ready"
+    script = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        "time.sleep(30)\n"
+    )
+    job = service.start_job(
+        f"exec {shlex.quote(sys.executable)} -c {shlex.quote(script)}", tmp_path
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not ready.exists():
+            await anyio.sleep(0.02)
+        assert ready.exists(), "the child never installed its SIGTERM handler"
+        started = time.monotonic()
+        assert service.stop(job.id) is True
+        assert time.monotonic() - started < 0.2
+        assert job.proc.poll() is None, "SIGKILL must wait out the grace window"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and job.proc.poll() is None:
+            await anyio.sleep(0.02)
+        assert job.proc.poll() == -9
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(
+            kind == "tools.task.updated" for kind, _ in events
+        ):
+            await anyio.sleep(0.02)
+        kinds = [kind for kind, _ in events]
+        assert "tools.task.updated" in kinds
+        assert kinds.index("tools.task.updated") < (
+            kinds.index("tools.task.finished") if "tools.task.finished" in kinds else len(kinds)
+        )
+        updated_state = next(state for kind, state in events if kind == "tools.task.updated")
+        assert updated_state == "stopped"
+    finally:
+        await service.teardown()
+
+
+@pytest.mark.posix_only
+async def test_start_job_does_not_hold_the_registry_lock_across_the_spawn(
+    tmp_path, monkeypatch
+):
+    """While ``start_job`` waits on the spawn, ``list``, ``get`` and ``stop``
+    on the service stay answerable from another thread."""
+    import threading
+
+    monkeypatch.chdir(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    original = builtin.subprocess.Popen
+
+    def slow_popen(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(builtin.subprocess, "Popen", slow_popen)
+    service = builtin._TaskService()
+    result: list[builtin._Job] = []
+    worker = threading.Thread(
+        target=lambda: result.append(service.start_job("echo hi", tmp_path))
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        # The spawn is parked; the registry lock is free.
+        probe = threading.Thread(target=lambda: service.list())
+        probe.start()
+        probe.join(2)
+        assert not probe.is_alive(), "list() waited on the spawn"
+        assert service.get("missing") is None
+        assert service.stop("missing") is False
+    finally:
+        release.set()
+        worker.join(5)
+    assert len(result) == 1
+    assert result[0].proc.poll() is not None or result[0].id
+    await service.teardown()
+
+
 async def test_task_service_reports_nonzero_exit_as_failed(tmp_path, monkeypatch):
     config = await _service_with_tools(tmp_path, monkeypatch)
     async with assembly(plan_of(builtin.CodingTools, config=config), config=config) as (ctx, asm):

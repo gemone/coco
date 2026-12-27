@@ -1788,17 +1788,33 @@ def _await_group_gone(pid: int, proc: Any) -> bool:
     while True:
         if _group_gone(pid, proc):
             return True
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False
-        time.sleep(_KILL_POLL)
+        time.sleep(min(_KILL_POLL, remaining))
 
 
-def _kill_group(pid: int, proc: Any = None) -> None:
-    """Kill ``pid``'s process tree after a bounded graceful window.
+async def _await_group_gone_async(pid: int, proc: Any) -> bool:
+    """Wait at most ``_KILL_GRACE`` for the group to exit without blocking
+    the event loop; True when it did."""
+    deadline = time.monotonic() + _KILL_GRACE
+    while True:
+        if _group_gone(pid, proc):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await anyio.sleep(min(_KILL_POLL, remaining))
 
-    POSIX sends ``SIGTERM`` to the process group, waits at most ``_KILL_GRACE``
-    for it to exit, then sends ``SIGKILL`` to anything that survives. Windows
-    runs ``taskkill /F /T`` and falls back to ``proc.kill()`` when given."""
+
+def _signal_group(pid: int, sig: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, sig)
+
+
+def _request_group_exit(pid: int, proc: Any) -> None:
+    """Send the first termination signal without waiting: ``SIGTERM`` to the
+    POSIX group, ``taskkill /F /T`` plus ``proc.kill()`` on Windows."""
     if _WINDOWS:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
@@ -1811,12 +1827,49 @@ def _kill_group(pid: int, proc: Any = None) -> None:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 proc.kill()
         return
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, signal.SIGTERM)
+    _signal_group(pid, signal.SIGTERM)
+
+
+def _escalate_group(pid: int, proc: Any) -> None:
+    """Wait out ``_KILL_GRACE`` after ``SIGTERM`` and send ``SIGKILL`` to
+    survivors; a no-op on Windows, where ``taskkill /F`` already ended the
+    tree."""
+    if _WINDOWS:
+        return
     if _await_group_gone(pid, proc):
         return
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, signal.SIGKILL)
+    _signal_group(pid, signal.SIGKILL)
+
+
+def _kill_group(pid: int, proc: Any = None) -> None:
+    """Kill ``pid``'s process tree after a bounded graceful window.
+
+    POSIX sends ``SIGTERM`` to the process group, waits at most ``_KILL_GRACE``
+    for it to exit, then sends ``SIGKILL`` to anything that survives. Windows
+    runs ``taskkill /F /T`` and falls back to ``proc.kill()`` when given.
+    Blocking: async callers use ``_kill_group_async``."""
+    _request_group_exit(pid, proc)
+    _escalate_group(pid, proc)
+
+
+async def _kill_group_async(pid: int, proc: Any = None) -> None:
+    """``_kill_group`` without blocking the event loop: the grace wait polls
+    with ``anyio.sleep``; Windows runs the blocking ``taskkill`` in a worker
+    thread. A cancelled caller skips the rest of the grace, still sends
+    ``SIGKILL`` to the survivors, then re-raises."""
+    if _WINDOWS:
+        await anyio.to_thread.run_sync(_kill_group, pid, proc)
+        return
+    _signal_group(pid, signal.SIGTERM)
+    try:
+        if await _await_group_gone_async(pid, proc):
+            return
+    except BaseException:
+        # Cancellation must not leave a SIGTERM-trapping group behind: the
+        # synchronous kill had no checkpoint in the grace window.
+        _signal_group(pid, signal.SIGKILL)
+        raise
+    _signal_group(pid, signal.SIGKILL)
 
 
 def _kill_tree(proc: Any) -> None:
@@ -1824,6 +1877,14 @@ def _kill_tree(proc: Any) -> None:
     POSIX the group is its session, on Windows ``taskkill /F /T`` walks it
     and ``proc.kill()`` backs up the leader."""
     _kill_group(proc.pid, proc)
+
+
+async def _kill_tree_async(proc: Any) -> None:
+    """``_kill_tree`` without blocking the event loop."""
+    if _WINDOWS:
+        await anyio.to_thread.run_sync(_kill_tree, proc)
+        return
+    await _kill_group_async(proc.pid, proc)
 
 
 #: How many background jobs the registry holds; one runaway turn must not fill
@@ -1851,6 +1912,9 @@ class _Job:
     started_wall: float = 0.0
     finished_wall: float | None = None
     stopped: bool = False
+    stopping: bool = False
+    stop_done: threading.Event | None = None
+    on_escalated: Callable[[], None] | None = None
 
 
 _jobs: dict[str, _Job] = {}
@@ -1871,6 +1935,56 @@ def _job_running(job: _Job) -> bool:
 def _live_jobs() -> list[_Job]:
     with _jobs_lock:
         return [job for job in _jobs.values() if _job_running(job)]
+
+
+def _signal_job(job: _Job, lock: threading.Lock) -> bool:
+    """Mark a running ``job`` stopped, send its group ``SIGTERM`` without
+    waiting, and start the background escalation that sends ``SIGKILL`` after
+    ``_KILL_GRACE`` and then emits ``TASK_UPDATED``. True when the job was
+    running (including one whose stop is already in flight), False when it is
+    unknown or already gone."""
+    with lock:
+        if job.stopping:
+            if not _job_running(job):
+                return False
+            retry = True
+        elif not _job_running(job):
+            return False
+        else:
+            job.stopped = True
+            job.stop_done = threading.Event()
+            job.stopping = True
+            retry = False
+    # POSIX sends SIGTERM with a plain syscall; Windows runs taskkill, which
+    # blocks, so its whole stop runs on the escalation thread. A stop asked
+    # again while the escalation is in flight re-sends SIGTERM.
+    if not _WINDOWS:
+        _signal_group(job.proc.pid, signal.SIGTERM)
+    if retry:
+        return True
+
+    def escalate() -> None:
+        try:
+            if _WINDOWS:
+                _request_group_exit(job.proc.pid, job.proc)
+            _escalate_group(job.proc.pid, job.proc)
+            _await_job_reaped(job)
+            if job.on_escalated is not None:
+                job.on_escalated()
+        finally:
+            if job.stop_done is not None:
+                job.stop_done.set()
+
+    threading.Thread(target=escalate, daemon=True).start()
+    return True
+
+
+def _await_job_reaped(job: _Job) -> None:
+    """Wait briefly for ``job``'s process to be reaped so the event posted
+    after the escalation carries its exit code instead of ``running``."""
+    deadline = time.monotonic() + _KILL_GRACE
+    while _job_running(job) and time.monotonic() < deadline:
+        time.sleep(_KILL_POLL)
 
 
 def _start_job(command: str, cwd: Path) -> _Job:
@@ -1982,6 +2096,7 @@ class _TaskService:
         self._lock = threading.Lock()
         self._dir: Path | None = None
         self._emit = emit
+        self._spawning = 0
 
     def _info(self, job: _Job) -> TaskInfo:
         code = job.proc.poll()
@@ -2016,6 +2131,11 @@ class _TaskService:
         job.proc.wait()
         job.finished = time.monotonic()
         job.finished_wall = time.time()
+        with self._lock:
+            stop_done = job.stop_done if job.stopping else None
+        if stop_done is not None:
+            # A stop's escalation posts TASK_UPDATED before TASK_FINISHED.
+            stop_done.wait()
         self._emit_job(TASK_FINISHED, job)
 
     def start_job(self, command: str, cwd: Path, session: str = "") -> _Job:
@@ -2023,7 +2143,7 @@ class _TaskService:
             finished = [jid for jid, job in self._jobs.items() if not _job_running(job)]
             for jid in finished:
                 self._jobs.pop(jid, None)
-            if len(self._jobs) >= _JOBS_LIMIT:
+            if len(self._jobs) + self._spawning >= _JOBS_LIMIT:
                 raise ValueError(
                     f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
                 )
@@ -2031,6 +2151,10 @@ class _TaskService:
                 self._dir = Path(tempfile.mkdtemp(prefix="coco-jobs-"))
             job_id = uuid.uuid4().hex[:12]
             log_path = self._dir / f"{job_id}.log"
+            self._spawning += 1
+        # The spawn runs outside the lock so list/get/stop do not wait on it;
+        # the pending slot keeps the limit honest across concurrent starts.
+        try:
             with log_path.open("wb") as log:
                 proc = subprocess.Popen(
                     invocation(shell_name(), command, shell_executable()),
@@ -2039,19 +2163,26 @@ class _TaskService:
                     stderr=subprocess.STDOUT,
                     **_spawn_kwargs(),
                 )
-            job = _Job(
-                id=job_id,
-                proc=proc,
-                log=log_path,
-                command=command,
-                started=time.monotonic(),
-                cwd=str(cwd),
-                session=session,
-                started_wall=time.time(),
-            )
+        except BaseException:
+            with self._lock:
+                self._spawning -= 1
+            raise
+        job = _Job(
+            id=job_id,
+            proc=proc,
+            log=log_path,
+            command=command,
+            started=time.monotonic(),
+            cwd=str(cwd),
+            session=session,
+            started_wall=time.time(),
+            on_escalated=lambda: self._emit_job(TASK_UPDATED, job),
+        )
+        with self._lock:
+            self._spawning -= 1
             self._jobs[job_id] = job
-            thread = threading.Thread(target=self._wait, args=(job,), daemon=True)
-            job.thread = thread
+        thread = threading.Thread(target=self._wait, args=(job,), daemon=True)
+        job.thread = thread
         self._emit_job(TASK_STARTED, job)
         thread.start()
         return job
@@ -2093,16 +2224,15 @@ class _TaskService:
         return text
 
     def stop(self, task_id: str) -> bool:
+        """Signal a live task's group and return at once; a background thread
+        waits out ``_KILL_GRACE``, escalates to ``SIGKILL`` and posts
+        ``TASK_UPDATED``. Called on the runtime's event-loop thread, so no
+        part of it may block."""
         with self._lock:
             job = self._jobs.get(task_id)
         if job is None:
             return False
-        if not _job_running(job):
-            return False
-        job.stopped = True
-        _kill_group(job.proc.pid, job.proc)
-        self._emit_job(TASK_UPDATED, job)
-        return True
+        return _signal_job(job, self._lock)
 
     def status_text(self, job: _Job) -> str:
         return _task_status(job)
@@ -2130,7 +2260,7 @@ class _TaskService:
             self._dir = None
         for job in jobs:
             if _job_running(job):
-                _kill_group(job.proc.pid, job.proc)
+                await _kill_group_async(job.proc.pid, job.proc)
         for job in jobs:
             if job.thread is not None:
                 await anyio.to_thread.run_sync(job.thread.join, 5.0)
@@ -2414,7 +2544,7 @@ class RunCommand:
             # Kill the tree, reap it, and keep what the drains already hold:
             # the partial output is the most useful thing the result carries.
             timed_out = True
-            _kill_tree(proc)
+            await _kill_tree_async(proc)
             _forget_group(proc.pid)
             with anyio.move_on_after(1.0):
                 await proc.wait()
@@ -2556,7 +2686,7 @@ class Task:
         if self._tasks is not None:
             self._tasks.stop(task_id)
         else:
-            _kill_group(job.proc.pid, job.proc)
+            await _kill_group_async(job.proc.pid, job.proc)
         if job.thread is not None:
             await anyio.to_thread.run_sync(job.thread.join, 5.0)
         code = job.proc.poll()
@@ -3051,7 +3181,7 @@ class CodingTools(ToolPlugin):
             groups = list(_live_groups)
             _live_groups.clear()
         for pgid in groups:
-            _kill_group(pgid)
+            await _kill_group_async(pgid)
         if self._tasks is not None:
             await self._tasks.teardown()
         with _jobs_lock:
@@ -3061,7 +3191,7 @@ class CodingTools(ToolPlugin):
             _JOBS_DIR = None
         for job in jobs:
             if _job_running(job):
-                _kill_group(job.proc.pid, job.proc)
+                await _kill_group_async(job.proc.pid, job.proc)
         for job in jobs:
             if job.thread is not None:
                 await anyio.to_thread.run_sync(job.thread.join, 5.0)
