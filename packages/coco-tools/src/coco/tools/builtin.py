@@ -630,6 +630,39 @@ def _in_place(arg: str) -> bool:
     return arg.startswith("--in-place") or _INPLACE.fullmatch(arg) is not None
 
 
+def _copy_targets(rest: list[str]) -> tuple[str, list[str]] | None:
+    """The destination and sources of a ``cp``/``mv`` segment.
+
+    ``-t DIR``, ``--target-directory DIR`` and ``--target-directory=DIR``
+    name the destination directly and leave every other operand a source;
+    otherwise the last operand is the destination and the preceding ones
+    are sources. ``None`` when either side is missing."""
+    destination: str | None = None
+    sources: list[str] = []
+    index = 0
+    while index < len(rest):
+        arg = rest[index]
+        if arg in ("-t", "--target-directory"):
+            if index + 1 >= len(rest):
+                return None
+            destination = rest[index + 1]
+            index += 2
+        elif arg.startswith("--target-directory="):
+            destination = arg.partition("=")[2]
+            index += 1
+        else:
+            if not arg.startswith("-"):
+                sources.append(arg)
+            index += 1
+    if destination is not None:
+        if not destination:
+            return None
+        return (destination, sources) if sources else None
+    if len(sources) < 2:
+        return None
+    return sources[-1], sources[:-1]
+
+
 def _write_verdict(
     head: str, rest: list[str], operands: list[str], piped: bool, base: Path | None
 ) -> CommandVerdict | None:
@@ -657,11 +690,18 @@ def _write_verdict(
                 + ", ".join(operands)
             ),
         )
-    if head in ("cp", "mv") and len(operands) >= 2:
-        target = (base or Path.cwd()) / Path(operands[-1])
-        if target.is_dir():
-            target = target / Path(operands[-2]).name
-        if target.exists():
+    if head in ("cp", "mv"):
+        parsed = _copy_targets(rest)
+        if parsed is None:
+            return None
+        destination, sources = parsed
+        target = (base or Path.cwd()) / Path(destination)
+        targets = (
+            [target / Path(source).name for source in sources]
+            if target.is_dir()
+            else [target]
+        )
+        if any(candidate.exists() for candidate in targets):
             return CommandVerdict("deny", reason=_WRITE_GUIDANCE)
         return None
     if _PYTHON.fullmatch(head) and "-c" in rest:
@@ -707,7 +747,9 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     passing as a filter. ``piped`` marks a segment reading the previous
     one's output: a reader naming no file of its own is then a filter, not
     a read. ``cp``/``mv`` onto a path that does not exist creates it and
-    runs as written.
+    runs as written. Every source is checked against a directory destination,
+    including the ``-t DIR`` / ``--target-directory DIR`` /
+    ``--target-directory=DIR`` forms that name the destination directly.
     """
     word = _command_word(command)
     if _DIRECTORY_CHANGE.match(command) or _DIRECTORY_CHANGE.match(word):
