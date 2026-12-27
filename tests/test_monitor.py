@@ -416,15 +416,17 @@ def test_a_reply_with_tool_calls_is_never_a_give_up():
     )
 
 
-def test_clip_collapses_whitespace_and_counts_the_marker_inside_the_width():
-    """The monitor's clipping normalizes runs of whitespace before cutting,
-    and the cut keeps ``limit - len(marker)`` characters with the marker, so
-    the result never exceeds ``limit``."""
+def test_clip_collapses_whitespace_and_appends_the_marker_past_the_limit():
+    """The monitor's clipping collapses runs of whitespace and cuts to
+    ``limit`` characters, appending the marker on top of the limit (so a cut
+    is one character longer than the limit), unchanged from its original
+    budget behavior."""
     assert _clip("  a\n\tb   c  ", 20) == "a b c"
-    assert _clip("abcdefghij", 5) == "abcd…"
-    assert len(_clip("abcdefghij", 5)) == 5
-    assert _clip("a" * 6 + "   " + "b" * 6, 10) == "aaaaaa bb…"
-    assert _clip("abcdefghij", 1) == "…"
+    assert _clip("abcdefghij", 5) == "abcde…"
+    assert len(_clip("abcdefghij", 5)) == 6
+    assert _clip("a" * 6 + "   " + "b" * 6, 10) == "aaaaaa bbb…"
+    assert _clip("abcdefghij", 1) == "a…"
+    assert _clip("abcde", 5) == "abcde"
 
 
 def test_the_verdict_protocol_reads_the_first_line():

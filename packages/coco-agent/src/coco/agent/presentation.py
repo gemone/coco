@@ -589,8 +589,7 @@ def _a(label: str, *, tone: str = "neutral", key: str = "") -> ActionPresentatio
     return ActionPresentation(label=label, tone=tone, key=key)  # type: ignore[arg-type]
 
 
-#: The view declarations every front shares: kind -> (views...).
-COMMON_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
+_COMMON_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
     "Notice": (
         _v(
             "inline",
@@ -991,7 +990,12 @@ COMMON_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
 }
 
 
-COMMON_ACTIONS: dict[str, dict[str, ActionPresentation]] = {
+#: The view declarations every front shares: kind -> (views...). Read-only;
+#: each manifest wraps a fresh mapping proxy over it so no front mutates it.
+COMMON_VIEWS: Mapping[str, tuple[ViewSpec, ...]] = MappingProxyType(_COMMON_VIEWS)
+
+
+_COMMON_ACTIONS: dict[str, dict[str, ActionPresentation]] = {
     "Notice": {"dismiss": _a("dismiss")},
     "Approval": {
         "allow": _a("allow", tone="success", key="approve"),
@@ -1015,6 +1019,12 @@ COMMON_ACTIONS: dict[str, dict[str, ActionPresentation]] = {
     "Task": {"stop": _a("stop", tone="error")},
     "Turn": {"cancel": _a("cancel", tone="warning")},
 }
+
+#: The action declarations every front shares, immutable at both levels; each
+#: manifest wraps its own fresh mapping proxies so no front mutates this table.
+COMMON_ACTIONS: Mapping[str, Mapping[str, ActionPresentation]] = MappingProxyType(
+    {kind: MappingProxyType(table) for kind, table in _COMMON_ACTIONS.items()}
+)
 
 
 __all__ = [

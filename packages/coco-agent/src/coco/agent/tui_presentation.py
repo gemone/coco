@@ -29,7 +29,7 @@ def _v(name: str, surface: str, component: str, **config: Any) -> ViewSpec:
 
 
 #: The terminal front's extra views beyond the shared declarations.
-TUI_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
+_TUI_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
     "ToolCall": (
         _v(
             "inspector",
@@ -58,11 +58,13 @@ TUI_MANIFEST = PresentationManifest(
             **COMMON_VIEWS,
             **{
                 kind: COMMON_VIEWS.get(kind, ()) + views
-                for kind, views in TUI_VIEWS.items()
+                for kind, views in _TUI_VIEWS.items()
             },
         }
     ),
-    actions=COMMON_ACTIONS,
+    actions=MappingProxyType(
+        {kind: MappingProxyType(dict(table)) for kind, table in COMMON_ACTIONS.items()}
+    ),
 )
 
 __all__ = ["TUI_MANIFEST"]

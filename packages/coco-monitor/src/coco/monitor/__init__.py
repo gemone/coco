@@ -114,9 +114,21 @@ def _is_give_up(reply: Message) -> bool:
     return bool(_GIVE_UP.search(reply.text))
 
 
+#: The marker appended past the monitor's character budget on a cut.
+_CLIP_MARKER = "…"
+
+
 def _clip(text: str, limit: int) -> str:
-    """Whitespace collapsed, then cut to ``limit`` with the marker inside."""
-    return clip(" ".join(text.split()), limit)
+    """Whitespace collapsed, then cut past ``limit``: the marker appends on
+    top of the limit, so a cut keeps ``limit`` characters plus the marker.
+
+    ``clip`` counts the marker inside its width; asking for ``limit +
+    len(marker)`` gives exactly the kept ``limit`` characters and the marker.
+    """
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return clip(text, limit + len(_CLIP_MARKER), marker=_CLIP_MARKER)
 
 
 def _request(messages: Sequence[Message]) -> str:

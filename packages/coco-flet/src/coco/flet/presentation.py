@@ -18,7 +18,9 @@ from coco.agent.presentation import (
 
 FLET_MANIFEST = PresentationManifest(
     views=MappingProxyType(dict(COMMON_VIEWS)),
-    actions=COMMON_ACTIONS,
+    actions=MappingProxyType(
+        {kind: MappingProxyType(dict(table)) for kind, table in COMMON_ACTIONS.items()}
+    ),
 )
 
 __all__ = ["FLET_MANIFEST"]
