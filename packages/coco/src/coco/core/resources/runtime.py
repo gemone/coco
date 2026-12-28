@@ -215,6 +215,10 @@ class _WatchEntry:
     since: int
     cancelled: bool = False
     wrapper: _Watch | None = None
+    # Events handed to this watcher by replay at attach time. `_notify` skips
+    # them so a concurrent live notification does not deliver them twice; the
+    # values keep the events alive so their ids cannot be reused.
+    replayed: dict[int, ResourceEvent] = field(default_factory=dict)
 
 
 class _Watch:
@@ -453,11 +457,10 @@ class ResourceRuntime(ResourceApi):
                     if event.resource_version > since
                     and self._matches(event, kind=kind, namespace=namespace)
                 ]
+                entry.replayed = {id(event): event for event in replay}
         for event in sorted(replay, key=lambda item: item.resource_version):
-            with self._lock:
-                if entry.cancelled or event.resource_version <= entry.since:
-                    continue
-                entry.since = event.resource_version
+            if entry.cancelled:
+                break
             self._call_watcher(entry, event)
         return _Watch(self, entry)
 
@@ -1622,15 +1625,15 @@ class ResourceRuntime(ResourceApi):
                 for entry in self._watchers
                 if not entry.cancelled
                 and event.resource_version > entry.since
+                and id(event) not in entry.replayed
                 and self._matches(
                     event, kind=entry.kind, namespace=entry.namespace
                 )
             ]
         for entry in entries:
             with self._lock:
-                if entry.cancelled or event.resource_version <= entry.since:
+                if entry.cancelled or id(event) in entry.replayed:
                     continue
-                entry.since = event.resource_version
             self._call_watcher(entry, event)
 
     def _call_watcher(self, entry: _WatchEntry, event: ResourceEvent) -> None:

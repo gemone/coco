@@ -938,6 +938,42 @@ async def test_cross_runtime_conflict_and_data_version_synchronisation(tmp_path)
         await runtime_b.shutdown()
 
 
+async def test_concurrent_deletions_sharing_snapshot_version_reach_watchers(tmp_path):
+    path = tmp_path / "resources.db"
+    store_a = SQLiteStore(path)
+    store_b = SQLiteStore(path)
+    runtime_a, controllers_a = make_runtime(tmp_path, store=store_a)
+    runtime_b, controllers_b = make_runtime(tmp_path, store=store_b)
+    controllers_a["p/Doc"].status_fn = None
+    controllers_b["p/Doc"].status_fn = None
+    try:
+        assert (await create(runtime_a, "p/Doc", "one", {"title": "one"})).ok
+        assert (await create(runtime_a, "p/Doc", "two", {"title": "two"})).ok
+        rows, cursor = runtime_b.list("p/Doc")
+        assert [row.metadata.name for row in rows] == ["one", "two"]
+        assert cursor == 2
+        live: list[Any] = []
+        watch = runtime_b.watch(live.append, kind="p/Doc")
+        assert (await delete(runtime_a, "p/Doc", "one")).ok
+        assert (await delete(runtime_a, "p/Doc", "two")).ok
+        assert runtime_b.list("p/Doc")[0] == ()
+        assert sorted(
+            (event.op, event.resource.metadata.name, event.resource_version)
+            for event in live
+        ) == [("deleted", "one", 4), ("deleted", "two", 4)]
+        replay: list[Any] = []
+        replay_watch = runtime_b.watch(replay.append, kind="p/Doc", since=cursor)
+        assert sorted(
+            (event.op, event.resource.metadata.name, event.resource_version)
+            for event in replay
+        ) == [("deleted", "one", 4), ("deleted", "two", 4)]
+        watch.cancel()
+        replay_watch.cancel()
+    finally:
+        await runtime_a.shutdown()
+        await runtime_b.shutdown()
+
+
 async def test_cross_runtime_commit_during_list_cursor_read_is_not_skipped(tmp_path, monkeypatch):
     path = tmp_path / "resources.db"
     store_a = SQLiteStore(path)
