@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from coco.agent import keymap
 from coco.agent.bridge import Bridge
 from coco.agent.front import event_actions
 from coco.agent.loop import AgentLoop
@@ -27,7 +28,7 @@ from coco.api.resources import (
 )
 from coco.core.resources.definitions import builtin_definitions, load_plugin_resources
 from coco.sessions import SessionStore
-from textual.widgets import Static
+from textual.widgets import Static, TextArea
 
 pytestmark = pytest.mark.anyio
 
@@ -611,6 +612,102 @@ async def test_tui_accumulates_streamed_reasoning_in_one_folded_block(
         await pilot.pause()
         text = plain_text(app.query_one("#transcript", Static).content, width=200)
         assert text.count("Hello world") == 1
+
+
+async def test_overlay_keyboard_path_navigates_filters_activates_and_closes(tui_definitions):
+    """An open overlay takes focus, walks rows, filters on typed text,
+    activates the selected row and returns focus on escape."""
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge,
+        definitions=tui_definitions,
+        resources=_models(tui_definitions),
+        resource_version=2,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        assert app.focused is not None and app.focused.id == "prompt-editor"
+        app.open_kind_surface("Model")
+        await pilot.pause()
+        assert app.focused is not None and app.focused.id == "overlay"
+        assert app._overlay_selected == 0
+        await pilot.press("down")
+        await pilot.pause()
+        assert app._overlay_selected == 1
+        await pilot.press("up")
+        await pilot.pause()
+        assert app._overlay_selected == 0
+        await pilot.press(*"slow")
+        await pilot.pause()
+        assert app._overlay_filter == "slow"
+        assert [row.name for row in app.overlay_rows()] == ["local/slow"]
+        rendered = plain_text(app.query_one("#overlay-text", Static).content, width=100)
+        assert rendered.count("●") == 1
+        assert "● local / slow (echo-2)" in rendered
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._overlay is not None and app._overlay.view.component == "form"
+        assert app.focused is not None and app.focused.id != "prompt-editor"
+        await pilot.press(*"s1")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        pending = [value for kind, value in bridge._pending if kind == "resource"]
+        assert pending and pending[-1].action == "select"
+        assert pending[-1].name == "local/slow"
+        assert pending[-1].args == {"session": "s1"}
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app._overlay is None
+        assert app.focused is not None and app.focused.id == "prompt-editor"
+
+
+async def test_approval_keys_answer_a_pending_bar_but_type_into_the_prompt(tui_definitions):
+    """y answers a pending approval while the prompt editor is focused and is
+    ordinary prompt text when no approval bar is up."""
+    approval = _def(tui_definitions, "Approval")
+    pending_bar = _resource(
+        approval,
+        "a1",
+        namespace="s1",
+        spec={
+            "session": "s1",
+            "call": "c1",
+            "tool": "write_file",
+            "preview": "write a.py",
+            "facts": {"cwd": "/w", "read_only": False},
+            "question": "write a.py?",
+        },
+        status={"decision": "pending"},
+    )
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge,
+        definitions=tui_definitions,
+        resources=(pending_bar,),
+        resource_version=1,
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app.focused is not None and app.focused.id == "prompt-editor"
+        await pilot.press("y")
+        await pilot.pause()
+        pending = [value for kind, value in bridge._pending if kind == "resource"]
+        assert pending and pending[-1].action == "allow"
+        assert pending[-1].kind == approval.type
+        assert pending[-1].name == "a1"
+        assert app.query_one("#prompt-editor", TextArea).text == ""
+
+    quiet_bridge = Bridge()
+    quiet = ChatApp.configured(keymap.default_bindings())(
+        quiet_bridge, definitions=tui_definitions
+    )
+    async with quiet.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("y", "n", "a")
+        await pilot.pause()
+        assert quiet.query_one("#prompt-editor", TextArea).text == "yna"
+        assert not [value for kind, value in quiet_bridge._pending if kind == "resource"]
 
 
 async def test_tui_hides_inspector_until_opened_and_closes_overlays(tui_definitions):
