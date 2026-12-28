@@ -185,6 +185,37 @@ def test_an_error_result_is_a_failed_view():
     assert view.failed is True
 
 
+def test_option_like_command_names_are_refused():
+    assert _command_name("--help") == ""
+    assert _command_name("-h") == ""
+    assert _command_name("ls") == "ls"
+    assert _command_name("Get-ChildItem") == "Get-ChildItem"
+
+
+async def test_option_like_command_is_rejected_before_lookup(monkeypatch):
+    def unexpected_run(*_args, **_kwargs):
+        raise AssertionError("a command lookup must not run for an option-like name")
+
+    monkeypatch.setattr(shell_help.subprocess, "run", unexpected_run)
+
+    with pytest.raises(ValueError, match="one bare command name"):
+        await help_tool(Fetch(), pages="").run({"command": "--help"})
+
+
+def test_local_bash_passes_man_page_after_option_separator(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout="LS(1)  User Commands")
+
+    monkeypatch.setattr(shell_help.shutil, "which", lambda name: "/usr/bin/man")
+    monkeypatch.setattr(shell_help.subprocess, "run", fake_run)
+
+    assert _local_bash("bash", "ls") == "LS(1)  User Commands"
+    assert calls == [["man", "-P", "cat", "--", "ls"]]
+
+
 def test_a_bash_executable_is_recognised_by_its_stem(monkeypatch):
     """``bash.exe`` and a full path to it are bash itself, not only the bare
     POSIX name."""
