@@ -401,6 +401,18 @@ async def test_run_command_reports_the_exit_and_stdout(tmp_path, monkeypatch):
     assert flat(out) == f"exit 0 (in {tmp_path.resolve().as_posix()})\nstdout:\ncoco-tools\n"
 
 
+async def test_run_command_reads_stdin_as_eof(tmp_path, monkeypatch):
+    # The child gets the null device on stdin, never the agent's own: a
+    # command that reads stdin sees EOF at once instead of blocking on the
+    # operator's prompt channel (Ref #225).
+    monkeypatch.chdir(tmp_path)
+    out = await builtin.RunCommand().run(
+        {"command": "read -r line; echo \"got[$line]\"", "timeout": 5}
+    )
+    assert "timed out" not in out
+    assert flat(out) == f"exit 0 (in {tmp_path.resolve().as_posix()})\nstdout:\ngot[]\n"
+
+
 async def test_run_command_reports_a_nonzero_exit_as_data(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert await builtin.RunCommand().run({"command": "false"}) == f"exit 1 (in {tmp_path.resolve().as_posix()})"

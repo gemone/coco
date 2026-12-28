@@ -137,7 +137,11 @@ the tldr-pages repository; empty leaves only the machine's own help).
 
 `run_command` runs a foreground command against a timeout (default 60 s) and
 returns its exit code and output; a timeout kills the command's process tree
-and keeps the partial output. A process starts in its own group: POSIX sends
+and keeps the partial output. Every tool-started process (foreground, background
+and the shell-help helpers) runs with stdin on the null device, so a command
+that reads stdin gets EOF at once instead of the operator's prompt channel; a
+model that needs input feeds it through the command line, a pipe or a file.
+A process starts in its own group: POSIX sends
 `SIGTERM` to the group (`start_new_session` and `killpg`), waits up to 1 s for
 it to exit, then sends `SIGKILL` to whatever survives; Windows uses
 `CREATE_NEW_PROCESS_GROUP` and `taskkill /F /T /PID`, falling back to

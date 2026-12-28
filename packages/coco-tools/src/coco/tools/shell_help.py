@@ -161,6 +161,7 @@ def _local_bash(executable: str, name: str) -> str:
             done = subprocess.run(
                 [executable, "-c", f"help {name}"],
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -175,6 +176,7 @@ def _local_bash(executable: str, name: str) -> str:
             done = subprocess.run(
                 ["man", "-P", "cat", "--", name],
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -201,6 +203,7 @@ def _local_powershell(executable: str, name: str) -> str:
                 f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Help '{name}' -Full",
             ],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
