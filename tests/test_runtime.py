@@ -460,13 +460,15 @@ async def test_switching_plan_replaces_a_shared_plugin_when_its_config_changes()
     new_config = AppConfig(plugin_config={"Configured": {"label": "second"}})
     first = plan_from(discovered(Configured=Configured), config=old_config)
     second = plan_from(discovered(Configured=Configured), config=new_config)
-    async with assembly(first, config=old_config) as (_, asm):
+    async with assembly(first, config=old_config) as (ctx, asm):
         await asm.setup_all()
         first_instance = instances[0]
         assert first_instance.label == "first"
+        assert ctx.plugin_tables() == {"Configured": {"label": "first"}}
 
         assert await asm.switch_plan(second, new_config) == []
 
+        assert ctx.plugin_tables() == {"Configured": {"label": "second"}}
         assert teardowns == [first_instance]
         assert len(instances) == 2
         assert instances[1] is not first_instance

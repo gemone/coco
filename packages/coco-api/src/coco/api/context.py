@@ -255,6 +255,18 @@ class Context(Protocol):
         """
         ...
 
+    def plugin_tables(self) -> Mapping[str, Any]:
+        """The assembly's merged plugin tables, read-only.
+
+        The tables the plan validated: the profile file's carried sections,
+        the global sections, then the ``profiles.<name>`` overrides, merged one
+        level deep. Unlike ``config`` this is available outside plugin setup,
+        so drivers and projections read the same effective configuration a
+        plugin sees. ``reload`` and a profile switch refresh it with the rest
+        of the assembly snapshot. The mapping must not be mutated.
+        """
+        ...
+
     def secret(self, name: str) -> str | None:
         """Read a secret; plugins do not touch credential files or ``os.environ``.
 

@@ -990,6 +990,10 @@ def test_the_context_hands_out_the_plan_tables_not_the_config(coco_home):
 
     ctx = RealContext(plan=_plan(coco_home, "mine"), config=beside)
 
+    assert ctx.plugin_tables() == {"Declared": {"label": "override"}}
+    with pytest.raises(TypeError):
+        ctx.plugin_tables()["Declared"] = {}  # type: ignore[index]
+
     with ctx.installing("Declared"):
         assert ctx.config(Nudge) == Nudge(label="override")
 
@@ -1007,12 +1011,14 @@ def test_reload_merges_the_chain_again_before_swapping_it_in(coco_home):
     _profile(coco_home, "mine", "plugins: [Declared]\nDeclared:\n  label: second\n")
     (coco_home / "config.yaml").write_text("Declared:\n  no_progress_nudge: 2\n")
     ctx.reload()
+    assert ctx.plugin_tables()["Declared"] == {"label": "second", "no_progress_nudge": 2}
     with ctx.installing("Declared"):
         assert ctx.config(Nudge) == Nudge(no_progress_nudge=2, label="second"), "both files re-read"
 
     (coco_home / "config.yaml").write_text("Declared:\n  no_progress_nudge: 0\n")
     with pytest.raises(ConfigError):
         ctx.reload()
+    assert ctx.plugin_tables()["Declared"] == {"label": "second", "no_progress_nudge": 2}
     with ctx.installing("Declared"):
         assert ctx.config(Nudge) == Nudge(no_progress_nudge=2, label="second"), (
             "a failed reload keeps the old snapshot"
