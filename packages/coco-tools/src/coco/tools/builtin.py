@@ -76,7 +76,7 @@ from coco.tools.textfile import (
     encode_new,
     normalize_lf,
 )
-from coco.tools.views import ToolDisplaySpec, ToolDisplays
+from coco.tools.views import ToolDisplaySpec, ToolDisplays, _peel
 from coco.tools.web import WebFetchTool
 
 #: ``run_command`` head-clips each output stream to this many characters.
@@ -140,20 +140,15 @@ def _changed_file(
     if not isinstance(path, str) or not path:
         return None
     head, _, patch = result.partition("\n")
-    if not patch.strip():
-        if tool == "write_file" and head.startswith("created "):
-            lines = re.search(r"\((\d+) lines,", head)
-            return path, "created", int(lines[1]) if lines is not None else 0, 0
-        return None
-    added = sum(
-        1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
-    )
-    removed = sum(
-        1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---")
-    )
-    verb = "wrote" if tool == "write_file" else "edited"
     if tool == "write_file" and head.startswith("created "):
-        verb = "created"
+        lines = re.search(r"\((\d+) lines,", head)
+        return path, "created", int(lines[1]) if lines is not None else 0, 0
+    if not patch.strip():
+        return None
+    lines, _ = _peel(patch)
+    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    verb = "wrote" if tool == "write_file" else "edited"
     return path, verb, added, removed
 
 
