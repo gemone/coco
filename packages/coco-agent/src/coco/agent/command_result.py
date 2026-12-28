@@ -13,6 +13,7 @@ import re
 
 _EXIT_LINE = re.compile(r"^exit (-?\d+)(?: \(in .*\))?$")
 _TIMEOUT_CAP_NOTICE = re.compile(r"^\(timeout capped at [^)]*\)$")
+_TIMED_OUT_NOTE = re.compile(r"^\(timed out after [^)]*\)$")
 _OUTPUT_SECTIONS = ("stdout:", "stderr:")
 
 
@@ -28,9 +29,14 @@ def parse_exit_header(raw: str) -> tuple[int | None, str]:
     When the header carries no exit line the result is ``(None, raw)``.
     Otherwise the returned text is everything after the header's exit line,
     stripped: empty when the command produced no output, and the ``stdout:``
-    / ``stderr:`` sections (or a trailing note) when it did.
+    / ``stderr:`` sections when it did. A trailing ``(timed out after ...)``
+    note is envelope text, not output, and never reaches the caller.
     """
     lines = raw.splitlines()
+    # A timed-out command's trailing note is part of the envelope, not
+    # command output: strip it so a silent timeout reads as a failed exit.
+    if lines and _TIMED_OUT_NOTE.match(lines[-1]):
+        lines = lines[:-1]
     header_end = len(lines)
     for index, line in enumerate(lines):
         if line in _OUTPUT_SECTIONS:
