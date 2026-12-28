@@ -20,7 +20,6 @@ from typing import NoReturn
 import anyio
 import msgspec
 import typer
-from coco.agent.catalogue import CatalogueError, providers
 from coco.api.config import AppConfig, CoreConfig
 from coco.api.errors import RATE_LIMITED, ConfigError, CocoError, DiscoveryError, ProviderError
 from coco.core import discovery, registry, sections
@@ -28,6 +27,7 @@ from coco.core.config import load, plugin_tables
 from coco.core.credentials import load as load_credentials
 from coco.core.plan import plan_for
 from coco.core.paths import data_home, state_home
+from coco.core.provider_config import CatalogueError, providers
 from coco.core.resolve import names
 
 app = typer.Typer(
