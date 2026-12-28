@@ -448,13 +448,13 @@ def _anchor_from(line: Mapping[str, Any], length: int) -> int | None:
 
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
     """Each decodable line of the file, as objects: a line that does not parse,
-    or decodes to something other than an object, is skipped."""
+    does not decode, or decodes to something other than an object, is skipped."""
     try:
-        with path.open(encoding="utf-8") as fh:
+        with path.open("rb") as fh:
             for line in fh:
                 try:
-                    decoded = json.loads(line)
-                except json.JSONDecodeError:
+                    decoded = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if isinstance(decoded, dict):
                     yield decoded
@@ -909,7 +909,7 @@ class SessionStore(Plugin):
                 continue
             try:
                 info = self._summary(entry)
-            except (OSError, msgspec.ValidationError):
+            except (OSError, UnicodeDecodeError, msgspec.ValidationError):
                 continue
             if info is not None:
                 infos.append(info)
@@ -1050,7 +1050,7 @@ class SessionStore(Plugin):
         """
         try:
             fold = _fold(self._dir / f"{session_id}.jsonl", resolve_assets=True)
-        except (OSError, msgspec.ValidationError) as exc:
+        except (OSError, UnicodeDecodeError, msgspec.ValidationError) as exc:
             raise ValueError(f"session {session_id!r} is unreadable: {exc}") from None
         self._remember_title(session_id, fold.title)
         self._live_map[session_id] = _Live(messages=len(fold.messages), lines=fold.lines)

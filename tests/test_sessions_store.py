@@ -996,6 +996,49 @@ async def test_a_torn_tail_line_is_ignored(data_home):
     assert [m.content for m in again.messages] == [f"question {session.id}", "next"]
 
 
+async def test_a_line_torn_inside_a_utf8_character_is_skipped(data_home):
+    """A torn line that cuts a multi-byte UTF-8 character is skipped like any
+    other torn line: the valid messages before it still fold, the picker keeps
+    the other sessions, and landing a new turn on another session succeeds."""
+    store = await store_for()
+
+    damaged = Session(id="cli")
+    write_session(store, damaged)
+    damaged.append(Message.human("done ✓"))
+    store.turn_done(damaged)
+    path = store_dir(data_home) / f"{damaged.id}.jsonl"
+    torn = json.dumps(
+        {
+            "seq": 2,
+            "kind": "turn",
+            "updated": "2024-01-01 09:00:00",
+            "messages": [
+                {"role": "assistant", "provenance": "agent", "content": "done ✓"}
+            ],
+        },
+        ensure_ascii=False,
+    ).encode()
+    path.write_bytes(path.read_bytes() + torn[: torn.index(b"done ") + 5 + 2])
+
+    other = Session(id="cli")
+    write_session(store, other)
+
+    infos = store.list_sessions()
+    assert {i.id for i in infos} == {damaged.id, other.id}
+    loaded = store.load(damaged.id)
+    assert [m.content for m in loaded.messages] == [
+        f"question {damaged.id}",
+        "done ✓",
+    ]
+
+    other.append(Message.human("next"))
+    store.turn_done(other)
+    assert [m.content for m in store.load(other.id).messages] == [
+        f"question {other.id}",
+        "next",
+    ]
+
+
 async def test_a_failed_append_leaves_its_turn_for_the_next_landing(data_home, monkeypatch):
     """An append that fails leaves the cursor where it was: the file keeps the
     landings before it, and the next ``turn_done`` re-lands everything the
