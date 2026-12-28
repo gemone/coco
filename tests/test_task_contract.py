@@ -227,3 +227,42 @@ async def test_task_session_identity_follows_the_calling_session(tmp_path, monke
         info = service.get(task_id)
         assert info is not None
         assert info.session == "session-two"
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["service", "module"])
+async def test_finished_task_stays_readable_after_a_new_task_starts(
+    tmp_path, monkeypatch, bound
+):
+    """Starting a new background task keeps finished records readable through
+    ``task``; only the live-task cap refuses new jobs."""
+    monkeypatch.chdir(tmp_path)
+    service = builtin._TaskService() if bound else None
+    run_command = builtin.RunCommand(tasks=service) if bound else builtin.RunCommand()
+    task = builtin.Task(tasks=service) if bound else builtin.Task()
+    try:
+        out = await run_command.run({"command": "echo A-RESULT", "background": True})
+        first = out.split()[1]
+        deadline = time.monotonic() + 5
+        status = ""
+        while time.monotonic() < deadline:
+            status = await task.run({"action": "status", "id": first})
+            if status.startswith(f"task {first}: exited"):
+                break
+            await anyio.sleep(0.02)
+        assert status.startswith(f"task {first}: exited 0 after ")
+
+        out = await run_command.run({"command": "sleep 30", "background": True})
+        assert out.split()[1] != first
+
+        status = await task.run({"action": "status", "id": first})
+        assert status.startswith(f"task {first}: exited 0 after ")
+        assert "A-RESULT" in await task.run({"action": "logs", "id": first})
+
+        monkeypatch.setattr(builtin, "_JOBS_LIMIT", 1)
+        with pytest.raises(ValueError, match="too many background tasks"):
+            await run_command.run({"command": "true", "background": True})
+    finally:
+        if service is not None:
+            await service.teardown()
+        else:
+            await builtin.CodingTools().teardown()

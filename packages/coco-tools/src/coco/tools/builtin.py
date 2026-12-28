@@ -1883,9 +1883,13 @@ async def _kill_tree_async(proc: Any) -> None:
     await _kill_group_async(proc.pid, proc)
 
 
-#: How many background jobs the registry holds; one runaway turn must not fill
+#: How many background jobs may run at once; one runaway turn must not fill
 #: the process table.
 _JOBS_LIMIT = 64
+
+#: How many background job records a registry keeps in total, live and
+#: finished; past this, the oldest finished records are evicted.
+_JOBS_RETAINED = 512
 
 #: The per-process directory holding background job logs, created on first use
 #: and removed by ``CodingTools.teardown``.
@@ -1983,19 +1987,27 @@ def _await_job_reaped(job: _Job) -> None:
         time.sleep(_KILL_POLL)
 
 
+def _prune_finished(jobs: dict[str, _Job], limit: int) -> None:
+    """Evict the oldest finished records from ``jobs`` until it holds at most
+    ``limit`` entries; live jobs are never evicted. ``jobs`` is
+    insertion-ordered, so the oldest finished records come first."""
+    excess = len(jobs) - limit
+    if excess <= 0:
+        return
+    for jid in [jid for jid, job in jobs.items() if not _job_running(job)][:excess]:
+        jobs.pop(jid, None)
+
+
 def _start_job(command: str, cwd: Path) -> _Job:
     """Start ``command`` in its own session, its output going to a job log,
     in the directory the call declared.
 
-    The registry drops finished jobs before it refuses a new one: the cap
-    bounds live tasks, not a session's cumulative history.
+    The cap bounds live tasks; finished records stay readable until the
+    registry exceeds ``_JOBS_RETAINED``, which evicts the oldest finished ones.
     """
     global _JOBS_DIR
     with _jobs_lock:
-        finished = [jid for jid, job in _jobs.items() if not _job_running(job)]
-        for jid in finished:
-            _jobs.pop(jid, None)
-        if len(_jobs) >= _JOBS_LIMIT:
+        if sum(1 for job in _jobs.values() if _job_running(job)) >= _JOBS_LIMIT:
             raise ValueError(
                 f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
             )
@@ -2021,6 +2033,7 @@ def _start_job(command: str, cwd: Path) -> _Job:
         thread = threading.Thread(target=_wait_job, args=(job,), daemon=True)
         job.thread = thread
         _jobs[job_id] = job
+        _prune_finished(_jobs, _JOBS_RETAINED)
         thread.start()
     return job
 
@@ -2136,10 +2149,8 @@ class _TaskService:
 
     def start_job(self, command: str, cwd: Path, session: str = "") -> _Job:
         with self._lock:
-            finished = [jid for jid, job in self._jobs.items() if not _job_running(job)]
-            for jid in finished:
-                self._jobs.pop(jid, None)
-            if len(self._jobs) + self._spawning >= _JOBS_LIMIT:
+            live = sum(1 for job in self._jobs.values() if _job_running(job))
+            if live + self._spawning >= _JOBS_LIMIT:
                 raise ValueError(
                     f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
                 )
@@ -2177,6 +2188,7 @@ class _TaskService:
         with self._lock:
             self._spawning -= 1
             self._jobs[job_id] = job
+            _prune_finished(self._jobs, _JOBS_RETAINED)
         thread = threading.Thread(target=self._wait, args=(job,), daemon=True)
         job.thread = thread
         self._emit_job(TASK_STARTED, job)
