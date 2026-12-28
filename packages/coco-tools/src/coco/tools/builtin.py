@@ -1574,14 +1574,113 @@ def _edit_miss(text: str, old: str, path: Path) -> str:
     return f"old_string not found in {path}"
 
 
-class EditFile:
-    """``edit_file``: one exact occurrence replaced, uniqueness required.
+def _edit_entries(arguments: Mapping[str, Any]) -> list[tuple[str, str, bool]]:
+    """The ``edits`` array as normalized ``(old, new, replace_all)`` entries,
+    or a clear argument error for malformed entries, a conflict with the
+    legacy single-edit arguments, or an empty array."""
+    legacy = [name for name in ("old_string", "new_string") if name in arguments]
+    if legacy:
+        raise ValueError(
+            "edit_file takes either edits or old_string/new_string, not both; "
+            f"got edits with {', '.join(legacy)}"
+        )
+    if "replace_all" in arguments:
+        raise ValueError(
+            "edit_file cannot combine edits with top-level replace_all; "
+            "set replace_all on an entry instead"
+        )
+    raw = arguments["edits"]
+    if not isinstance(raw, list):
+        raise ValueError("edits must be an array of {old_string, new_string, replace_all?} objects")
+    if not raw:
+        raise ValueError("edits must not be empty; pass at least one {old_string, new_string} entry")
+    entries: list[tuple[str, str, bool]] = []
+    for index, entry in enumerate(raw):
+        where = f"edits[{index}]"
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{where} must be an object with old_string and new_string")
+        extra = [key for key in entry if key not in ("old_string", "new_string", "replace_all")]
+        if extra:
+            raise ValueError(
+                f"{where} does not take {', '.join(map(str, extra))}; "
+                "its entries are old_string, new_string and replace_all"
+            )
+        if "old_string" not in entry or "new_string" not in entry:
+            raise ValueError(f"{where} needs both old_string and new_string")
+        old = entry["old_string"]
+        new = entry["new_string"]
+        if not isinstance(old, str):
+            raise ValueError(f"{where}: old_string must be a string")
+        if not isinstance(new, str):
+            raise ValueError(f"{where}: new_string must be a string")
+        old = normalize_lf(old)
+        if not old:
+            raise ValueError(f"{where}: old_string must not be empty")
+        replace_all = entry.get("replace_all", False)
+        if not isinstance(replace_all, bool):
+            raise ValueError(f"{where}: replace_all must be a boolean")
+        entries.append((old, normalize_lf(new), replace_all))
+    return entries
 
+
+def _replace_edits(
+    before: str, entries: list[tuple[str, str, bool]], path: Path
+) -> str:
+    """``before`` with every entry applied in one pass, or the first failing
+    entry's error naming its index. Every entry matches ``before`` only; the
+    matched spans must not overlap, and the result is built from the
+    original offsets so one replacement never shifts another's match."""
+    occupied: list[tuple[int, int, int]] = []
+    replacements: list[tuple[int, int, str]] = []
+    for index, (old, new, replace_all) in enumerate(entries):
+        where = f"edits[{index}]"
+        starts: list[int] = []
+        cursor = 0
+        while (found := before.find(old, cursor)) != -1:
+            starts.append(found)
+            cursor = found + len(old)
+        if not starts:
+            raise ValueError(f"{where}: {_edit_miss(before, old, path)}")
+        if len(starts) > 1 and not replace_all:
+            raise ValueError(
+                f"{where}: old_string matches {len(starts)} times in {path} (lines "
+                f"{_match_lines(before, old)}); edit needs a unique match"
+            )
+        spans = [(start, start + len(old)) for start in starts]
+        for start, end in spans:
+            for other_start, other_end, owner in occupied:
+                if start < other_end and other_start < end:
+                    line = before.count("\n", 0, start) + 1
+                    raise ValueError(
+                        f"{where}: old_string overlaps edits[{owner}] in {path} (line {line})"
+                    )
+        occupied.extend((start, end, index) for start, end in spans)
+        replacements.extend((start, end, new) for start, end in spans)
+    replacements.sort()
+    parts: list[str] = []
+    cursor = 0
+    for start, end, new in replacements:
+        parts.append(before[cursor:start])
+        parts.append(new)
+        cursor = end
+    parts.append(before[cursor:])
+    return "".join(parts)
+
+
+class EditFile:
+    """``edit_file``: exact occurrences replaced, uniqueness required.
+
+    One ``old_string``/``new_string`` pair replaces one exact occurrence;
     ``replace_all`` trades the uniqueness rule for every occurrence, and the
-    result counts them. The result carries the file's digest footer and a
-    unified diff of the change. Same-path writes in one round are serialized:
-    the read, the match check and the write run under the path's lock, so
-    two edits to one file apply one after the other and both land. After the
+    result counts them. ``edits`` instead takes an ordered array of
+    ``{old_string, new_string, replace_all?}`` entries applied
+    all-or-nothing against the file as read: every entry must match the
+    original text exactly once (unless ``replace_all``), matched spans must
+    not overlap, and one failing entry refuses the whole call with the file
+    untouched. The result carries the file's digest footer and a unified
+    diff of the change. Same-path writes in one round are serialized: the
+    read, the match check and the write run under the path's lock, so two
+    edits to one file apply one after the other and both land. After the
     write, success or failure, the ``after_write`` hook observes it, and a
     note it returns joins the result.
     """
@@ -1592,6 +1691,14 @@ class EditFile:
             "Replace an exact occurrence of old_string in a file with "
             "new_string -- every occurrence with replace_all=true, which the "
             "result counts; without it old_string must occur exactly once. "
+            "Or pass edits, an array of {old_string, new_string, replace_all?} "
+            "entries for several regions of one file: every entry is matched "
+            "against the file as read and the call is all-or-nothing -- each "
+            "old_string must be non-empty and match exactly once unless "
+            "replace_all=true, the matches must not overlap, and any failing "
+            "entry refuses the whole call with the entry named and the file "
+            "unchanged; when all pass, every replacement lands in one write. "
+            "edits and old_string/new_string are mutually exclusive. "
             "old_string must match the file byte for byte, whitespace "
             "included: copy it from read_file's output; on a miss the error "
             "names the lines that match modulo whitespace, or the closest "
@@ -1622,8 +1729,38 @@ class EditFile:
                     "type": "boolean",
                     "description": "replace every occurrence of old_string instead of requiring exactly one",
                 },
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": (
+                        "several replacements for one file applied all-or-nothing "
+                        "against the file as read, in place of old_string/new_string; "
+                        "each entry's old_string must be non-empty and match the "
+                        "original exactly once unless replace_all=true, and matches "
+                        "must not overlap"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "exact text to replace, copied byte for byte from read_file's output",
+                            },
+                            "new_string": {
+                                "type": "string",
+                                "description": "replacement text; empty deletes old_string",
+                            },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "replace every occurrence of old_string in this entry",
+                            },
+                        },
+                        "required": ["old_string", "new_string"],
+                    },
+                },
             },
-            "required": ["path", "old_string", "new_string"],
+            "required": ["path"],
         }
         self.read_only = False
         self._notify = notify
@@ -1633,18 +1770,29 @@ class EditFile:
         root = self._root if self._root is not None else Path.cwd()
         path = root / _input_path(arguments["path"])
         shown = _display(path, root)
-        old = normalize_lf(arguments["old_string"])
-        if not old:
-            raise ValueError("old_string must not be empty")
-        new = normalize_lf(arguments["new_string"])
-        replace_all = arguments.get("replace_all", False)
-        if not isinstance(replace_all, bool):
-            raise ValueError("replace_all must be a boolean")
+        entries: list[tuple[str, str, bool]] | None = None
+        old = new = ""
+        replace_all = False
+        if "edits" in arguments:
+            entries = _edit_entries(arguments)
+        else:
+            if "old_string" not in arguments or "new_string" not in arguments:
+                raise ValueError(
+                    "edit_file needs either edits or both old_string and new_string"
+                )
+            old = normalize_lf(arguments["old_string"])
+            if not old:
+                raise ValueError("old_string must not be empty")
+            new = normalize_lf(arguments["new_string"])
+            replace_all = arguments.get("replace_all", False)
+            if not isinstance(replace_all, bool):
+                raise ValueError("replace_all must be a boolean")
 
         def apply() -> tuple[str, str, bytes, int, list[str]]:
             """Read, check and write under the path lock; answer the decoded
             text before, the decoded text after, the landed bytes, how many
-            occurrences moved and the after_write notes."""
+            occurrences moved (0 for an ``edits`` call) and the after_write
+            notes."""
             with _path_lock(path):
                 before = after = ""
                 count = 0
@@ -1655,15 +1803,18 @@ class EditFile:
                     decoded = decode(raw, shown=shown)
                     before = decoded.text
                     decoded.check_writable(shown=shown)
-                    count = before.count(old)
-                    if count == 0:
-                        raise ValueError(_edit_miss(before, old, path))
-                    if count > 1 and not replace_all:
-                        raise ValueError(
-                            f"old_string matches {count} times in {path} (lines "
-                            f"{_match_lines(before, old)}); edit needs a unique match"
-                        )
-                    after = before.replace(old, new)
+                    if entries is None:
+                        count = before.count(old)
+                        if count == 0:
+                            raise ValueError(_edit_miss(before, old, path))
+                        if count > 1 and not replace_all:
+                            raise ValueError(
+                                f"old_string matches {count} times in {path} (lines "
+                                f"{_match_lines(before, old)}); edit needs a unique match"
+                            )
+                        after = before.replace(old, new)
+                    else:
+                        after = _replace_edits(before, entries, path)
                     landed = decoded.encode(after, shown=shown)
                     atomic_write_bytes(_write_target(path), landed)
                 except Exception as exc:
@@ -1676,10 +1827,15 @@ class EditFile:
             return before, after, landed, count, notes
 
         before, after, landed, count, notes = await anyio.to_thread.run_sync(apply)
-        delta = f"{_lines(old)} -> {_lines(new)} lines"
-        head = f"edited {shown} ({delta})"
-        if replace_all:
-            head = f"edited {shown} ({count} replaced; {delta})"
+        if entries is not None:
+            old_lines = sum(_lines(old) for old, _, _ in entries)
+            new_lines = sum(_lines(new) for _, new, _ in entries)
+            head = f"edited {shown} ({old_lines} -> {new_lines} lines)"
+        else:
+            delta = f"{_lines(old)} -> {_lines(new)} lines"
+            head = f"edited {shown} ({delta})"
+            if replace_all:
+                head = f"edited {shown} ({count} replaced; {delta})"
         return _write_result(
             head, _unified(before, after, shown), after, landed, notes
         )
