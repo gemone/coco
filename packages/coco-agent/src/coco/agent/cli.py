@@ -40,7 +40,7 @@ from coco.api.models import Message, Session, estimate_prompt_tokens
 from coco.api.provider import Model
 from coco.cli import _fail
 from coco.core import discovery, registry
-from coco.core.config import load
+from coco.core.config import load, plugin_tables
 from coco.core.context import RealContext
 from coco.core.discovery import Discovered
 from coco.core.paths import config_file
@@ -332,8 +332,13 @@ async def _run(
     model = model or os.environ.get("COCO_MODEL") or None
     choice_override: ModelChoice | None = None
     if model:
+        profile_name = profile or config.core.profile
+        files = registry.profile_files(config)
+        carried = registry.profile(profile_name, files).carried
         try:
-            choice_override = catalogue.resolve(config.plugin_config, model)
+            choice_override = catalogue.resolve(
+                plugin_tables(config, carried, profile_name), model
+            )
         except (SelectionError, CatalogueError) as exc:
             raise CocoError(str(exc)) from exc
     plugins = _provider_plugins(config, profile)
@@ -601,7 +606,7 @@ async def _drive(
     elif session.model:
         # A conversation's own model wins over the global remembered default.
         try:
-            choice = catalogue.resolve(_context_config(ctx).plugin_config, session.model)
+            choice = catalogue.resolve(ctx.plugin_tables(), session.model)
         except SelectionError:
             console.report(
                 f"session model {session.model!r} cannot be resolved; run /model <provider>/<model>"
@@ -617,7 +622,7 @@ async def _drive(
         remembered = state.read_selection()
         if remembered is not None:
             try:
-                choice = catalogue.resolve(_context_config(ctx).plugin_config, remembered)
+                choice = catalogue.resolve(ctx.plugin_tables(), remembered)
             except SelectionError:
                 if not session.model:
                     _remember(console, None)
@@ -692,7 +697,7 @@ async def _drive(
                     continue
                 try:
                     ctx.reload()
-                    chosen = catalogue.resolve(_context_config(ctx).plugin_config, args)
+                    chosen = catalogue.resolve(ctx.plugin_tables(), args)
                 except SelectionError as exc:
                     console.report(f"({exc})")
                     continue
@@ -778,7 +783,7 @@ async def _drive(
                 if session.model:
                     try:
                         switched = catalogue.resolve(
-                            _context_config(ctx).plugin_config, session.model
+                            ctx.plugin_tables(), session.model
                         )
                     except SelectionError:
                         console.report(
@@ -899,7 +904,7 @@ async def _drive(
                 try:
                     ctx.reload()
                     refreshed = (
-                        None if selection is None else catalogue.resolve(_context_config(ctx).plugin_config, selection)
+                        None if selection is None else catalogue.resolve(ctx.plugin_tables(), selection)
                     )
                 except SelectionError:
                     console.report(
