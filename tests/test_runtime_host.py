@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -11,7 +12,7 @@ import anyio
 import pytest
 from coco.agent.runtime.front import RuntimeView
 from coco.agent.runtime.local import LocalRuntimeHost
-from coco.agent.runtime.process import ProcessRuntimeHost
+from coco.agent.runtime.process import ProcessRuntimeHost, ProcessRuntimePort
 from coco.api.assembly import AssemblyRequest, ProjectRef
 from coco.api.config import AppConfig
 from coco.api.resources import ResourceIntent
@@ -465,3 +466,60 @@ async def test_process_runtime_host_dispatches_every_frame(tmp_path, coco_home):
             assert f"echo: {message}" in str(reply)
     finally:
         await host.close()
+
+
+def test_list_resources_survives_concurrent_resource_events():
+    """Ref #219: listing resources while the reader thread mutates the map
+    must never raise RuntimeError or observe a torn state."""
+    import sys
+
+    from coco.api.front import RuntimeRef
+    from coco.api.resources import ObjectMeta, Resource, ResourceEvent
+
+    host = ProcessRuntimeHost(lambda ref, port: cast(RuntimeView, object()))
+    port = ProcessRuntimePort(
+        host,
+        RuntimeRef(runtime="r-race"),
+        None,
+        profile=None,
+        project=None,
+        config=None,
+        new=True,
+        resume=None,
+        resume_latest=False,
+    )
+
+    def writer(stop: threading.Event) -> None:
+        index = 0
+        while not stop.is_set():
+            resource = Resource(
+                kind="p/K",
+                metadata=ObjectMeta(
+                    namespace="", name=f"n{index % 2000}", resource_version=index
+                ),
+                spec={},
+                status={},
+            )
+            port._apply_resource_event(
+                ResourceEvent(
+                    op="added" if index % 7 else "deleted",
+                    resource=resource,
+                    resource_version=index,
+                )
+            )
+            index += 1
+
+    stop = threading.Event()
+    previous_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # force frequent reader/writer interleaving
+    thread = threading.Thread(target=writer, args=(stop,), daemon=True)
+    thread.start()
+    try:
+        for _ in range(500):
+            rows, version = port.list_resources()
+            assert isinstance(rows, tuple)
+            assert version >= 0
+    finally:
+        stop.set()
+        sys.setswitchinterval(previous_interval)
+        thread.join(timeout=5)

@@ -123,9 +123,14 @@ class ProcessRuntimePort:
     def list_resources(
         self, kind: str | None = None, namespace: str = "", since: int | None = None
     ) -> tuple[tuple[Resource, ...], int]:
+        # The reader thread mutates _resources while we list it; snapshot
+        # under the lock so callers always see a complete, stable state.
+        with self._lock:
+            resources = list(self._resources.values())
+            version = self._resource_version
         rows = [
             resource
-            for resource in self._resources.values()
+            for resource in resources
             if (kind is None or resource.kind == kind)
             and (not namespace or resource.metadata.namespace == namespace)
             and (
@@ -134,7 +139,7 @@ class ProcessRuntimePort:
             )
         ]
         rows.sort(key=lambda item: (item.kind, item.metadata.namespace, item.metadata.name))
-        return tuple(rows), self._resource_version
+        return tuple(rows), version
 
     def _begin_intent_call(self, intent: ResourceIntent) -> _RemoteCall:
         request_id = intent.request_id or uuid.uuid4().hex
@@ -264,13 +269,13 @@ class ProcessRuntimePort:
     def _apply_resource_event(self, event: ResourceEvent) -> None:
         resource = event.resource
         key = (resource.kind, resource.metadata.namespace, resource.metadata.name)
-        if event.op == "deleted":
-            self._resources.pop(key, None)
-        else:
-            self._resources[key] = resource
-        self._resource_version = max(self._resource_version, event.resource_version)
-        self._resource_events.append(event)
         with self._lock:
+            if event.op == "deleted":
+                self._resources.pop(key, None)
+            else:
+                self._resources[key] = resource
+            self._resource_version = max(self._resource_version, event.resource_version)
+            self._resource_events.append(event)
             handlers = list(self._resource_handlers)
             subscribers = list(self._subscribers)
         for handler in handlers:
@@ -390,20 +395,25 @@ class ProcessRuntimeHost:
             port._definitions = tuple(
                 wire.decode_definition(item) for item in frame.get("definitions", ())
             )
-            port._resource_version = max(
-                port._resource_version, int(frame.get("resource_version", 0))
-            )
+            with port._lock:
+                port._resource_version = max(
+                    port._resource_version, int(frame.get("resource_version", 0))
+                )
             return
         if kind == "resource_snapshot" and port is not None:
-            port._resources = {}
+            # Decode first, then swap the whole map under the lock so readers
+            # never observe the transient empty/partial refill.
+            decoded: dict[tuple[str, str, str], Resource] = {}
             for raw in frame.get("resources", ()):
                 resource = wire.decode_resource(raw)
-                port._resources[
+                decoded[
                     (resource.kind, resource.metadata.namespace, resource.metadata.name)
                 ] = resource
-            port._resource_version = max(
-                port._resource_version, int(frame.get("resource_version", 0))
-            )
+            with port._lock:
+                port._resources = decoded
+                port._resource_version = max(
+                    port._resource_version, int(frame.get("resource_version", 0))
+                )
             return
         if kind == "resource_event" and port is not None:
             try:
@@ -540,7 +550,8 @@ class _ProcessResources(ResourceApi):
         return None
 
     def get(self, kind: str, namespace: str, name: str) -> Resource | None:
-        return self._port._resources.get((kind, namespace, name))
+        with self._port._lock:
+            return self._port._resources.get((kind, namespace, name))
 
     def list(
         self, kind: str | None = None, namespace: str = "", since: int | None = None
@@ -568,7 +579,9 @@ class _ProcessResources(ResourceApi):
             handler(event)
 
         replayed = False
-        for event in list(self._port._resource_events):
+        with self._port._lock:
+            events = list(self._port._resource_events)
+        for event in events:
             if event.resource_version > since:
                 deliver(event)
                 replayed = True
@@ -584,12 +597,13 @@ class _ProcessResources(ResourceApi):
                         resource_version=resource.metadata.resource_version,
                     )
                 )
-        self._port._resource_handlers.append(deliver)
+        with self._port._lock:
+            self._port._resource_handlers.append(deliver)
         original_cancel = watch.cancel
 
         def cancel() -> None:
             original_cancel()
-            with contextlib.suppress(ValueError):
+            with self._port._lock, contextlib.suppress(ValueError):
                 self._port._resource_handlers.remove(deliver)
 
         watch.cancel = cancel
