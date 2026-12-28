@@ -368,7 +368,9 @@ the core never imports.
   artifact and every path the turn wrote gets its existence and byte size from
   Python's `Path.stat()` -- only a regular file counts as present, a directory
   is reported missing, and a failed stat stays unknown -- while the turn's
-  read-only tools supply only the content head; every step and
+  read-only tools supply only the content head (a reader whose schema declares
+  `force` is asked for the full text, so a file the turn already read comes
+  back as text instead of the repeat-read digest line); every step and
   acceptance check runs verbatim through the statically allowed command tool,
   and its exit code is read from the result header before the first
   `stdout:`/`stderr:` section -- an `exit` line printed in stdout never

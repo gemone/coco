@@ -739,6 +739,20 @@ def _review_clip(text: str, limit: int) -> str:
     return f"{text[:head]}\n…(clipped {len(text) - head - tail} chars)\n{text[-tail:]}"
 
 
+def _reader_arguments(reader: Tool, path: str) -> dict[str, Any]:
+    """The arguments the harness passes a reader for one path.
+
+    A reader whose schema declares ``force`` -- the shipped ``read_file``
+    does -- is asked for the full text: a repeat read of an unchanged file
+    the turn already read answers with a digest stub instead. A reader
+    without ``force`` in its schema is called with ``path`` alone.
+    """
+    properties = reader.parameters.get("properties")
+    if isinstance(properties, Mapping) and "force" in properties:
+        return {"path": path, "force": True}
+    return {"path": path}
+
+
 def _report_entry(value: Any, where: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{where} must be a mapping")
@@ -1845,8 +1859,9 @@ class PlanLoop(Plugin):
 
         A tool named ``read_file`` wins; otherwise any read-only tool whose
         schema declares a ``path`` is accepted. The reader is never the size
-        authority: its output may carry a digest, a clip note or a repeat-read
-        summary.
+        authority: its output may carry a digest or a clip note, and a
+        reader declaring ``force`` is asked for the full text so a repeat read
+        of an unchanged file is not a digest stub.
         """
         named = next((tool for tool in tools if tool.name == "read_file"), None)
         if named is not None:
@@ -1918,7 +1933,9 @@ class PlanLoop(Plugin):
         Existence and byte size come from Python's ``stat`` off the event
         loop, so measurement needs no shell and works on every platform; the
         reader supplies only the content head, because its text may carry a
-        digest line, a clip note or a repeat-read summary. A reader failure
+        digest line, a clip note or a repeat-read summary. The read asks for
+        the full text (``force``) when the reader's schema declares it, so a
+        file the turn already read still comes back as text. A reader failure
         is not evidence of a missing file: the stat measurement stands. A path
         ``stat`` cannot decide is ``exists=None`` -- the work log never claims
         a file is missing merely because it had no way to look.
@@ -1928,7 +1945,7 @@ class PlanLoop(Plugin):
         head = ""
         if reader is not None and exists is not False:
             try:
-                raw = str(await reader.run({"path": path}))
+                raw = str(await reader.run(_reader_arguments(reader, path)))
             except Exception:
                 pass
             else:
@@ -2197,9 +2214,12 @@ class PlanLoop(Plugin):
 
         The reviewer is not trusted to inspect on its own: the harness runs the
         same read-only tools first, one read per written path, and puts the
-        result in the prompt. Tool calls made here are evidence, not reviewer
-        attempts, so they do not spend ``review_tool_calls``. A read failure is
-        reported in place; the review continues.
+        result in the prompt. Each read asks for the full text (``force``) when
+        the reader's schema declares it, so a file the turn already read comes
+        back as text rather than a digest stub. Tool calls made here are
+        evidence, not reviewer attempts, so they do not spend
+        ``review_tool_calls``. A read failure is reported in place; the review
+        continues.
         """
         paths = self._written_paths(session, spec)
         if not paths:
@@ -2212,7 +2232,7 @@ class PlanLoop(Plugin):
         for path in paths:
             if reader is not None:
                 try:
-                    raw = str(await reader.run({"path": path}))
+                    raw = str(await reader.run(_reader_arguments(reader, path)))
                 except Exception as exc:
                     detail = f"(unreadable: {exc})"
                 else:
