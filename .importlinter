@@ -44,6 +44,14 @@ forbidden_modules =
     coco.cli
     coco.agent
 
+[importlinter:contract:cli-does-not-reach-the-application]
+name = cli never imports the application layer
+type = forbidden
+source_modules =
+    coco.cli
+forbidden_modules =
+    coco.agent
+
 [importlinter:contract:providers-depend-only-on-the-contract]
 name = provider packages and coco-tools depend only on coco-api
 type = forbidden

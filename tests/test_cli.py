@@ -6,6 +6,9 @@ starts and exits 0" -- is only true if the command does that.
 """
 
 import os
+import subprocess
+import sys
+import textwrap
 from typing import Annotated, Literal
 
 import msgspec
@@ -28,6 +31,30 @@ def _isolated_home(coco_home, monkeypatch):
     probe must not create directories in the developer's real home."""
     monkeypatch.setenv("COCO_STATE_HOME", str(coco_home / "state"))
     monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
+
+
+def test_cli_imports_without_coco_agent():
+    """The core distribution declares no coco-agent dependency: importing
+    ``coco.cli`` must succeed when ``coco.agent`` cannot be imported."""
+    script = textwrap.dedent(
+        """
+        import importlib.abc
+        import sys
+
+        class BlockAgent(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == "coco.agent" or fullname.startswith("coco.agent."):
+                    raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+                return None
+
+        sys.meta_path.insert(0, BlockAgent())
+        import coco.cli
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_ls_says_so_when_nothing_is_discovered(monkeypatch):
