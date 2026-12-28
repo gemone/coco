@@ -3569,6 +3569,41 @@ async def test_system_fragments_join_with_a_blank_line():
     assert set(spec.system.split("\n\n")) == {"BASE RULES", "EXTRA RULES"}
 
 
+class RootSpy(BaseSystem):
+    """A ``system_context`` contributor recording the ``root`` it is handed,
+    so a test can assert which tree the prompt was composed from."""
+
+    roots: ClassVar[list[Path]] = []
+
+    @hookimpl
+    def system_context(self, root, session):
+        RootSpy.roots.append(root)
+        return "BASE RULES"
+
+
+async def test_system_context_receives_the_session_root_not_the_assembly_root(
+    tmp_path, monkeypatch
+):
+    """A session whose ``cwd`` differs from the assembly root gets its project
+    guidance from ``session.cwd`` -- the same tree its tools and command rules
+    resolve against."""
+    project = tmp_path / "project"
+    launcher = tmp_path / "launcher"
+    project.mkdir()
+    launcher.mkdir()
+    monkeypatch.chdir(launcher)
+    RootSpy.roots = []
+
+    outcome = await scripted_turn(
+        Message.agent("done"),
+        system_plugins=(RootSpy,),
+        session_cwd=str(project),
+    )
+
+    assert outcome.failure is None
+    assert RootSpy.roots == [project.resolve()]
+
+
 async def test_a_declining_system_contributor_leaves_no_system_prompt():
     """``None`` contributes nothing; with only a decline the spec is the
     driver's, untouched."""
