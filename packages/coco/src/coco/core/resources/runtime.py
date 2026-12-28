@@ -215,6 +215,10 @@ class _WatchEntry:
     since: int
     cancelled: bool = False
     wrapper: _Watch | None = None
+    # Events handed to this watcher by replay at attach time. `_notify` skips
+    # them so a concurrent live notification does not deliver them twice; the
+    # values keep the events alive so their ids cannot be reused.
+    replayed: dict[int, ResourceEvent] = field(default_factory=dict)
 
 
 class _Watch:
@@ -322,6 +326,10 @@ class ResourceRuntime(ResourceApi):
         # history. A cursor below it is rebuilt from the live cache.
         self._history_floor = 0
         self._data_version = 0
+        # Version of the store snapshot the cache reflects: the version paired
+        # with the rows loaded into it, or the latest version committed by an
+        # in-process write. `list()` returns it so rows and cursor agree.
+        self._cache_version = 0
         self._quarantine_pending: list[Resource] = []
         self._reported_migration_errors: set[tuple[str, str, str, str]] = set()
         self._resynced = False
@@ -401,7 +409,7 @@ class ResourceRuntime(ResourceApi):
                     item.metadata.name,
                 )
             )
-            return tuple(rows), self._store.current_version()
+            return tuple(rows), self._cache_version
 
     def watch(
         self,
@@ -449,6 +457,7 @@ class ResourceRuntime(ResourceApi):
                     if event.resource_version > since
                     and self._matches(event, kind=kind, namespace=namespace)
                 ]
+                entry.replayed = {id(event): event for event in replay}
         for event in sorted(replay, key=lambda item: item.resource_version):
             if entry.cancelled:
                 break
@@ -1584,6 +1593,7 @@ class ResourceRuntime(ResourceApi):
 
     def _record_event(self, event: ResourceEvent) -> None:
         with self._lock:
+            self._cache_version = max(self._cache_version, event.resource_version)
             self._history.append(event)
             overflow = len(self._history) - constants.RESOURCE_HISTORY_LIMIT
             if overflow > 0:
@@ -1614,14 +1624,17 @@ class ResourceRuntime(ResourceApi):
                 entry
                 for entry in self._watchers
                 if not entry.cancelled
+                and event.resource_version > entry.since
+                and id(event) not in entry.replayed
                 and self._matches(
                     event, kind=entry.kind, namespace=entry.namespace
                 )
             ]
         for entry in entries:
-            self._call_watcher(entry, event)
             with self._lock:
-                entry.since = max(entry.since, event.resource_version)
+                if entry.cancelled or id(event) in entry.replayed:
+                    continue
+            self._call_watcher(entry, event)
 
     def _call_watcher(self, entry: _WatchEntry, event: ResourceEvent) -> None:
         with self._lock:
@@ -1719,7 +1732,12 @@ class ResourceRuntime(ResourceApi):
     def _reload_external_locked(self) -> list[ResourceEvent]:
         assert self._store is not None
         events: list[ResourceEvent] = []
-        current_version = self._store.current_version()
+        # Rows and version come from one read snapshot, so the cached rows and
+        # the version `list()` returns always describe the same store state.
+        all_rows, snapshot_version = self._store.list_rows()
+        by_target: dict[tuple[str, str], list[StoredRow]] = {}
+        for row in all_rows:
+            by_target.setdefault((row.kind, row.namespace), []).append(row)
         for definition in self._definitions.values():
             if not self._is_persisted(definition):
                 continue
@@ -1729,9 +1747,7 @@ class ResourceRuntime(ResourceApi):
             elif definition.scope == "session" and self._active_session:
                 namespaces.append(self._active_session)
             for namespace in namespaces:
-                rows, _ = self._store.list_rows(
-                    kind=definition.type, namespace=namespace
-                )
+                rows = by_target.get((definition.type, namespace), ())
                 desired: dict[ResourceKey, Resource] = {}
                 for row in rows:
                     validated = self._validate_row(row, definition)
@@ -1750,7 +1766,7 @@ class ResourceRuntime(ResourceApi):
                             ResourceEvent(
                                 op="deleted",
                                 resource=old,
-                                resource_version=current_version,
+                                resource_version=snapshot_version,
                             )
                         )
                 for key, resource in desired.items():
@@ -1779,6 +1795,7 @@ class ResourceRuntime(ResourceApi):
                                 resource_version=resource.metadata.resource_version,
                             )
                         )
+        self._cache_version = max(self._cache_version, snapshot_version)
         return events
 
     # --- startup, loading and validation -------------------------------------
@@ -1882,9 +1899,10 @@ class ResourceRuntime(ResourceApi):
         owner = self._definition_owner.get(definition.type, CORE_OWNER)
         loaded_resources = self._loaded_for_owner(owner)
         dirs = loaded_resources.migrations if loaded_resources is not None else ()
-        rows, _ = self._store.list_rows(
+        rows, version = self._store.list_rows(
             kind=definition.type, namespace=namespace
         )
+        self._cache_version = max(self._cache_version, version)
         up_groups: dict[str, list[StoredRow]] = {}
         down_groups: dict[str, list[StoredRow]] = {}
         for row in sorted(rows, key=lambda item: item.resource_version):
@@ -1958,7 +1976,7 @@ class ResourceRuntime(ResourceApi):
         ):
             return row
         try:
-            return self._store.update_row(
+            stored = self._store.update_row(
                 row.kind,
                 row.namespace,
                 row.name,
@@ -1978,6 +1996,8 @@ class ResourceRuntime(ResourceApi):
                 emit_error=True,
             )
             return None
+        self._cache_version = max(self._cache_version, stored.resource_version)
+        return stored
 
     def _migrate_group_locked(
         self,

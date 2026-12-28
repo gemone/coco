@@ -938,6 +938,97 @@ async def test_cross_runtime_conflict_and_data_version_synchronisation(tmp_path)
         await runtime_b.shutdown()
 
 
+async def test_concurrent_deletions_sharing_snapshot_version_reach_watchers(tmp_path):
+    path = tmp_path / "resources.db"
+    store_a = SQLiteStore(path)
+    store_b = SQLiteStore(path)
+    runtime_a, controllers_a = make_runtime(tmp_path, store=store_a)
+    runtime_b, controllers_b = make_runtime(tmp_path, store=store_b)
+    controllers_a["p/Doc"].status_fn = None
+    controllers_b["p/Doc"].status_fn = None
+    try:
+        assert (await create(runtime_a, "p/Doc", "one", {"title": "one"})).ok
+        assert (await create(runtime_a, "p/Doc", "two", {"title": "two"})).ok
+        rows, cursor = runtime_b.list("p/Doc")
+        assert [row.metadata.name for row in rows] == ["one", "two"]
+        assert cursor == 2
+        live: list[Any] = []
+        watch = runtime_b.watch(live.append, kind="p/Doc")
+        assert (await delete(runtime_a, "p/Doc", "one")).ok
+        assert (await delete(runtime_a, "p/Doc", "two")).ok
+        assert runtime_b.list("p/Doc")[0] == ()
+        assert sorted(
+            (event.op, event.resource.metadata.name, event.resource_version)
+            for event in live
+        ) == [("deleted", "one", 4), ("deleted", "two", 4)]
+        replay: list[Any] = []
+        replay_watch = runtime_b.watch(replay.append, kind="p/Doc", since=cursor)
+        assert sorted(
+            (event.op, event.resource.metadata.name, event.resource_version)
+            for event in replay
+        ) == [("deleted", "one", 4), ("deleted", "two", 4)]
+        watch.cancel()
+        replay_watch.cancel()
+    finally:
+        await runtime_a.shutdown()
+        await runtime_b.shutdown()
+
+
+async def test_cross_runtime_commit_during_list_cursor_read_is_not_skipped(tmp_path, monkeypatch):
+    path = tmp_path / "resources.db"
+    store_a = SQLiteStore(path)
+    store_b = SQLiteStore(path)
+    runtime_a, controllers_a = make_runtime(tmp_path, store=store_a)
+    runtime_b, controllers_b = make_runtime(tmp_path, store=store_b)
+    controllers_a["p/Doc"].status_fn = None
+    controllers_b["p/Doc"].status_fn = None
+    try:
+        assert (await create(runtime_a, "p/Doc", "first", {"title": "first"})).ok
+        runtime_b.definitions()  # start B with the first row loaded
+        assert (await create(runtime_a, "p/Doc", "trigger", {"title": "trigger"})).ok
+
+        # Commit through runtime A's store right after runtime B's cache sync,
+        # where the old list() read its cursor from the store.
+        original = runtime_b._reload_external_locked
+        fired = False
+
+        def reload_then_commit() -> list[Any]:
+            nonlocal fired
+            events = original()
+            if not fired:
+                fired = True
+                commit = runtime_a._commit_intent(
+                    ResourceIntent(
+                        op="create",
+                        kind="p/Doc",
+                        name="raced",
+                        spec={"title": "raced"},
+                        request_id="raced",
+                    )
+                )
+                assert commit is not None
+            return events
+
+        monkeypatch.setattr(runtime_b, "_reload_external_locked", reload_then_commit)
+        rows, cursor = runtime_b.list()
+        assert fired
+        assert [row.metadata.name for row in rows] == ["first", "trigger"]
+        assert cursor == max(row.metadata.resource_version for row in rows)
+        rows, _ = runtime_b.list(since=cursor)
+        assert [row.metadata.name for row in rows] == ["raced"]
+        events: list[Any] = []
+        watch = runtime_b.watch(events.append, since=cursor)
+        assert [
+            (event.op, event.resource.metadata.name)
+            for event in events
+        ] == [("added", "raced")]
+        assert events[0].resource_version == cursor + 1
+        watch.cancel()
+    finally:
+        await runtime_a.shutdown()
+        await runtime_b.shutdown()
+
+
 async def test_durable_cross_process_watch_polling(tmp_path, monkeypatch):
     monkeypatch.setattr(constants, "RESOURCE_POLL_INTERVAL", 0.01)
     path = tmp_path / "resources.db"

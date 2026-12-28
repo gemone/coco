@@ -473,6 +473,18 @@ class SQLiteStore(_BaseStore):
             else:
                 self._conn.execute("COMMIT")
 
+    @contextlib.contextmanager
+    def _read_tx(self) -> Iterator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+
     def _allocate_locked(self) -> int:
         row = self._conn.execute("SELECT next FROM versions WHERE id = 1").fetchone()
         value = int(row["next"])
@@ -532,7 +544,7 @@ class SQLiteStore(_BaseStore):
             clauses.append("resource_version > ?")
             params.append(since)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
+        with self._read_tx():
             cursor = self._conn.execute(
                 f"SELECT * FROM resources {where} ORDER BY kind, namespace, name",
                 params,
