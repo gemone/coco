@@ -77,21 +77,25 @@ class ToolsCommand:
 class ConfigCommand:
     """``/config``: the effective merged configuration snapshot.
 
-    The output is what the configuration files state -- ``core``, ``select``
-    and every plugin section verbatim; empty sections are omitted. Keys a
-    section omits are not filled from plugin defaults, so a plugin's built-in
-    default applies where its section is silent. Arguments are ignored: the
-    whole snapshot is always the answer.
+    The output is what the configuration files state -- ``core`` and ``select``
+    from the current app config, and the merged plugin tables of the assembly
+    verbatim; empty sections are omitted. Keys a section omits are not filled
+    from plugin defaults, so a plugin's built-in default applies where its
+    section is silent. Arguments are ignored: the whole snapshot is always the
+    answer.
     """
 
     name = "config"
     summary = "show the effective configuration"
 
     async def run(self, ctx: Context, arguments: str) -> str | None:
-        return _snapshot(load())
+        config = getattr(ctx, "app_config", None)
+        if config is None:
+            config = load()
+        return _snapshot(config, ctx.plugin_tables())
 
 
-def _snapshot(config: AppConfig) -> str:
+def _snapshot(config: AppConfig, tables: Mapping[str, Any]) -> str:
     """The merged config as indented YAML-ish text, empty sections omitted."""
     lines = ["core:", f"  profile: {config.core.profile}"]
     if config.select:
@@ -100,8 +104,8 @@ def _snapshot(config: AppConfig) -> str:
             f"  {capability}: {implementation}"
             for capability, implementation in config.select.items()
         )
-    if config.plugin_config:
-        for name, section in config.plugin_config.items():
+    if tables:
+        for name, section in tables.items():
             lines.extend(_field(name, section, 0))
     return "\n".join(lines)
 

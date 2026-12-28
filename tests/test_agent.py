@@ -717,20 +717,19 @@ def test_a_reload_failure_keeps_the_remembered_model_under_the_model_flag(coco_h
     state.yaml exactly as the user had it."""
     import typer
     from coco.agent import cli as agent_cli
+    from coco.core import config as core_config
     from coco.core.paths import config_file
 
     monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
     write_yaml(coco_home / "state.yaml", {"chat": {"model": "local/slow"}})
     config = model_config(("local", "fast", "echo", "wire-fast"))
     write_yaml(config_file(), config.plugin_config)
-    loads = {"n": 0}
 
-    def load_twice():
-        """The startup read sees the model; the /reload read does not."""
-        loads["n"] += 1
-        return config if loads["n"] == 1 else AppConfig()
+    def reload_load(*args: Any, **kwargs: Any) -> AppConfig:
+        """The /reload read sees an empty configuration."""
+        return AppConfig()
 
-    monkeypatch.setattr(agent_cli, "load", load_twice)
+    monkeypatch.setattr(core_config, "load", reload_load)
     chat_app = typer.Typer()
     register(chat_app)
 
@@ -1122,6 +1121,8 @@ async def test_config_renders_the_merged_snapshot(coco_home):
     """``/config`` prints the effective snapshot: the profile, the capability
     map and every plugin section, nested values indented verbatim."""
     from coco.agent.commands import ConfigCommand
+    from coco.core.context import RealContext
+    from coco.core.resolve import Plan
 
     write_yaml(
         coco_home / "config.yaml",
@@ -1132,8 +1133,18 @@ async def test_config_renders_the_merged_snapshot(coco_home):
             "compaction": {"keep_turns": 2},
         },
     )
+    config = load()
+    ctx = RealContext(
+        plan=Plan(
+            order=(),
+            selected={},
+            profile=config.core.profile,
+            plugin_config=config.plugin_config,
+        ),
+        config=config,
+    )
 
-    rendered = await ConfigCommand().run(real_ctx(), "")
+    rendered = await ConfigCommand().run(ctx, "")
 
     assert rendered == (
         "core:\n"
@@ -1285,10 +1296,9 @@ async def run_drive(
 ) -> None:
     """One drive over a recording console and an echo adapter.
 
-    ``config`` is what the drive's ``load()`` answers; ``more_configs``
-    scripts later answers in order (the drive reads the config again on
-    ``/model`` and ``/reload``), and an exception entry is raised. ``load``
-    is patched on ``cli`` because that is where the drive reads it. ``new``
+    ``config`` is the assembly's configuration; ``more_configs`` scripts what
+    subsequent configuration reloads read, in order (the drive reloads on
+    ``/model`` and ``/reload``), and an exception entry is raised. ``new``
     and ``resume`` are the CLI flags the drive receives, ``store`` joins the
     real ``SessionStore`` -- its directory relocated by the caller through
     ``COCO_DATA_HOME`` -- ``loop_plugin`` swaps the loop for one that fails,
@@ -1298,11 +1308,12 @@ async def run_drive(
     (``ListingChannel``, the line front).
     """
     from coco.agent import cli as agent_cli
+    from coco.core import config as core_config
 
-    answers = iter((config, *more_configs))
+    answers = iter(more_configs)
 
-    def scripted_load() -> AppConfig:
-        step = next(answers)
+    def scripted_load(*args: Any, **kwargs: Any) -> AppConfig:
+        step = next(answers, config)
         if isinstance(step, Exception):
             raise step
         return step
@@ -1315,6 +1326,7 @@ async def run_drive(
     RecordingChannel.history = []
     RecordingLoop.turns = []
     RecordingLoop.messages = []
+    monkeypatch.setattr(core_config, "load", scripted_load)
     monkeypatch.setattr(agent_cli, "load", scripted_load)
     found = {
         "console": entry("console", console),

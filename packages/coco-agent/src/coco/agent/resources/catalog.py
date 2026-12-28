@@ -56,6 +56,13 @@ def _load_config(ctx: Context) -> Any:
     return load() if root is None else load(root)
 
 
+def _reload(ctx: Context) -> None:
+    """Refresh the context's merged tables after a configuration write."""
+    reload = getattr(ctx, "reload", None)
+    if callable(reload):
+        reload()
+
+
 def _active_profile(config: Any) -> str:
     return str(getattr(config.core, "profile", "") or "")
 
@@ -90,9 +97,9 @@ def _emit(ctx: Context, kind: str, detail: Mapping[str, Any]) -> None:
         ctx.try_emit(Event(kind=kind, detail=dict(detail)))
 
 
-def _desired_models(config: Any) -> dict[str, dict[str, Any]] | None:
+def _desired_models(tables: Mapping[str, Any]) -> dict[str, dict[str, Any]] | None:
     try:
-        found = choices(config.plugin_config)
+        found = choices(tables)
     except (CatalogueError, CocoError):
         return None
     desired: dict[str, dict[str, Any]] = {}
@@ -111,10 +118,10 @@ def _desired_models(config: Any) -> dict[str, dict[str, Any]] | None:
 
 
 def _desired_providers(
-    ctx: Context, config: Any
+    ctx: Context, tables: Mapping[str, Any]
 ) -> dict[str, dict[str, Any]] | None:
     try:
-        found = providers(config.plugin_config)
+        found = providers(tables)
     except (CatalogueError, CocoError):
         return None
     root = _root(ctx)
@@ -244,8 +251,9 @@ class CatalogProjection:
             config = _load_config(ctx)
         except Exception:
             return
-        await self._diff_kind("Model", _desired_models(config))
-        await self._diff_kind("Provider", _desired_providers(ctx, config))
+        tables = ctx.plugin_tables()
+        await self._diff_kind("Model", _desired_models(tables))
+        await self._diff_kind("Provider", _desired_providers(ctx, tables))
         await self._diff_kind("Profile", _desired_profiles(config))
         await self._diff_kind("Command", _desired_commands(ctx))
 
@@ -361,13 +369,9 @@ class ModelController(_CatalogController):
             selection = f"{provider}/{name}"
         ctx = self.ctx
         try:
-            config = _load_config(ctx)
-        except Exception as exc:
-            raise ActionRejected(f"cannot read the model catalogue: {exc}") from None
-        try:
             from coco.agent.catalogue import resolve
 
-            resolve(config.plugin_config, selection)
+            resolve(ctx.plugin_tables(), selection)
         except (SelectionError, CatalogueError) as exc:
             raise ActionRejected(str(exc)) from None
         if action == "select":
@@ -395,6 +399,7 @@ class ModelController(_CatalogController):
             shown = set_effort(selection, level, root=_root(ctx))
         except (ValueError, CocoError, OSError) as exc:
             raise ActionRejected(str(exc)) from None
+        _reload(ctx)
         await self._catalog.sync()
         return ActionResult(
             result={"model": selection, "reasoning_effort": shown},
@@ -427,8 +432,7 @@ class ProviderController(_CatalogController):
                 raise ActionRejected("add-model needs a Provider target")
             provider = resource.metadata.name
             try:
-                config = _load_config(ctx)
-                current = {item.name for item in providers(config.plugin_config)}
+                current = {item.name for item in providers(ctx.plugin_tables())}
             except (CatalogueError, CocoError) as exc:
                 raise ActionRejected(str(exc)) from None
             if provider not in current:
@@ -501,6 +505,7 @@ class ProviderController(_CatalogController):
         except (CocoError, OSError) as exc:
             raise ActionRejected(f"cannot remember selection: {exc}") from None
         _emit(ctx, MODEL_SELECTED, {"selection": selection, "session": ""})
+        _reload(ctx)
         await self._catalog.sync()
         return ActionResult(
             result={"model": selection, "provider": provider, "name": name},

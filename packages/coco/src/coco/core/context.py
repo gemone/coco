@@ -11,12 +11,14 @@ then run its shutdown callbacks in reverse, and finally drop the capability name
 it provided.
 """
 
+import copy
 import inspect
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
 from contextlib import contextmanager
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypeVar, cast, overload
 
 import anyio
@@ -38,6 +40,12 @@ from coco.core.resolve import Plan, names
 
 T = TypeVar("T")
 SectionT = TypeVar("SectionT", bound=Section)
+
+
+def _frozen_tables(tables: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A read-only copy of a merged plugin table set: the top mapping refuses
+    assignment and nested values are detached from the plan/context's own."""
+    return MappingProxyType(copy.deepcopy(dict(tables)))
 
 
 class RealContext(Context):
@@ -73,6 +81,9 @@ class RealContext(Context):
             entry.key: getattr(entry.cls, "config_spec", None) for entry in plan.order
         }
         self._configs = sections.configs(plan.order, plan.plugin_config)
+        #: The merged plugin tables the plan was validated against, exposed
+        #: read-only outside setup and replaced on reload and profile switches.
+        self._plugin_tables: Mapping[str, Any] = _frozen_tables(plan.plugin_config)
 
         #: (capability, implementation name) -> (owner, object). The canonical
         #: map: the owner can never disagree with the capability it was
@@ -134,6 +145,10 @@ class RealContext(Context):
     def app_config(self) -> AppConfig:
         """The current configuration snapshot; runtime owns replacing it."""
         return self._app_config
+
+    def plugin_tables(self) -> Mapping[str, Any]:
+        """The assembly's merged plugin tables, read-only."""
+        return self._plugin_tables
 
     @overload
     def config(self) -> Mapping[str, Any]: ...
@@ -485,11 +500,11 @@ class RealContext(Context):
 
         app = load(self._plan.root if self._plan.project is not None else None)
         carried = registry.profile(self._plan.profile, registry.profile_files(app)).carried
-        converted = sections.configs(
-            self._plan.order, plugin_tables(app, carried, self._plan.profile)
-        )
+        tables = plugin_tables(app, carried, self._plan.profile)
+        converted = sections.configs(self._plan.order, tables)
         self._app_config = app
         self._configs = converted
+        self._plugin_tables = _frozen_tables(tables)
         self._secrets = None
         if self._resource_runtime is not None:
             self._resource_runtime.reload_sync()
@@ -507,6 +522,7 @@ class RealContext(Context):
             entry.key: getattr(entry.cls, "config_spec", None) for entry in plan.order
         }
         converted = sections.configs(plan.order, plan.plugin_config)
+        tables = _frozen_tables(plan.plugin_config)
         declared = {entry.key: set(entry.cls.provides) for entry in plan.order}
         stores = {
             entry.key: {slot.name: slot for slot in entry.cls.stores}
@@ -516,6 +532,7 @@ class RealContext(Context):
         self._app_config = config
         self._config_specs = config_specs
         self._configs = converted
+        self._plugin_tables = tables
         self._declared = declared
         self._stores = stores
         self._secrets = None

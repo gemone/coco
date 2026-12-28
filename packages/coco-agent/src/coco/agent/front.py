@@ -49,17 +49,15 @@ _RESOURCE_ACTION_KINDS = (
 
 
 def _catalogue(ctx: Context | None = None) -> tuple[Any, ...]:
-    """The configured model choices, read from the assembly's config root."""
-    root = None
-    if ctx is not None and getattr(ctx, "project", None) is not None:
-        root = getattr(ctx, "root", None)
-    config = load() if root is None else load(root)
-    return tuple(choices(config.plugin_config))
+    """The configured model choices: the assembly's merged plugin tables when a
+    context is given, the process configuration otherwise."""
+    tables = ctx.plugin_tables() if ctx is not None else load().plugin_config
+    return tuple(choices(tables))
 
 
 def _labels(ctx: Context | None = None) -> dict[str, str]:
-    """The catalogue's ribbon labels by selection id, read from configuration
-    now."""
+    """The catalogue's ribbon labels by selection id, read from the assembly's
+    merged tables now."""
     return {choice.selection: choice.label for choice in _catalogue(ctx)}
 
 

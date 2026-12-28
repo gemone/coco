@@ -20,7 +20,6 @@ from coco.agent.resources.catalog import (
 )
 from coco.api.assembly import PluginSource
 from coco.api.commands import CommandPlugin
-from coco.api.config import AppConfig
 from coco.api.context import Context
 from coco.api.hooks import hookimpl
 from coco.api.models import Event
@@ -35,6 +34,8 @@ from coco.api.resources import (
     ResourceIntent,
 )
 from coco.core.bus import EventBus
+from coco.core.config import load, plugin_tables
+from coco.core import registry
 from coco.core.paths import config_file
 from coco.core.resolve import solve
 from coco.core.resources.definitions import load_plugin_resources
@@ -264,6 +265,30 @@ def audit_plugin(seen: list[Event]) -> type[Plugin]:
     return Audit
 
 
+def _solved(
+    profile: str = TEST_PROFILE,
+    *,
+    found: Mapping[str, Any] | None = None,
+):
+    """The loaded config and the plan for ``profile`` with its merged tables."""
+    if found is None:
+        found = {
+            "extra-commands": entry("extra-commands", ExtraCommands),
+            "resource-front": entry("resource-front", ResourceFrontMarker),
+            "agent-loop": entry("agent-loop", AgentLoop),
+        }
+    app = load()
+    carried = registry.profile(profile, registry.profile_files(app)).carried
+    plan = solve(
+        list(found),
+        found,
+        app,
+        profile,
+        plugin_config=plugin_tables(app, carried, profile),
+    )
+    return plan, app
+
+
 async def _catalog_assembly(
     *,
     extra: tuple[tuple[str, type], ...] = (),
@@ -275,8 +300,7 @@ async def _catalog_assembly(
         "agent-loop": entry("agent-loop", AgentLoop),
         **{key: entry(key, cls) for key, cls in extra},
     }
-    app = AppConfig()
-    plan = solve(list(found), found, app, TEST_PROFILE)
+    plan, app = _solved(found=found)
     return plan, app, bus
 
 
@@ -346,17 +370,16 @@ async def test_catalog_resources_project_config_and_commands(homes):
 
 async def test_model_select_and_set_effort_write_state_and_config(homes):
     write_provider_config()
-    plan, app, _ = await _catalog_assembly()
     bus = EventBus()
     seen: list[Event] = []
-    found = {
-        "extra-commands": entry("extra-commands", ExtraCommands),
-        "resource-front": entry("resource-front", ResourceFrontMarker),
-        "agent-loop": entry("agent-loop", AgentLoop),
-        "audit": entry("audit", audit_plugin(seen)),
-    }
-    app = AppConfig()
-    plan = solve(list(found), found, app, TEST_PROFILE)
+    plan, app = _solved(
+        found={
+            "extra-commands": entry("extra-commands", ExtraCommands),
+            "resource-front": entry("resource-front", ResourceFrontMarker),
+            "agent-loop": entry("agent-loop", AgentLoop),
+            "audit": entry("audit", audit_plugin(seen)),
+        }
+    )
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
         await asm.setup_all()
         model = await wait_until(
@@ -591,17 +614,16 @@ async def test_provider_add_model_and_add_provider_write_config(homes):
 
 
 async def test_profile_select_updates_current_and_config(homes):
-    plan, app, _ = await _catalog_assembly()
     bus = EventBus()
     seen: list[Event] = []
-    found = {
-        "extra-commands": entry("extra-commands", ExtraCommands),
-        "resource-front": entry("resource-front", ResourceFrontMarker),
-        "agent-loop": entry("agent-loop", AgentLoop),
-        "audit": entry("audit", audit_plugin(seen)),
-    }
-    app = AppConfig()
-    plan = solve(list(found), found, app, TEST_PROFILE)
+    plan, app = _solved(
+        found={
+            "extra-commands": entry("extra-commands", ExtraCommands),
+            "resource-front": entry("resource-front", ResourceFrontMarker),
+            "agent-loop": entry("agent-loop", AgentLoop),
+            "audit": entry("audit", audit_plugin(seen)),
+        }
+    )
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
         await asm.setup_all()
         profiles = await wait_until(
@@ -653,17 +675,16 @@ async def test_profile_select_updates_current_and_config(homes):
 
 
 async def test_command_invoke_runs_plugin_and_forwards_runtime_commands(homes):
-    plan, app, _ = await _catalog_assembly()
     bus = EventBus()
     seen: list[Event] = []
-    found = {
-        "extra-commands": entry("extra-commands", ExtraCommands),
-        "resource-front": entry("resource-front", ResourceFrontMarker),
-        "agent-loop": entry("agent-loop", AgentLoop),
-        "audit": entry("audit", audit_plugin(seen)),
-    }
-    app = AppConfig()
-    plan = solve(list(found), found, app, TEST_PROFILE)
+    plan, app = _solved(
+        found={
+            "extra-commands": entry("extra-commands", ExtraCommands),
+            "resource-front": entry("resource-front", ResourceFrontMarker),
+            "agent-loop": entry("agent-loop", AgentLoop),
+            "audit": entry("audit", audit_plugin(seen)),
+        }
+    )
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
         await asm.setup_all()
         commands = await wait_until(
@@ -786,3 +807,62 @@ async def test_reload_rebuilds_catalog_keeping_unchanged_instances_and_cursors(h
             }
             == {"local/fast"}
         )
+
+
+async def test_carried_and_overridden_tables_project_from_the_merged_tables(homes):
+    """A profile file's carried provider table and a ``profiles.<name>``
+    override are merged into the assembly's tables: the catalog projects the
+    carried provider and the catalogue resolves its selection."""
+    from coco.agent.catalogue import resolve
+    from coco.agent.commands import ConfigCommand
+
+    (homes / "config" / "profiles").mkdir()
+    (homes / "config" / "profiles" / "mine.yaml").write_text(
+        "plugins: [agent-loop]\n"
+        "provider:\n"
+        "  carried:\n"
+        "    type: echo\n"
+        "    model: {c1: {id: c1}}\n"
+    )
+    write_yaml(
+        homes / "config" / "config.yaml",
+        {
+            "core": {"profile": "mine"},
+            "provider": {"base": {"type": "echo", "model": {"b1": {"id": "b1"}}}},
+            "profiles": {"mine": {"agent-loop": {"max_rounds": 3}}},
+        },
+    )
+    plan, app = _solved(
+        "mine",
+        found={
+            "resource-front": entry("resource-front", ResourceFrontMarker),
+            "agent-loop": entry("agent-loop", AgentLoop),
+        },
+    )
+    merged = plan.plugin_config
+    assert set(merged["provider"]) == {"base", "carried"}
+    assert resolve(merged, "carried/c1").spec.id == "c1"
+    assert merged["agent-loop"] == {"max_rounds": 3}
+
+    async with assembly(plan, bus=EventBus(), config=app) as (ctx, asm):
+        await asm.setup_all()
+        assert ctx.plugin_tables()["agent-loop"] == {"max_rounds": 3}
+        await wait_until(
+            lambda: {
+                resource.metadata.name
+                for resource in ctx.list_resources("agent-loop/Model")[0]
+            }
+            >= {"base/b1", "carried/c1"}
+            or None
+        )
+        providers = {
+            resource.metadata.name
+            for resource in ctx.list_resources("agent-loop/Provider")[0]
+        }
+        assert providers == {"base", "carried"}
+
+        rendered = await ConfigCommand().run(ctx, "")
+        assert rendered is not None
+        assert "  profile: mine" in rendered
+        assert "carried:" in rendered
+        assert "agent-loop:" in rendered and "max_rounds: 3" in rendered

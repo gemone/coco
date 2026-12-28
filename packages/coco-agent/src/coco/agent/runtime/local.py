@@ -39,7 +39,8 @@ from coco.api.resources import (
     ResourceWatch,
 )
 from coco.api.assembly import PluginSource
-from coco.core.config import load
+from coco.core import registry
+from coco.core.config import load, plugin_tables
 from coco.runtime.app import run_session
 
 
@@ -269,8 +270,16 @@ class LocalRuntimeHost:
         runtime_id = request.runtime_id or f"runtime-{uuid.uuid4().hex[:8]}"
         choice_override = None
         if model:
+            files = (
+                registry.profile_files(config)
+                if request.profile_files is None
+                else request.profile_files
+            )
+            carried = registry.profile(profile, files).carried
             try:
-                choice_override = model_catalogue.resolve(config.plugin_config, model)
+                choice_override = model_catalogue.resolve(
+                    plugin_tables(config, carried, profile), model
+                )
             except (model_catalogue.SelectionError, model_catalogue.CatalogueError) as exc:
                 raise CocoError(str(exc)) from exc
         ref = RuntimeRef(

@@ -357,7 +357,7 @@ core:
 
 Profile 是数据：一列插件名加上它携带的配置节。它**从不 import 插件类**，所以分不出内置与第三方，两者也就没有差别。哪个实现被选用不是 Profile 的决定——`select` 映射在配置层。列表顺序也是 Profile 的决定：依赖合法时，插件按列表顺序 setup（`coco explain` 显示的 order 就是它）。
 
-Profile 文件用 `plugins` 键列出插件名，其余每个顶层键都是一份携带节——该装配最低的配置层（值必须是映射，否则 `ConfigError` 点名 profile 与键）。每个插件实际读到的表按层级合出，低到高：struct 字段默认 < profile 携带节 < config.yaml 全局节 < `profiles.<name>` 独有覆盖，覆盖只在运行那个 profile 时生效。`profiles:` 是核心节，住 config.yaml；覆盖里的插件键必须是该 profile 装的插件，`profiles:` 下的每个名字必须能解析到已注册的 profile，两者都在规划期具名报错。合并由 `plugin_tables` 一次完成，产物随 `Plan.plugin_config` 分发——`RealContext` 的构造与 reload、驱动与 `explain` 的 SET 标注读的是同一张表。携带节与全局节走同一套声明校验，谁设的都一样拦。
+Profile 文件用 `plugins` 键列出插件名，其余每个顶层键都是一份携带节——该装配最低的配置层（值必须是映射，否则 `ConfigError` 点名 profile 与键）。每个插件实际读到的表按层级合出，低到高：struct 字段默认 < profile 携带节 < config.yaml 全局节 < `profiles.<name>` 独有覆盖，覆盖只在运行那个 profile 时生效。`profiles:` 是核心节，住 config.yaml；覆盖里的插件键必须是该 profile 装的插件，`profiles:` 下的每个名字必须能解析到已注册的 profile，两者都在规划期具名报错。合并由 `plugin_tables` 一次完成，产物随 `Plan.plugin_config` 分发——`RealContext` 的构造与 reload、`ctx.plugin_tables()`（模型目录、前端标签、驱动解析与 `/config`）与 `explain` 的 SET 标注读的是同一张表。携带节与全局节走同一套声明校验，谁设的都一样拦。
 
 插件可以显式声明 `exclusive_profiles`（类属性，与 `provides` 同列）把自己绑到指定的 profile 名单：名单外的 profile 装配它，规划期即失败，点名插件与两个 profile——`plugin 'x' is exclusive to profile 'code'; profile 'agent' cannot install it`（名单有多个名字时用复数）。声明非元组是 `ContractViolation`。`registry.profile(name)` 读整份文件（`ProfileDefinition(plugins, carried)`），`plugin_names` 保持只取清单的旧路径。
 
@@ -434,7 +434,7 @@ UI 的消费模型一致：UI 用自己的呈现清单从普通资源字段本�
 
 `state.yaml` 与 `config.yaml` 同目录，`chat.model` 记住上次选择：启动时仍能解析就恢复；选择已不存在则清除并打开菜单；目录无法解析时报错并保留状态。`keymap.yaml` 也在此目录：按动作名覆盖终端前端的键位，未知动作与非法值在启动时报告并忽略，文件缺失即默认值。
 
-`/config` 渲染生效的合并配置快照：`core`（profile）、`select`（能力到实现的映射）与每个 `plugin_config` 节逐项列出，空节省略。显示的是配置文件所述的值；某节省略的键由插件的默认值生效。参数被忽略，总是输出整份快照。
+`/config` 渲染生效的合并配置快照：`core`（profile）与 `select`（能力到实现的映射）取自当前 app config，插件节取自装配的合并 `ctx.plugin_tables()`，逐项列出，空节省略。显示的是配置文件所述的值；某节省略的键由插件的默认值生效。参数被忽略，总是输出整份快照。
 
 `/model <provider>/<model>` 与 `/reload` 都先调用 `RealContext.reload()`：重读配置并丢弃凭据缓存，装配与求解结果保留。`/reload` 后当前选择仍能解析就继续使用；选择已不存在则清除；目录无法解析则报告错误并保留选择与状态。会话、记录与装配在切换前后延续。
 
