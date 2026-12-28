@@ -10,7 +10,7 @@ async, which is compatible: pluggy gathers the objects, the loop awaits
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
 from coco.api.context import Context
@@ -86,17 +86,22 @@ class ToolGuidanceSpec:
     """Extension point: tool plugins say how their tools are meant to be used.
 
     The loop collects every implementation's lines and appends them to the
-    turn's system prompt under one ``# tool guidance`` heading. Guidance lives
-    with the tool that owns it, so a plugin can explain how its calls should be
-    composed without editing the base prompt or another plugin's files.
-    ``session`` is the conversation the turn is for and ``spec`` the resolved
-    model it will run with, so the guidance may follow the session and the
-    model exactly as the contributed tools do. Implementations declare only
-    the parameters they use; callers always pass both.
+    turn's system prompt under one ``# tool guidance`` heading, omitted when no
+    line survives. Guidance lives with the tool that owns it, so a plugin can
+    explain how its calls should be composed without editing the base prompt or
+    another plugin's files. ``session`` is the conversation the turn is for and
+    ``spec`` the resolved model it will run with, so the guidance may follow
+    the session and the model exactly as the contributed tools do. ``tools`` is
+    the effective tool names after the profile's ``tools_exclude`` filter, so a
+    contributor can leave out lines naming tools the model cannot call.
+    Implementations declare only the parameters they use; callers always pass
+    all three.
     """
 
     @hookspec
-    def tool_guidance(self, session: Session, spec: ModelSpec) -> Iterable[str]:
+    def tool_guidance(
+        self, session: Session, spec: ModelSpec, tools: Collection[str]
+    ) -> Iterable[str]:
         # Return this plugin's guidance lines. Synchronous; called per turn.
         ...
 

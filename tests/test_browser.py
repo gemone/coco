@@ -103,7 +103,9 @@ async def test_the_plugin_contributes_one_read_only_browser_tool():
         }
         guidance = [
             line
-            for batch in ctx.hook.tool_guidance(session=SESSION, spec=SPEC)
+            for batch in ctx.hook.tool_guidance(
+                session=SESSION, spec=SPEC, tools=frozenset({"browser"})
+            )
             for line in batch
         ]
 
@@ -118,6 +120,23 @@ async def test_the_plugin_contributes_one_read_only_browser_tool():
     assert len(guidance) == 2
     assert "eval" in guidance[0]
     assert "console" in guidance[1]
+
+
+async def test_the_plugin_gives_no_guidance_when_the_browser_tool_is_excluded():
+    """The effective toolset has no ``browser``, so the guidance naming it is
+    left out."""
+    async with assembly(plan_of(Browser), config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+
+        guidance = [
+            line
+            for batch in ctx.hook.tool_guidance(
+                session=SESSION, spec=SPEC, tools=frozenset()
+            )
+            for line in batch
+        ]
+
+    assert guidance == []
 
 
 async def test_an_unknown_action_is_refused_before_any_browser_starts():

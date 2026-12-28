@@ -25,7 +25,7 @@ import sys
 import threading
 from collections import deque
 from contextlib import suppress
-from collections.abc import Coroutine, Iterable, Mapping
+from collections.abc import Collection, Coroutine, Iterable, Mapping
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -555,8 +555,9 @@ class Browser(ToolPlugin):
         return () if self._tool is None else (self._tool,)
 
     @hookimpl
-    def tool_guidance(self) -> Iterable[str]:
-        return _GUIDANCE
+    def tool_guidance(self, tools: Collection[str]) -> Iterable[str]:
+        """The guidance lines, or none when the browser tool is excluded."""
+        return _GUIDANCE if "browser" in tools else ()
 
     async def teardown(self) -> None:
         if self._tool is not None:

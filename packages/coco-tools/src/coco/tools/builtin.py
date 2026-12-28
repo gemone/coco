@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -2982,6 +2982,25 @@ class Grep:
         return "\n".join([*lines, *notes])
 
 
+#: One guidance line per built-in tool; ``CodingTools.tool_guidance`` emits
+#: only the lines whose tool is in the effective toolset.
+_TOOL_GUIDANCE: Mapping[str, str] = {
+    "read_file": "Use read_file to inspect files instead of cat/head/tail in run_command.",
+    "glob": "Use glob to find files and list directories instead of ls/find in run_command.",
+    "grep": "Use grep to search file contents instead of grep/rg in run_command.",
+    "write_file": (
+        "Use write_file for changes, and compose file content inside the "
+        "write_file call. Do not draft the whole file in your reasoning: the "
+        "thinking text is not the deliverable, and it spends the output "
+        "budget the tool call needs."
+    ),
+    "edit_file": (
+        "Use edit_file for changes. For a long file, write the skeleton first "
+        "and extend it with edit_file; after the one verification pass, stop."
+    ),
+    "run_command": "Use run_command only for what no dedicated tool does.",
+}
+
 class CodingTools(ToolPlugin):
     """Provides the built-in toolset through the tools extension point.
 
@@ -3110,18 +3129,13 @@ class CodingTools(ToolPlugin):
         return _command_policy(command, cwd)
 
     @hookimpl
-    def tool_guidance(self) -> tuple[str, ...]:
-        """How the built-in tools are meant to be used, appended to the prompt."""
-        return (
-            "Act through the dedicated tools: read_file/glob/grep for inspection, "
-            "write_file/edit_file for changes, and run_command only for what no "
-            "tool does.",
-            "Compose file content inside the write_file or edit_file call. Do not "
-            "draft the whole file in your reasoning: the thinking text is not the "
-            "deliverable, and it spends the output budget the tool call needs.",
-            "For a long file, write the skeleton first and extend it with "
-            "edit_file; after the one verification pass, stop.",
-        )
+    def tool_guidance(self, tools: Collection[str]) -> tuple[str, ...]:
+        """How the built-in tools present in ``tools`` are meant to be used.
+
+        One line per owned tool, so an excluded tool's line is dropped while
+        the lines for the remaining tools stay.
+        """
+        return tuple(line for name, line in _TOOL_GUIDANCE.items() if name in tools)
 
     @hookimpl
     def tools(self, session: Session) -> Iterable[Tool]:
