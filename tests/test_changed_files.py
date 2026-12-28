@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+import pytest
 from coco.api.hooks import RoundCall
 from coco.api.models import Session, ToolCall
-from coco.tools.builtin import CodingTools
+from coco.tools.builtin import CodingTools, WriteFile
+
+pytestmark = pytest.mark.anyio
 
 
 def executed(name: str, arguments: str, result: str) -> RoundCall:
@@ -89,3 +92,17 @@ def test_a_created_file_without_a_patch_still_reaches_the_model() -> None:
         [executed("write_file", '{"path": "new.py"}', "created new.py (3 lines, 20 bytes)")],
     )
     assert note is not None and "new.py (created, +3 -0)" in note
+
+
+async def test_a_created_file_with_a_digest_footer_reports_its_lines(tmp_path) -> None:
+    """A real write_file creation ends with the digest footer: its line count
+    comes from the head line, not from the footer read as a patch."""
+    result = await WriteFile(root=tmp_path).run(
+        {"path": "a.py", "content": "one\ntwo\nthree\n"}
+    )
+    note = CodingTools().turn_notes(
+        Session(id="s-5"),
+        cast(Any, None),
+        [executed("write_file", '{"path": "a.py"}', result)],
+    )
+    assert note is not None and "a.py (created, +3 -0)" in note
