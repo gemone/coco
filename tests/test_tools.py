@@ -1879,6 +1879,42 @@ def test_the_command_policy_reads_every_write_redirect_spelling(tmp_path, monkey
     assert verdict.reason == "shell file writes are intercepted: use write_file on f"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "head f.txt > out.txt",
+        "head f.txt >> out.txt",
+        "ls > out.txt",
+        "grep x f.txt > out.txt",
+        "tail -n 5 f.txt > out.txt",
+        "sed -n '1,2p' f.txt > out.txt",
+        "awk '1' f.txt > out.txt",
+    ],
+)
+def test_the_command_policy_refuses_a_served_read_with_a_write_redirect(command):
+    """A reader the policy serves (``head``, ``tail``, ``ls``, ``grep``,
+    ``sed -n``, ``awk``) with a write redirect is refused with ``write_file``
+    named, like ``cat``'s: the serve bypasses the shell, so the target would
+    silently never be written. An exempt-only target stays the shell's, and
+    a read without the redirect still serves."""
+    verdict = builtin._command_policy(command)
+    assert verdict is not None and verdict.action == "deny", command
+    assert verdict.reason == "shell file writes are intercepted: use write_file on out.txt", command
+    head_verdict = builtin._command_policy("head f.txt")
+    ls_verdict = builtin._command_policy("ls")
+    assert head_verdict is not None and head_verdict.action == "serve"
+    assert ls_verdict is not None and ls_verdict.action == "serve"
+
+
+def test_the_command_policy_leaves_a_served_read_with_an_exempt_redirect_to_the_shell():
+    """The exempt prefixes keep their meaning under a served reader: the
+    shell runs the line and writes the target, and a reader the policy does
+    not serve (a plain ``sed`` transform) keeps the redirect as the shell's
+    business."""
+    assert builtin._command_policy("head f.txt > /tmp/out.txt") is None
+    assert builtin._command_policy("sed 's/x/y/' f.txt > out.txt") is None
+
+
 def test_the_command_policy_serves_a_read_with_its_stream_moved_along():
     """The other side of the stream redirect: a read that only silences its
     stderr is still the read, served plain -- and piped into a filter, the

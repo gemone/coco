@@ -6,8 +6,11 @@ the same lifecycle. ``event_line`` is the shared shape; ``EventRecorder`` is the
 shared file, so a change to how an event lands on disk lands for both.
 """
 
+import contextlib
 import json
+import os
 import pathlib
+import stat
 from datetime import UTC, datetime
 from typing import TextIO
 
@@ -54,13 +57,30 @@ class EventRecorder:
         propagates, because a recorder that silently writes nowhere is worse
         than a loud misconfiguration. Reopening after ``close`` raises: the
         lifecycle is one-way, so a straggling write cannot resurrect the file.
+
+        Events carry conversation content, so the file is private: it is
+        created with mode 0600 regardless of the umask, and an existing file
+        with wider bits is tightened best-effort, without failing the open.
         """
         if self._closed:
             raise RuntimeError("cannot reopen a closed event recorder")
         if self._out is not None:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._out = self._path.open("a", encoding="utf-8", newline="\n")
+        flags = (
+            os.O_WRONLY
+            | os.O_APPEND
+            | os.O_CREAT
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(self._path, flags, 0o600)
+        if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+            with contextlib.suppress(OSError):
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:
+                    self._path.chmod(0o600)
+        self._out = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
 
     def write(self, event: Event) -> None:
         """Append one event as one JSON line and flush it.

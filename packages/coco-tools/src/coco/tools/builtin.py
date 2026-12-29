@@ -752,7 +752,10 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     temp directory (resolved first) is denied with ``write_file`` named;
     behind any other command the redirect is the shell's business and the
     head is judged on what is left -- ``sed -i … 2>/dev/null`` is still an
-    edit. A read -- ``cat``, ``head``,
+    edit. A reader the policy serves keeps no write redirect either: the
+    serve bypasses the shell, so the segment is refused like the redirect
+    writers' -- ``head f.txt > out.txt`` names ``write_file`` instead of
+    silently dropping the write. A read -- ``cat``, ``head``,
     ``tail``, ``sed -n``, ``awk``, ``nl``, ``ls``, ``grep`` over one file,
     ``curl`` of a URL -- is served by the dedicated tool, an absolute or
     ``~``-relative operand aside. A write -- ``sed -i``, ``tee``,
@@ -798,6 +801,18 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     if piped and not operands:
         return None
     plain = not any(operand.startswith(("/", "~")) for operand in operands)
+    if targets and (
+        head in _READERS
+        or (head == "sed" and plain and rest[:1] == ["-n"] and len(rest) == 3)
+    ):
+        # A served read must not carry a write redirect: the serve bypasses
+        # the shell, so the target would silently never be written. The
+        # segment is refused like ``cat``'s redirect; an exempt-only target
+        # stays the shell's, as for the redirect writers above.
+        written = next((target for target in targets if not _exempt(target)), None)
+        if written is None:
+            return None
+        return _write_denied(written)
     if not plain and head in _READERS:
         # The file tools resolve against the working tree: the serve would
         # read elsewhere or fail -- the shell runs the command as written.

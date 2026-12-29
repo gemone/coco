@@ -483,6 +483,32 @@ def test_a_quote_inside_a_substitution_does_not_swallow_the_chain() -> None:
     command = 'echo "$(printf "%s" "\'")" ; rm -rf /'
     assert [s.text for s in segments(command)] == ['echo "$(printf "%s" "\'")"', "rm -rf /"]
     assert _subcommands(command) == ['echo "$(printf "%s" "\'")"', "rm -rf /"]
+    assert blanked(command) == "echo  $(printf         )  ; rm -rf /"
+
+
+def test_a_quoted_substitution_body_stays_visible_to_segments() -> None:
+    """A ``$(...)`` body inside double quotes is read the way an unquoted
+    body is: its separators cut the line, so the inner command is a segment
+    of its own and the plain quoted text around it stays text."""
+    assert [s.text for s in segments('echo "$(echo ok && rm -rf /tmp/x)"')] == [
+        'echo "$(echo ok',
+        'rm -rf /tmp/x)"',
+    ]
+    assert [s.text for s in segments("echo $(echo ok && rm -rf /tmp/x)")] == [
+        "echo $(echo ok",
+        "rm -rf /tmp/x)",
+    ]
+    assert segments('echo "a && b"') == (Segment('echo "a && b"'),)
+    assert segments('echo "a $(echo b)"') == (Segment('echo "a $(echo b)"'),)
+
+
+def test_a_quote_inside_a_backtick_substitution_does_not_swallow_the_chain() -> None:
+    """A backtick substitution inside double quotes is its own context: a
+    quote inside it neither closes the surrounding double-quoted span nor
+    opens an outer one, so the ``;`` after the span still cuts the line."""
+    command = 'echo "`echo "\'"`" ; rm -rf /'
+    assert [s.text for s in segments(command)] == ['echo "`echo "\'"`"', "rm -rf /"]
+    assert _subcommands(command) == ['echo "`echo "\'"`"', "rm -rf /"]
     assert blanked(command) == "echo " + " " * (len(command) - len("echo ") - len(" ; rm -rf /")) + " ; rm -rf /"
 
 
