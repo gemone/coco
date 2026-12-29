@@ -558,3 +558,59 @@ def test_list_resources_survives_concurrent_resource_events():
         stop.set()
         sys.setswitchinterval(previous_interval)
         thread.join(timeout=5)
+
+
+def test_resource_event_history_stays_bounded():
+    """Ref #109: the client-side resource event mirror keeps only the newest
+    RESOURCE_HISTORY_LIMIT events; a cursor below the retained floor expires
+    while a cursor inside the window still replays the retained events."""
+    from coco.api.errors import ResourceCursorExpired
+    from coco.api.front import RuntimeRef
+    from coco.api.resources import ObjectMeta, Resource, ResourceEvent
+    from coco.core.constants import RESOURCE_HISTORY_LIMIT
+
+    host = ProcessRuntimeHost(lambda ref, port: cast(RuntimeView, object()))
+    port = ProcessRuntimePort(
+        host,
+        RuntimeRef(runtime="r-bound"),
+        None,
+        profile=None,
+        project=None,
+        config=None,
+        new=True,
+        resume=None,
+        resume_latest=False,
+    )
+
+    total = RESOURCE_HISTORY_LIMIT + 20
+    for version in range(1, total + 1):
+        resource = Resource(
+            kind="p/K",
+            metadata=ObjectMeta(
+                namespace="", name=f"n{version}", resource_version=version
+            ),
+            spec={},
+            status={},
+        )
+        port._apply_resource_event(
+            ResourceEvent(
+                op="added", resource=resource, resource_version=version
+            )
+        )
+
+    assert len(port._resource_events) == RESOURCE_HISTORY_LIMIT
+    assert port._resource_floor == total - RESOURCE_HISTORY_LIMIT
+
+    api = port.resources
+    assert api is not None
+
+    # A cursor older than the retained window expires.
+    with pytest.raises(ResourceCursorExpired):
+        api.watch(lambda event: None, since=1)
+
+    # A cursor inside the window still replays the retained events.
+    seen: list[Any] = []
+    api.watch(seen.append, since=total - RESOURCE_HISTORY_LIMIT)
+    assert [event.resource_version for event in seen] == list(
+        range(total - RESOURCE_HISTORY_LIMIT + 1, total + 1)
+    )

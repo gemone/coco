@@ -24,7 +24,7 @@ from coco.agent.runtime import wire
 from coco.agent.runtime.local import LocalRuntimePort
 from coco.api.assembly import AssemblyRequest, ProjectRef
 from coco.api.config import AppConfig
-from coco.api.errors import CocoError
+from coco.api.errors import CocoError, ResourceCursorExpired
 from coco.api.front import (
     ApprovalDecision,
     FrontEvent,
@@ -43,6 +43,7 @@ from coco.api.resources import (
     ResourceWatch,
 )
 from coco.agent.runtime.front import RuntimeView
+from coco.core.constants import RESOURCE_HISTORY_LIMIT
 
 
 class ProcessRuntimePort:
@@ -85,6 +86,7 @@ class ProcessRuntimePort:
         self._resources: dict[tuple[str, str, str], Resource] = {}
         self._resource_version = 0
         self._resource_events: list[ResourceEvent] = []
+        self._resource_floor = 0
         self._resource_handlers: list[Callable[[ResourceEvent], None]] = []
         self._intent_waiters: dict[str, _RemoteCall] = {}
 
@@ -276,6 +278,16 @@ class ProcessRuntimePort:
                 self._resources[key] = resource
             self._resource_version = max(self._resource_version, event.resource_version)
             self._resource_events.append(event)
+            # Mirror the server's retention: keep only the newest window so a
+            # long-lived front cannot grow the client history without bound.
+            overflow = len(self._resource_events) - RESOURCE_HISTORY_LIMIT
+            if overflow > 0:
+                dropped = self._resource_events[:overflow]
+                del self._resource_events[:overflow]
+                self._resource_floor = max(
+                    self._resource_floor,
+                    max(item.resource_version for item in dropped),
+                )
             handlers = list(self._resource_handlers)
             subscribers = list(self._subscribers)
         for handler in handlers:
@@ -308,6 +320,9 @@ class ProcessRuntimePort:
     def _closed_frame(self) -> None:
         if self._state != "failed":
             self._state = "stopped"
+        with self._lock:
+            self._resource_events.clear()
+            self._resource_floor = 0
         self._closed.set()
 
 
@@ -582,6 +597,12 @@ class _ProcessResources(ResourceApi):
 
         replayed = False
         with self._port._lock:
+            if since > 0 and since < self._port._resource_floor:
+                raise ResourceCursorExpired(
+                    f"watch cursor {since} predates retained resource history "
+                    f"(floor {self._port._resource_floor}); re-list the resource "
+                    "snapshot and resume from its version"
+                )
             events = list(self._port._resource_events)
         for event in events:
             if event.resource_version > since:
