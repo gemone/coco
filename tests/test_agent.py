@@ -5400,6 +5400,64 @@ async def test_an_ask_verdict_with_no_gate_attached_refuses_the_call():
     )
     assert WriteTool.ran_with == []
     assert outcome.failure is None
+
+
+async def test_an_always_on_the_review_escalation_is_remembered_for_the_rest_of_the_run():
+    """An ``always`` on the auto-review escalation feeds the loop's ``_always``
+    memory like the normal gate does: the next call to the same tool runs
+    without a second operator prompt, for the rest of the run."""
+    from coco.agent.resources import _PendingApproval
+
+    Reviewer.calls = []
+    Reviewer.verdict = ToolVerdict("ask", "suspicious path")
+    Reviewer.failure = None
+    ScriptedModel.script = [
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(id="t1", name="write_thing", arguments='{"x": 1}'),
+                ToolCall(id="t2", name="write_thing", arguments='{"x": 2}'),
+            ),
+        ),
+        Message.agent("done"),
+    ]
+    WriteTool.ran_with = []
+    found = {
+        "agent-loop": entry("agent-loop", AgentLoop),
+        "thing-tools": entry("thing-tools", ThingTools),
+        "tool-review": entry("tool-review", Reviewer),
+    }
+    app = AppConfig(plugin_config={"agent-loop": {}})
+    plan = solve(list(found), found, app, "p")
+    session = Session(id="t", cwd="")
+    session.append(Message.human("hi"))
+    bus = EventBus()
+    asked: list[tuple[str, str, str]] = []
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(Loop)
+        projection = cast(Any, loop)._projection
+
+        async def fake_request(ctx_, session_, call_, question_, *, read_only):
+            asked.append((call_.id, call_.name, question_))
+            pending = _PendingApproval(
+                session=session_.id, name=call_.id, call=call_.id, tool=call_.name
+            )
+            pending.decision = "always"
+            pending.event.set()
+            return pending
+
+        projection.request_approval = fake_request
+        try:
+            await cast(Any, loop).run_turn(
+                ctx, session, model=ScriptedModel(), spec=ModelSpec(id="scripted")
+            )
+        finally:
+            await bus.drain()
+    assert sorted(WriteTool.ran_with, key=lambda a: a["x"]) == [{"x": 1}, {"x": 2}]
+    assert sorted(call for call, _, _ in asked) == ["t1"], (
+        "the second call to the always-remembered tool skips the prompt"
+    )
     """Every implementation answering ``None`` declines: the call executes
     unreviewed, silently -- decline and failure are different outcomes."""
     Reviewer.calls = []

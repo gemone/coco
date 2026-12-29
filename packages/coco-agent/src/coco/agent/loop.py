@@ -3447,6 +3447,11 @@ class AgentLoop(Plugin, Loop):
             # Whatever approval path brought the call here, the approval
             # surface asks again -- and an escalation with no UI must not
             # silently pass.
+            scope = (session.id, tool.name)
+            if scope in self._always:
+                # The operator already granted "always" for this tool on an
+                # earlier ask: the rest of the run skips the prompt too.
+                return True
             seat = ctx.try_select(ApprovalSeat)
             projection = self._projection
             reason = _clip(verdict.reason or "reviewer wants a human confirm")
@@ -3486,6 +3491,8 @@ class AgentLoop(Plugin, Loop):
                 projection.turn_state(session.id, state="waiting_approval")
                 await pending.event.wait()
                 projection.turn_state(session.id, state="thinking")
+                if pending.decision == "always":
+                    self._always.add(scope)
                 allowed = pending.decision in ("allowed", "always")
             if not allowed:
                 self._report_review(ctx, call, "(denied by operator)")
