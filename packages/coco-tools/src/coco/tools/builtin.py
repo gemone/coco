@@ -182,9 +182,12 @@ class ToolsConfig(Section, frozen=True):
 #: they run as written.
 _SHELL_DYNAMIC = frozenset("|&;$`*?[]{}()\n")
 
-#: Redirect targets that serve the machine, not the work: a write there is
-#: not a file edit the file tools should own.
-_REDIRECT_EXEMPT = ("/dev/", "/tmp/", "/proc/")
+#: Character devices that serve the machine rather than the work, named in
+#: POSIX spelling: Git Bash on Windows understands these names in its shell
+#: while Python cannot resolve them there.
+_POSIX_DEVICES = frozenset(
+    {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty"}
+)
 
 #: Commands whose whole effect is writing their redirect target: ``:`` and
 #: ``true`` write nothing else, ``echo``/``printf`` their text, ``cat``/
@@ -566,23 +569,41 @@ def _redirects(words: list[str]) -> tuple[list[str], list[str], bool] | None:
 
 
 def _exempt(target: str) -> bool:
-    """Whether a redirect target serves the machine, not the work
-    (``_REDIRECT_EXEMPT``), read with ``..`` folded: ``/tmp/../etc/passwd``
-    is not under ``/tmp``. The platform temp directory is the ``/tmp`` of
-    Windows, and separators are read as ``/`` there so the POSIX prefixes
-    still match."""
-    normalized = os.path.normpath(target).replace("\\", "/")
-    if normalized.startswith(_REDIRECT_EXEMPT):
+    """Whether a redirect target serves the machine, not the work: a
+    character device (``/dev/null`` and its kin) or the platform temp
+    directory. The target is resolved (``strict=False``) before either check,
+    so symlinks and ``..`` cannot smuggle a file inside: ``/tmp/../etc/passwd``,
+    ``/proc/self/root/etc/passwd``, ``/proc/self/cwd/out.txt`` and
+    ``/dev/shm/x`` all resolve outside both and stay refused."""
+    if _WINDOWS:
+        # Git Bash spells its devices and ``/tmp`` with POSIX names that
+        # Python cannot resolve on Windows; those names are the exemption.
+        normalized = os.path.normpath(target).replace("\\", "/")
+        if normalized in _POSIX_DEVICES or normalized.startswith("/tmp/"):
+            return True
+    try:
+        resolved = Path(target).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    if resolved.is_char_device():
         return True
     # Only an absolute target can name the platform temp directory; a
     # relative one resolves against the caller's working tree, never it.
     if not Path(target).is_absolute():
         return False
-    try:
-        resolved = Path(target).resolve()
-        return resolved.is_relative_to(Path(tempfile.gettempdir()).resolve())
-    except (OSError, RuntimeError):
-        return False
+    roots = [Path(tempfile.gettempdir())]
+    if not _WINDOWS:
+        # On macOS ``/tmp`` is a symlink to ``/private/tmp`` while the
+        # platform temp directory from the environment sits under
+        # ``/var/folders``; both are the temp directory.
+        roots.append(Path("/tmp"))
+    for root in roots:
+        try:
+            if resolved.is_relative_to(root.resolve(strict=False)):
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
 
 
 def _write_denied(target: str) -> CommandVerdict:
@@ -727,13 +748,14 @@ def _judge(command: str, piped: bool, base: Path | None = None) -> CommandVerdic
     subshell's ``(`` -- is denied first: the directory is ``cwd``'s to
     declare, never the line's to move. The redirects come out of the words
     next: a write redirect (``>``, ``>>``, ``<>``, ``&>``, ``>|``) from a
-    plain writer onto a path outside ``/dev``, ``/tmp`` and ``/proc`` is
-    denied with ``write_file`` named; behind any other command the redirect
-    is the shell's business and the head is judged on what is left -- ``sed
-    -i … 2>/dev/null`` is still an edit. A reader the policy serves keeps no
-    write redirect either: the serve bypasses the shell, so the segment is
-    refused like the redirect writers' -- ``head f.txt > out.txt`` names
-    ``write_file`` instead of silently dropping the write. A read -- ``cat``, ``head``,
+    plain writer onto a path outside the character devices and the platform
+    temp directory (resolved first) is denied with ``write_file`` named;
+    behind any other command the redirect is the shell's business and the
+    head is judged on what is left -- ``sed -i … 2>/dev/null`` is still an
+    edit. A reader the policy serves keeps no write redirect either: the
+    serve bypasses the shell, so the segment is refused like the redirect
+    writers' -- ``head f.txt > out.txt`` names ``write_file`` instead of
+    silently dropping the write. A read -- ``cat``, ``head``,
     ``tail``, ``sed -n``, ``awk``, ``nl``, ``ls``, ``grep`` over one file,
     ``curl`` of a URL -- is served by the dedicated tool, an absolute or
     ``~``-relative operand aside. A write -- ``sed -i``, ``tee``,

@@ -2018,6 +2018,19 @@ def test_the_command_policy_folds_dotdots_before_the_exempt_check():
     assert builtin._command_policy("echo x 2> /dev/null") is None
 
 
+def test_the_command_policy_resolves_the_exempt_target_before_checking():
+    """The exempt check runs on the resolved target: a write through
+    ``/proc/self/root/...`` or onto ``/dev/shm/...`` resolves outside the
+    character devices and the temp directory, so it is refused; ``/dev/null``
+    and ``/tmp/...`` stay exempt."""
+    for command in ("echo x > /proc/self/root/etc/passwd", "echo x > /dev/shm/x"):
+        verdict = builtin._command_policy(command)
+        assert verdict is not None and verdict.action == "deny", command
+        assert "write_file" in verdict.reason, command
+    assert builtin._command_policy("echo x > /dev/null") is None
+    assert builtin._command_policy("echo x > /tmp/log") is None
+
+
 @pytest.mark.parametrize(
     "command",
     [
