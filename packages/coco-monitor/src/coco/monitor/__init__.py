@@ -40,7 +40,7 @@ from msgspec.structs import replace
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
-from coco.api.models import Event, EventKind, Message
+from coco.api.models import Event, EventKind, Message, Provenance
 from coco.api.notices import publish_notice, publish_status
 from coco.api.provider import FacadePlugin, Model, ModelSpec, complete_with_policy
 from coco.api.text import clip
@@ -134,7 +134,11 @@ def _clip(text: str, limit: int) -> str:
 def _request(messages: Sequence[Message]) -> str:
     """The task as the agent received it: the first human message."""
     for message in messages:
-        if message.role == "user" and message.text.strip():
+        if (
+            message.role == "user"
+            and message.provenance is Provenance.HUMAN
+            and message.text.strip()
+        ):
             return _clip(message.text, _TASK_CHARS)
     return "(no request found)"
 

@@ -15,7 +15,7 @@ from coco.api import tracing
 from coco.api.config import AppConfig, Section
 from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
-from coco.api.models import Event, EventKind, Message, Session, ToolCall
+from coco.api.models import Event, EventKind, Message, Provenance, Session, ToolCall
 from coco.api.provider import ModelSpec
 from coco.monitor import MonitorConfig, MonitorModel, _GIVE_UP, _clip, _is_give_up, _verdict
 
@@ -141,6 +141,31 @@ async def test_the_review_sees_the_request_and_the_recent_work():
     assert "run_command" in prompt
     assert "42 lines" in prompt
     assert "unable to finish" in prompt
+
+
+async def test_the_review_task_is_the_operator_request_not_a_summary_or_context_message():
+    """The ``# Task`` line is the first human message, not a folded compaction
+    summary or a registered memory frame that merely shares the user role."""
+    summary = Message(
+        role="user",
+        content="[conversation summary]\nold folded state",
+        provenance=Provenance.AGENT,
+    )
+    memory = Message.context("[project memory · .agents/coco · context, not a request]\n- use uv")
+    inner = ScriptedInner(give_up(), monitor_says("ACCEPT"))
+    plugin, _ = await monitor(inner)
+
+    await plugin.complete(
+        [summary, memory, Message.human("add rate limiting to login")],
+        spec=spec(),
+        tools=_TOOLS,
+    )
+
+    prompt = inner.calls[1]["messages"][0].text
+    task = prompt.split("# Latest tool calls")[0]
+    assert "# Task\nadd rate limiting to login\n" in prompt
+    assert "folded state" not in task
+    assert "project memory" not in task
 
 
 async def test_a_review_that_accepts_releases_the_reply_unchanged():
