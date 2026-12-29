@@ -2750,8 +2750,9 @@ class AgentLoop(Plugin, Loop):
         delivers them. The spec is frozen, so a contributing turn gets a copy
         and a turn with no contributors keeps the driver's spec untouched --
         the loop stores neither, exactly as it stores no other per-turn state.
-        The working directory is the turn's root: the process runs in the
-        directory the driver was launched from.
+        The working directory is the session's ``cwd`` when set, else the
+        assembly root, else the process working directory -- the same tree
+        the turn's tools and command rules resolve against.
 
         ``tool_guidance`` implementations receive the effective tool names
         after ``tools_exclude``, so guidance for an excluded tool can be left
@@ -2759,9 +2760,7 @@ class AgentLoop(Plugin, Loop):
         fragment, and no fragment is added when none survives.
         """
         caller = getattr(ctx.hook, "system_context", None)
-        root = getattr(ctx, "root", None)
-        if root is None:
-            root = Path(session.cwd) if session.cwd else Path.cwd()
+        root = working_root(session.cwd or "", getattr(ctx, "root", None))
         fragments = (
             [fragment for fragment in caller(root=root, session=session, spec=spec) if fragment]
             if caller is not None
