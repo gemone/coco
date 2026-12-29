@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
+import msgspec
 import pytest
 from coco.api import ReviewGuard
 from coco.api.config import AppConfig
@@ -70,6 +71,33 @@ class RateLimitedOnce(RecordingModel):
             self.calls.append(list(messages))
             self.specs.append(spec)
             raise ProviderError("busy", status=429, reason=RATE_LIMITED)
+        return await super().complete(
+            messages, spec=spec, tools=tools, on_delta=on_delta
+        )
+
+
+class TruncatedOnce(RecordingModel):
+    """Truncates its first call with an empty reply, then answers normally."""
+
+    def __init__(self, reply: str) -> None:
+        super().__init__(reply)
+        self._remaining = 1
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Any = None,
+        on_delta: Any = None,
+    ) -> Message:
+        if self._remaining:
+            self._remaining -= 1
+            self.calls.append(list(messages))
+            self.specs.append(spec)
+            return msgspec.structs.replace(
+                Message.agent(""), finish_reason="length"
+            )
         return await super().complete(
             messages, spec=spec, tools=tools, on_delta=on_delta
         )
@@ -987,6 +1015,21 @@ async def test_a_rate_limited_judge_waits_once(monkeypatch):
 
     assert verdict == ToolVerdict("allow", "")
     assert len(model.calls) == 2, "one failed attempt, one retry"
+
+
+async def test_a_truncated_judge_reply_retries_once_with_a_larger_budget():
+    """A reasoning-by-default model can spend the whole first budget on
+    thinking and return no content: the judge retries once with the larger
+    budget instead of reporting the review unavailable, and the retry's
+    verdict is the answer."""
+    model = TruncatedOnce('{"risk": "low", "decision": "allow"}')
+
+    verdict = await review(model, tool=WriteTool(), arguments={"path": "x"})
+
+    assert verdict == ToolVerdict("allow", "")
+    assert len(model.calls) == 2, "one truncated attempt, one retry"
+    assert model.specs[0].params["max_tokens"] == 256
+    assert model.specs[1].params["max_tokens"] == 1024
 
 
 async def test_powershell_commands_split_with_powershell_rules(monkeypatch: pytest.MonkeyPatch) -> None:

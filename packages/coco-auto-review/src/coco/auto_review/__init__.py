@@ -113,6 +113,12 @@ _HEAD = 80
 #: reason; the main model's reasoning-heavy budget only adds latency.
 _REVIEW_MAX_TOKENS = 256
 
+#: The retry budget for a verdict the first call truncated: a reasoning-by-default
+#: model can spend the whole first budget on thinking and return no content, so
+#: one retry with a larger cap turns the truncation into a verdict instead of an
+#: unavailable report and the approval gate.
+_REVIEW_RETRY_MAX_TOKENS = 1024
+
 #: The verdict cache's bound: identical (tool, arguments) calls keep their
 #: verdict without a second model round-trip; FIFO eviction past the bound.
 _CACHE_MAX = 256
@@ -553,13 +559,25 @@ class AutoReview(Plugin):
             )
             if part
         )
+        messages = [Message(role="user", content=prompt, provenance=Provenance.AGENT)]
         reply = await complete_with_policy(
             model,
-            [Message(role="user", content=prompt, provenance=Provenance.AGENT)],
+            messages,
             spec=_review_spec(spec, self._cfg),
             retries=_JUDGE_RETRIES,
             base_seconds=_JUDGE_BASE_SECONDS,
         )
+        if reply.finish_reason == "length" or not reply.text.strip():
+            # A reasoning-by-default model can spend the whole first budget on
+            # thinking: retry once with a larger cap before calling the review
+            # unavailable.
+            reply = await complete_with_policy(
+                model,
+                messages,
+                spec=_review_spec(spec, self._cfg, cap=_REVIEW_RETRY_MAX_TOKENS),
+                retries=_JUDGE_RETRIES,
+                base_seconds=_JUDGE_BASE_SECONDS,
+            )
         verdict = _parse(reply.text)
         if self._cfg.cache:
             self._cache[key] = verdict
@@ -578,7 +596,12 @@ class AutoReview(Plugin):
         await _publish_notice(self._ctx, level=level, text=text)
 
 
-def _review_spec(spec: ModelSpec, cfg: AutoReviewConfig) -> ModelSpec:
+def _review_spec(
+    spec: ModelSpec,
+    cfg: AutoReviewConfig,
+    *,
+    cap: int = _REVIEW_MAX_TOKENS,
+) -> ModelSpec:
     """The verdict call's route and budget.
 
     The judge inherits the turn's model, endpoint, credential and request
@@ -590,13 +613,15 @@ def _review_spec(spec: ModelSpec, cfg: AutoReviewConfig) -> ModelSpec:
 
     The budget caps whichever output-cap key the turn spec carries
     (``max_tokens`` or ``max_output_tokens``); with neither, the Chat
-    Completions default is used.
+    Completions default is used. ``cap`` is the budget the call gets -- the
+    default :data:`_REVIEW_MAX_TOKENS`, or the larger retry budget for a
+    verdict the first call truncated.
     """
     params = dict(spec.params)
     key = "max_output_tokens" if "max_output_tokens" in params else "max_tokens"
     limit = params.get(key)
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit > _REVIEW_MAX_TOKENS:
-        params[key] = _REVIEW_MAX_TOKENS
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit > cap:
+        params[key] = cap
     params["temperature"] = 0
     return msgspec.structs.replace(
         spec,
