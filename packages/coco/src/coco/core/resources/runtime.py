@@ -219,6 +219,11 @@ class _WatchEntry:
     # them so a concurrent live notification does not deliver them twice; the
     # values keep the events alive so their ids cannot be reused.
     replayed: dict[int, ResourceEvent] = field(default_factory=dict)
+    # Set while the attach-time replay loop is delivering events. `_notify`
+    # buffers matching live events on the entry instead of calling the handler
+    # so delivery stays ordered and the handler is never entered concurrently.
+    replaying: bool = False
+    pending: list[ResourceEvent] = field(default_factory=list)
 
 
 class _Watch:
@@ -450,6 +455,7 @@ class ResourceRuntime(ResourceApi):
                     "snapshot and resume from its version"
                 )
             self._watchers.append(entry)
+            entry.replaying = True
             if since > 0:
                 replay = [
                     event
@@ -458,10 +464,29 @@ class ResourceRuntime(ResourceApi):
                     and self._matches(event, kind=kind, namespace=namespace)
                 ]
                 entry.replayed = {id(event): event for event in replay}
-        for event in sorted(replay, key=lambda item: item.resource_version):
-            if entry.cancelled:
-                break
-            self._call_watcher(entry, event)
+        try:
+            for event in sorted(replay, key=lambda item: item.resource_version):
+                if entry.cancelled:
+                    break
+                entry.since = max(entry.since, event.resource_version)
+                self._call_watcher(entry, event)
+            # Drain live events buffered while replaying, in version order.
+            # Keep `replaying` set until the buffer empties so no handler is
+            # ever entered concurrently with replay or drain delivery.
+            while True:
+                with self._lock:
+                    batch, entry.pending = entry.pending, []
+                    if not batch or entry.cancelled:
+                        entry.replaying = False
+                        break
+                for event in sorted(batch, key=lambda item: item.resource_version):
+                    with self._lock:
+                        if entry.cancelled or id(event) in entry.replayed:
+                            continue
+                    self._call_watcher(entry, event)
+        finally:
+            with self._lock:
+                entry.replaying = False
         return _Watch(self, entry)
 
     def _capture_async_context(self) -> None:
@@ -1630,7 +1655,17 @@ class ResourceRuntime(ResourceApi):
                     event, kind=entry.kind, namespace=entry.namespace
                 )
             ]
-        for entry in entries:
+            # Buffer live events for watchers still replaying their attach-time
+            # snapshot; the replay loop drains them in version order afterwards.
+            for entry in entries:
+                if entry.replaying:
+                    entry.pending.append(event)
+            direct = [
+                entry
+                for entry in entries
+                if not entry.replaying and not entry.cancelled
+            ]
+        for entry in direct:
             with self._lock:
                 if entry.cancelled or id(event) in entry.replayed:
                     continue
