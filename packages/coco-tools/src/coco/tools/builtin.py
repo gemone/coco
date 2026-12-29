@@ -3024,6 +3024,22 @@ class Grep:
             hits.extend(matched)
             if cut:
                 stopped = True
+
+        # The cap can land exactly at a file boundary: the loop above ends
+        # without probing the next file, so a later match would be missed and
+        # the result would look complete. Probe the remaining candidates one
+        # file at a time, stopping at the first further match, so the
+        # truncation note is not dropped.
+        if len(hits) >= _HITS and not stopped:
+            while True:
+                file = await anyio.to_thread.run_sync(pull)
+                if file is None:
+                    break
+                matched, status, _ = await anyio.to_thread.run_sync(scan, file, 1)
+                if status is None and matched:
+                    stopped = True
+                    break
+
         lines = hits or ["(no matches)"]
         notes = []
         if stopped:
