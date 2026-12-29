@@ -6677,7 +6677,25 @@ async def test_a_cancelled_model_call_flushes_and_closes_with_an_empty_reply():
         (EventKind.ASSISTANT_FINISHED, {"reply": ""}),
         (EventKind.TURN_FINISHED, {"reply": ""}),
     ]
-    assert outcome.session.messages[-1].content == "hi", "the cancelled reply never lands"
+    assert outcome.session.messages[-1].content == "(turn interrupted)"
+    assert outcome.session.messages[-2].content == "hi", "the cancelled reply never lands"
+    assert outcome.session.messages[-1].role == "assistant"
+
+
+async def test_a_cancel_before_the_first_reply_closes_the_prompt():
+    """Cancelling while the model is still thinking leaves the human prompt
+    as the ledger's last message; the next request would carry it as pending
+    work and the model would resume the cancelled task. The turn closes the
+    prompt with a placeholder assistant message so the next prompt stands
+    alone."""
+    outcome = await scripted_turn(Streamed(Cancelled("cancelled"), body()))
+
+    assert isinstance(outcome.failure, Cancelled)
+    assert [m.content for m in outcome.session.messages] == [
+        "hi",
+        "(turn interrupted)",
+    ]
+    assert outcome.session.messages[-1].role == "assistant"
 
 
 async def test_an_interrupt_mid_round_fills_the_open_call_and_still_closes():
