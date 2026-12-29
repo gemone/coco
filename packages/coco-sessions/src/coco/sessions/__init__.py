@@ -850,11 +850,36 @@ class SessionStore(Plugin):
         ``target.messages[:] = source.messages`` then ``turn_done`` -- kept
         here so drivers and evals express it in one call and get the minimal
         write the live cursor already implies: only what the target had not
-        landed before goes into the file.
+        landed before goes into the file. The minimal write is only sound
+        when the target's landed transcript is a prefix of the source: a
+        branch that diverged -- forked from an earlier turn, or compacted
+        its history -- lands as a fold, so the adopted transcript replaces
+        the target's instead of mixing with its stale messages.
         """
+        live = self._live_map.get(target.id)
+        landed = (
+            self._folded_landed(target.id)
+            if live is None
+            else target.messages[: live.messages]
+        )
+        folded = (
+            len(source.messages) < len(landed)
+            or source.messages[: len(landed)] != landed
+        )
         target.messages[:] = list(source.messages)
         target.usage_anchor_from = source.usage_anchor_from
-        self.turn_done(target)
+        self.turn_done(target, compact=folded)
+
+    def _folded_landed(self, session_id: str) -> list[Message]:
+        """The messages on disk for an id the store has not seen, folded
+        once. A missing or unreadable file has landed nothing."""
+        _segment(session_id)
+        try:
+            fold = _fold(self._dir / f"{session_id}.jsonl")
+        except (OSError, UnicodeDecodeError, msgspec.ValidationError):
+            return []
+        self._remember_title(session_id, fold.title)
+        return fold.messages
 
     def drop(self, session_id: str) -> None:
         """Discard one stored session: transcript, reasoning sidecar, sidecar
