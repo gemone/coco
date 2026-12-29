@@ -5436,7 +5436,7 @@ async def test_an_always_on_the_review_escalation_is_remembered_for_the_rest_of_
     async with assembly(plan, bus=bus, config=app) as (ctx, asm):
         await asm.setup_all()
         loop = ctx.select(Loop)
-        projection = loop._projection
+        projection = cast(Any, loop)._projection
 
         async def fake_request(ctx_, session_, call_, question_, *, read_only):
             asked.append((call_.id, call_.name, question_))
