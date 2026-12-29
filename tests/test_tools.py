@@ -1157,15 +1157,14 @@ async def test_teardown_kills_a_running_job_and_clears_the_registry(
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "sleep 30", "background": True})
     task_id = out.split()[1]
-    with builtin._jobs_lock:
-        job = builtin._jobs[task_id]
+    job = builtin._default_task_service().job(task_id)
+    assert job is not None
     pid = job.proc.pid
 
     await builtin.CodingTools().teardown()
 
     assert job.proc.poll() is not None
-    with builtin._jobs_lock:
-        assert builtin._jobs == {}
+    assert builtin._default_task_service().list() == ()
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
 

@@ -1887,10 +1887,6 @@ async def _kill_tree_async(proc: Any) -> None:
 #: the process table.
 _JOBS_LIMIT = 64
 
-#: The per-process directory holding background job logs, created on first use
-#: and removed by ``CodingTools.teardown``.
-_JOBS_DIR: Path | None = None
-
 
 @dataclass
 class _Job:
@@ -1913,24 +1909,9 @@ class _Job:
     on_escalated: Callable[[], None] | None = None
 
 
-_jobs: dict[str, _Job] = {}
-_jobs_lock = threading.Lock()
-
-
-def _wait_job(job: _Job) -> None:
-    """Reap ``job`` and record its outcome: no zombie outlives the wait."""
-    job.proc.wait()
-    job.finished = time.monotonic()
-
-
 def _job_running(job: _Job) -> bool:
     """Whether the job's process still runs; ``poll`` blocks on nothing."""
     return job.proc.poll() is None
-
-
-def _live_jobs() -> list[_Job]:
-    with _jobs_lock:
-        return [job for job in _jobs.values() if _job_running(job)]
 
 
 def _signal_job(job: _Job, lock: threading.Lock) -> bool:
@@ -1983,48 +1964,6 @@ def _await_job_reaped(job: _Job) -> None:
         time.sleep(_KILL_POLL)
 
 
-def _start_job(command: str, cwd: Path) -> _Job:
-    """Start ``command`` in its own session, its output going to a job log,
-    in the directory the call declared.
-
-    The registry drops finished jobs before it refuses a new one: the cap
-    bounds live tasks, not a session's cumulative history.
-    """
-    global _JOBS_DIR
-    with _jobs_lock:
-        finished = [jid for jid, job in _jobs.items() if not _job_running(job)]
-        for jid in finished:
-            _jobs.pop(jid, None)
-        if len(_jobs) >= _JOBS_LIMIT:
-            raise ValueError(
-                f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
-            )
-        if _JOBS_DIR is None:
-            _JOBS_DIR = Path(tempfile.mkdtemp(prefix="coco-jobs-"))
-        job_id = uuid.uuid4().hex[:12]
-        log_path = _JOBS_DIR / f"{job_id}.log"
-        with log_path.open("wb") as log:
-            proc = subprocess.Popen(
-                invocation(shell_name(), command, shell_executable()),
-                cwd=cwd,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                **_spawn_kwargs(),
-            )
-        job = _Job(
-            id=job_id,
-            proc=proc,
-            log=log_path,
-            command=command,
-            started=time.monotonic(),
-        )
-        thread = threading.Thread(target=_wait_job, args=(job,), daemon=True)
-        job.thread = thread
-        _jobs[job_id] = job
-        thread.start()
-    return job
-
-
 def _elapsed(job: _Job) -> float:
     """Seconds since the job started: until now while it runs."""
     if _job_running(job):
@@ -2044,20 +1983,6 @@ def _task_status(job: _Job) -> str:
     if state == "running":
         return f"task {job.id}: running (pid {job.proc.pid}, {_elapsed(job):.0f}s)"
     return f"task {job.id}: {state} after {_elapsed(job):.0f}s"
-
-
-def _task_list() -> str:
-    """One line per known job, newest last; the registry is insertion-ordered."""
-    with _jobs_lock:
-        jobs = list(_jobs.values())
-    if not jobs:
-        return "(no tasks)"
-    lines = []
-    for job in jobs:
-        state = _job_state(job)
-        head = " ".join(job.command.split())[:80]
-        lines.append(f"task {job.id}: {state} ({_elapsed(job):.0f}s) {head}")
-    return "\n".join(lines)
 
 
 #: How much of a job log ``task logs`` reads before taking its last lines.
@@ -2080,11 +2005,11 @@ def _tail(job: _Job, lines: int) -> str:
 
 
 class _TaskService:
-    """One assembly's background-task registry and structured event source.
+    """The background-task registry and structured event source.
 
-    The module-level helpers below remain the default for direct tool use and
-    tests; a ``CodingTools`` instance created by a runtime owns a service and
-    provides it as the ``BackgroundTasks`` capability.
+    An assembly's ``CodingTools`` owns a service and provides it as the
+    ``BackgroundTasks`` capability. Directly constructed tools share the
+    lazily created default service from ``_default_task_service``.
     """
 
     def __init__(self, emit: Callable[[str, TaskInfo], None] | None = None) -> None:
@@ -2264,6 +2189,18 @@ class _TaskService:
             shutil.rmtree(jobs_dir, ignore_errors=True)
 
 
+#: The shared registry for directly constructed tools (``RunCommand()``,
+#: ``Task()``, ``CodingTools()``); ``CodingTools.teardown`` drains it.
+_DEFAULT_TASKS: _TaskService | None = None
+
+
+def _default_task_service() -> _TaskService:
+    global _DEFAULT_TASKS
+    if _DEFAULT_TASKS is None:
+        _DEFAULT_TASKS = _TaskService()
+    return _DEFAULT_TASKS
+
+
 def _parse_run_args(arguments: Mapping[str, Any]) -> tuple[float, bool]:
     """``run_command``'s validated timeout and background flag."""
     raw_timeout = arguments.get("timeout")
@@ -2415,7 +2352,7 @@ class RunCommand:
         session: str = "",
     ) -> None:
         self._root = root
-        self._tasks = tasks
+        self._tasks = _default_task_service() if tasks is None else tasks
         self._session = session
         self._timeout_cap = timeout_cap
         #: The command policy consults before a shell ever starts, with the
@@ -2477,11 +2414,7 @@ class RunCommand:
                 return served
         timeout, background = _parse_run_args(arguments)
         if background:
-            job = (
-                self._tasks.start_job(arguments["command"], cwd, self._session)
-                if self._tasks is not None
-                else _start_job(arguments["command"], cwd)
-            )
+            job = self._tasks.start_job(arguments["command"], cwd, self._session)
             return f"task {job.id} (pid {job.proc.pid}): running (in {cwd.as_posix()})"
         notice = ""
         if timeout > self._timeout_cap:
@@ -2611,7 +2544,7 @@ class Task:
     """``task``: inspect, read or stop a background command started above."""
 
     def __init__(self, tasks: _TaskService | None = None) -> None:
-        self._tasks = tasks
+        self._tasks = _default_task_service() if tasks is None else tasks
         self.name = "task"
         self.description = (
             "Inspect, read or stop a background task started by run_command "
@@ -2652,37 +2585,24 @@ class Task:
     async def run(self, arguments: Mapping[str, Any]) -> str:
         action = arguments["action"]
         if action == "list":
-            return self._tasks.list_text() if self._tasks is not None else _task_list()
+            return self._tasks.list_text()
         if action not in {"status", "logs", "stop"}:
             raise ValueError(f"task: unknown action {action!r}")
         task_id = arguments.get("id")
         if not task_id:
             raise ValueError(f"task: id is required for {action}")
-        if self._tasks is not None:
-            job = self._tasks.job(task_id)
-        else:
-            with _jobs_lock:
-                job = _jobs.get(task_id)
+        job = self._tasks.job(task_id)
         if job is None:
             return f"(unknown task: {task_id})"
         if action == "status":
-            return (
-                self._tasks.status_text(job)
-                if self._tasks is not None
-                else _task_status(job)
-            )
+            return self._tasks.status_text(job)
         if action == "logs":
             raw = arguments.get("lines", 200)
             lines = raw if isinstance(raw, int) and not isinstance(raw, bool) else 200
             lines = max(1, min(1000, lines))
-            if self._tasks is not None:
-                return await anyio.to_thread.run_sync(self._tasks.tail_text, job, lines)
-            return await anyio.to_thread.run_sync(_tail, job, lines)
+            return await anyio.to_thread.run_sync(self._tasks.tail_text, job, lines)
         # action == "stop"
-        if self._tasks is not None:
-            self._tasks.stop(task_id)
-        else:
-            await _kill_group_async(job.proc.pid, job.proc)
+        self._tasks.stop(task_id)
         if job.thread is not None:
             await anyio.to_thread.run_sync(job.thread.join, 5.0)
         code = job.proc.poll()
@@ -3010,7 +2930,7 @@ class CodingTools(ToolPlugin):
     def __init__(self) -> None:
         self._timeout_cap = _FOREGROUND_CAP
         self._tools_by_session: dict[tuple[str, str], tuple[Tool, ...]] = {}
-        self._tasks: _TaskService | None = None
+        self._tasks: _TaskService = _default_task_service()
         self._task_controller: TaskController | None = None
         self._policy: Callable[[str, Path], CommandVerdict | None] | None = None
         self._after_write: AfterWrite | None = None
@@ -3174,9 +3094,7 @@ class CodingTools(ToolPlugin):
     def background_jobs(self) -> int:
         """How many background commands still run; the loop reads this to tell
         a turn waiting on a job from a turn making no progress."""
-        if self._tasks is not None:
-            return len(self._tasks.live())
-        return len(_live_jobs())
+        return len(self._tasks.live())
 
     async def teardown(self) -> None:
         """Kill every process group a command left running.
@@ -3186,24 +3104,9 @@ class CodingTools(ToolPlugin):
         tasks are killed by group, their waiters joined, and their log
         directory removed.
         """
-        global _JOBS_DIR
         with _live_groups_lock:
             groups = list(_live_groups)
             _live_groups.clear()
         for pgid in groups:
             await _kill_group_async(pgid)
-        if self._tasks is not None:
-            await self._tasks.teardown()
-        with _jobs_lock:
-            jobs = list(_jobs.values())
-            _jobs.clear()
-            jobs_dir = _JOBS_DIR
-            _JOBS_DIR = None
-        for job in jobs:
-            if _job_running(job):
-                await _kill_group_async(job.proc.pid, job.proc)
-        for job in jobs:
-            if job.thread is not None:
-                await anyio.to_thread.run_sync(job.thread.join, 5.0)
-        if jobs_dir is not None:
-            shutil.rmtree(jobs_dir, ignore_errors=True)
+        await self._tasks.teardown()

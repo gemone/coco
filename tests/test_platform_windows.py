@@ -123,18 +123,15 @@ def test_windows_background_spawn_uses_creationflags(tmp_path, monkeypatch):
             return self.returncode
 
     monkeypatch.setattr(builtin.subprocess, "Popen", _FakePopen)
-    monkeypatch.setattr(builtin, "_JOBS_DIR", None)
-    job = builtin._start_job("echo hi", tmp_path)
+    service = builtin._TaskService()
+    job = service.start_job("echo hi", tmp_path)
     try:
         assert captured["creationflags"] == _CREATE_NEW_PROCESS_GROUP
         assert "start_new_session" not in captured
     finally:
-        with builtin._jobs_lock:
-            builtin._jobs.pop(job.id, None)
         if job.thread is not None:
             job.thread.join(5)
-        jobs_dir = builtin._JOBS_DIR
-        builtin._JOBS_DIR = None
+        jobs_dir = service._dir
         if jobs_dir is not None:
             shutil.rmtree(jobs_dir, ignore_errors=True)
 
@@ -196,13 +193,9 @@ async def test_windows_task_stop_uses_taskkill(monkeypatch):
     job = builtin._Job(
         id="winjob", proc=proc, log=Path("unused"), command="sleep 30", started=0.0
     )
-    with builtin._jobs_lock:
-        builtin._jobs[job.id] = job
-    try:
-        out = await builtin.Task().run({"action": "stop", "id": "winjob"})
-    finally:
-        with builtin._jobs_lock:
-            builtin._jobs.pop("winjob", None)
+    service = builtin._default_task_service()
+    monkeypatch.setattr(service, "_jobs", {job.id: job})
+    out = await builtin.Task().run({"action": "stop", "id": "winjob"})
 
     assert [args for args, _ in calls] == [["taskkill", "/F", "/T", "/PID", "9876"]]
     assert proc.killed
@@ -226,8 +219,9 @@ async def test_windows_teardown_does_not_need_os_killpg(tmp_path, monkeypatch):
         command="sleep 30",
         started=0.0,
     )
-    monkeypatch.setattr(builtin, "_jobs", {"teardown-win": job})
-    monkeypatch.setattr(builtin, "_JOBS_DIR", None)
+    service = builtin._default_task_service()
+    monkeypatch.setattr(service, "_jobs", {"teardown-win": job})
+    monkeypatch.setattr(service, "_dir", None)
 
     await builtin.CodingTools().teardown()
 
