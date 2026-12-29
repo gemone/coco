@@ -71,7 +71,9 @@ dot-source operator and the first token's quotes stripped. A deny
 or need_review rule hits when its pattern matches any one segment, so
 `cd /tmp && git push --force` denies like the bare push and a `cd` prefix
 hides nothing; an allow rule settles the call only when every segment
-matches one, so `uv run pytest -q && git push --force` under a pytest
+matches one and no segment still carries a `$(` or backtick command
+substitution (the command it runs is not a segment the rule saw), so
+`uv run pytest -q && git push --force` under a pytest
 allow is no allowed chain -- it falls past the allow tier to the shipped
 deny. `^` and `$` anchor the segment (a heredoc
 body line is a segment too); no shell is involved. A deny or allow hit
@@ -154,7 +156,8 @@ invoked view -- a leading call or dot-source operator and the first token's
 quotes stripped -- while the raw segment stays searched too; bash matches
 case-sensitively. No shell is involved, and `^` and `$` anchor the segment. A
 deny or need_review rule hits on any one segment; an allow rule settles the
-call only when every segment matches one. The
+call only when every segment matches one and no segment still carries a `$(`
+or backtick command substitution. The
 tiers read in verdict order: a
 deny hit settles the call as denied (the entry's `reason`, or the standard
 text "destructive beyond the working tree; ask the human" when the entry

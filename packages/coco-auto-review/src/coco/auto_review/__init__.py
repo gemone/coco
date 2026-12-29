@@ -27,7 +27,8 @@ quotes stripped (``& Remove-Item``, ``& 'Remove-Item'``, ``. cmd``) -- while
 the raw segment stays checked too. A deny, need_review or shipped rule hits
 when its pattern matches ANY view of any segment, so ``cd /tmp && git push
 --force`` denies like the bare push would; an allow rule settles the call only
-when EVERY segment matches an allow rule, so ``uv run pytest -q && git push
+when EVERY segment matches an allow rule and none still carries a ``$(`` or
+backtick command substitution, so ``uv run pytest -q && git push
 --force`` under a pytest allow is no allowed chain -- it falls past the allow
 tier to the shipped deny.
 ``^`` and ``$`` anchor the segment (a heredoc body line is a segment too), and
@@ -300,7 +301,8 @@ class AutoReviewConfig(Section, frozen=True):
     when its pattern matches any view of any segment, so ``cd /tmp && git
     push --force`` hits like the bare push and a ``cd`` prefix hides nothing;
     an allow rule settles the call
-    only when every segment matches an allow rule -- ``uv run pytest -q &&
+    only when every segment matches an allow rule and no segment carries a
+    ``$(`` or backtick command substitution -- ``uv run pytest -q &&
     git push --force`` under a pytest allow is not an allowed chain: it
     falls past the allow tier, here to the shipped deny. ``^`` and ``$``
     anchor the segment. The tiers read in the verdict order: a deny hit
@@ -424,7 +426,8 @@ class AutoReview(Plugin):
         -- and ``& Remove-Item`` meets the cmdlet rule. Under PowerShell
         every pattern matches case-insensitively, matching cmdlet and
         parameter casing; bash matches as written. An allow rule settles
-        the call only when every segment is covered (``_allowing``):
+        the call only when every segment is covered (``_allowing``) and no
+        segment still carries a ``$(`` or backtick command substitution:
         ``uv run pytest -q && git push --force`` is not an allowed chain
         because its second segment is no allowed command. The tiers read in
         the verdict order -- configured deny, configured allow, configured
@@ -432,11 +435,13 @@ class AutoReview(Plugin):
         outcome: a deny or allow hit is the verdict itself, a need_review
         hit is the hint the judge's prompt carries, and only a miss through
         all four reaches ``None``. So the unallowed chain above falls past
-        the allow tier to the shipped deny and is denied. Deny wins
-        conflicts between tiers by construction: the deny tier reads first.
-        Matching is mechanical -- no shell involvement: quoting, comments
-        and substitutions read as literal characters, which is why the
-        table is convenience, not a security boundary.
+        the allow tier to the shipped deny and is denied. A segment still
+        carrying a ``$(`` or backtick command substitution is no allow hit
+        at all, so a hidden command never rides an anchored allow rule.
+        Deny wins conflicts between tiers by construction: the deny tier
+        reads first. Matching is mechanical -- no shell involvement:
+        quoting, comments and substitutions read as literal characters,
+        which is why the table is convenience, not a security boundary.
         """
         shell = shell_name()
         caseless = shell == "powershell"
@@ -468,9 +473,15 @@ class AutoReview(Plugin):
         rule matching each one, repeats dropped, in configured order -- or
         ``None`` when some segment matches none (an empty command matches
         none either): one unallowed segment takes the whole call past the
-        allow tier. A segment matches a rule when any of its views does."""
+        allow tier. A segment matches a rule when any of its views does. A
+        segment still carrying a ``$(`` or backtick command substitution is
+        no allow hit at all: the command it runs is not a segment the rule
+        saw, so the call falls past the allow tier to the deny rules and
+        the judge, as the loop's own ``_command_verdict`` disqualifies it."""
         covering: list[tuple[re.Pattern[str], str]] = []
         for segment in segments:
+            if "$(" in segment.text or "`" in segment.text:
+                return None
             views = invoked_views(segment.text, shell=shell)
             rule = next(
                 (
