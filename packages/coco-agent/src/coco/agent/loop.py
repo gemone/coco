@@ -2204,6 +2204,7 @@ class AgentLoop(Plugin, Loop):
         finally:
             self._repair(session, batch)
             if not finished:
+                self._close_unanswered(session)
                 # Best-effort like the failure path above: the front must
                 # leave its live state even when the turn was cancelled, and a
                 # bus that refuses the event must not mask the unwinding
@@ -3575,6 +3576,29 @@ class AgentLoop(Plugin, Loop):
             for leftover in answers:
                 leftover.close()
         return correction or None
+
+    def _close_unanswered(self, session: Session) -> None:
+        """Close an interrupted turn whose human prompt never got a reply.
+
+        A cancel before the first assistant reply lands leaves the ledger
+        ending on the human message: the next request would carry it as
+        pending work and the model could resume the cancelled task. A
+        placeholder assistant message closes the prompt so the next one
+        stands alone. A turn that committed any assistant message -- or
+        whose last word is a tool reply the repair already balanced --
+        needs nothing here.
+        """
+        messages = session.messages
+        if (
+            messages
+            and messages[-1].role == "user"
+            and messages[-1].provenance is Provenance.HUMAN
+        ):
+            session.append(
+                msgspec.structs.replace(
+                    Message.agent("(turn interrupted)"), timestamp=time.time()
+                )
+            )
 
     def _repair(self, session: Session, batch: _Batch) -> None:
         """The interrupted turn's ledger pass: land whatever the in-flight
