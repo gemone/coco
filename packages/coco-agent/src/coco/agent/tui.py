@@ -10,6 +10,7 @@ scroll position stay here on the front.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 import time
@@ -18,11 +19,12 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, ClassVar
 
-from coco.agent import keymap, state, statusbar
+from coco.agent import attachments, keymap, state, statusbar
 from coco.agent.bridge import Bridge
-from coco.agent.front_kernel import FrontKernel, KernelView
+from coco.agent.front_kernel import FrontKernel, KernelView, action_hint
 from coco.agent.presentation import MISSING, result_message
 from coco.agent.tui_render import (
+    form_fields,
     list_rows,
     render_status,
     render_view,
@@ -52,14 +54,18 @@ from coco.api.resources import (
     ResourceIntent,
 )
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult
-from textual.binding import BindingType
+from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.theme import Theme as TextualTheme
-from textual.widgets import Static, TextArea
+from textual.widgets import Input, Static, TextArea
 
 #: How close together two ctrl+c presses exit.
 _EXIT_WINDOW = 1.5
+
+#: How long a clipboard read and materialization may take before giving up.
+_PASTE_TIMEOUT = 6.0
 
 #: The front's own slash commands, answered without a runtime command.
 _FRONT_COMMANDS: tuple[tuple[str, str], ...] = (
@@ -87,6 +93,134 @@ class _Block:
         yield from console.render(self.renderable, options)
 
 
+class _PromptArea(TextArea):
+    """The prompt editor: yields the approval keys while a bar is pending."""
+
+    def check_consume_key(self, key: str, character: str | None = None) -> bool:
+        app = self.app
+        if isinstance(app, ChatApp) and app._approval_pending():
+            chord = app._approval_chord(key)
+            if chord is not None:
+                return False
+        return super().check_consume_key(key, character)
+
+
+class _OverlayPanel(Vertical, can_focus=True):
+    """The overlay surface: a focusable list or a form of real inputs."""
+
+    def __init__(self, chat: ChatApp) -> None:
+        super().__init__(id="overlay")
+        self._chat = chat
+        self._text = Static("", id="overlay-text")
+        self._slots: list[tuple[Static, Input, Mapping[str, Any]]] = []
+        self._footer: Static | None = None
+        self._form_key: tuple[Any, ...] | None = None
+        self._form_view: Any = None
+        self.display = False
+
+    def compose(self) -> ComposeResult:
+        yield self._text
+
+    def on_key(self, event: events.Key) -> None:
+        if self._chat._overlay_key(event):
+            event.stop()
+            event.prevent_default()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._chat._overlay_submit()
+
+    def build_list(self, renderable: Any) -> None:
+        """Show a rendered list overlay; drop any form rows."""
+        self._clear_rows()
+        self._form_key = None
+        self._text.update(renderable)
+
+    def build_form(
+        self,
+        view: Any,
+        *,
+        key: tuple[Any, ...],
+        values: Mapping[str, str],
+        error: str,
+        field_error: str,
+        theme: Theme,
+        keys: Mapping[str, str],
+    ) -> None:
+        """Show a form overlay with one real input per field."""
+        self._clear_rows()
+        self._form_key = key
+        lines: list[Any] = [Text(str(view.data.get("title", "") or view.title), style=theme.emphasis)]
+        body = view.data.get("body")
+        if body:
+            lines.append(Text(str(body)))
+        self._text.update(_join(lines))
+        for field in form_fields(view):
+            name = str(field.get("name", ""))
+            value = values.get(name, str(field.get("default", "") or ""))
+            label = str(field.get("label", name))
+            invalid = name == field_error or (field.get("required") and not value)
+            label_widget = Static(
+                Text(f"{label}: ", style=theme.tone("error") if invalid else ""),
+                classes="overlay-label",
+            )
+            widget = Input(
+                value=value,
+                placeholder=str(field.get("placeholder", "") or ""),
+                password=bool(field.get("secret")),
+                compact=True,
+                classes="overlay-input",
+            )
+            if invalid:
+                widget.add_class("-invalid")
+            self._slots.append((label_widget, widget, field))
+            self.mount(label_widget, widget)
+        submit = view.data.get("submit_action")
+        footer: list[Any] = []
+        if isinstance(submit, Mapping):
+            footer.append(Text(f"[{action_hint(submit, keys)}]", style=theme.tone("accent")))
+        if error:
+            footer.append(Text(error, style=theme.tone("error")))
+        if footer:
+            self._footer = Static(_join(footer), classes="overlay-footer")
+            self.mount(self._footer)
+
+    def _clear_rows(self) -> None:
+        for label_widget, widget, _field in self._slots:
+            label_widget.remove()
+            widget.remove()
+        self._slots = []
+        if self._footer is not None:
+            self._footer.remove()
+            self._footer = None
+
+    def focus_field(self, name: str = "") -> None:
+        if self._slots:
+            for _label, widget, field in self._slots:
+                if not name or str(field.get("name", "")) == name:
+                    widget.focus()
+                    return
+        self.focus()
+
+    def form_values(self) -> dict[str, str]:
+        return {
+            str(field.get("name", "")): widget.value
+            for _label, widget, field in self._slots
+        }
+
+    def field_names(self) -> tuple[str, ...]:
+        return tuple(str(field.get("name", "")) for _label, _widget, field in self._slots)
+
+    def select_field(self, step: int) -> None:
+        """Move focus to the next or previous form input."""
+        if not self._slots:
+            return
+        inputs = [widget for _label, widget, _field in self._slots]
+        focused = self.app.focused
+        index = next((i for i, widget in enumerate(inputs) if widget is focused), -step)
+        inputs[(index + step) % len(inputs)].focus()
+
+
 class ChatApp(App[None]):
     """The terminal application: transcript, prompt editor and resource surfaces."""
 
@@ -95,6 +229,12 @@ class ChatApp(App[None]):
     #transcript-scroll { height: 1fr; padding: 0 2; }
     #transcript { height: auto; }
     #surfaces { height: auto; padding: 0 2; }
+    #overlay { height: auto; }
+    .overlay-label { width: auto; height: 1; }
+    .overlay-input { height: 1; padding: 0 1; border: none; }
+    .overlay-input:focus { border: none; text-style: bold; }
+    .overlay-input.-invalid { color: $error; }
+    .overlay-footer { height: auto; }
     #prompt-row { height: auto; margin: 1 2 0 2; border: round $panel; padding: 0 1; }
     #prompt-row:focus-within { border: round $primary; }
     #prompt-prefix { width: 2; height: 1; color: $accent; }
@@ -175,7 +315,14 @@ class ChatApp(App[None]):
         self._form_target: tuple[str, str] | None = None
         self._form_action = ""
         self._overlay_row: tuple[str, str] | None = None
+        self._form_field_error = ""
+        self._form_epoch = 0
+        self._form_view: Any = None
+        self._overlay_focus_dirty = False
         self._inspector_open = False
+        self._inspector_kind: str | None = None
+        self._detail_target = 0
+        self._overlay_panel: _OverlayPanel | None = None
         self._mounted = False
         self._transcript_blocks: list[_Block] = []
         self._live_text = ""
@@ -291,9 +438,11 @@ class ChatApp(App[None]):
         with Vertical(id="root"):
             yield VerticalScroll(Static("", id="transcript"), id="transcript-scroll")
             yield Static("", id="surfaces")
+            self._overlay_panel = _OverlayPanel(self)
+            yield self._overlay_panel
             with Horizontal(id="prompt-row"):
                 yield Static(chr(0x276F), id="prompt-prefix")
-                yield TextArea(id="prompt-editor")
+                yield _PromptArea(id="prompt-editor")
             yield Static("", id="status")
 
     async def on_mount(self) -> None:
@@ -303,7 +452,11 @@ class ChatApp(App[None]):
         for problem in self._theme_problems:
             self._append_text(problem, "warning")
         self.refresh_surfaces()
-        self.set_focus(self.query_one("#prompt-editor", TextArea))
+        if self._overlay is None:
+            self.set_focus(self.query_one("#prompt-editor", TextArea))
+        else:
+            self._overlay_focus_dirty = True
+            self._sync_overlay_panel()
         if self._on_ready is not None:
             self._on_ready()
 
@@ -358,10 +511,14 @@ class ChatApp(App[None]):
         del request_id, intent
         if not reply.ok:
             self._form_error = reply.error or "the action was refused"
+            self._form_field_error = self._reply_field_error(reply, self._form_error)
+            self._form_epoch += 1
+            self._overlay_focus_dirty = True
             self._render_overlay()
             self._append_text(self._form_error, "error")
             return
         self._form_error = ""
+        self._form_field_error = ""
         self._form_values = {}
         message = result_message(reply.result)
         if message:
@@ -370,9 +527,28 @@ class ChatApp(App[None]):
             self.close_surface()
         self.refresh_surfaces()
 
+    def _reply_field_error(self, reply: IntentReply, message: str) -> str:
+        """The form field a rejected reply points at, when it names one."""
+        fields: set[str] = set()
+        if self._overlay is not None and self._overlay.view.component == "form":
+            fields = {str(field.get("name", "")) for field in form_fields(self._overlay.view)}
+        raw = str(getattr(reply, "error_field", "") or "")
+        for prefix in ("args.", "spec.", "status."):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+                break
+        if raw in fields:
+            return raw
+        head = message.split(":", 1)[0].strip() if ":" in message else ""
+        return head if head in fields else ""
+
     def close_surface(self) -> None:
         self._overlay = None
         self._form_error = ""
+        self._form_field_error = ""
+        self._form_values = {}
+        self._form_epoch += 1
+        self._overlay_focus_dirty = True
         self._render_overlay()
 
     def action_close_commands(self) -> None:
@@ -383,6 +559,13 @@ class ChatApp(App[None]):
     def action_open_detail(self) -> None:
         """ctrl+o toggles the inspector detail surfaces."""
         self._inspector_open = not self._inspector_open
+        items = self._inspector_items()
+        if items:
+            index = max(0, min(self._detail_target, len(items) - 1))
+            self._detail_target = index
+            self._inspector_kind = items[index].kind
+        else:
+            self._inspector_kind = None
         self.refresh_surfaces()
 
     def action_toggle_detail(self) -> None:
@@ -448,7 +631,7 @@ class ChatApp(App[None]):
         return changed
 
     def refresh_surfaces(self) -> None:
-        """Repaint the generic surfaces from the kernel's current projections.
+        """Repaint the generic surfaces and the mounted overlay.
 
         Inline events (tools, changes, notices) live in the transcript flow;
         the surfaces carry only docked actions, toasts and the inbox. The
@@ -463,19 +646,22 @@ class ChatApp(App[None]):
         shown = ("bar", "toast", "inbox")
         if self._inspector_open:
             shown = ("bar", "inspector", "toast", "inbox")
-        blocks.extend(
-            render_view(item.view, keys=keys, theme=self._theme)
-            for surface in shown
-            for item in self._kernel.views(runtime=self._runtime, surface=surface)
-        )
-        if self._overlay is not None:
-            blocks.append(self._render_overlay_widget())
+        for surface in shown:
+            for item in self._kernel.views(runtime=self._runtime, surface=surface):
+                if (
+                    surface == "inspector"
+                    and self._inspector_kind is not None
+                    and not _kind_matches(item.kind, self._inspector_kind.rsplit("/", 1)[-1])
+                ):
+                    continue
+                blocks.append(render_view(item.view, keys=keys, theme=self._theme))
         separated: list[Any] = []
         for block in blocks:
             if separated:
                 separated.append(Text(""))
             separated.append(block)
         surfaces.update(_join(separated) if separated else Text(""))
+        self._sync_overlay_panel()
         self._paint_status()
         if transcript_changed:
             self._repaint_transcript()
@@ -545,27 +731,59 @@ class ChatApp(App[None]):
             line.append_text(rendered)
         self.query_one("#status", Static).update(line)
 
-    def _render_overlay_widget(self) -> Any:
+    def _sync_overlay_panel(self) -> None:
+        """Update the mounted focusable overlay; hide it when closed."""
+        panel = self._overlay_panel
+        if panel is None:
+            return
         if self._overlay is None:
-            return Text("")
+            panel.display = False
+            panel.build_list(Text(""))
+            if self._overlay_focus_dirty:
+                self._overlay_focus_dirty = False
+                self._focus_prompt()
+            return
+        panel.display = True
         view = self._overlay.view
-        renderable = render_view(
-            view,
-            keys=self._action_keys,
-            search=self._overlay_filter,
-            theme=self._theme,
-        )
-        if view.component == "form" and (self._form_values or self._form_error):
-            from coco.agent.tui_render import render_form
-
-            renderable = render_form(
-                view,
-                keys=self._action_keys,
-                values=self._form_values,
-                error=self._form_error,
-                theme=self._theme,
+        if view.component == "form":
+            key = (
+                self._form_epoch,
+                tuple(sorted(self._form_values.items())),
+                self._form_error,
+                self._form_field_error,
             )
-        return renderable
+            if panel._form_key != key or panel._form_view is not view:
+                panel.build_form(
+                    view,
+                    key=key,
+                    values=self._form_values,
+                    error=self._form_error,
+                    field_error=self._form_field_error,
+                    theme=self._theme,
+                    keys=self._action_keys,
+                )
+                panel._form_view = view
+                self._overlay_focus_dirty = True
+            if self._overlay_focus_dirty:
+                self._overlay_focus_dirty = False
+                panel.focus_field(self._form_field_error)
+        else:
+            panel.build_list(
+                render_view(
+                    view,
+                    keys=self._action_keys,
+                    search=self._overlay_filter,
+                    selected=self._overlay_selected,
+                    theme=self._theme,
+                )
+            )
+            if self._overlay_focus_dirty:
+                self._overlay_focus_dirty = False
+                panel.focus()
+
+    def _focus_prompt(self) -> None:
+        if self._mounted:
+            self.set_focus(self.query_one("#prompt-editor", TextArea))
 
     def _render_overlay(self) -> None:
         self.refresh_surfaces()
@@ -590,6 +808,12 @@ class ChatApp(App[None]):
         self._overlay_filter = ""
         self._overlay_selected = 0
         self._form_error = ""
+        self._form_field_error = ""
+        self._form_values = {}
+        self._form_target = None
+        self._form_action = ""
+        self._form_view = None
+        self._overlay_focus_dirty = True
         self._render_overlay()
         return chosen
 
@@ -612,6 +836,7 @@ class ChatApp(App[None]):
         if not rows:
             return
         self._overlay_selected = max(0, min(index, len(rows) - 1))
+        self._render_overlay()
 
     def activate_overlay_row(self, index: int | None = None) -> bool:
         """Activate a list row's action: a form for inputs, else an intent."""
@@ -662,7 +887,10 @@ class ChatApp(App[None]):
         self._form_target = (namespace, name)
         self._form_action = action
         self._form_error = ""
+        self._form_field_error = ""
         self._form_values = {}
+        self._form_view = None
+        self._overlay_focus_dirty = True
         self._render_overlay()
         return True
 
@@ -692,6 +920,215 @@ class ChatApp(App[None]):
         )
         self._bridge.resource_intent(intent)
         return True
+
+    # -- overlay keyboard routing -------------------------------------------
+
+    def _overlay_key(self, event: events.Key) -> bool:
+        """Handle one key while an overlay holds the focus.
+
+        Escape closes the overlay; a list consumes Up/Down, printable filter
+        text and Enter; a form leaves its inputs to Textual except for field
+        traversal.
+        """
+        if self._overlay is None:
+            return False
+        component = self._overlay.view.component
+        key = event.key
+        if key in ("escape", "esc"):
+            self.close_surface()
+            return True
+        if component == "list":
+            if key in ("down", "up"):
+                self._move_overlay_selection(1 if key == "down" else -1)
+                return True
+            if key in ("enter", "return"):
+                self.activate_overlay_row()
+                return True
+            if key in ("backspace", "delete"):
+                if self._overlay_filter:
+                    self.set_overlay_filter(self._overlay_filter[:-1])
+                return True
+            character = event.character
+            if character and character.isprintable() and not event.control:
+                self.set_overlay_filter(self._overlay_filter + character)
+                return True
+            return False
+        if component == "form":
+            if key == "tab":
+                if self._overlay_panel is not None:
+                    self._overlay_panel.select_field(1)
+                return True
+            if key in ("shift+tab", "backtab"):
+                if self._overlay_panel is not None:
+                    self._overlay_panel.select_field(-1)
+                return True
+        return False
+
+    def _move_overlay_selection(self, step: int) -> None:
+        rows = self.overlay_rows()
+        if not rows:
+            return
+        index = (self._overlay_selected + step) % len(rows)
+        self._overlay_selected = index
+        self._render_overlay()
+
+    def _overlay_submit(self) -> None:
+        """Enter on a form: submit the current inputs, keeping the draft."""
+        if self._overlay is None or self._overlay.view.component != "form":
+            return
+        panel = self._overlay_panel
+        values = panel.form_values() if panel is not None else dict(self._form_values)
+        # A cleared required field is reported before the intent is sent.
+        for field in form_fields(self._overlay.view):
+            name = str(field.get("name", ""))
+            if field.get("required") and not values.get(name, "").strip():
+                self._form_error = f"{name}: required"
+                self._form_field_error = name
+                self._form_values = values
+                self._form_epoch += 1
+                self._render_overlay()
+                return
+        self._form_error = ""
+        self._form_field_error = ""
+        self._form_epoch += 1
+        self.submit_action_args(values)
+
+    # -- approval keys -------------------------------------------------------
+
+    def _approval_pending(self) -> bool:
+        """Whether a bar surface currently has an approval action."""
+        return any(
+            isinstance(item.data.get("actions"), Sequence)
+            and bool(item.data.get("actions"))
+            for item in self._kernel.views(runtime=self._runtime, surface="bar")
+        )
+
+    def _approval_chord(self, key: str) -> str | None:
+        """The approval action an editor key would trigger, or None."""
+        if self._overlay is not None or not self._approval_pending():
+            return None
+        for action in ("approve", "refuse", "always"):
+            if self._action_keys.get(action) == key:
+                return action
+        return None
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Gate key actions that only apply while their surface owns the floor."""
+        overlay_open = self._overlay is not None
+        component = self._overlay.view.component if self._overlay is not None else ""
+        if action in ("approve", "refuse", "always"):
+            return self._approval_pending() and not overlay_open
+        if action in ("command_up", "command_down"):
+            return overlay_open and component == "list"
+        if action == "close_commands":
+            return overlay_open
+        if action == "swallow_tab":
+            return not (overlay_open and component == "form")
+        if action in ("submit_prompt", "prompt_newline", "paste_image"):
+            return not overlay_open
+        if action in ("open_detail", "open_usage"):
+            return not overlay_open
+        if action == "open_changes":
+            return not overlay_open
+        if action in ("history_prev", "history_next"):
+            return not overlay_open
+        if action in ("detail_up", "detail_down", "toggle_detail"):
+            return not overlay_open
+        if action == "cancel_turn":
+            return not overlay_open
+        return True
+
+    # -- keymap actions ------------------------------------------------------
+
+    def action_command_down(self) -> None:
+        """down: highlight the next overlay row."""
+        self._move_overlay_selection(1)
+
+    def action_command_up(self) -> None:
+        """up: highlight the previous overlay row."""
+        self._move_overlay_selection(-1)
+
+    def action_swallow_tab(self) -> None:
+        """tab: keep focus where it is; form traversal handles its own tab."""
+
+    def action_detail_up(self) -> None:
+        """alt+up: point the inspector at the previous detail item."""
+        self._move_inspector(-1)
+
+    def action_detail_down(self) -> None:
+        """alt+down: point the inspector at the next detail item."""
+        self._move_inspector(1)
+
+    def _inspector_items(self) -> tuple[KernelView, ...]:
+        return tuple(
+            item
+            for item in self._kernel.views(runtime=self._runtime, surface="inspector")
+        )
+
+    def _move_inspector(self, step: int) -> None:
+        items = self._inspector_items()
+        if not items:
+            self._detail_target = 0
+            return
+        index = max(0, min(self._detail_target + step, len(items) - 1))
+        self._detail_target = index
+        self._inspector_kind = items[index].kind
+        self.refresh_surfaces()
+
+    def action_prompt_newline(self) -> None:
+        """shift+enter / ctrl+j / alt+enter: insert a newline in the prompt."""
+        if not self._mounted or self._overlay is not None:
+            return
+        editor = self.query_one("#prompt-editor", TextArea)
+        if self.focused is editor:
+            editor.insert("\n")
+
+    async def action_paste_image(self) -> None:
+        """alt+v: attach the clipboard image to the prompt as an @path."""
+        if self._overlay is not None:
+            return
+        try:
+            image = await asyncio.wait_for(
+                asyncio.to_thread(attachments.clipboard_image, _PASTE_TIMEOUT),
+                timeout=_PASTE_TIMEOUT,
+            )
+            path = await asyncio.to_thread(attachments.materialize, image)
+        except (attachments.AttachmentError, TimeoutError, OSError) as exc:
+            self.show_notice(f"({exc})")
+            return
+        if self._overlay is not None:
+            return
+        editor = self.query_one("#prompt-editor", TextArea)
+        editor.insert(f"@{path} ", maintain_selection_offset=False)
+        self._focus_prompt()
+
+    def action_open_usage(self) -> None:
+        """ctrl+u: open the usage records overlay when there are any."""
+        if self._overlay is not None:
+            return
+        self.open_kind_surface("UsageRecord")
+
+    def action_open_changes(self) -> None:
+        """ctrl+g: open the changes inspector or toggle it off."""
+        if self._overlay is not None:
+            return
+        if self._inspector_kind == "Change" and self._inspector_open:
+            self._inspector_open = False
+            self._inspector_kind = None
+            self.refresh_surfaces()
+            return
+        changes = [
+            item
+            for item in self._kernel.views(runtime=self._runtime, surface="inspector")
+            if _kind_matches(item.kind, "Change")
+        ]
+        if not changes:
+            self.show_notice("(no files changed this turn)")
+            return
+        self._inspector_open = True
+        self._inspector_kind = changes[-1].kind
+        self._detail_target = len(self._inspector_items()) - 1
+        self.refresh_surfaces()
 
     def submit_action_args(self, args: Mapping[str, str]) -> bool:
         """Submit the open action form, keeping draft values for re-render."""

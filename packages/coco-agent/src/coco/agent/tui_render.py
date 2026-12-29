@@ -24,6 +24,10 @@ from rich.table import Table
 from rich.text import Text
 
 
+#: Glyph marking a list row's current resource or the overlay selection.
+_ROW_MARKER = "●"
+
+
 def tone_style(tone: str, fallback: str = "", *, theme: Theme | None = None) -> str:
     """The theme's Rich style for one semantic tone."""
     chosen = default_theme() if theme is None else theme
@@ -145,20 +149,29 @@ def render_list(
     *,
     keys: Mapping[str, str] | None = None,
     search: str = "",
+    selected: int | None = None,
     theme: Theme | None = None,
 ) -> Any:
-    """A generic list surface: title, columns and filtered rows."""
+    """A generic list surface: title, columns and filtered rows.
+
+    With ``selected`` set, that filtered row carries the single ``●``
+    selection marker on its first cell; otherwise the ``current`` resource
+    row carries it.
+    """
     del keys
     chosen = default_theme() if theme is None else theme
     table = Table(title=str(view.data.get("title", "")), show_lines=False)
     for column in view.data.get("columns", ()):
         table.add_column(str(column.get("label", "")))
-    for row in list_rows(view, search):
+    rows = list_rows(view, search)
+    for index, row in enumerate(rows):
         values = [format_value(cell.get("value"), str(cell.get("format", "plain"))) for cell in row.cells]
-        if row.current:
-            values = [f"● {value}" for value in values]
-        table.add_row(*values)
-    if not list_rows(view, search):
+        marked = index == selected if selected is not None else row.current
+        if marked and values:
+            values[0] = f"{_ROW_MARKER} {values[0]}"
+        style = chosen.tone("accent") if index == selected else ""
+        table.add_row(*values, style=style)
+    if not rows:
         empty = str(view.data.get("empty", ""))
         return Group(
             Text(str(view.data.get("title", "")), style=chosen.emphasis),
@@ -409,13 +422,14 @@ def render_view(
     *,
     keys: Mapping[str, str] | None = None,
     search: str = "",
+    selected: int | None = None,
     theme: Theme | None = None,
 ) -> Any:
     """Render any projected component through its generic TUI renderer."""
     chosen = default_theme() if theme is None else theme
     component = view.component
     if component == "list":
-        return render_list(view, keys=keys, search=search, theme=chosen)
+        return render_list(view, keys=keys, search=search, selected=selected, theme=chosen)
     if component == "form":
         return render_form(view, keys=keys, theme=chosen)
     if component == "detail":
