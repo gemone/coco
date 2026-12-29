@@ -45,7 +45,7 @@ from coco.provider_anthropic.convert import (
 )
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
-DEFAULT_MAX_TOKENS = 1024
+DEFAULT_MAX_TOKENS = 8192
 DEFAULT_TIMEOUT = 120.0
 
 #: Request keys the adapter builds itself; a spec's ``params`` may not set them.
