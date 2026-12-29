@@ -53,6 +53,7 @@ from coco.api.models import (
     Event,
     ImagePart,
     Message,
+    Provenance,
     Session,
     TextPart,
 )
@@ -201,11 +202,24 @@ class SessionsConfig(Section, frozen=True):
     keep: Annotated[int, msgspec.Meta(ge=0)] = 20
 
 
+def _human_turn(message: Message) -> bool:
+    """A turn is a human message, matching ``AgentLoop.run_turn`` and
+    ``Compaction``: a user-role message with agent provenance -- a registered
+    memory frame, a compaction summary -- is framework input, not the
+    operator's words, so it is neither a turn nor a title."""
+    return message.role == "user" and message.provenance is Provenance.HUMAN
+
+
 def _title(messages: list[Message]) -> str:
-    """The picker's title: the first user message's text, clipped; when that
+    """The picker's title: the first human turn's text, clipped; when that
     message carries no text but has an image, the image's display name; a
-    session with neither yet is ``(empty)``."""
-    first = next((m for m in messages if m.role == "user"), None)
+    session with no human turn yet falls back to the first user-role message
+    (a transcript written before provenance, or one whose only user text is a
+    registered context block) so it keeps a title, and a session with neither
+    is ``(empty)``."""
+    first = next((m for m in messages if _human_turn(m)), None)
+    if first is None:
+        first = next((m for m in messages if m.role == "user"), None)
     text = first.text.strip() if first is not None else ""
     if not text and first is not None and first.images:
         text = first.images[0].name.strip()
@@ -813,7 +827,7 @@ class SessionStore(Plugin):
                     id=session.id,
                     title=self._titles.get(session.id) or _title(session.messages),
                     updated=now,
-                    turns=sum(1 for message in session.messages if message.role == "user"),
+                    turns=sum(1 for message in session.messages if _human_turn(message)),
                     project=session.project,
                     cwd=session.cwd,
                     model=session.model,
@@ -1000,7 +1014,7 @@ class SessionStore(Plugin):
                 id=entry.stem,
                 title=fold.title or _title(fold.messages),
                 updated=fold.updated,
-                turns=sum(1 for m in fold.messages if m.role == "user"),
+                turns=sum(1 for m in fold.messages if _human_turn(m)),
                 project=fold.project,
                 cwd=fold.cwd,
                 model=fold.model,
