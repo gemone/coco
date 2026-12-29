@@ -74,8 +74,9 @@ as a line slice. A plain `curl` of an `http(s)://` URL comes back as
 `[served by web_fetch — run_command does not fetch URLs]`. A write is denied
 with the replacement named -- `sed -i`, `perl -pi`, `tee` behind a pipe too,
 a redirect from a plain writer (`echo`, `cat`, `:`, `true`) onto a path
-outside `/dev`, `/tmp`, `/proc` with `..` folded, `cp`/`mv` onto an existing
-path under `cwd`, `dd of=`, `sort -o`, interpreter code opening a file
+outside the character devices and the platform temp directory (the target
+resolved first), `cp`/`mv` onto an existing path under `cwd`, `dd of=`,
+`sort -o`, interpreter code opening a file
 to write -- and a line holding one refused segment is refused whole. A stream
 redirect (`2>&1`, `2>/dev/null`) and the `&>`/`&>>`/`>|` spellings of the
 write redirect hide nothing: the writer behind them is judged like the bare
@@ -92,7 +93,8 @@ calls, each with its own `cwd` (`eval cd …` and `bash -c 'cd …'` are
 another shell's text: the loop's command rules and the gate see those). A
 segment the policy has no opinion on (`git`, a test run, `ls -la`, `pwd`), a
 substitution, a glob, an absolute or `~`-relative operand under a read, and
-redirects into `/dev`, `/tmp`, `/proc` run as written. A policy is a
+redirects onto a character device or into the temp directory run as written.
+A policy is a
 `CommandSpec.command_policy` implementation (`coco.api.hooks`), handed the
 command and the directory it will run in; the first verdict wins, so a
 deployment's own policy overrides the built-in rules.
