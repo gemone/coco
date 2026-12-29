@@ -454,7 +454,7 @@ class ProcessRuntimeHost:
     ) -> ProcessRuntimePort:
         project = request.project
         profile = request.profile or ""
-        runtime_id = request.runtime_id or f"runtime-{id(request):x}"
+        runtime_id = request.runtime_id or f"runtime-{uuid.uuid4().hex[:8]}"
         ref = RuntimeRef(runtime=runtime_id, project=project, profile=profile, session=resume)
         port = ProcessRuntimePort(
             self,
@@ -470,6 +470,8 @@ class ProcessRuntimeHost:
         )
         port._view = self._view_factory(ref, port)
         with self._lock:
+            if runtime_id in self._ports:
+                raise CocoError(f"runtime id already in use: {runtime_id}")
             self._ports[runtime_id] = port
         return port
 
