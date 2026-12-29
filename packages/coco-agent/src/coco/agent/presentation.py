@@ -371,6 +371,19 @@ def _project_list(
         for name in config.get("kind_actions", ())
     )
     row_action = config.get("row_action")
+    row_action_ref = (
+        _action_ref(definition, manifest, row_action) if row_action else None
+    )
+    row_actions = tuple(
+        _action_ref(definition, manifest, name)
+        for name in config.get("row_actions", ())
+    )
+    if not row_actions and row_action_ref is not None:
+        row_actions = (row_action_ref,)
+    elif row_action_ref is not None and not any(
+        item["name"] == row_action for item in row_actions
+    ):
+        row_actions = (row_action_ref, *row_actions)
     title = _resolve_text(config.get("title", ""), sample)
     data = MappingProxyType(
         {
@@ -390,7 +403,8 @@ def _project_list(
             ),
             "rows": tuple(rows),
             "search": bool(config.get("search", False)),
-            "row_action": _action_ref(definition, manifest, row_action) if row_action else None,
+            "row_action": row_action_ref,
+            "row_actions": row_actions,
             "kind_actions": kind_actions,
             "actions": kind_actions,
             "empty": config.get("empty", ""),
@@ -566,6 +580,25 @@ def result_message(result: Any) -> str:
     return ""
 
 
+def result_tone(result: Any) -> str:
+    """The semantic tone for a successful action's domain result.
+
+    ``CommandResult.level`` is domain data; each UI maps it onto its own tone
+    vocabulary here so a warning or error result is not shown as plain info.
+    """
+    if isinstance(result, CommandResult):
+        level = str(result.level)
+    elif isinstance(result, Mapping):
+        level = str(result.get("level", "info"))
+    else:
+        level = "info"
+    if level == "warning":
+        return "warning"
+    if level == "error":
+        return "error"
+    return "accent"
+
+
 def action_presentation(
     manifest: PresentationManifest,
     definition: ResourceDefinition,
@@ -730,6 +763,7 @@ _COMMON_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
             ),
             search=True,
             row_action="select",
+            row_actions=("select", "set-effort"),
             kind_actions=(),
             empty="no models configured",
         ),
@@ -855,6 +889,30 @@ _COMMON_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
             order=3,
         ),
         _v(
+            "retrying",
+            "status",
+            "status",
+            title="",
+            label="state",
+            value="retrying · {status.retry.reason} · #{status.retry.attempt}",
+            tone="warning",
+            slot="segment",
+            order=3,
+            when=ViewCondition("status.state", "retrying"),
+        ),
+        _v(
+            "failed",
+            "status",
+            "status",
+            title="",
+            label="state",
+            value="error · {status.error.category}",
+            tone="error",
+            slot="segment",
+            order=3,
+            when=ViewCondition("status.state", "error"),
+        ),
+        _v(
             "inbox",
             "inbox",
             "inbox",
@@ -917,8 +975,21 @@ _COMMON_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
             ),
             search=True,
             row_action="open",
+            row_actions=("open", "rename", "delete"),
             kind_actions=("new",),
             empty="no saved sessions",
+        ),
+        _v(
+            "compacting",
+            "status",
+            "status",
+            title="",
+            label="compacting",
+            value="on",
+            tone="warning",
+            slot="badge",
+            order=9,
+            when=ViewCondition("status.compacting", True),
         ),
     ),
     "Skill": (
@@ -1007,7 +1078,7 @@ _COMMON_ACTIONS: dict[str, dict[str, ActionPresentation]] = {
         "delete": _a("delete", tone="error"),
     },
     "Skill": {"load": _a("load"), "check": _a("check")},
-    "Task": {"stop": _a("stop", tone="error")},
+    "Task": {"stop": _a("stop", tone="error", key="stop_task")},
     "Turn": {"cancel": _a("cancel", tone="warning")},
 }
 
@@ -1041,5 +1112,6 @@ __all__ = [
     "evaluate_condition",
     "project",
     "result_message",
+    "result_tone",
     "validate_binding_path",
 ]

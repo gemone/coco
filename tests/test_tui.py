@@ -1216,3 +1216,427 @@ async def test_changes_command_and_ctrl_g_open_change_review(tui_definitions):
         assert app._inspector_kind is not None
         assert app._inspector_kind.rsplit("/", 1)[-1] == "Change"
         assert "a.py" in plain_text(app.query_one("#surfaces", Static).content, width=200)
+
+
+# --- workflow surfaces and status feedback -------------------------------------
+
+
+async def _flow_defs(tui_definitions, *extras):
+    out = list(tui_definitions)
+    for key, cls in extras:
+        out.extend(
+            load_plugin_resources(PluginSource(key=key, cls=cls, version="0.1.0")).definitions
+        )
+    return tuple(out)
+
+
+def _by_kind(defs):
+    return {item.kind: item for item in defs}
+
+
+def _intents(bridge: Bridge):
+    return [value for kind, value in bridge._pending if kind == "resource"]
+
+
+def _lines(bridge: Bridge):
+    return [value for kind, value in bridge._pending if kind == "line"]
+
+
+def test_manifest_projection_turn_retry_compacting_and_result_level(
+    tui_definitions,
+):
+    from coco.agent.presentation import (
+        ProjectionContext,
+        project,
+        result_message,
+        result_tone,
+    )
+
+    by_kind = _by_kind(tui_definitions)
+    retrying = _resource(
+        by_kind["Turn"],
+        "turn-1",
+        namespace="s1",
+        status={
+            "session": "s1",
+            "state": "retrying",
+            "model": "local/fast",
+            "started_at": 1.0,
+            "retry": {"reason": "rate_limit", "attempt": 2},
+            "rounds": 0,
+            "model_calls": 1,
+            "tool_calls": 0,
+            "error": {"category": "", "text": ""},
+            "closing": False,
+        },
+    )
+    retry_view = next(
+        view
+        for view in project(TUI_MANIFEST, by_kind["Turn"], [retrying], ProjectionContext())
+        if view.view == "retrying"
+    )
+    assert retry_view.surface == "status"
+    assert retry_view.data["value"] == "retrying · rate_limit · #2"
+    assert retry_view.data["tone"] == "warning"
+
+    failed = _resource(
+        by_kind["Turn"],
+        "turn-2",
+        namespace="s1",
+        status={
+            "session": "s1",
+            "state": "error",
+            "model": "local/fast",
+            "started_at": 1.0,
+            "retry": {"reason": "", "attempt": 0},
+            "rounds": 0,
+            "model_calls": 1,
+            "tool_calls": 0,
+            "error": {"category": "provider", "text": "boom"},
+            "closing": False,
+        },
+    )
+    failed_view = next(
+        view
+        for view in project(TUI_MANIFEST, by_kind["Turn"], [failed], ProjectionContext())
+        if view.view == "failed"
+    )
+    assert failed_view.data["value"] == "error · provider"
+    assert failed_view.data["tone"] == "error"
+
+    session = _resource(
+        by_kind["Session"],
+        "s1",
+        spec={"title": "chat"},
+        status={
+            "title": "chat",
+            "updated": None,
+            "turns": 1,
+            "project": {"key": "", "root": "", "name": ""},
+            "cwd": "",
+            "model": "local/fast",
+            "compacting": True,
+        },
+    )
+    session_views = project(
+        TUI_MANIFEST, by_kind["Session"], [session], ProjectionContext()
+    )
+    compacting = next(view for view in session_views if view.view == "compacting")
+    assert compacting.surface == "status"
+    assert compacting.data["label"] == "compacting"
+    assert compacting.data["tone"] == "warning"
+    overlay = next(view for view in session_views if view.view == "list")
+    assert [action["name"] for action in overlay.data["row_actions"]] == [
+        "open",
+        "rename",
+        "delete",
+    ]
+
+    for active, tone in ((True, "accent"), (False, "muted")):
+        item = _resource(
+            by_kind["StatusItem"],
+            "auto-review",
+            spec={"id": "auto-review", "value": "on" if active else "off", "active": active},
+            status={"id": "auto-review", "value": "on" if active else "off", "active": active},
+        )
+        status = project(TUI_MANIFEST, by_kind["StatusItem"], [item], ProjectionContext())[0]
+        assert status.data["tone"] == tone
+
+    assert result_message(CommandResult(level="warning", text="careful")) == "careful"
+    assert result_tone(CommandResult(level="warning", text="careful")) == "warning"
+    assert result_tone(CommandResult(level="error", text="bad")) == "error"
+    assert result_tone(CommandResult(level="info", text="ok")) == "accent"
+
+
+async def test_session_overlay_rename_new_and_active_delete_lifecycle(tui_definitions):
+    by_kind = _by_kind(tui_definitions)
+    active = _resource(
+        by_kind["Session"],
+        "s1",
+        spec={"title": "first"},
+        status={
+            "title": "first",
+            "updated": None,
+            "turns": 1,
+            "project": {"key": "", "root": "", "name": ""},
+            "cwd": "",
+            "model": "local/fast",
+            "compacting": False,
+            "current": True,
+        },
+    )
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge,
+        definitions=tui_definitions,
+        resources=(active,),
+        resource_version=2,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.open_kind_surface("Session")
+        await pilot.pause()
+        assert [a["name"] for a in app.overlay_actions()] == [
+            "open",
+            "rename",
+            "delete",
+            "new",
+        ]
+        # Tab twice selects rename; Enter opens the form.
+        await pilot.press("tab", "tab")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._overlay is not None
+        assert app._overlay.view.component == "form"
+        assert app._form_action == "rename"
+        assert app._form_target == ("", "s1")
+        await _type(pilot, "renamed")
+        await pilot.press("enter")
+        await pilot.pause()
+        rename = _intents(bridge)[-1]
+        assert (rename.action, rename.name, rename.args) == (
+            "rename",
+            "s1",
+            {"title": "renamed"},
+        )
+        app.show_intent_reply("r1", IntentReply(request_id="r1", ok=True), rename)
+        await pilot.pause()
+
+        # New is a kind-level action reachable from the overlay action bar.
+        app.open_kind_surface("Session")
+        await pilot.pause()
+        for _ in range(4):
+            await pilot.press("tab")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        created = _intents(bridge)[-1]
+        assert (created.action, created.namespace, created.name) == ("new", "", "")
+        app.show_intent_reply("r2", IntentReply(request_id="r2", ok=True), created)
+        await pilot.pause()
+
+        # Deleting the active session follows the /new lifecycle.
+        app.open_kind_surface("Session")
+        await pilot.pause()
+        for _ in range(3):
+            await pilot.press("tab")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        delete = _intents(bridge)[-1]
+        assert (delete.action, delete.name) == ("delete", "s1")
+        app.show_intent_reply("r3", IntentReply(request_id="r3", ok=True), delete)
+        await pilot.pause()
+        assert _lines(bridge)[-1] == "/new"
+
+
+async def test_model_set_effort_provider_overlay_and_skill_check_paths(
+    tui_definitions,
+):
+    from coco.skill import Skills
+    from coco.tools.builtin import CodingTools
+
+    defs = await _flow_defs(tui_definitions, ("tools", CodingTools), ("skill", Skills))
+    by_kind = _by_kind(defs)
+    model = _resource(
+        by_kind["Model"],
+        "local/fast",
+        spec={
+            "provider": "local",
+            "name": "fast",
+            "wire_id": "echo-1",
+            "type": "echo",
+            "params": {},
+            "meta": {},
+        },
+    )
+    provider = _resource(
+        by_kind["Provider"],
+        "local",
+        spec={
+            "name": "local",
+            "type": "echo",
+            "url": "",
+            "secret_name": "",
+            "timeout": None,
+            "extra_body": {},
+            "models": [],
+            "layer": "user",
+        },
+    )
+    skill = _resource(
+        by_kind["Skill"],
+        "pdf",
+        spec={
+            "name": "pdf",
+            "description": "PDF",
+            "path": "/s/pdf",
+            "source_dir": "/s",
+            "warnings": [],
+            "unchecked": False,
+        },
+        status={
+            "name": "pdf",
+            "description": "PDF",
+            "path": "/s/pdf",
+            "source_dir": "/s",
+            "warnings": [],
+            "unchecked": False,
+        },
+    )
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge,
+        definitions=defs,
+        resources=(model, provider, skill),
+        resource_version=3,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        # Model overlay: Tab selects set-effort, which opens a form whose
+        # required level is validated locally.
+        app.open_kind_surface("Model")
+        await pilot.pause()
+        assert [a["name"] for a in app.overlay_actions()] == ["select", "set-effort"]
+        await pilot.press("tab", "tab")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._form_action == "set-effort"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._form_field_error == "level"
+        assert _intents(bridge) == []
+        await _type(pilot, "high")
+        await pilot.press("enter")
+        await pilot.pause()
+        effort = _intents(bridge)[-1]
+        assert (effort.action, effort.name, effort.args) == (
+            "set-effort",
+            "local/fast",
+            {"level": "high"},
+        )
+        app.close_surface()
+        await pilot.pause()
+
+        # Provider overlay opens from a slash command; add-provider is kind-level.
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = "/providers"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._overlay is not None
+        assert app._overlay.view.kind == by_kind["Provider"].type
+        assert [a["name"] for a in app.overlay_actions()] == [
+            "add-model",
+            "add-provider",
+        ]
+        await pilot.press("tab", "tab")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._form_action == "add-provider"
+        assert app._form_target == ("", "")
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # Skill overlay: check is the kind-level action.
+        editor.text = "/skills"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._overlay is not None
+        assert app._overlay.view.kind == by_kind["Skill"].type
+        assert [a["name"] for a in app.overlay_actions()] == ["load", "check"]
+        await pilot.press("tab", "tab")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        check = _intents(bridge)[-1]
+        assert (check.action, check.namespace, check.name) == ("check", "", "")
+
+
+async def test_task_stop_key_and_status_retry_compacting_feedback(tui_definitions):
+    from coco.tools.builtin import CodingTools
+
+    defs = await _flow_defs(tui_definitions, ("tools", CodingTools))
+    by_kind = _by_kind(defs)
+    task = _resource(
+        by_kind["Task"],
+        "t1",
+        spec={"command": "sleep 1", "cwd": "/w", "session": "s1"},
+        status={
+            "state": "running",
+            "exit_code": None,
+            "started_at": 1.0,
+            "finished_at": None,
+            "log_tail": "task-log-tail",
+        },
+    )
+    session = _resource(
+        by_kind["Session"],
+        "s1",
+        spec={"title": "chat"},
+        status={
+            "title": "chat",
+            "updated": None,
+            "turns": 1,
+            "project": {"key": "", "root": "", "name": ""},
+            "cwd": "",
+            "model": "local/fast",
+            "compacting": True,
+        },
+    )
+    turn = _resource(
+        by_kind["Turn"],
+        "turn-1",
+        namespace="s1",
+        status={
+            "session": "s1",
+            "state": "retrying",
+            "model": "local/fast",
+            "started_at": 1.0,
+            "retry": {"reason": "rate_limit", "attempt": 2},
+            "rounds": 0,
+            "model_calls": 1,
+            "tool_calls": 0,
+            "error": {"category": "", "text": ""},
+            "closing": False,
+        },
+    )
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge,
+        definitions=defs,
+        resources=(task, session, turn),
+        resource_version=3,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        status = plain_text(app.query_one("#status", Static).content, width=200)
+        assert "state retrying · rate_limit · #2" in status
+        assert "compacting on" in status
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert "stop (ctrl+x)" in surfaces
+        # ctrl+x stops the running task through the resource action channel.
+        await pilot.press("ctrl+x")
+        await pilot.pause()
+        stop = _intents(bridge)[-1]
+        assert (stop.action, stop.kind, stop.name) == (
+            "stop",
+            by_kind["Task"].type,
+            "t1",
+        )
+        # An error result is styled by its CommandResult level.
+        app.show_intent_reply(
+            "r",
+            IntentReply(
+                request_id="r",
+                ok=True,
+                result=CommandResult(level="warning", text="careful"),
+            ),
+            ResourceIntent(op="action", kind="p/K", action="a"),
+        )
+        await pilot.pause()
+        assert app._transcript_blocks[-1].renderable.style == "yellow"

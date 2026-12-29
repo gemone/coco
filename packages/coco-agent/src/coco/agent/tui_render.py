@@ -10,7 +10,7 @@ the resolved :class:`coco.agent.tui_theme.Theme`.
 from __future__ import annotations
 
 import io
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -150,15 +150,17 @@ def render_list(
     keys: Mapping[str, str] | None = None,
     search: str = "",
     selected: int | None = None,
+    actions: Sequence[Mapping[str, Any]] | None = None,
+    selected_action: int | None = None,
     theme: Theme | None = None,
 ) -> Any:
     """A generic list surface: title, columns and filtered rows.
 
     With ``selected`` set, that filtered row carries the single ``●``
     selection marker on its first cell; otherwise the ``current`` resource
-    row carries it.
+    row carries it. ``actions`` renders an action bar below the rows, with
+    ``selected_action`` marking the entry Tab selected.
     """
-    del keys
     chosen = default_theme() if theme is None else theme
     table = Table(title=str(view.data.get("title", "")), show_lines=False)
     for column in view.data.get("columns", ()):
@@ -171,13 +173,41 @@ def render_list(
             values[0] = f"{_ROW_MARKER} {values[0]}"
         style = chosen.tone("accent") if index == selected else ""
         table.add_row(*values, style=style)
+    action_list = tuple(
+        action
+        for action in (
+            actions
+            if actions is not None
+            else (view.data.get("actions") or view.data.get("kind_actions") or ())
+        )
+        if isinstance(action, Mapping)
+    )
     if not rows:
         empty = str(view.data.get("empty", ""))
-        return Group(
+        parts: list[Any] = [
             Text(str(view.data.get("title", "")), style=chosen.emphasis),
             Text(empty, style=chosen.tone("muted")),
-        )
-    return table
+        ]
+    else:
+        parts = [table]
+    if action_list:
+        buttons = [
+            Text(
+                f"[{action_hint(action, keys or {})}]",
+                style=(
+                    chosen.with_attrs(
+                        str(action.get("tone", "neutral")), "bold"
+                    )
+                    if index == selected_action
+                    else tone_style(str(action.get("tone", "neutral")), theme=chosen)
+                ),
+            )
+            for index, action in enumerate(action_list)
+        ]
+        parts.append(Text(" ").join(buttons))
+    if len(parts) == 1:
+        return parts[0]
+    return Group(*parts)
 
 
 def form_fields(view: ProjectedView) -> tuple[Mapping[str, Any], ...]:
@@ -423,13 +453,23 @@ def render_view(
     keys: Mapping[str, str] | None = None,
     search: str = "",
     selected: int | None = None,
+    actions: Sequence[Mapping[str, Any]] | None = None,
+    selected_action: int | None = None,
     theme: Theme | None = None,
 ) -> Any:
     """Render any projected component through its generic TUI renderer."""
     chosen = default_theme() if theme is None else theme
     component = view.component
     if component == "list":
-        return render_list(view, keys=keys, search=search, selected=selected, theme=chosen)
+        return render_list(
+            view,
+            keys=keys,
+            search=search,
+            selected=selected,
+            actions=actions,
+            selected_action=selected_action,
+            theme=chosen,
+        )
     if component == "form":
         return render_form(view, keys=keys, theme=chosen)
     if component == "detail":
