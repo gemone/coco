@@ -121,6 +121,28 @@ async def test_a_ring_written_since_the_grant_is_never_overwritten(state_home):
     assert (state_home / "history.yaml").read_text(encoding="utf-8") == "s9:\n- older\n"
 
 
+async def test_a_non_utf8_history_file_yields_an_empty_ring(state_home):
+    """A history.yaml hand-saved in another encoding reads as no rings: the
+    lifecycle events stay silent, and the next append rewrites a valid file."""
+    (state_home / GRANT).mkdir(parents=True)
+    (state_home / GRANT / "history.yaml").write_bytes(b"s1:\n- ok\n\xffjunk\n")
+
+    bus = EventBus()
+    async with assembly(plan_of(History), bus=bus, config=AppConfig()) as (ctx, asm):
+        await asm.setup_all()
+        ctx.emit(Event(kind=SESSION_BEGUN, detail={"id": "s1"}))
+        await bus.drain()
+        assert _plugin(ctx).current() == []
+        _plugin(ctx).append("recovered")
+        await bus.drain()
+        assert _plugin(ctx).current() == ["recovered"]
+        await asm.rollback()
+
+    assert "recovered" in (state_home / GRANT / "history.yaml").read_text(
+        encoding="utf-8"
+    )
+
+
 async def test_the_rings_land_in_the_granted_slot(state_home):
     """The default file is the core's grant under the state home,
     ``<state home>/history/history/`` -- the plugin's key, the slot, the

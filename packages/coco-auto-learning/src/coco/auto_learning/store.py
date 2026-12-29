@@ -405,7 +405,9 @@ class Store:
         """The compiled memory as it stands; "" when none was written yet."""
         try:
             return self.memory_path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
+            # A hand-edited memory.md saved in another encoding reads as no
+            # memory; the file is never overwritten by this read.
             return ""
 
     def write_memory(self, text: str) -> None:

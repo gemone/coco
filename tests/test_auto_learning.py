@@ -436,6 +436,18 @@ async def test_an_unreadable_gitignore_does_not_fail_setup(tmp_path, monkeypatch
     assert gitignore.read_bytes() == b"mine.txt\n"
 
 
+async def test_a_non_utf8_memory_does_not_fail_setup(tmp_path):
+    """A memory.md hand-saved in another encoding reads as no memory: setup
+    succeeds and the file is left untouched for the user to repair."""
+    root = tmp_path / "coco"
+    root.mkdir(parents=True)
+    raw = b"# learned memory\n\n## decisions\n- use uv\xff\n"
+    (root / "memory.md").write_bytes(raw)
+    async with running(root) as (plugin, _, _, _):
+        assert plugin._memory == ""
+    assert (root / "memory.md").read_bytes() == raw
+
+
 async def test_a_distillation_merges_captured_records_and_advances_the_cursor(tmp_path):
     root = tmp_path / ".agents" / "coco"
     async with running(root) as (plugin, _, events, bus):

@@ -168,7 +168,9 @@ class History(Plugin):
         """The rings' mapping, or an empty one when it cannot be read."""
         try:
             raw = loads(self._file.read_text(encoding="utf-8"))
-        except (OSError, YAMLTextError):
+        except (OSError, YAMLTextError, UnicodeDecodeError):
+            # A hand-edited history.yaml saved in another encoding reads as
+            # no rings; the next append rewrites a valid file.
             return {}
         return raw if isinstance(raw, dict) else {}
 
