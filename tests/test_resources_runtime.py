@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -1225,3 +1226,58 @@ async def test_assembly_runtime_namespace_defaults_apply_to_get_and_reconcile(tm
                 await anyio.sleep(0.01)
         await runtime.shutdown()
         tg.cancel_scope.cancel()
+
+
+async def test_watch_buffers_live_events_during_replay_and_delivers_in_order(
+    tmp_path,
+):
+    # Regression for #88: live commits landing while the attach-time replay
+    # loop is delivering (a slow handler) must not overtake or interleave
+    # with the replayed events, and the handler must never run concurrently.
+    runtime, controllers = make_runtime(tmp_path)
+    controllers["p/Doc"].status_fn = None
+    try:
+        assert (await create(runtime, "p/Doc", "one", {"title": "one"})).ok
+        assert (await create(runtime, "p/Doc", "two", {"title": "two"})).ok
+
+        order: list[int] = []
+        state = {"active": 0, "max_active": 0}
+        lock = threading.Lock()
+        in_replay = threading.Event()
+        gate = threading.Event()
+
+        def handler(event: Any) -> None:
+            with lock:
+                order.append(event.resource_version)
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            if event.resource_version == 2:
+                in_replay.set()
+                gate.wait(5)
+            with lock:
+                state["active"] -= 1
+
+        done = threading.Event()
+
+        def run_watch() -> None:
+            runtime.watch(handler, since=1)
+            done.set()
+
+        thread = threading.Thread(target=run_watch)
+        thread.start()
+        assert in_replay.wait(5)
+
+        # Live commits land while the replayed event's handler is blocked.
+        for name in ("one", "two"):
+            assert (
+                await patch(runtime, "p/Doc", name, {"title": f"{name}-x"})
+            ).ok
+        gate.set()
+        thread.join(5)
+        assert done.is_set()
+
+        # Replayed version 2 first, then the buffered live events in order.
+        assert order == [2, 3, 4]
+        assert state["max_active"] == 1
+    finally:
+        await runtime.shutdown()
