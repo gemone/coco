@@ -476,6 +476,19 @@ def test_an_arithmetic_expansion_blanks_whole() -> None:
     assert [s.text for s in segments("echo $((1 && 2)) && echo done")] == ["echo $", "echo done"]
 
 
+def test_an_arithmetic_expansion_keeps_its_command_substitution_visible() -> None:
+    """Bash runs a ``$(...)`` or backtick substitution inside ``$((...))``
+    and ``((...))``: the substitution stays in the blanked view, its body
+    blanked by its own quote rules, so the segment still carries the hidden
+    command and the bare ``((...))`` form is not an empty segment list."""
+    command = "echo $(( $(touch x) + 1 ))"
+    assert segments(command) == (Segment("echo $   $(touch x)", piped=False),)
+    assert shell_syntax(command) == "echo $   $(touch x)       "
+    assert segments("(( $(touch x) + 1 ))") == (Segment("$(touch x)"),)
+    assert segments("echo $(( `touch x` + 1 ))") == (Segment("echo $   `touch x`"),)
+    assert [s.text for s in segments("echo $((1 && 2)) && echo done")] == ["echo $", "echo done"]
+
+
 def test_a_quote_inside_a_substitution_does_not_swallow_the_chain() -> None:
     """A ``$(...)`` body is its own quote context: a quote inside it neither
     closes the surrounding double-quoted span nor opens an outer one, so the

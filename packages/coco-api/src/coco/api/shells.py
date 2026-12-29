@@ -383,6 +383,89 @@ def _double_quoted_end(command: str, index: int) -> int:
     return end
 
 
+def _arithmetic_end(command: str, index: int) -> int:
+    """The index just past the ``))`` closing the bash arithmetic expansion
+    or command whose ``((`` opens at ``index``.
+
+    A nested ``$(...)`` or backtick substitution is skipped whole, so a
+    parenthesis inside it never closes the arithmetic early; an unterminated
+    span runs to the end of ``command``.
+    """
+    size = len(command)
+    depth, end = 2, index + 2
+    while end < size and depth:
+        char = command[end]
+        if char == "\\" and end + 1 < size:
+            end += 2
+            continue
+        if char == "`":
+            end = _backtick_end(command, end)
+            continue
+        if char == "$" and end + 1 < size and command[end + 1] == "(":
+            end = _substitution(command, end)[0]
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        end += 1
+    return end
+
+
+def _blank_arithmetic(command: str, start: int, end: int, quotes: str, shell: str) -> list[str]:
+    """``command[start:end]`` (the ``((...))`` opening at ``start``) with the
+    arithmetic text blanked and every command substitution inside it kept
+    visible the way the unquoted ``$(...)`` branch reads its body: the
+    ``$(`` and ``)`` delimiters stay, the body is blanked by its own quote
+    rules, and a backtick span keeps its backticks around its blanked body.
+    ``end`` is the span end ``_arithmetic_end`` found."""
+    chars = [" "] * (end - start)
+    index, stop = start + 2, end
+    while index < stop:
+        char = command[index]
+        if char == "\\" and index + 1 < stop:
+            index += 2
+            continue
+        if char == "`":
+            close = min(_backtick_end(command, index), stop)
+            closed = close > index + 1 and command[close - 1] == "`"
+            inner = command[index + 1 : close - 1 if closed else close]
+            rendered = "`" + blanked(inner, quotes, shell) + ("`" if closed else "")
+            chars[index - start : index - start + len(rendered)] = list(rendered)
+            index = close
+            continue
+        if char == "$" and index + 1 < stop and command[index + 1] == "(":
+            if command.startswith("$((", index):
+                nested_end = min(_arithmetic_end(command, index + 1), stop)
+                chars[index + 1 - start : nested_end - start] = _blank_arithmetic(
+                    command, index + 1, nested_end, quotes, shell
+                )
+                index = nested_end
+                continue
+            sub_end, closed = _substitution(command, index)
+            if sub_end > stop:
+                sub_end, closed = stop, False
+            inner = command[index + 2 : sub_end - 1 if closed else sub_end]
+            rendered = "$(" + blanked(inner, quotes, shell) + (")" if closed else "")
+            chars[index - start : index - start + len(rendered)] = list(rendered)
+            index = sub_end
+            continue
+        if char == "$" and index + 1 < stop and command[index + 1] == "'":
+            close = index + 2
+            while close < stop:
+                here = command[close]
+                close += 1
+                if here == "\\" and close < stop:
+                    close += 1
+                    continue
+                if here == "'":
+                    break
+            index = close
+            continue
+        index += 1
+    return chars
+
+
 def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     """``command``'s characters with what the shell takes as text -- the
     spans ``quotes`` opens, the body of a bash ``((...))`` arithmetic
@@ -394,10 +477,13 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     it never opens or closes an outer span. A ``$(...)`` inside a
     double-quoted span is read the same way -- its delimiters and blanked
     body stay visible so the inner commands reach ``segments``, while the
-    rest of the quoted span is text. An unquoted ``#`` at a word start
-    (line start, after whitespace, or after a token-breaking character such
-    as ``;``, ``|`` or ``&``) begins a comment to the end of its line;
-    ``echo a#b`` keeps its ``#`` as text.
+    rest of the quoted span is text. An arithmetic expansion's body
+    is read the same way: a ``$(...)`` or backtick command substitution
+    inside ``$((...))`` or ``((...))`` stays visible as ``$(`` ... ``)`` or
+    a backtick span around its blanked body, since bash runs it. An unquoted
+    ``#`` at a word start (line start, after whitespace, or after a
+    token-breaking character such as ``;``, ``|`` or ``&``) begins a comment
+    to the end of its line; ``echo a#b`` keeps its ``#`` as text.
 
     ``shell`` selects the family's lexing: bash reads ``\\`` as the escape,
     a double-quoted ``\\"`` as an escaped quote, and a ``$'...'`` ANSI-C
@@ -483,14 +569,8 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
             at_token_start = True
             continue
         if command.startswith("((", index):
-            depth, end = 2, index + 2
-            while end < size and depth:
-                if command[end] == "(":
-                    depth += 1
-                elif command[end] == ")":
-                    depth -= 1
-                end += 1
-            blank(index, end)
+            end = _arithmetic_end(command, index)
+            chars[index:end] = _blank_arithmetic(command, index, end, quotes, shell)
             index = end
             at_token_start = False
             continue
@@ -565,12 +645,13 @@ def _blanked_powershell(command: str, quotes: str) -> str:
 def shell_syntax(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     """``command`` with what the shell takes as text -- quoted spans, the body
     of a bash ``((...))`` arithmetic expansion, a comment -- blanked to
-    spaces, and the family's look-alikes made alike (``ALIKE`` for bash,
-    ``$null``/redirect likening for PowerShell, read off the view with every
-    quote blanked, so a quoted ``2>&1`` stays text): length preserved, what
-    remains is the shell's own syntax. ``quotes`` names the quote characters
-    read as text; a quote outside it still holds its span together (a ``'``
-    inside ``"…"`` opens nothing)."""
+    spaces, except that a command substitution inside ``$((...))`` or
+    ``((...))`` stays visible, and the family's look-alikes made alike
+    (``ALIKE`` for bash, ``$null``/redirect likening for PowerShell, read off
+    the view with every quote blanked, so a quoted ``2>&1`` stays text):
+    length preserved, what remains is the shell's own syntax. ``quotes``
+    names the quote characters read as text; a quote outside it still holds
+    its span together (a ``'`` inside ``"…"`` opens nothing)."""
     name = family(shell)
     chars = list(blanked(command, quotes, shell=name))
     full = chars if quotes == "'\"" else list(blanked(command, "'\"", shell=name))

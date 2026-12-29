@@ -580,6 +580,27 @@ async def test_a_quote_inside_a_substitution_does_not_hide_a_chained_command(
     assert model.calls == []
 
 
+async def test_an_arithmetic_expansion_does_not_let_an_allow_rule_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bash runs a command substitution inside ``$((...))``: the substitution
+    stays visible to the allow tier, so an anchored ``^echo`` rule covering
+    only the outer command does not settle the call and the judge decides,
+    while a literal arithmetic expansion stays allowed."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+
+    command = "echo $(( $(rm -rf /) + 1 ))"
+    model = RecordingModel('{"risk": "high", "decision": "deny", "reason": "hidden substitution"}')
+    verdict = await judged({"rules": {"allow": ["^echo\\b"]}}, model, {"command": command})
+    assert verdict == ToolVerdict("deny", "hidden substitution")
+    assert len(model.calls) == 1
+
+    model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "judge"}')
+    verdict = await judged({"rules": {"allow": ["^echo\\b"]}}, model, {"command": "echo $((1 + 2))"})
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^echo\\b")
+    assert model.calls == []
+
+
 async def test_a_quoted_substitution_does_not_hide_its_inner_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -596,6 +617,8 @@ async def test_a_quoted_substitution_does_not_hide_its_inner_command(
     assert model.calls == []
 
     verdict = await judged({"rules": {"allow": ["^echo\\b"]}}, model, {"command": 'echo "a && b"'})
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^echo\\b")
+    assert model.calls == []
     assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^echo\\b")
     assert model.calls == []
 
