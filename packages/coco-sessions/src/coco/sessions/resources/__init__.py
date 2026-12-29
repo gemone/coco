@@ -235,8 +235,10 @@ class SessionController:
                     spec={"title": ""},
                 )
             )
+            # One event only: the front turns each into a ``/sessions <id>``
+            # driver line, and a second emission would send the same switch
+            # twice per click.
             self._emit(SESSION_NEW, {"id": session_id})
-            self._emit(SESSION_OPEN, {"id": session_id})
             return ActionResult(
                 result={"session": session_id, "created": True},
                 resources=(ResourceRef(kind=self._kind, name=session_id),),

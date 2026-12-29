@@ -497,6 +497,25 @@ async def test_a_written_session_round_trips_through_load(data_home):
     assert list(loaded.messages) == list(session.messages)
 
 
+async def test_a_begin_only_reservation_loads_by_its_exact_id(data_home):
+    """The resource ``new`` action reserves a session with a begin line only:
+    listings skip it (no ``updated`` stamp), but ``load`` of its exact id must
+    return the empty reservation instead of reporting no such session --
+    otherwise the front's ``/sessions <id>`` switch fails and the reservation
+    is unreachable."""
+    store = await store_for()
+
+    reserved = store.begin_new()
+    assert store.list_sessions() == ()  # begin-only: no updated stamp
+
+    loaded = store.load(reserved)
+    assert loaded.id == reserved
+    assert list(loaded.messages) == []
+
+    with pytest.raises(ValueError, match="no session starts with"):
+        store.load("does-not-exist")
+
+
 async def test_a_sessions_model_round_trips_and_follows_its_conversation(data_home):
     """The conversation's selected model lands on its lines, folds into the
     listing and load, updates in place with a metadata landing, and travels
