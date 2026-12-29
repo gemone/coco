@@ -72,7 +72,8 @@ or need_review rule hits when its pattern matches any one segment, so
 `cd /tmp && git push --force` denies like the bare push and a `cd` prefix
 hides nothing; an allow rule settles the call only when every segment
 matches one and no segment still carries a `$(` or backtick command
-substitution (the command it runs is not a segment the rule saw), so
+substitution (PowerShell's lexer leaves the `$()` body unread, and a
+backtick substitution's command is no segment the rule saw either), so
 `uv run pytest -q && git push --force` under a pytest
 allow is no allowed chain -- it falls past the allow tier to the shipped
 deny. `^` and `$` anchor the segment (a heredoc

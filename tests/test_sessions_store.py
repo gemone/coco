@@ -221,6 +221,34 @@ async def test_an_incremental_summary_matches_a_full_fold(data_home, steps):
     assert incremental == {i.id: i for i in fresh.list_sessions()}
 
 
+async def test_a_registered_context_message_is_neither_title_nor_turn(data_home):
+    """A framework-registered memory frame or compaction summary is a
+    user-role message with agent provenance: the picker keeps the operator's
+    first human message as the title, counts only human turns, and a compact
+    landing's summary agrees with a fresh store reading the file."""
+    store = await store_for()
+    session = Session(id="cli")
+    store.begin(session)
+    session.messages.insert(0, Message.context("# project memory\n- always run pytest with -q"))
+    session.append(Message.human("Please refactor the parser module"))
+    session.append(Message.agent("Done."))
+    store.turn_done(session)
+
+    [info] = store.list_sessions()
+    assert info.title == "Please refactor the parser module"
+    assert info.turns == 1
+
+    session.messages[:] = [Message.context("[conversation summary]\nThe user refactors…")]
+    session.append(Message.human("Please refactor the parser module"))
+    store.turn_done(session, compact=True)
+    incremental = {i.id: i for i in store.list_sessions()}
+    fresh = await store_for()
+    assert incremental == {i.id: i for i in fresh.list_sessions()}
+    [info] = incremental.values()
+    assert info.title == "Please refactor the parser module"
+    assert info.turns == 1
+
+
 async def test_a_landing_without_a_prior_listing_still_populates_the_summary(data_home, monkeypatch):
     """The first listing after a turn folds nothing even when no cache entry
     existed before the landing: ``turn_done`` computes the summary itself."""

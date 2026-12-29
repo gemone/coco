@@ -30,7 +30,9 @@ when its pattern matches ANY view of any segment, so ``cd /tmp && git push
 when EVERY segment matches an allow rule and none still carries a ``$(`` or
 backtick command substitution, so ``uv run pytest -q && git push
 --force`` under a pytest allow is no allowed chain -- it falls past the allow
-tier to the shipped deny.
+tier to the shipped deny. A segment still carrying a ``$(`` substitution is
+no allow hit at all: PowerShell's lexer leaves the ``$()`` body unread, so
+the hidden command is not a segment of its own.
 ``^`` and ``$`` anchor the segment (a heredoc body line is a segment too), and
 no shell is involved. A deny or allow hit settles the verdict with
 zero model round-trips -- deny wins over allow -- a need_review hit sends the
@@ -301,8 +303,8 @@ class AutoReviewConfig(Section, frozen=True):
     when its pattern matches any view of any segment, so ``cd /tmp && git
     push --force`` hits like the bare push and a ``cd`` prefix hides nothing;
     an allow rule settles the call
-    only when every segment matches an allow rule and no segment carries a
-    ``$(`` or backtick command substitution -- ``uv run pytest -q &&
+    only when every segment matches an allow rule and no segment still
+    carries a ``$(`` or backtick command substitution -- ``uv run pytest -q &&
     git push --force`` under a pytest allow is not an allowed chain: it
     falls past the allow tier, here to the shipped deny. ``^`` and ``$``
     anchor the segment. The tiers read in the verdict order: a deny hit
@@ -429,7 +431,9 @@ class AutoReview(Plugin):
         the call only when every segment is covered (``_allowing``) and no
         segment still carries a ``$(`` or backtick command substitution:
         ``uv run pytest -q && git push --force`` is not an allowed chain
-        because its second segment is no allowed command. The tiers read in
+        because its second segment is no allowed command, and a segment
+        still carrying a ``$(`` substitution is no allow hit at all, since
+        PowerShell's lexer leaves the ``$()`` body unread. The tiers read in
         the verdict order -- configured deny, configured allow, configured
         need_review, the shipped deny set -- and the first hit settles the
         outcome: a deny or allow hit is the verdict itself, a need_review
@@ -475,9 +479,11 @@ class AutoReview(Plugin):
         none either): one unallowed segment takes the whole call past the
         allow tier. A segment matches a rule when any of its views does. A
         segment still carrying a ``$(`` or backtick command substitution is
-        no allow hit at all: the command it runs is not a segment the rule
-        saw, so the call falls past the allow tier to the deny rules and
-        the judge, as the loop's own ``_command_verdict`` disqualifies it."""
+        no allow hit at all: the PowerShell lexer leaves the ``$()`` body
+        unread, and a backtick substitution's command is no segment the rule
+        saw either, so the call falls past the allow tier to the deny rules
+        and the judge, as the loop's own ``_command_verdict`` disqualifies
+        it."""
         covering: list[tuple[re.Pattern[str], str]] = []
         for segment in segments:
             if "$(" in segment.text or "`" in segment.text:
