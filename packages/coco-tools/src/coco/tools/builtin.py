@@ -2248,6 +2248,7 @@ class _TaskService:
                 proc = subprocess.Popen(
                     invocation(shell_name(), command, shell_executable()),
                     cwd=cwd,
+                    stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     **_spawn_kwargs(),
@@ -2604,6 +2605,7 @@ class RunCommand:
         # members (``... | grep ...``) orphaned and running.
         proc = await anyio.open_process(
             command,
+            stdin=subprocess.DEVNULL,
             stdout=PIPE,
             stderr=PIPE,
             cwd=cwd,
