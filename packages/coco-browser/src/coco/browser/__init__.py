@@ -224,7 +224,8 @@ class BrowserTool:
 
     The browser and its single page are created lazily on the first action and
     held for the plugin's lifetime; ``open`` navigates that page again instead
-    of creating another. A closed page is replaced on the same browser. The
+    of creating another. A closed page is replaced on the same browser; a
+    browser that died is shut down and relaunched on the next action. The
     console buffer is bounded and drained by each ``console`` call.
     """
 
@@ -346,16 +347,29 @@ class BrowserTool:
         raise ValueError(f"browser: action {action!r} is not callable")
 
     async def _ensure(self) -> None:
-        """Launch or attach on first use; replace a page the site closed."""
+        """Launch or attach on first use; replace a page the site closed and a
+        browser that died underneath us."""
         if self._page is not None and not self._page.is_closed():
             return
         self._page = None
         context = self._context
-        if context is not None:
-            page = await context.new_page()
-            self._page = page
-            self._wire(page)
-            return
+        if (
+            context is not None
+            and not context.is_closed()
+            and (self._browser is None or self._browser.is_connected())
+        ):
+            try:
+                page = await context.new_page()
+            except PlaywrightError:
+                pass  # the context died between the check and the call; relaunch below
+            else:
+                self._page = page
+                self._wire(page)
+                return
+        if self._context is not None:
+            # A dead browser or closed context: drop the stale state (and the
+            # Playwright driver) so the launch/attach path below starts clean.
+            await self._shutdown()
         if self._playwright is None:
             self._playwright = await async_playwright().start()
         try:
