@@ -1900,8 +1900,10 @@ def test_the_command_policy_refuses_a_served_read_with_a_write_redirect(command)
     verdict = builtin._command_policy(command)
     assert verdict is not None and verdict.action == "deny", command
     assert verdict.reason == "shell file writes are intercepted: use write_file on out.txt", command
-    assert builtin._command_policy("head f.txt").action == "serve"
-    assert builtin._command_policy("ls").action == "serve"
+    head_verdict = builtin._command_policy("head f.txt")
+    ls_verdict = builtin._command_policy("ls")
+    assert head_verdict is not None and head_verdict.action == "serve"
+    assert ls_verdict is not None and ls_verdict.action == "serve"
 
 
 def test_the_command_policy_leaves_a_served_read_with_an_exempt_redirect_to_the_shell():
