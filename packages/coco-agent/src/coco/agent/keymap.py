@@ -65,6 +65,7 @@ DEFAULTS: tuple[Action, ...] = (
     Action("open_usage", ("ctrl+u",), "usage", priority=True, show=True),
     Action("open_changes", ("ctrl+g",), "changes", priority=True, show=True),
     Action("paste_image", ("alt+v",), "image", priority=True, show=True),
+    Action("stop_task", ("ctrl+x",), "stop", priority=True, show=True),
     Action("close_tab", ()),
     Action("next_tab", ()),
     Action("prev_tab", ()),

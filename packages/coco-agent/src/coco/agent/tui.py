@@ -24,7 +24,7 @@ from typing import Any, ClassVar
 from coco.agent import attachments, keymap, state, statusbar
 from coco.agent.bridge import Bridge
 from coco.agent.front_kernel import FrontKernel, KernelView, action_hint
-from coco.agent.presentation import MISSING, result_message
+from coco.agent.presentation import MISSING, result_message, result_tone
 from coco.agent.tui_render import (
     form_fields,
     list_rows,
@@ -317,6 +317,9 @@ class ChatApp(App[None]):
         self._overlay: KernelView | None = None
         self._overlay_filter = ""
         self._overlay_selected = 0
+        self._overlay_action_index: int | None = None
+        self._pending_active_delete: str | None = None
+        self._last_active_session = ""
         self._form_values: dict[str, str] = {}
         self._form_error = ""
         self._form_target: tuple[str, str] | None = None
@@ -529,8 +532,14 @@ class ChatApp(App[None]):
         A refusal re-renders the form in place with the error and the draft
         values; a structured domain result is presented by the UI here.
         """
-        del request_id, intent
+        del request_id
         if not reply.ok:
+            if (
+                intent.op == "action"
+                and intent.action == "delete"
+                and intent.name == self._pending_active_delete
+            ):
+                self._pending_active_delete = None
             self._form_error = reply.error or "the action was refused"
             self._form_field_error = self._reply_field_error(reply, self._form_error)
             self._form_epoch += 1
@@ -542,11 +551,45 @@ class ChatApp(App[None]):
         self._form_field_error = ""
         self._form_values = {}
         message = result_message(reply.result)
+        tone = result_tone(reply.result)
+        deleted_active = self._pending_active_delete is not None and (
+            intent.op == "action"
+            and intent.action == "delete"
+            and intent.name == self._pending_active_delete
+        )
+        if deleted_active:
+            self._pending_active_delete = None
         if message:
-            self._append_text(message, "accent")
+            self._append_text(message, tone)
         if self._overlay is not None and self._overlay.view.component == "form":
             self.close_surface()
         self.refresh_surfaces()
+        if deleted_active and not self._bridge.closed():
+            self._bridge.send("/new")
+
+    def _active_session_id(self) -> str:
+        """The session this TUI is attached to, from projected state."""
+        context = self._kernel.context(self._runtime)
+        if context.session:
+            return context.session
+        for item in self._kernel.views(runtime=self._runtime, surface="overlay"):
+            if not _kind_matches(item.kind, "Session") or item.view.view != "list":
+                continue
+            for row in list_rows(item.view):
+                if row.current:
+                    return row.name
+        for resource in self._kernel.resources(self._runtime):
+            definition = self._kernel.definition(self._runtime, resource.kind)
+            kind = definition.kind if definition is not None else resource.kind
+            if kind in ("Turn", "SessionUsage") and resource.metadata.namespace:
+                return resource.metadata.namespace
+        return self._last_active_session
+
+    def _kind_is_session(self, kind: str) -> bool:
+        definition = self._kernel.definition(self._runtime, kind)
+        if definition is not None:
+            return definition.kind == "Session"
+        return _kind_matches(kind, "Session")
 
     def _reply_field_error(self, reply: IntentReply, message: str) -> str:
         """The form field a rejected reply points at, when it names one."""
@@ -664,6 +707,9 @@ class ChatApp(App[None]):
         """
         if not self._mounted:
             return
+        active = self._active_session_id()
+        if active:
+            self._last_active_session = active
         transcript_changed = self._sync_inline_views()
         surfaces = self.query_one("#surfaces", Static)
         blocks: list[Any] = []
@@ -693,22 +739,26 @@ class ChatApp(App[None]):
         keeps the view whose resource name matches the projection context;
         other groups fall back to their last view. A ``Model`` group has no
         fallback: an unselected configured model is not reported as active.
+
+        Within one resource, later views of the same label win: the ``Turn``
+        retry and failure views share the ``state`` label with its base view
+        and override it.
         """
         raw = self._kernel.views(runtime=self._runtime, surface="status")
         context = self._kernel.context(self._runtime)
         preferred = {name for name in (context.model, context.profile) if name}
-        groups: dict[tuple[str, str], list[KernelView]] = {}
+        groups: dict[tuple[str, str], dict[tuple[str, str], KernelView]] = {}
         order: list[tuple[str, str]] = []
         for item in raw:
             label = _status_label(item)
             key = (item.kind, label)
             if key not in groups:
-                groups[key] = []
+                groups[key] = {}
                 order.append(key)
-            groups[key].append(item)
+            groups[key][(item.namespace, item.name)] = item
         selected: list[KernelView] = []
         for key in order:
-            group = groups[key]
+            group = list(groups[key].values())
             is_model = _kind_matches(group[0].kind, "Model")
             if len(group) == 1 and not is_model:
                 selected.append(group[0])
@@ -795,6 +845,8 @@ class ChatApp(App[None]):
                     keys=self._action_keys,
                     search=self._overlay_filter,
                     selected=self._overlay_selected,
+                    actions=self.overlay_actions(),
+                    selected_action=self._overlay_action_index,
                     theme=self._theme,
                 )
             )
@@ -828,6 +880,7 @@ class ChatApp(App[None]):
         self._overlay = chosen
         self._overlay_filter = ""
         self._overlay_selected = 0
+        self._overlay_action_index = None
         self._form_error = ""
         self._form_field_error = ""
         self._form_values = {}
@@ -843,6 +896,7 @@ class ChatApp(App[None]):
     def set_overlay_filter(self, text: str) -> None:
         self._overlay_filter = text
         self._overlay_selected = 0
+        self._overlay_action_index = None
         self._render_overlay()
 
     def overlay_rows(self) -> tuple[Any, ...]:
@@ -857,13 +911,86 @@ class ChatApp(App[None]):
         if not rows:
             return
         self._overlay_selected = max(0, min(index, len(rows) - 1))
+        self._overlay_action_index = None
         self._render_overlay()
+
+    def overlay_actions(self) -> tuple[Mapping[str, Any], ...]:
+        """The selected row's actions followed by the kind-level actions."""
+        if self._overlay is None or self._overlay.view.component != "list":
+            return ()
+        data = self._overlay.view.data
+        rows = self.overlay_rows()
+        selected = self._overlay_selected
+        row = rows[selected] if 0 <= selected < len(rows) else None
+        entries: list[Mapping[str, Any]] = []
+        if row is not None:
+            raw_row = data.get("row_actions")
+            if isinstance(raw_row, Sequence) and not isinstance(
+                raw_row, (str, bytes)
+            ):
+                row_actions = tuple(
+                    action for action in raw_row if isinstance(action, Mapping)
+                )
+            else:
+                single = data.get("row_action")
+                row_actions = (single,) if isinstance(single, Mapping) else ()
+            entries.extend(row_actions)
+        raw_kind = data.get("kind_actions") or data.get("actions") or ()
+        if isinstance(raw_kind, Sequence) and not isinstance(raw_kind, (str, bytes)):
+            entries.extend(
+                action for action in raw_kind if isinstance(action, Mapping)
+            )
+        return tuple(entries)
+
+    def _cycle_overlay_action(self, step: int = 1) -> None:
+        entries = self.overlay_actions()
+        if not entries:
+            return
+        if self._overlay_action_index is None:
+            self._overlay_action_index = 0 if step > 0 else len(entries) - 1
+        else:
+            next_index = self._overlay_action_index + step
+            if 0 <= next_index < len(entries):
+                self._overlay_action_index = next_index
+            else:
+                self._overlay_action_index = None
+        self._render_overlay()
+
+    def _activate_overlay_action(self, entry: Mapping[str, Any]) -> bool:
+        if self._overlay is None:
+            return False
+        view = self._overlay.view
+        action_name = str(entry.get("name", ""))
+        if not action_name:
+            return False
+        rows = self.overlay_rows()
+        row = (
+            rows[self._overlay_selected]
+            if 0 <= self._overlay_selected < len(rows)
+            else None
+        )
+        if entry.get("kind_level", True) or row is None:
+            namespace, name = "", ""
+        else:
+            namespace, name = row.namespace, row.name
+        return self.open_action_form(
+            kind=view.kind,
+            action=action_name,
+            namespace=namespace,
+            name=name,
+        )
 
     def activate_overlay_row(self, index: int | None = None) -> bool:
         """Activate a list row's action: a form for inputs, else an intent."""
         if self._overlay is None:
             return False
         view = self._overlay.view
+        if index is None and self._overlay_action_index is not None:
+            entries = self.overlay_actions()
+            if entries:
+                return self._activate_overlay_action(
+                    entries[min(self._overlay_action_index, len(entries) - 1)]
+                )
         rows = self.overlay_rows()
         if index is None:
             index = self._overlay_selected
@@ -931,6 +1058,13 @@ class ChatApp(App[None]):
         args: Mapping[str, Any] | None = None,
     ) -> bool:
         """Send one action as a ``ResourceIntent`` through the front channel."""
+        if (
+            action == "delete"
+            and name
+            and name == self._active_session_id()
+            and self._kind_is_session(kind)
+        ):
+            self._pending_active_delete = name
         intent = self._kernel.intent_for(
             runtime=self._runtime,
             kind=kind,
@@ -961,6 +1095,9 @@ class ChatApp(App[None]):
         if component == "list":
             if key in ("down", "up"):
                 self._move_overlay_selection(1 if key == "down" else -1)
+                return True
+            if key in ("shift+tab", "backtab"):
+                self._cycle_overlay_action(-1)
                 return True
             if key in ("enter", "return"):
                 self.activate_overlay_row()
@@ -1056,6 +1193,8 @@ class ChatApp(App[None]):
             return not overlay_open
         if action in ("detail_up", "detail_down", "toggle_detail"):
             return not overlay_open
+        if action == "stop_task":
+            return not overlay_open
         if action == "cancel_turn":
             return not overlay_open
         return True
@@ -1077,8 +1216,10 @@ class ChatApp(App[None]):
         self._move_overlay_selection(-1)
 
     def action_swallow_tab(self) -> None:
-        """tab: accept the completion when open, else keep focus where it is."""
+        """tab: select the next overlay action or accept the completion."""
         if self._overlay is not None:
+            if self._overlay.view.component == "list":
+                self._cycle_overlay_action()
             return
         if self._completion_active():
             self._accept_completion()
@@ -1090,6 +1231,44 @@ class ChatApp(App[None]):
     def action_detail_down(self) -> None:
         """alt+down: point the inspector at the next detail item."""
         self._move_inspector(1)
+
+    def action_stop_task(self) -> None:
+        """ctrl+x: stop the selected running task, or the first running task."""
+        target: KernelView | None = None
+        if self._inspector_open:
+            items = self._inspector_items()
+            if items:
+                candidate = items[max(0, min(self._detail_target, len(items) - 1))]
+                if _kind_matches(candidate.kind, "Task"):
+                    resource = self._kernel.resource(
+                        self._runtime,
+                        candidate.kind,
+                        candidate.namespace,
+                        candidate.name,
+                    )
+                    if resource is None or resource.status.get("state") == "running":
+                        target = candidate
+        if target is None:
+            for item in self._kernel.views(runtime=self._runtime, surface="inbox"):
+                if not _kind_matches(item.kind, "Task"):
+                    continue
+                if str(item.data.get("summary", "")) != "running":
+                    continue
+                if any(
+                    isinstance(action, Mapping) and action.get("name") == "stop"
+                    for action in item.data.get("actions", ())
+                ):
+                    target = item
+                    break
+        if target is None:
+            self.show_notice("(no running tasks)")
+            return
+        self.submit_action(
+            kind=target.kind,
+            action="stop",
+            namespace=target.namespace,
+            name=target.name,
+        )
 
     def _inspector_items(self) -> tuple[KernelView, ...]:
         return tuple(
@@ -1245,6 +1424,13 @@ class ChatApp(App[None]):
         kind = self._overlay.kind
         namespace, name = self._form_target
         self._form_values = dict(args)
+        if (
+            self._form_action == "delete"
+            and name
+            and name == self._active_session_id()
+            and self._kind_is_session(kind)
+        ):
+            self._pending_active_delete = name
         intent = self._kernel.intent_for(
             runtime=self._runtime,
             kind=kind,
@@ -1777,11 +1963,28 @@ class ChatApp(App[None]):
             if name == "theme":
                 self._theme_command(arguments)
                 return
-            if name in ("model", "sessions", "profile", "commands") and not arguments:
+            if (
+                name == "skills"
+                and not arguments
+                and any(
+                    _kind_matches(item.kind, "Skill")
+                    for item in self._kernel.views(
+                        runtime=self._runtime, surface="overlay"
+                    )
+                )
+            ):
+                self.open_kind_surface("Skill")
+                return
+            if name in ("model", "sessions", "profile", "commands", "provider", "providers") and not arguments:
                 self.open_kind_surface(
-                    {"model": "Model", "sessions": "Session", "profile": "Profile", "commands": "Command"}[
-                        name
-                    ]
+                    {
+                        "model": "Model",
+                        "sessions": "Session",
+                        "profile": "Profile",
+                        "commands": "Command",
+                        "provider": "Provider",
+                        "providers": "Provider",
+                    }[name]
                 )
                 return
             if self.submit_command_resource(name, arguments):
