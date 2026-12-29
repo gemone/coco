@@ -3200,6 +3200,11 @@ class CodingTools(ToolPlugin):
         says nothing. The note names facts the model can verify -- the patch
         itself stays in the tool result the user reviews.
         """
+        if not calls:
+            # The turn's first model call: drop last turn's signatures so an
+            # edit with matching counts in this turn is still reported.
+            self._reported_changes.pop(session.id, None)
+            return None
         reported = self._reported_changes.setdefault(session.id, {})
         fresh: list[str] = []
         for executed in calls:
