@@ -391,7 +391,10 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     as text; a quote outside it still holds its span together (a ``'``
     inside ``"…"`` opens nothing). A ``$(...)`` is scanned as its own
     context: its body is blanked by its own quote rules, and a quote inside
-    it never opens or closes an outer span. An unquoted ``#`` at a word start
+    it never opens or closes an outer span. A ``$(...)`` inside a
+    double-quoted span is read the same way -- its delimiters and blanked
+    body stay visible so the inner commands reach ``segments``, while the
+    rest of the quoted span is text. An unquoted ``#`` at a word start
     (line start, after whitespace, or after a token-breaking character such
     as ``;``, ``|`` or ``&``) begins a comment to the end of its line;
     ``echo a#b`` keeps its ``#`` as text.
@@ -436,6 +439,7 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
             continue
         if char in "'\"":
             end = index + 1
+            nested: list[tuple[int, int, bool]] = []
             while end < size:
                 here = command[end]
                 end += 1
@@ -443,12 +447,21 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
                     end += 1
                     continue
                 if char == '"' and here == "$" and end < size and command[end] == "(":
-                    end = substitution_end(command, end - 1)
+                    close, closed = _substitution(command, end - 1)
+                    if not command.startswith("$((", end - 1):
+                        nested.append((end - 1, close, closed))
+                    end = close
                     continue
                 if here == char:
                     break
             if char in quotes:
                 blank(index, end)
+                for start, close, closed in nested:
+                    stop = close - 1 if closed else close
+                    chars[start : start + 2] = "$("
+                    chars[start + 2 : stop] = list(blanked(command[start + 2 : stop], quotes, shell))
+                    if closed:
+                        chars[stop] = ")"
             index = end
             at_token_start = False
             continue
