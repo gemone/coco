@@ -57,6 +57,12 @@ def _definitions() -> tuple[Any, ...]:
     return tuple(out)
 
 
+def _all_definitions() -> tuple[Any, ...]:
+    from coco.core.resources.definitions import builtin_definitions
+
+    return (*builtin_definitions("0.1.0"), *_definitions())
+
+
 def _def(definitions: tuple[Any, ...], kind: str) -> Any:
     return next(item for item in definitions if item.kind == kind)
 
@@ -211,9 +217,10 @@ def test_ui_manifest_formatting_stays_on_the_ui_side():
 
 
 def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
-    definitions = _definitions()
+    definitions = _all_definitions()
     approval_def = _def(definitions, "Approval")
     task_def = _def(definitions, "Task")
+    notice_def = _def(definitions, "Notice")
     status_def = _def(definitions, "Model")
     kernel = FrontKernel()
     for runtime in ("alpha", "beta"):
@@ -284,6 +291,24 @@ def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
                     status={"decision": "pending"},
                 ),
                 _resource(
+                    notice_def,
+                    "n1",
+                    spec={
+                        "level": "warning",
+                        "text": "beta notice",
+                        "source": "test",
+                        "session": None,
+                        "dismissed": False,
+                    },
+                    status={
+                        "level": "warning",
+                        "text": "beta notice",
+                        "source": "test",
+                        "session": None,
+                        "dismissed": False,
+                    },
+                ),
+                _resource(
                     status_def,
                     "other/fast",
                     spec={
@@ -304,7 +329,7 @@ def test_kernel_aggregates_surfaces_across_runtimes_with_runtime_prefix():
     assert {view.runtime for view in inbox_views} == {"alpha", "beta"}
     assert all(view.identity.startswith(f"{view.runtime}:") for view in inbox_views)
     items = kernel.items("inbox")
-    assert len(items) == 3
+    assert len(items) == 2
     assert {item.runtime for item in items} == {"alpha", "beta"}
     assert len({item.identity for item in items}) == len(items)
     status_items = kernel.items("status")

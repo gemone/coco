@@ -297,7 +297,7 @@ class ResourceApi(Protocol):
 - `Session.status.compacting` 承载后台压缩标记；后台压缩更新该领域资源并发 `sessions.compacting` 命名空间生命周期事件，不依赖 UI 回调；压缩结果、超限提醒与守卫提示等提示文本经既有通知/事件通道呈现；需要声明式通知的扩展控制器（auto-review、auto-learning、monitor）发布 `Notice` 资源。
 - `ToolCall` 的 `headline / meta / detail / body / syntax / failed` 由工具数据提供者（`ToolDisplay`）经投影控制器填进 status；`body` 是纯文本，`syntax` 提示代码语言或 diff，UI 呈现清单决定如何格式化。
 - `ToolCall` 的历史从会话账本重放；资源实例只表示活动会话中的调用。
-- 收件箱等跨 runtime 聚合由各 UI 的呈现清单把 `Approval`、`Task`、`Turn`（错误态）、`Notice` 映射到自己的收件箱视图；资源定义不声明视图。
+- 收件箱等跨 runtime 聚合由各 UI 的呈现清单把 `Task`、`Turn`（错误态）、`Notice` 映射到自己的收件箱视图；`Approval` 的待决项由 `bar` 独占，资源定义不声明视图。
 - `Session` 是会话存储的投影，会话转录与元数据仍由 `coco-sessions` 存储持有。`Session.status.project` 用于前端分组；项目注册表是前端宿主状态。
 - 本仓的定义 YAML 随所属发行版分发：`coco-sessions/resources/session.yaml`；`coco-agent/resources/{session_usage,turn,approval,tool_call,change,usage_record,model,provider,profile,command}.yaml`；`coco-tools/resources/task.yaml`；`coco-skill/resources/skill.yaml`。`core/Notice` 与 `core/StatusItem` 由核心资源运行时内置，不依赖外部定义文件。
 

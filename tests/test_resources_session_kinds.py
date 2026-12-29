@@ -137,11 +137,14 @@ def test_catalog_definitions_declare_scope_retention_views_and_actions():
     # Definitions are field-only; UI manifests own the inbox declarations.
     for kind in defs:
         assert not hasattr(defs[kind], "views")
-    for kind in ("Approval", "Task"):
-        assert any(
-            view.surface == "inbox"
-            for view in TUI_MANIFEST.views_for(defs[kind].type)
-        ), kind
+    assert any(
+        view.surface == "inbox"
+        for view in TUI_MANIFEST.views_for(defs["Task"].type)
+    )
+    assert not any(
+        view.surface == "inbox"
+        for view in TUI_MANIFEST.views_for(defs["Approval"].type)
+    ), "the approval bar owns a pending decision; no inbox duplicate"
     turn_inbox = [
         view
         for view in TUI_MANIFEST.views_for(defs["Turn"].type)
@@ -285,9 +288,8 @@ def test_task_and_approval_inbox_views_project_the_declared_surface():
     )
     views = project(TUI_MANIFEST, defs["Approval"], [approval], ProjectionContext())
     surfaces = {view.surface: view for view in views}
-    assert {"bar", "inbox", "inspector"} <= set(surfaces)
-    assert surfaces["inbox"].data["category"] == "decision"
-    assert [action["name"] for action in surfaces["inbox"].data["actions"]] == [
+    assert set(surfaces) == {"bar", "inspector"}
+    assert [action["name"] for action in surfaces["bar"].data["actions"]] == [
         "allow",
         "deny",
         "always",
@@ -304,7 +306,7 @@ def test_task_and_approval_inbox_views_project_the_declared_surface():
             TUI_MANIFEST, defs["Approval"], [resolved], ProjectionContext()
         )
     }
-    assert "inbox" not in surfaces, "resolved approvals leave the inbox"
+    assert "bar" not in surfaces, "resolved approvals leave the bar"
     assert surfaces["inspector"].surface == "inspector"
     task = Resource(
         kind=defs["Task"].type,

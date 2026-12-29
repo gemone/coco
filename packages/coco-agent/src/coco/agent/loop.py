@@ -91,14 +91,13 @@ _RESULT_CLIP = 4000
 _ARGS_CLIP = 2000
 
 #: An approval preview may run longer than an event detail: the operator is
-#: deciding on the call itself, so a file edit shows its hunks and a long
-#: argument block stays readable. Head-and-tail clipped like a result.
+#: deciding on the call itself, so the command line or argument summary stays
+#: readable. Head-and-tail clipped like a result.
 _APPROVAL_CLIP = 600
 
-#: Below this raw-argument length the compact ``name {json}`` line stays: the
-#: whole call fits, and a familiar one-line prompt is easier to scan than a
-#: reformatted block.
-_APPROVAL_COMPACT = 120
+#: One argument value's length cap inside a summary, so a long block does not
+#: crowd out the remaining keys.
+_PREVIEW_VALUE_CHARS = 80
 
 #: The round-budget capilogue: when the budget is spent and the reply still
 #: carries tool calls, the hanging calls get their limit marker and the model
@@ -686,31 +685,48 @@ def _readable(name: str, arguments: Mapping[str, Any]) -> str | None:
     rm -rf build/`` -- the tool's name, then the value of the first known
     scalar argument that carries the whole call in one string (``command``,
     ``path``, ``pattern``, ``query``, ``url``); None when no argument fits,
-    leaving the preview to the JSON forms."""
+    leaving the preview to the argument summary."""
     for key in ("command", "path", "pattern", "query", "url"):
         value = arguments.get(key)
-        if isinstance(value, str) and value and "\n" not in value:
-            return f"{name} · {value}"
+        if isinstance(value, str) and value:
+            return f"{name} · {' '.join(value.split())}"
     return None
+
+
+def _preview_value(value: Any) -> str:
+    """One argument value on a single concise line for the preview summary."""
+    text = " ".join(value.split()) if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    if len(text) > _PREVIEW_VALUE_CHARS:
+        text = text[: _PREVIEW_VALUE_CHARS - 1] + "…"
+    return text
+
+
+def _arguments_summary(name: str, arguments: Mapping[str, Any]) -> str:
+    """The call as ``name · key=value, …`` for arguments with no known scalar."""
+    if not arguments:
+        return name
+    parts = [f"{key}={_preview_value(value)}" for key, value in arguments.items()]
+    return f"{name} · " + ", ".join(parts)
 
 
 def _approval_preview(name: str, arguments: Mapping[str, Any], raw: str) -> str:
     """The gate's decision text: the call, made readable for the operator.
 
-    A short call speaks the value of a known scalar argument when one is
-    present (``run_command · rm -rf build/``) and keeps the familiar one-line
-    ``name {json}`` otherwise. A long call is reformatted: a file edit
-    (arguments carrying ``old_string`` and ``new_string``) renders as a
-    unified diff so the operator sees the change itself; anything else
-    renders as indented JSON, which beats a line clipped mid-token. Both are
-    head-and-tail clipped at ``_APPROVAL_CLIP``.
+    The preview is one concise form shared by every surface that shows it:
+    an edit (arguments carrying ``old_string`` and ``new_string``) keeps its
+    ``name`` line over a unified diff so the operator sees the change itself;
+    any other call speaks its known scalar argument (``run_command · rm -rf
+    build/``) or a short ``key=value`` summary. The result is clipped once,
+    head-and-tail at ``_APPROVAL_CLIP``.
     """
-    if len(raw) <= _APPROVAL_COMPACT:
-        return _readable(name, arguments) or f"{name} {raw}"
+    del raw
     body = _edit_diff(name, arguments)
-    if body is None:
-        body = json.dumps(arguments, indent=2, ensure_ascii=False)
-    return _ledger_result(f"{name}\n{body}", _APPROVAL_CLIP)
+    if body is not None:
+        return _ledger_result(f"{name}\n{body}", _APPROVAL_CLIP)
+    return _ledger_result(
+        _readable(name, arguments) or _arguments_summary(name, arguments),
+        _APPROVAL_CLIP,
+    )
 
 
 def _edit_diff(name: str, arguments: Mapping[str, Any]) -> str | None:
@@ -3200,7 +3216,7 @@ class AgentLoop(Plugin, Loop):
                         read_only=bool(tool.read_only),
                     )
             if seat is not None or pending is not None:
-                self._report_review(ctx, call, f"approval required: {question}")
+                self._report_review(ctx, call, f"approval required: {call.name}")
                 if seat is not None:
                     decision = "allowed" if await seat.ask(call.name, question) else "denied"
                 else:
@@ -3428,13 +3444,17 @@ class AgentLoop(Plugin, Loop):
                 denial = f"(auto-review escalated: {tool.name} needs approval and no UI is attached)"
                 self._report_review(ctx, call, denial)
                 return denial
-            # The approval path leaves a trail too: the consultation carries
-            # the reviewer's reason, and a refusal lands its own line.
-            self._report_review(
-                ctx,
-                call,
-                f"approval required: {verdict.reason or 'reviewer wants a human confirm'}",
-            )
+            # The approval path leaves a trail too: the bar carries the full
+            # question on the resource path, so the transcript keeps one short
+            # line naming the call; a seat prompt carries the reason itself.
+            if pending is not None:
+                self._report_review(ctx, call, f"approval required: {tool.name}")
+            else:
+                self._report_review(
+                    ctx,
+                    call,
+                    f"approval required: {verdict.reason or 'reviewer wants a human confirm'}",
+                )
             if seat is not None:
                 allowed = await seat.ask(tool.name, question)
             else:
