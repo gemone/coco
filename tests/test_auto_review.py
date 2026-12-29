@@ -601,6 +601,28 @@ async def test_an_arithmetic_expansion_does_not_let_an_allow_rule_settle(
     assert model.calls == []
 
 
+async def test_a_quoted_substitution_does_not_hide_its_inner_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``$(...)`` body inside double quotes is split like its unquoted
+    form: the inner command is a segment of its own, so an anchored allow
+    rule on the outer ``echo`` does not settle the call and the shipped
+    ``rm`` rule refuses it."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    command = 'echo "$(echo ok && rm -rf /)"'
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    verdict = await judged({"rules": {"allow": ["^echo\\b"]}}, model, {"command": command})
+    assert verdict == ToolVerdict("deny", "destructive beyond the working tree; ask the human")
+    assert model.calls == []
+
+    verdict = await judged({"rules": {"allow": ["^echo\\b"]}}, model, {"command": 'echo "a && b"'})
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^echo\\b")
+    assert model.calls == []
+    assert verdict == ToolVerdict("allow", "allowed by auto-review rule ^echo\\b")
+    assert model.calls == []
+
+
 async def test_a_powershell_substitution_does_not_let_an_allow_rule_settle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
