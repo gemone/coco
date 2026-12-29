@@ -2069,16 +2069,24 @@ class _Job:
 
 
 def _job_running(job: _Job) -> bool:
-    """Whether the job's process still runs; ``poll`` blocks on nothing."""
-    return job.proc.poll() is None
+    """Whether the job still owns a running process: its leader, or on
+    POSIX any survivor of its process group after the leader exited. A
+    launcher whose child outlives it stays stoppable and killable at
+    teardown; ``poll`` blocks on nothing and the group probe is one
+    ``killpg``. Windows has no group liveness probe, so there the leader
+    alone decides."""
+    if job.proc.poll() is None:
+        return True
+    return _group_alive(job.proc.pid)
 
 
 def _signal_job(job: _Job, lock: threading.Lock) -> bool:
     """Mark a running ``job`` stopped, send its group ``SIGTERM`` without
     waiting, and start the background escalation that sends ``SIGKILL`` after
     ``_KILL_GRACE`` and then emits ``TASK_UPDATED``. True when the job was
-    running (including one whose stop is already in flight), False when it is
-    unknown or already gone."""
+    running (including one whose stop is already in flight, and one whose
+    leader exited but whose group still has survivors), False when it is
+    unknown or fully gone."""
     with lock:
         if job.stopping:
             if not _job_running(job):
@@ -2783,8 +2791,10 @@ class Task:
             lines = raw if isinstance(raw, int) and not isinstance(raw, bool) else 200
             lines = max(1, min(1000, lines))
             return await anyio.to_thread.run_sync(self._tasks.tail_text, job, lines)
-        # action == "stop"
-        self._tasks.stop(task_id)
+        # action == "stop"; base the result on the stop itself so a fully
+        # gone task is never reported as stopped.
+        if not self._tasks.stop(task_id):
+            return f"task {task_id}: not running"
         if job.thread is not None:
             await anyio.to_thread.run_sync(job.thread.join, 5.0)
         code = job.proc.poll()

@@ -266,3 +266,85 @@ async def test_finished_task_stays_readable_after_a_new_task_starts(
             await service.teardown()
         else:
             await builtin.CodingTools().teardown()
+
+
+@pytest.mark.posix_only
+async def test_task_stop_and_teardown_kill_a_group_whose_leader_exited(
+    tmp_path, monkeypatch
+):
+    """A launcher whose SIGTERM-ignoring child outlives the leader stays
+    stoppable and killable: ``stop`` reports True and kills the group, and
+    ``teardown`` kills it even though the leader already exited (#147)."""
+    import shlex
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setattr(builtin, "_KILL_GRACE", 0.6)
+    events: list[tuple[str, str]] = []
+    service = builtin._TaskService(
+        emit=lambda kind, info: events.append((kind, info.state))
+    )
+    child_script = (
+        "import signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "time.sleep(60)"
+    )
+
+    def launcher(pid_file: Path) -> str:
+        return (
+            "import subprocess, sys\n"
+            f"child = subprocess.Popen([sys.executable, '-c', "
+            f"{shlex.quote(child_script)}])\n"
+            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        )
+
+    async def start_exiting_leader(tag: str) -> tuple[builtin._Job, Path]:
+        pid_file = tmp_path / f"{tag}.pid"
+        job = service.start_job(
+            f"exec {shlex.quote(sys.executable)} -c "
+            f"{shlex.quote(launcher(pid_file))}",
+            tmp_path,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if pid_file.exists() and job.proc.poll() is not None:
+                break
+            await anyio.sleep(0.02)
+        assert pid_file.exists(), "the launcher never spawned its child"
+        assert job.proc.poll() is not None, "the leader must have exited"
+        assert builtin._group_alive(job.proc.pid), "the group must survive"
+        return job, pid_file
+
+    def child_killed(pid: int) -> bool:
+        """True once the survivor is gone or a zombie (no longer running)."""
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+        except OSError:
+            return True
+        return state == "Z"
+
+    # stop: the leader is gone but the group lives, so stop must report True
+    # and escalate the group to SIGKILL instead of refusing the stop.
+    job, pid_file = await start_exiting_leader("stop")
+    child_pid = int(pid_file.read_text())
+    assert service.stop(job.id) is True
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not child_killed(child_pid):
+        await anyio.sleep(0.02)
+    assert child_killed(child_pid), "the group survivor was still running after stop"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not any(
+        kind == "tools.task.updated" for kind, _ in events
+    ):
+        await anyio.sleep(0.02)
+    assert any(kind == "tools.task.updated" for kind, _ in events)
+
+    # teardown: the same shape must be killed even with the leader gone.
+    _job2, pid_file2 = await start_exiting_leader("teardown")
+    child_pid2 = int(pid_file2.read_text())
+    await service.teardown()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not child_killed(child_pid2):
+        await anyio.sleep(0.02)
+    assert child_killed(child_pid2), "the group survivor was still running after teardown"
+    assert service.list() == ()
