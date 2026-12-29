@@ -42,7 +42,13 @@ from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.models import Event, EventKind, Message, Provenance
 from coco.api.notices import publish_notice, publish_status
-from coco.api.provider import FacadePlugin, Model, ModelSpec, complete_with_policy
+from coco.api.provider import (
+    Delta,
+    FacadePlugin,
+    Model,
+    ModelSpec,
+    complete_with_policy,
+)
 from coco.api.text import clip
 
 #: The monitor's role. It judges, it does not work: no tools are offered, and
@@ -326,22 +332,37 @@ class MonitorModel(FacadePlugin):
     ) -> Message:
         turn = tracing.current()
         reviews = self._reviews_by_turn.get(turn, 0)
+        # The reply under review may be discarded by the monitor, and one
+        # caller sink must never hold two prompts' fragments: the call's
+        # fragments are held here until the review decides. A reply that
+        # commits replays them to the caller's sink in order; a discarded one
+        # never reaches it, and the direction retry streams into the caller's
+        # sink instead -- so the caller's coalescer only ever accumulates the
+        # reply that lands, and its reasoning stamps the committed answer.
+        held: list[Delta] = []
+
+        def hold(delta: Delta) -> None:
+            held.append(delta)
+
         reply = await self._inner().complete(
-            messages, spec=spec, tools=tools, on_delta=on_delta
+            messages, spec=spec, tools=tools, on_delta=hold
         )
         if reply.tool_calls:
             # Progress: the next give-up gets a fresh budget.
             self._set_reviews(turn, 0)
+            self._release(on_delta, held)
             return reply
         if not tools:
             # The turn's closing round runs without tools: a direction there
             # could only reword the last text, never act on it.
+            self._release(on_delta, held)
             return reply
         if (
             not self._cfg.enabled
             or reviews >= self._cfg.max_retries
             or not _is_give_up(reply)
         ):
+            self._release(on_delta, held)
             return reply
         reviews += 1
         self._set_reviews(turn, reviews)
@@ -360,12 +381,14 @@ class MonitorModel(FacadePlugin):
                 {"action": "monitor", "reason": "failed", "attempt": str(reviews)},
             )
             await self._notice(level="warning", text="monitor review failed")
+            self._release(on_delta, held)
             return reply
         if direction is None:
             self._emit(
                 EventKind.GUARD,
                 {"action": "monitor", "reason": "accepted", "attempt": str(reviews)},
             )
+            self._release(on_delta, held)
             return reply
         if _TEMPLATE.search(direction):
             self._emit(
@@ -375,6 +398,7 @@ class MonitorModel(FacadePlugin):
             await self._notice(
                 level="warning", text="monitor discarded an invalid direction"
             )
+            self._release(on_delta, held)
             return reply
         self._emit(
             EventKind.GUARD,
@@ -388,6 +412,14 @@ class MonitorModel(FacadePlugin):
         self._emit(
             EventKind.CORRECTION,
             {"text": direction, "reason": "monitor_direction"},
+        )
+        # The attempt boundary: the give-up reply is discarded and the retry
+        # is a fresh stream, so the front resets its live block -- the
+        # rejected text never merges into the committed reply. The held
+        # give-up fragments are dropped with it.
+        self._emit(
+            EventKind.RETRY,
+            {"reason": "monitor_direction", "attempt": str(reviews)},
         )
         await self._notice(level="info", text=f"monitor direction: {direction}")
         try:
@@ -405,8 +437,19 @@ class MonitorModel(FacadePlugin):
                 base_seconds=_MONITOR_BASE_SECONDS,
             )
         except Exception:
+            # The retry failed: the original reply is the one that commits,
+            # so its held fragments ride into the caller's sink.
+            self._release(on_delta, held)
             return reply
         if reply.tool_calls:
             self._set_reviews(turn, 0)
         return reply
+
+    @staticmethod
+    def _release(sink: Any, held: Sequence[Delta]) -> None:
+        """Hand the held fragments to the caller's sink, in arrival order."""
+        if sink is None:
+            return
+        for delta in held:
+            sink(delta)
 

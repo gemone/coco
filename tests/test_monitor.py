@@ -16,7 +16,7 @@ from coco.api.config import AppConfig, Section
 from coco.api.context import Context
 from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
 from coco.api.models import Event, EventKind, Message, Provenance, Session, ToolCall
-from coco.api.provider import ModelSpec
+from coco.api.provider import Delta, DeltaKind, ModelSpec
 from coco.monitor import MonitorConfig, MonitorModel, _GIVE_UP, _clip, _is_give_up, _verdict
 
 from conftest import real_ctx
@@ -29,10 +29,16 @@ _TOOLS: tuple[Any, ...] = (object(),)
 
 class ScriptedInner:
     """The adapter underneath: pops one scripted step per call -- a reply or an
-    exception -- and records the arguments of every call."""
+    exception -- and records the arguments of every call. ``deltas`` scripts
+    one streamed-fragment list per call, fed to ``on_delta`` in order."""
 
-    def __init__(self, *steps: Message | Exception) -> None:
+    def __init__(
+        self,
+        *steps: Message | Exception,
+        deltas: list[list[Delta]] | None = None,
+    ) -> None:
         self._steps = list(steps)
+        self._deltas = deltas or []
         self.calls: list[dict[str, Any]] = []
 
     async def complete(
@@ -49,6 +55,9 @@ class ScriptedInner:
         step = self._steps.pop(0)
         if isinstance(step, Exception):
             raise step
+        if on_delta is not None and len(self.calls) <= len(self._deltas):
+            for delta in self._deltas[len(self.calls) - 1]:
+                on_delta(delta)
         return step
 
 
@@ -119,6 +128,53 @@ async def test_a_give_up_reply_is_reviewed_and_the_direction_reaches_the_agent()
     assert "write /app/org.json" in retry_call["messages"][-1].text
     assert retry_call["messages"][-2].text == give_up().text, (
         "the give-up reply rides into the retry, so the agent sees what it said"
+    )
+
+
+async def test_a_discarded_give_up_never_rides_into_the_callers_sink():
+    """The direction retry is a second prompt inside one ``complete``: the
+    caller's sink must only ever see the committed reply's fragments, and the
+    attempt boundary must reach the front so the live block resets."""
+    give_up_stream = [
+        Delta(kind=DeltaKind.REASONING, text="ATTEMPT1-THINK "),
+        Delta(kind=DeltaKind.TEXT, text="The task is not complete."),
+    ]
+    retry_stream = [
+        Delta(kind=DeltaKind.REASONING, text="ATTEMPT3-THINK "),
+        Delta(kind=DeltaKind.TEXT, text="Wrote /app/out.json."),
+    ]
+    second = Message.agent("Wrote /app/out.json.", tool_calls=())
+    inner = ScriptedInner(
+        give_up(),
+        monitor_says("CONTINUE: write /app/out.json"),
+        second,
+        deltas=[give_up_stream, [], retry_stream],
+    )
+    plugin, ctx = await monitor(inner)
+    seen: list[Delta] = []
+    boundary_first: list[bool] = []
+
+    def record(delta: Delta) -> None:
+        if not seen:
+            # At the first committed fragment, the attempt boundary must
+            # already have reached the front.
+            boundary_first.append(
+                any(
+                    e.kind is EventKind.RETRY
+                    and (e.detail or {}).get("reason") == "monitor_direction"
+                    for e in ctx.emitted
+                )
+            )
+        seen.append(delta)
+
+    reply = await plugin.complete(
+        [Message.human("build the json")], spec=spec(), tools=_TOOLS, on_delta=record
+    )
+
+    assert reply is second
+    assert seen == retry_stream, "only the committed retry's fragments reach the caller"
+    assert boundary_first == [True], (
+        "the RETRY boundary precedes the retry's fragments"
     )
 
 
