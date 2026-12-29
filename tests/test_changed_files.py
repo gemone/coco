@@ -106,3 +106,30 @@ async def test_a_created_file_with_a_digest_footer_reports_its_lines(tmp_path) -
         [executed("write_file", '{"path": "a.py"}', result)],
     )
     assert note is not None and "a.py (created, +3 -0)" in note
+
+
+EDIT_ONE = executed(
+    "edit_file",
+    '{"path": "a.py"}',
+    "edited a.py (1 replaced; 2 -> 3 lines)\n--- a/a.py\n+++ b/a.py\n-one\n+three",
+)
+EDIT_ONE_AGAIN = executed(
+    "edit_file",
+    '{"path": "a.py"}',
+    "edited a.py (1 replaced; 3 -> 3 lines)\n--- a/a.py\n+++ b/a.py\n+four\n-three",
+)
+
+
+def test_a_later_turn_reports_a_matching_signature_again() -> None:
+    """Turn 1's edit left signature ("edited", 1, 1) behind; turn 2 opens
+    with the empty first call that resets the turn, so a second one-line
+    edit with the same counts is reported again."""
+    tools = CodingTools()
+    session = Session(id="s-3")
+
+    assert tools.turn_notes(session, cast(Any, None), [EDIT_ONE]) is not None
+    # Turn 2's first model call sees no calls and says nothing.
+    assert tools.turn_notes(session, cast(Any, None), []) is None
+    note = tools.turn_notes(session, cast(Any, None), [EDIT_ONE_AGAIN])
+    assert note is not None
+    assert "a.py (edited, +1 -1)" in note
