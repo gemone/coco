@@ -1,11 +1,17 @@
 """The shared event recorder: the journal's and trace's one file lifecycle."""
 
 import json
+import os
+import stat
 from datetime import datetime
 
 import pytest
 from coco.api.models import Event, EventKind
 from coco.api.recording import EventRecorder, event_line
+
+POSIX_MODES = pytest.mark.skipif(
+    os.name == "nt", reason="POSIX file modes are not meaningful on Windows"
+)
 
 
 def test_the_line_is_the_bus_fields_plus_the_write_time():
@@ -110,3 +116,24 @@ def test_opening_after_close_raises(tmp_path):
 
     with pytest.raises(RuntimeError):
         recorder.open()
+
+
+@POSIX_MODES
+def test_a_created_event_file_is_private(tmp_path):
+    """Events carry conversation content: the file is created 0600 despite the
+    umask, and a pre-existing group/world-readable file is tightened."""
+    umask = os.umask(0o022)
+    try:
+        path = tmp_path / "events.jsonl"
+        recorder = EventRecorder(path, lazy=True)
+        recorder.write(Event(kind=EventKind.TURN_STARTED, seq=1))
+        recorder.close()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+        path.chmod(0o644)
+        recorder = EventRecorder(path)
+        recorder.open()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        recorder.close()
+    finally:
+        os.umask(umask)
