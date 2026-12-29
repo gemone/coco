@@ -648,17 +648,6 @@ _COMMON_VIEWS: dict[str, tuple[ViewSpec, ...]] = {
             when=ViewCondition("status.decision", "pending"),
         ),
         _v(
-            "inbox",
-            "inbox",
-            "inbox",
-            title="{spec.tool}",
-            category="decision",
-            summary="{spec.question}",
-            detail="{spec.question}",
-            actions=("allow", "deny", "always"),
-            when=ViewCondition("status.decision", "pending"),
-        ),
-        _v(
             "inspector",
             "inspector",
             "detail",

@@ -49,7 +49,7 @@ Status: 已实现
 | `toast` | 瞬态通知行 |
 | `status` | 状态段：`model`、`ctx`、`tok`、`state` 与扩展状态条目 |
 | `inspector` | 按需查看区：`ctrl+o` 展开工具完整输出、任务、用量、审批与变更详情，不常驻占用对话高度 |
-| `inbox` | 待处理项：审批、运行 / 失败任务、错误态回合与通知 |
+| `inbox` | 待处理项：运行 / 失败任务、错误态回合与通知（审批由 `bar` 独占） |
 
 ### 组件渲染器
 
@@ -74,7 +74,7 @@ Status: 已实现
 - **动作表单**：有输入 schema 的动作先打开 `FrontKernel.action_form` 生成的通用表单；无输入则直接提交动作。取消回合在存在活动 `Turn` 资源时提交 `Turn.cancel` 动作，否则回退到输入通道取消。
 - **回执处理**：`show_intent_reply` 收到 `IntentReply`；失败时把错误留在表单并重渲染，保留草稿；成功时清理表单，领域结果（如 `CommandResult`）的文本由 TUI 呈现为记录或通知行。
 - **名单与翻页**：浮层 `list` 的搜索文本、选中行与过滤由 TUI 本地状态保存；`open_kind_surface` 按 kind 提示打开首个 `overlay` 视图。
-- **审批**：`Approval` 资源在 `status.decision = pending` 时由清单投影出 `bar` 视图；`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 查找挂起 bar 视图里同 `key` 的动作并提交意图。
+- **审批**：`Approval` 资源在 `status.decision = pending` 时由清单投影出 `bar` 视图独占决定与动作提示，不再投影 inbox 卡片；`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 查找挂起 bar 视图里同 `key` 的动作并提交意图。
 
 ## 对话块与流式输出
 

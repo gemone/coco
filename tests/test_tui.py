@@ -710,6 +710,76 @@ async def test_approval_keys_answer_a_pending_bar_but_type_into_the_prompt(tui_d
         assert not [value for kind, value in quiet_bridge._pending if kind == "resource"]
 
 
+async def test_pending_approval_renders_one_surface_with_one_preview_and_hints(
+    tui_definitions,
+):
+    """A pending approval is owned by the docked bar: the preview and action
+    hints appear there once, and no inbox card duplicates them."""
+    approval = _def(tui_definitions, "Approval")
+    pending = _resource(
+        approval,
+        "a1",
+        namespace="s1",
+        spec={
+            "session": "s1",
+            "call": "c1",
+            "tool": "run_command",
+            "preview": "run_command · rm -rf build/",
+            "facts": {"cwd": "/w", "read_only": False},
+            "question": "run_command · rm -rf build/",
+        },
+        status={"decision": "pending"},
+    )
+    app = ChatApp(
+        Bridge(),
+        definitions=tui_definitions,
+        resources=(pending,),
+        resource_version=1,
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert surfaces.count("rm -rf build/") == 1
+        assert surfaces.count("allow (y)") == 1
+        assert surfaces.count("deny (n)") == 1
+        assert surfaces.count("always (a)") == 1
+        assert "decision:" not in surfaces
+        assert "run_command" in surfaces
+
+
+async def test_settled_approval_leaves_the_bar_and_shows_no_duplicate_surface(
+    tui_definitions,
+):
+    """Once the decision is recorded the bar is gone; no inbox card or
+    transcript line repeats the approval question."""
+    approval = _def(tui_definitions, "Approval")
+    settled = _resource(
+        approval,
+        "a1",
+        namespace="s1",
+        spec={
+            "session": "s1",
+            "call": "c1",
+            "tool": "write_file",
+            "preview": "write_file · a.py",
+            "facts": {"cwd": "/w", "read_only": False},
+            "question": "write_file · a.py",
+        },
+        status={"decision": "allowed"},
+    )
+    app = ChatApp(
+        Bridge(),
+        definitions=tui_definitions,
+        resources=(settled,),
+        resource_version=1,
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert "a.py" not in surfaces
+        assert "allow (y)" not in surfaces
+
+
 async def test_tui_hides_inspector_until_opened_and_closes_overlays(tui_definitions):
     usage_def = _def(tui_definitions, "SessionUsage")
     usage = _resource(

@@ -4325,7 +4325,7 @@ async def test_an_ask_policy_runs_the_tool_when_the_gate_approves():
         gate=True,
     )
 
-    assert StubSeat.asked == [("read_thing", 'read_thing {"x": 1}')]
+    assert StubSeat.asked == [("read_thing", "read_thing · x=1")]
     assert ThingTool.ran_with == [{"x": 1}]
     assert outcome.session.messages[2].content == "the content"
     assert outcome.session.messages[-1].content == "done"
@@ -4341,13 +4341,13 @@ async def test_an_ask_policy_reports_a_refusal_from_the_gate():
         gate_answer=False,
     )
 
-    assert StubSeat.asked == [("read_thing", 'read_thing {"x": 1}')]
+    assert StubSeat.asked == [("read_thing", "read_thing · x=1")]
     assert ThingTool.ran_with == []
     assert outcome.session.messages[2].content == "(denied by operator)"
     assert outcome.session.messages[-1].content == "done"
     reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
     assert [e.detail for e in reviews] == [
-        {"call": "t1", "text": 'approval required: read_thing {"x": 1}'},
+        {"call": "t1", "text": "approval required: read_thing"},
         {"call": "t1", "text": "(denied by operator)"},
     ], "the gate path leaves a consultation line and a denial line"
 
@@ -5311,7 +5311,7 @@ async def test_an_ask_verdict_re_consults_the_operator_and_approval_runs_the_too
     assert StubSeat.asked == [
         (
             "write_thing",
-            'write_thing {"x": 1} — auto-review: why rewrite the session file',
+            "write_thing · x=1 — auto-review: why rewrite the session file",
         ),
     ], "the ask is the one and only prompt, carrying the concern"
     assert WriteTool.ran_with == [{"x": 1}]
@@ -5334,7 +5334,7 @@ async def test_a_config_allowed_call_asks_the_operator_once_on_the_review_ask():
     )
 
     assert StubSeat.asked == [
-        ("write_thing", 'write_thing {"x": 1} — auto-review: suspicious path'),
+        ("write_thing", "write_thing · x=1 — auto-review: suspicious path"),
     ]
     assert WriteTool.ran_with == [{"x": 1}]
     assert outcome.session.messages[2].content == "the content"
@@ -5357,7 +5357,7 @@ async def test_an_ask_verdict_the_operator_refuses_denies_the_call():
     )
 
     assert StubSeat.asked == [
-        ("write_thing", 'write_thing {"x": 1} — auto-review: suspicious path'),
+        ("write_thing", "write_thing · x=1 — auto-review: suspicious path"),
     ]
     assert outcome.session.messages[2].content == "(denied by operator)"
     assert WriteTool.ran_with == []
@@ -5480,7 +5480,7 @@ async def test_a_declining_review_falls_back_to_the_normal_gate():
         review=Reviewer,
     )
 
-    assert StubSeat.asked == [("write_thing", 'write_thing {"x": 1}')]
+    assert StubSeat.asked == [("write_thing", "write_thing · x=1")]
     assert WriteTool.ran_with == [{"x": 1}]
     assert outcome.failure is None
 
@@ -5498,12 +5498,12 @@ async def test_a_failing_review_falls_back_to_the_normal_gate():
         review=Reviewer,
     )
 
-    assert StubSeat.asked == [("write_thing", 'write_thing {"x": 1}')]
+    assert StubSeat.asked == [("write_thing", "write_thing · x=1")]
     assert WriteTool.ran_with == [{"x": 1}]
     reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
     assert [e.detail for e in reviews] == [
         {"call": "t1", "text": "(auto-review unavailable: the reviewer fell over)"},
-        {"call": "t1", "text": 'approval required: write_thing {"x": 1}'},
+        {"call": "t1", "text": "approval required: write_thing"},
     ], "the failed reviewer reports, then the gate consultation leaves its line"
     assert outcome.failure is None
 
@@ -6147,7 +6147,7 @@ async def test_a_repeated_write_reuses_its_result_and_never_resolves_again():
         gate=True,
     )
 
-    assert StubSeat.asked == [("write_thing", 'write_thing {"x": 1}')], "the repeat never resolves"
+    assert StubSeat.asked == [("write_thing", "write_thing · x=1")], "the repeat never resolves"
     assert WriteTool.ran_with == [{"x": 1}]
     assert _tool_texts(outcome) == [
         "the content",
@@ -6747,8 +6747,8 @@ async def test_the_gate_is_asked_serially_in_call_order_before_any_tool_runs():
     )
 
     assert StubSeat.asked == [
-        ("write_thing", 'write_thing {"x": 1}'),
-        ("write_thing", 'write_thing {"y": 2}'),
+        ("write_thing", "write_thing · x=1"),
+        ("write_thing", "write_thing · y=2"),
     ], "the gate saw the calls one at a time, in call order"
     # Execution order is the scheduler's: parallel children start in either order.
     assert sorted(WriteTool.ran_with, key=sorted) == [{"x": 1}, {"y": 2}]
@@ -6986,13 +6986,24 @@ def test_fill_answers_a_dangling_call_whose_id_matches_an_earlier_round():
     ]
 
 
-def test_a_short_approval_preview_keeps_the_one_line_form():
-    """A call that fits stays the familiar ``name {json}`` line -- when no
-    known scalar argument speaks for the call -- faster to scan than a
-    reformatted block."""
+def test_a_short_approval_preview_summarizes_unknown_arguments():
+    """A call with no known scalar argument reads as ``name · key=value``
+    rather than raw JSON."""
     args = {"x": 1}
 
-    assert _approval_preview("write_thing", args, '{"x": 1}') == 'write_thing {"x": 1}'
+    assert _approval_preview("write_thing", args, '{"x": 1}') == "write_thing · x=1"
+    mixed = {"x": 1, "flag": True}
+    assert _approval_preview("write_thing", mixed, json.dumps(mixed)) == "write_thing · x=1, flag=true"
+    assert _approval_preview("noop", {}, "{}") == "noop"
+
+
+def test_a_long_argument_value_is_capped_in_the_summary():
+    """One long argument does not crowd out the rest of the summary."""
+    args = {"content": "a" * 200, "x": 1}
+
+    text = _approval_preview("write_thing", args, json.dumps(args))
+
+    assert text == "write_thing · content=" + "a" * 79 + "…, x=1"
 
 
 def test_a_short_call_with_a_known_scalar_speaks_the_value():
@@ -7006,11 +7017,10 @@ def test_a_short_call_with_a_known_scalar_speaks_the_value():
 
 
 def test_a_multiline_scalar_keeps_the_one_line_form():
-    """A value with a newline is not one line of anything: the JSON form
-    carries the shape the readable form cannot."""
+    """A multi-line command collapses onto one readable line."""
     args = {"command": "echo one\necho two"}
 
-    assert _approval_preview("run_command", args, json.dumps(args)) == 'run_command {"command": "echo one\\necho two"}'
+    assert _approval_preview("run_command", args, json.dumps(args)) == "run_command · echo one echo two"
 
 
 def test_a_long_edit_preview_renders_the_change_as_a_diff():
@@ -7029,15 +7039,16 @@ def test_a_long_edit_preview_renders_the_change_as_a_diff():
     assert "+last = 2" in text, "the tail of the hunk survives the clip"
 
 
-def test_a_long_non_edit_preview_renders_indented_json():
-    """A long call without edit pairs renders as indented JSON, which does not
-    cut a value mid-token the way the one-line form's clip does."""
-    args = {"command": "uv run pytest -q " + "tests/test_core.py " * 20}
+def test_a_long_command_preview_stays_the_readable_line():
+    """A long call without edit pairs keeps the readable command line, clipped
+    head-and-tail at the approval clip instead of switching to JSON."""
+    args = {"command": "uv run pytest -q " + "tests/test_core.py " * 40}
 
     text = _approval_preview("run_command", args, json.dumps(args))
 
-    assert text.startswith('run_command\n{\n  "command": "uv run pytest -q ')
-    assert text.rstrip().endswith("}"), "the closing brace survives the clip"
+    assert text.startswith("run_command · uv run pytest -q tests/test_core.py ")
+    assert "\n…(clipped " in text, "one head-and-tail clip on the readable line"
+    assert text.endswith("tests/test_core.py")
 
 
 def test_an_old_state_file_migrates_to_the_state_home(coco_home, tmp_path, monkeypatch):

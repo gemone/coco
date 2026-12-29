@@ -23,7 +23,6 @@ from coco.agent.tui_render import (
     plain_text,
     render_bar,
     render_form,
-    render_inbox,
     render_list,
 )
 from coco.api.assembly import PluginSource
@@ -92,11 +91,11 @@ def test_functional_surfaces_are_declared_in_ui_manifests():
     for definition in definitions:
         assert not hasattr(definition, "views")
     approval = _definition(definitions, "Approval")
-    assert {item.name for item in manifest.views_for(approval.type)} >= {
+    assert {item.name for item in manifest.views_for(approval.type)} == {
         "bar",
-        "inbox",
         "inspector",
     }
+    assert not any(item.surface == "inbox" for item in manifest.views_for(approval.type))
     session = _definition(definitions, "Session")
     assert any(
         item.name == "list" and item.surface == "overlay"
@@ -157,11 +156,11 @@ def test_approval_bar_and_inbox_project_for_the_generic_renderer():
         "deny",
         "always",
     ]
-    bar_render = render_bar(bar.view, keys={"approve": "y"})
-    assert "write a.py?" in plain_text(bar_render)
-    inbox = kernel.views(runtime="r1", surface="inbox", kind=approval.type)[0]
-    assert inbox.data["category"] == "decision"
-    assert render_inbox(inbox.view, keys={"approve": "y"}) is not None
+    keys = {"approve": "y", "refuse": "n", "always": "a"}
+    bar_render = plain_text(render_bar(bar.view, keys=keys))
+    assert bar_render.count("write a.py?") == 1
+    assert bar_render.count("allow (y)") == 1
+    assert kernel.views(runtime="r1", surface="inbox", kind=approval.type) == ()
 
     intent = kernel.intent_for_view(bar, "allow")
     assert intent.op == "action"
