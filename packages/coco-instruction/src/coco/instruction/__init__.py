@@ -606,13 +606,16 @@ class Instructions(Plugin):
 
     def _render(self, sections: list[_Section]) -> tuple[str, set[Path]]:
         """The sections joined, clipped to the configured budget, with the
-        paths of the sections that appear -- the clipped one included.
+        paths of the sections that appear -- a clipped one counts as shown
+        only when at least one character of its body survives the cut -- a
+        clip that leaves just the header shows no guidance, so the section
+        is not marked shown and a ``once`` instruction stays unspent.
 
         The budget is spent in order -- the blank-line separators count as
         spent -- and the section that crosses it is cut, its clip note inside
         the remaining budget, and the sections after it are dropped. An empty
-        budget keeps everything; a budget smaller than the clip note leaves
-        nothing to contribute.
+        budget keeps everything; a budget that leaves the clip note no room
+        contributes nothing at all.
         """
         rendered: list[str] = []
         shown: set[Path] = set()
@@ -625,9 +628,11 @@ class Instructions(Plugin):
                 if room <= 0:
                     break
                 if len(text) > room:
-                    if room >= len(_CLIPPED):
-                        rendered.append(text[: room - len(_CLIPPED)] + _CLIPPED)
-                        shown.add(section.path)
+                    if room > len(_CLIPPED):
+                        body = text[: room - len(_CLIPPED)]
+                        rendered.append(body + _CLIPPED)
+                        if len(body) > len(text) - len(section.text):
+                            shown.add(section.path)
                     break
                 used += lead + len(text)
             rendered.append(text)

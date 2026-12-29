@@ -442,6 +442,41 @@ async def test_a_model_scoped_once_instruction_is_unspent_when_the_render_is_emp
     assert instructions.system_context(root=tmp_path, session=SESSION, spec=glm) is None
 
 
+async def test_a_model_scoped_once_instruction_clipped_to_its_header_stays_unspent(tmp_path):
+    """A clip that leaves only the section's header -- no guidance body --
+    does not spend the ``once`` instruction: the model never saw its text,
+    so a later turn with room still delivers it."""
+    from coco.instruction import _CLIPPED
+
+    glm = ModelSpec(id="glm-4")
+    write(directory(tmp_path) / "t.md", frontmatter("on:\n  model: glm\nonce: true", "MODEL"))
+
+    # Case 1: a budget that fits the clip note but no section content.
+    instructions = Instructions()
+    config = AppConfig(plugin_config={"Instructions": {"max_chars": len(_CLIPPED)}})
+    await set_up(instructions, "Instructions", config=config)
+    assert instructions.system_context(root=tmp_path, session=SESSION, spec=glm) is None
+
+    # Case 2: a standing file eats the budget, so the ``once`` section is
+    # clipped to a partial header with no body characters.
+    agents = write(tmp_path / "AGENTS.md", "x" * 100)
+    target = directory(tmp_path) / "t.md"
+    header_len = len(f"# from {target}\n\n")
+    standing_len = len(f"# from {agents}\n\n") + 100
+    max_chars = standing_len + header_len + len(_CLIPPED) - 9
+
+    async with plugin(project_files=["AGENTS.md"], max_chars=max_chars) as ctx:
+        clipped = fragment(ctx, tmp_path, spec=glm)
+        assert clipped is not None
+        assert "…(clipped)" in clipped
+        assert "MODEL" not in clipped, "the clip left only the header"
+
+        agents.unlink()
+        delivered = fragment(ctx, tmp_path, spec=glm)
+        assert delivered is not None and "MODEL" in delivered
+        assert fragment(ctx, tmp_path, spec=glm) is None, "once: spent once delivered"
+
+
 async def test_a_mixed_trigger_with_a_model_key_rides_the_round(tmp_path):
     """A trigger carrying ``model`` beside a round key is not answered at
     assembly -- the round key has nothing to match there; it fires on the
