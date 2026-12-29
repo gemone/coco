@@ -29,7 +29,9 @@ when its pattern matches ANY view of any segment, so ``cd /tmp && git push
 --force`` denies like the bare push would; an allow rule settles the call only
 when EVERY segment matches an allow rule, so ``uv run pytest -q && git push
 --force`` under a pytest allow is no allowed chain -- it falls past the allow
-tier to the shipped deny.
+tier to the shipped deny. A segment still carrying a ``$(`` substitution is
+no allow hit at all: PowerShell's lexer leaves the ``$()`` body unread, so
+the hidden command is not a segment of its own.
 ``^`` and ``$`` anchor the segment (a heredoc body line is a segment too), and
 no shell is involved. A deny or allow hit settles the verdict with
 zero model round-trips -- deny wins over allow -- a need_review hit sends the
@@ -300,7 +302,8 @@ class AutoReviewConfig(Section, frozen=True):
     when its pattern matches any view of any segment, so ``cd /tmp && git
     push --force`` hits like the bare push and a ``cd`` prefix hides nothing;
     an allow rule settles the call
-    only when every segment matches an allow rule -- ``uv run pytest -q &&
+    only when every segment matches an allow rule and no segment still
+    carries a ``$(`` substitution -- ``uv run pytest -q &&
     git push --force`` under a pytest allow is not an allowed chain: it
     falls past the allow tier, here to the shipped deny. ``^`` and ``$``
     anchor the segment. The tiers read in the verdict order: a deny hit
@@ -426,7 +429,9 @@ class AutoReview(Plugin):
         parameter casing; bash matches as written. An allow rule settles
         the call only when every segment is covered (``_allowing``):
         ``uv run pytest -q && git push --force`` is not an allowed chain
-        because its second segment is no allowed command. The tiers read in
+        because its second segment is no allowed command, and a segment
+        still carrying a ``$(`` substitution is no allow hit at all, since
+        PowerShell's lexer leaves the ``$()`` body unread. The tiers read in
         the verdict order -- configured deny, configured allow, configured
         need_review, the shipped deny set -- and the first hit settles the
         outcome: a deny or allow hit is the verdict itself, a need_review
@@ -468,9 +473,14 @@ class AutoReview(Plugin):
         rule matching each one, repeats dropped, in configured order -- or
         ``None`` when some segment matches none (an empty command matches
         none either): one unallowed segment takes the whole call past the
-        allow tier. A segment matches a rule when any of its views does."""
+        allow tier. A segment matches a rule when any of its views does. A
+        segment still carrying a ``$(`` substitution is no allow hit at all:
+        the PowerShell lexer leaves the ``$()`` body unread, so its hidden
+        command is not a segment of its own."""
         covering: list[tuple[re.Pattern[str], str]] = []
         for segment in segments:
+            if "$(" in segment.text:
+                return None
             views = invoked_views(segment.text, shell=shell)
             rule = next(
                 (

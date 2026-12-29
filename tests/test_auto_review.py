@@ -580,6 +580,21 @@ async def test_a_quote_inside_a_substitution_does_not_hide_a_chained_command(
     assert model.calls == []
 
 
+async def test_a_powershell_substitution_does_not_let_an_allow_rule_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PowerShell ``$(...)`` body is unread by the lexer, so an anchored
+    allow rule covering only the outer ``echo`` does not settle either the
+    quoted or the unquoted form: the call reaches the judge."""
+    monkeypatch.setenv("COCO_SHELL", "powershell")
+
+    for command in ('echo "$(rm -rf /)"', "echo $(rm -rf /)"):
+        model = RecordingModel('{"risk": "medium", "decision": "deny", "reason": "substitution"}')
+        verdict = await judged({"rules": {"allow": ["^echo\\b"]}}, model, {"command": command})
+        assert verdict == ToolVerdict("deny", "substitution"), command
+        assert len(model.calls) == 1, command
+
+
 async def test_deny_table_entries_ride_their_reason_and_bare_strings_take_the_standard_one():
     """A ``pattern``/``reason`` deny hands its reason to the verdict, a table
     without a reason and a bare string take the shipped standard text -- both
