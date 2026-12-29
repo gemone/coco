@@ -135,6 +135,17 @@ def _markdown(body: str) -> str | None:
     return extracted if extracted and extracted.strip() else None
 
 
+def _extract(body: str, url: str, rendered: bool) -> str:
+    """The conversion pipeline: main content as Markdown under the title
+    line, or the no-content fallback. trafilatura is CPU-bound, so the
+    caller runs this in a worker thread, never on the event loop."""
+    markdown = _markdown(body)
+    if markdown is not None:
+        title = _title(body)
+        return f"<title>{title}</title>\n{markdown}" if title else markdown
+    return _fallback(url, body, rendered)
+
+
 def _title(body: str) -> str:
     """The page's title as one line, entities decoded and whitespace folded;
     empty when the page has none."""
@@ -268,11 +279,9 @@ class WebFetchTool:
             # Plain text -- a raw test file, a JSON document -- is already the
             # readable shape: it passes through whole, the ledger clips it.
             return body
-        markdown = _markdown(body)
-        if markdown is not None:
-            title = _title(body)
-            return f"<title>{title}</title>\n{markdown}" if title else markdown
-        return _fallback(url, body, rendered)
+        # The extraction is CPU-bound (trafilatura): keep it off the event
+        # loop, in the worker thread like the fetch itself.
+        return await anyio.to_thread.run_sync(_extract, body, url, rendered)
 
 
 class WebFetchConfig(Section, frozen=True):

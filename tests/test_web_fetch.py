@@ -7,6 +7,7 @@ real on hand-written HTML.
 import http.client
 import io
 import sys
+import threading
 import urllib.request
 
 import pytest
@@ -41,6 +42,26 @@ async def test_the_page_lands_as_markdown():
     assert "# Heading One" in out
     assert "- alpha" in out or "* alpha" in out, "lists render as Markdown"
     assert "<h1>" not in out, "raw tags do not survive"
+
+
+async def test_the_extraction_runs_off_the_event_loop(monkeypatch):
+    """trafilatura is CPU-bound: its extraction must land in a worker
+    thread, never on the event loop that drives the rest of the session."""
+    loop_thread = threading.get_ident()
+    seen: list[int] = []
+    real_markdown = web_module._markdown
+
+    def spy(body: str) -> str | None:
+        seen.append(threading.get_ident())
+        return real_markdown(body)
+
+    monkeypatch.setattr(web_module, "_markdown", spy)
+
+    out = await tool().run({"url": "https://example.com/a"})
+
+    assert out.startswith("<title>t</title>\n"), "the page still converts"
+    assert seen, "the extractor ran"
+    assert loop_thread not in seen, "extraction stayed on the event loop"
 
 
 async def test_the_title_is_decoded_and_folded_to_one_line():
