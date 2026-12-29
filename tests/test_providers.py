@@ -410,6 +410,56 @@ def test_responses_output_without_text_or_calls_is_a_shape_error():
     assert "openai-responses" in str(exc.value)
 
 
+def test_responses_reasoning_only_output_is_an_empty_reply():
+    """A completed reply that spent itself on reasoning is empty, not a shape
+    error: the loop retries it as ``empty_reply``."""
+    reply = from_responses_response(
+        {
+            "status": "completed",
+            "output": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "hmm"}]}],
+        }
+    )
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "stop"
+
+
+def test_responses_incomplete_empty_output_is_a_length_reply():
+    """An incomplete reply with no text and no calls is a truncated empty
+    message, so the loop's ``truncated_empty`` guard can recover."""
+    reply = from_responses_response(
+        {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [],
+        }
+    )
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "length"
+
+
+def test_responses_incomplete_reasoning_only_is_a_length_reply():
+    reply = from_responses_response(
+        {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "reasoning", "summary": []}],
+        }
+    )
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "length"
+
+
+def test_responses_empty_completed_output_is_a_shape_error():
+    """A completed reply with no output items and no reasoning is still
+    malformed -- only truncation or a reasoning item makes emptiness a reply."""
+    with pytest.raises(ProviderError) as exc:
+        from_responses_response({"status": "completed", "output": []})
+    assert "openai-responses" in str(exc.value)
+
+
 # --- the anthropic wire mapping --------------------------------------------------
 
 
@@ -488,6 +538,31 @@ def test_anthropic_response_parsing_and_shape_check():
     with pytest.raises(ProviderError) as exc:
         from_messages_response({"content": [{"type": "other"}]})
     assert "anthropic" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "thinking", "thinking": "hmm"},
+        {"type": "redacted_thinking", "data": "abc"},
+    ],
+)
+def test_anthropic_reasoning_only_response_is_an_empty_reply(block):
+    """A thinking-only reply is empty, not a shape error: the loop retries it
+    as ``empty_reply`` and keeps the stop reason."""
+    reply = from_messages_response({"content": [block], "stop_reason": "end_turn"})
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "stop"
+
+
+def test_anthropic_empty_content_without_truncation_is_a_shape_error():
+    """No blocks, no reasoning, not ``max_tokens``: still a malformed reply."""
+    with pytest.raises(ProviderError) as exc:
+        from_messages_response({"content": [], "stop_reason": "end_turn"})
+    assert "anthropic" in str(exc.value)
+    with pytest.raises(ProviderError):
+        from_messages_response({"content": []})
 
 
 def test_anthropic_response_tool_use_yields_tool_calls_and_joined_text():
@@ -1238,6 +1313,61 @@ async def test_responses_stream_treats_incomplete_output_as_a_reply(coco_home, m
     assert captured["streams"][-1].closed
 
 
+async def test_responses_stream_reasoning_only_is_an_empty_reply(coco_home, monkeypatch):
+    """Reasoning deltas with a completed reasoning-only output are an empty
+    reply, not a shape error that aborts the turn."""
+    events = [
+        {"type": "response.reasoning_text.delta", "delta": "hmm"},
+        {
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [{"type": "reasoning", "summary": []}],
+            },
+        },
+    ]
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+    fragments: list[Delta] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert reasoning_texts(fragments) == ["hmm"]
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "stop"
+    assert captured["streams"][-1].closed
+
+
+async def test_responses_stream_incomplete_empty_is_a_length_reply(coco_home, monkeypatch):
+    """An incomplete stream that produced no text and no calls is a truncated
+    empty reply, so the loop's length guard can recover."""
+    events = [
+        {"type": "response.reasoning_summary_text.delta", "delta": "sum"},
+        {
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [],
+            },
+        },
+    ]
+    _, model, captured = await set_up(OpenAIResponsesModel, monkeypatch, stream_items=events)
+    fragments: list[Delta] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert reasoning_texts(fragments) == ["sum"]
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "length"
+    assert captured["streams"][-1].closed
+
+
 async def test_responses_stream_completed_response_carries_tool_calls(coco_home, monkeypatch):
     """``function_call`` output items on the terminal response become
     ToolCalls, exactly as on the buffered path."""
@@ -1342,6 +1472,57 @@ async def test_anthropic_stream_forwards_thinking_but_keeps_it_out_of_the_reply(
         (DeltaKind.TEXT, "answer"),
     ]
     assert reply == Message.agent("answer")
+
+
+async def test_anthropic_stream_reasoning_only_is_an_empty_reply(coco_home, monkeypatch):
+    """A thinking-only stream with ``end_turn`` is an empty reply, not a
+    shape error: thinking never enters the body, and the loop retries."""
+    events = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "hmm"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+    ]
+    _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+    fragments: list[Delta] = []
+
+    reply = await model.complete(
+        [Message.human("hi")], spec=ModelSpec(id="m"), on_delta=fragments.append
+    )
+
+    assert reasoning_texts(fragments) == ["hmm"]
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "stop"
+    assert captured["streams"][-1].closed
+
+
+async def test_anthropic_stream_redacted_thinking_only_is_an_empty_reply(coco_home, monkeypatch):
+    """A redacted_thinking block opens no content slot either: the reply is
+    empty with the stop reason preserved."""
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "redacted_thinking", "data": "abc"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+    ]
+    _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
+
+    assert reply.text == ""
+    assert reply.tool_calls == ()
+    assert reply.finish_reason == "stop"
+    assert captured["streams"][-1].closed
 
 
 async def test_anthropic_stream_accumulates_a_text_delta_without_a_start(coco_home, monkeypatch):

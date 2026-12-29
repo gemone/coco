@@ -113,7 +113,11 @@ def to_responses_tools(tools: Sequence[Tool]) -> list[dict[str, Any]]:
 def from_responses_response(response: dict[str, Any]) -> Message:
     """The reply message: ``output`` items of type ``message`` donate their
     ``output_text`` parts (joined with newlines) and ``function_call`` items
-    become :class:`ToolCall`s; reasoning and other item types are ignored.
+    become :class:`ToolCall`s; reasoning and other item types are ignored
+    for the body. A reply that carries only reasoning, or an ``incomplete``
+    reply with no text and no calls, is an empty message so the loop can
+    retry it. A completed reply with no output items and no reasoning is
+    still a shape error.
 
     The audit fields ride along when the wire named them: the terminal
     status normalizes to a finish token -- ``completed`` becomes ``stop``,
@@ -126,14 +130,16 @@ def from_responses_response(response: dict[str, Any]) -> Message:
     text_parts: list[str] = []
     calls: list[ToolCall] = []
     try:
-        for item in response["output"]:
+        output = response["output"]
+        for item in output:
             if item.get("type") == "message":
                 text_parts.extend(part["text"] for part in item["content"] if part.get("type") == "output_text")
             elif item.get("type") == "function_call":
                 calls.append(ToolCall(id=item["call_id"], name=item["name"], arguments=item["arguments"]))
+        reasoning = any(item.get("type") == "reasoning" for item in output)
     except (KeyError, IndexError, TypeError) as exc:
         raise ProviderError(f"openai-responses: unexpected response shape: {response!r}") from exc
-    if not text_parts and not calls:
+    if not text_parts and not calls and not reasoning and response.get("status") != "incomplete":
         raise ProviderError(f"openai-responses: unexpected response shape: {response!r}")
     return msgspec.structs.replace(
         Message.agent("\n".join(text_parts), tool_calls=tuple(calls)),

@@ -167,7 +167,11 @@ def to_tools(
 def from_messages_response(response: dict[str, Any]) -> Message:
     """The reply message: ``text`` blocks joined with newlines, ``tool_use``
     blocks become :class:`ToolCall`s with the input re-encoded as JSON text
-    -- parsing it is the tool's job, not the provider's.
+    -- parsing it is the tool's job, not the provider's. ``thinking`` and
+    ``redacted_thinking`` blocks are ignored for the body; a reply that
+    carries only those, or that stopped on ``max_tokens`` with no text and
+    no calls, is an empty message so the loop can retry it. A response with
+    no text, no calls, no reasoning, and no truncation is still a shape error.
 
     The audit fields ride along when the wire named them: ``stop_reason``
     normalizes through the module's mapping into a finish token, and
@@ -182,9 +186,12 @@ def from_messages_response(response: dict[str, Any]) -> Message:
             for block in blocks
             if block.get("type") == "tool_use"
         )
+        reasoning = any(
+            block.get("type") in {"thinking", "redacted_thinking"} for block in blocks
+        )
     except (KeyError, TypeError) as exc:
         raise ProviderError(f"anthropic: unexpected response shape: {response!r}") from exc
-    if not text and not calls and response.get("stop_reason") != "max_tokens":
+    if not text and not calls and response.get("stop_reason") != "max_tokens" and not reasoning:
         raise ProviderError(f"anthropic: unexpected response shape: {response!r}")
     return msgspec.structs.replace(
         Message.agent(text, tool_calls=calls),
@@ -255,7 +262,9 @@ class MessagesStreamAccumulator:
     ``TEXT`` fragment and ``thinking_delta`` with a display-only ``REASONING``
     one that is never accumulated, and ``input_json_delta`` appends to its
     tool-use block's argument text. Other block types are ignored; a thinking
-    delta needs no block slot to be forwarded.
+    delta needs no block slot to be forwarded. A thinking-only stream still
+    marks that reasoning arrived, so ``message()`` can hand an empty reply
+    to :func:`from_messages_response` instead of a shape error.
 
     ``message()`` rebuilds the content blocks -- parsing the tool arguments as
     JSON, ``{}`` when a no-argument tool streamed none -- and hands them to
@@ -273,6 +282,7 @@ class MessagesStreamAccumulator:
         self._input_tokens: int | None = None
         self._output_tokens: int | None = None
         self._cache_usage: dict[str, int] = {}
+        self._had_reasoning: bool = False
 
     def feed(self, event: dict[str, Any]) -> tuple[Delta, ...]:
         """Accumulate one event; return the fragments it carried."""
@@ -326,6 +336,9 @@ class MessagesStreamAccumulator:
             block_type = block["type"]
         except (KeyError, TypeError) as exc:
             raise ProviderError(f"anthropic: unexpected stream event: {event!r}") from exc
+        if block_type in {"thinking", "redacted_thinking"}:
+            self._had_reasoning = True
+            return
         if block_type == "text":
             slot = self._blocks.get(index)
             if slot is not None and slot["type"] == "text":
@@ -350,6 +363,7 @@ class MessagesStreamAccumulator:
         except (KeyError, TypeError) as exc:
             raise ProviderError(f"anthropic: unexpected stream event: {event!r}") from exc
         if delta_type == "thinking_delta":
+            self._had_reasoning = True
             text = delta.get("thinking") or ""
             return (Delta(kind=DeltaKind.REASONING, text=text),) if text else ()
         if delta_type == "text_delta":
@@ -389,6 +403,10 @@ class MessagesStreamAccumulator:
                     f"anthropic: tool call {slot['name']!r} carries malformed JSON: {slot['json']!r}"
                 ) from exc
             content.append({"type": "tool_use", "id": slot["id"], "name": slot["name"], "input": arguments})
+        if self._had_reasoning and not content:
+            # Thinking never occupies a content slot; a reasoning-only stream
+            # still has to look like one so from_messages_response accepts it.
+            content.append({"type": "thinking", "thinking": ""})
         response: dict[str, Any] = {"content": content}
         if self._stop_reason is not None:
             response["stop_reason"] = self._stop_reason
