@@ -445,6 +445,9 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
                 if char == '"' and here == "$" and end < size and command[end] == "(":
                     end = substitution_end(command, end - 1)
                     continue
+                if char == '"' and here == "`":
+                    end = _backtick_end(command, end - 1)
+                    continue
                 if here == char:
                     break
             if char in quotes:

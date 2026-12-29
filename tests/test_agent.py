@@ -4799,6 +4799,24 @@ def test_a_quote_inside_a_substitution_does_not_hide_a_chained_command(
     assert loop._command_verdict(command, cwd=Path.cwd()) is None
 
 
+def test_a_quote_inside_a_backtick_substitution_does_not_hide_a_chained_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backtick substitution inside double quotes is its own context: a
+    quote inside it does not close the surrounding double-quoted span, so
+    the ``;`` after the span starts a new subcommand, the hidden ``rm`` meets
+    the deny rule, and the visible ``echo`` never auto-allows the line."""
+    monkeypatch.setenv("COCO_SHELL", "bash")
+    command = 'echo "`echo "\'"`" ; rm -rf /'
+    loop = AgentLoop()
+    loop._shell = "bash"
+    loop._allows = (CommandRule(command="echo:*"),)
+    loop._denies = (CommandRule(command="rm:*"),)
+    assert loop._command_verdict(command, cwd=Path.cwd()) == ("deny", "rm:*")
+    loop._denies = ()
+    assert loop._command_verdict(command, cwd=Path.cwd()) is None
+
+
 @pytest.mark.parametrize(
     "command",
     [

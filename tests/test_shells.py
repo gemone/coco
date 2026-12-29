@@ -486,6 +486,16 @@ def test_a_quote_inside_a_substitution_does_not_swallow_the_chain() -> None:
     assert blanked(command) == "echo " + " " * (len(command) - len("echo ") - len(" ; rm -rf /")) + " ; rm -rf /"
 
 
+def test_a_quote_inside_a_backtick_substitution_does_not_swallow_the_chain() -> None:
+    """A backtick substitution inside double quotes is its own context: a
+    quote inside it neither closes the surrounding double-quoted span nor
+    opens an outer one, so the ``;`` after the span still cuts the line."""
+    command = 'echo "`echo "\'"`" ; rm -rf /'
+    assert [s.text for s in segments(command)] == ['echo "`echo "\'"`"', "rm -rf /"]
+    assert _subcommands(command) == ['echo "`echo "\'"`"', "rm -rf /"]
+    assert blanked(command) == "echo " + " " * (len(command) - len("echo ") - len(" ; rm -rf /")) + " ; rm -rf /"
+
+
 def test_blanked_names_the_quotes_it_reads_as_text() -> None:
     """``quotes`` selects which quote characters are text: the default reads
     both, a subset leaves the others in place while still holding their span
