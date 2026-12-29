@@ -1800,6 +1800,7 @@ class AgentLoop(Plugin, Loop):
                         tools=tools,
                         on_delta=make_feed(sink),
                         on_call=count_model_call,
+                        on_timeout_retry=sink.reset,
                         session=session,
                         scaffold=(nudge,) if nudge is not None else (),
                         context_window=window,
@@ -1862,6 +1863,7 @@ class AgentLoop(Plugin, Loop):
                             tools=tools,
                             on_delta=make_feed(sink),
                             on_call=count_model_call,
+                            on_timeout_retry=sink.reset,
                             session=session,
                             scaffold=(correction,),
                             context_window=window,
@@ -1934,6 +1936,7 @@ class AgentLoop(Plugin, Loop):
                             tools=tools,
                             on_delta=make_feed(retry_sink),
                             on_call=count_model_call,
+                            on_timeout_retry=retry_sink.reset,
                             session=session,
                             scaffold=(retry_prompt,),
                             context_window=window,
@@ -2221,6 +2224,7 @@ class AgentLoop(Plugin, Loop):
         tools: Sequence[Tool] | None,
         on_delta: DeltaSink | None = None,
         on_call: Callable[[], None] | None = None,
+        on_timeout_retry: Callable[[], None] | None = None,
         session: Session | None = None,
         scaffold: Sequence[Message] = (),
         context_window: int = 0,
@@ -2246,6 +2250,7 @@ class AgentLoop(Plugin, Loop):
                 tools=tools,
                 on_delta=on_delta,
                 on_call=on_call,
+                on_timeout_retry=on_timeout_retry,
             )
         except ProviderError as exc:
             if exc.reason != CONTEXT_OVERFLOW or session is None:
@@ -2266,6 +2271,7 @@ class AgentLoop(Plugin, Loop):
                 tools=tools,
                 on_delta=on_delta,
                 on_call=on_call,
+                on_timeout_retry=on_timeout_retry,
             )
         except ProviderError as retry_exc:
             if retry_exc.reason == CONTEXT_OVERFLOW:
@@ -2282,6 +2288,7 @@ class AgentLoop(Plugin, Loop):
         tools: Sequence[Tool] | None,
         on_delta: DeltaSink | None = None,
         on_call: Callable[[], None] | None = None,
+        on_timeout_retry: Callable[[], None] | None = None,
     ) -> Message:
         """One model call, a rate limit backed off instead of raised.
 
@@ -2292,7 +2299,10 @@ class AgentLoop(Plugin, Loop):
         naming ``rate_limited``. Any other provider failure -- auth, billing, a
         5xx -- propagates unchanged: waiting heals none of those. A configured
         ``call_timeout_seconds`` cuts a call that is still streaming when the
-        wall passes and raises a ``timeout`` provider failure. Every attempt
+        wall passes and raises a ``timeout`` provider failure. Before a
+        timeout retry starts the call over, ``on_timeout_retry`` re-arms the
+        caller's sink, so the discarded attempt's stream state never reaches
+        the reply that lands. Every attempt
         counts against the turn guard's model-call budget, the first try
         included.
         """
@@ -2338,6 +2348,11 @@ class AgentLoop(Plugin, Loop):
                             detail={"reason": "timeout", "attempt": str(attempt)},
                         )
                     )
+                    if on_timeout_retry is not None:
+                        # The discarded attempt's fragments must not ride
+                        # into the retry: re-arm the caller's sink so the
+                        # reply that lands carries only the retry's stream.
+                        on_timeout_retry()
                     continue
                 raise ProviderError(
                     f"model call exceeded {self._call_timeout:g}s",
@@ -2592,6 +2607,7 @@ class AgentLoop(Plugin, Loop):
                 tools=(),
                 on_delta=sink.feed,
                 on_call=on_call,
+                on_timeout_retry=sink.reset,
                 session=session,
                 scaffold=(correction,),
                 context_window=context_window,
@@ -2641,6 +2657,7 @@ class AgentLoop(Plugin, Loop):
                     tools=(),
                     on_delta=retry_sink.feed,
                     on_call=on_call,
+                    on_timeout_retry=retry_sink.reset,
                     session=session,
                     scaffold=(retry_nudge,),
                     context_window=context_window,

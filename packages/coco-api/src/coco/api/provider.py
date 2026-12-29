@@ -94,6 +94,19 @@ class DeltaCoalescer:
             DeltaKind.REASONING: None,
         }
 
+    def reset(self) -> None:
+        """Drop all accumulated state so the next fragment starts fresh.
+
+        A timed-out attempt's reasoning and buffered tail must not ride into
+        a retry's committed reply: the loop calls this before restarting the
+        call, so ``reasoning`` holds only the successful attempt's thinking
+        and the retry's stream starts clean.
+        """
+        self.reasoning = ""
+        self._kind = None
+        self._buffer = ""
+        self._last_flush = {DeltaKind.TEXT: None, DeltaKind.REASONING: None}
+
     def feed(self, delta: Delta) -> None:
         """Accept one fragment; emit when a threshold is met."""
         if not delta.text:

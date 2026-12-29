@@ -6566,6 +6566,50 @@ async def test_a_wall_timeout_can_retry_the_call():
     )
 
 
+class DraftingHangingModel:
+    """Streams fragments then hangs on its first call; answers cleanly on the second."""
+
+    calls: ClassVar[int] = 0
+
+    async def complete(self, messages, *, spec, tools=(), on_delta=None) -> Message:
+        type(self).calls += 1
+        if type(self).calls == 1:
+            if on_delta is not None:
+                on_delta(Delta(kind=DeltaKind.REASONING, text="draft-thought"))
+                on_delta(Delta(kind=DeltaKind.TEXT, text="draft-answer"))
+            await anyio.sleep(30)
+        if on_delta is not None:
+            on_delta(Delta(kind=DeltaKind.REASONING, text="final-thought"))
+            on_delta(Delta(kind=DeltaKind.TEXT, text="final-answer"))
+        return Message.agent("final-answer")
+
+
+async def test_a_timeout_retry_rearms_the_sink_so_the_discarded_attempt_does_not_leak():
+    """The timed-out attempt's stream state must not reach the committed
+    reply: the retry starts on a re-armed sink, so ``reasoning`` holds only
+    the successful attempt's thinking instead of concatenating both."""
+    app = AppConfig(
+        plugin_config={"AgentLoop": {"call_timeout_seconds": 0.05, "call_timeout_retries": 1}}
+    )
+    bus = EventBus()
+
+    DraftingHangingModel.calls = 0
+    session = Session(id="drafting")
+    session.append(Message.human("hi"))
+    async with assembly(plan_of(AgentLoop, config=app), bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        await ctx.select(Loop).run_turn(
+            ctx, session, model=DraftingHangingModel(), spec=ModelSpec(id="drafting")
+        )
+        await bus.drain()
+
+    assert DraftingHangingModel.calls == 2
+    last = session.messages[-1]
+    assert last.role == "assistant"
+    assert last.text == "final-answer"
+    assert last.reasoning == "final-thought"
+
+
 async def test_a_failed_model_call_flushes_and_closes_with_an_empty_reply():
     """A call that dies mid-stream still closes the front's live block: the
     text it streamed is flushed, one ASSISTANT_FINISHED carries an empty
