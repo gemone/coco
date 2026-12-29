@@ -194,6 +194,15 @@ class FrontHost(Plugin):
             kinds=_RESOURCE_ACTION_KINDS,
             name="resource-actions",
         )
+        # The session store's lifecycle is how the front learns which
+        # session is active before its first turn: ``sessions.loaded``
+        # covers ``/sessions <id>``, ``sessions.begun`` covers ``/new`` and
+        # the picker's open action.
+        ctx.subscribe(
+            self._on_session_event,
+            kinds=("sessions.begun", "sessions.loaded"),
+            name="front-session",
+        )
 
     # -- subclass seams -----------------------------------------------------
 
@@ -205,6 +214,17 @@ class FrontHost(Plugin):
 
     async def _render(self, event: Event) -> None:
         await self._on_event(event)
+
+    async def _on_session_event(self, event: Event) -> None:
+        """Forward the session store's lifecycle to the attached front, so
+        the kernel's active session follows every session switch. Fronts
+        without a ``show_session`` surface (line mode, runtime views) simply
+        drop the event."""
+        detail = event.detail or {}
+        session = detail.get("id") if isinstance(detail, dict) else None
+        show: Callable[[str], None] | None = getattr(self._app, "show_session", None)
+        if session and callable(show):
+            self._to_app(show, str(session))
 
     def _post_to_app(self, method: Callable[..., None], *args: object) -> None:
         """Deliver one call onto the host's thread. Subclasses override."""

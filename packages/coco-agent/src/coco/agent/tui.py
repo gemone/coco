@@ -1621,6 +1621,10 @@ class ChatApp(App[None]):
         self._kernel.set_model(self._runtime, selection)
         self._paint_status()
 
+    def show_session(self, session: str) -> None:
+        self._kernel.set_session(self._runtime, session)
+        self._paint_status()
+
     def set_model_labels(self, labels: Mapping[str, str]) -> None:
         del labels
         self._paint_status()

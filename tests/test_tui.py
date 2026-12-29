@@ -13,6 +13,7 @@ from coco.agent.front import event_actions
 from coco.agent.loop import AgentLoop
 from coco.agent.tui import ChatApp
 from coco.agent.front_kernel import FrontKernel
+from coco.agent.presentation import project
 from coco.agent.tui_presentation import TUI_MANIFEST
 from coco.agent.tui_render import plain_text, render_inline, render_inspector
 from coco.api.assembly import PluginSource
@@ -416,6 +417,54 @@ async def test_mounted_tui_status_bar_is_projection_and_statusitem_driven(
         assert "state streaming" not in surfaces
         assert "model local / fast" not in surfaces
         assert "ctx 12/100" not in surfaces
+
+
+async def test_show_session_marks_the_current_session_row_and_its_model(
+    tui_definitions,
+):
+    """The front's session lifecycle lands in the kernel as the active
+    session: the /sessions picker marks that row current and the status bar
+    names the active session's model instead of an unselected stored one."""
+    session = _def(tui_definitions, "Session")
+    session_resources = (
+        _resource(
+            session,
+            "sess-a",
+            spec={"title": "sess-a"},
+            status={"title": "sess-a", "model": "local/fast"},
+        ),
+        _resource(
+            session,
+            "sess-b",
+            spec={"title": "sess-b"},
+            status={"title": "sess-b", "model": "local/slow"},
+        ),
+    )
+    app = ChatApp(
+        Bridge(),
+        definitions=tui_definitions,
+        resources=(*session_resources, *_models(tui_definitions)),
+        resource_version=3,
+    )
+    assert app._kernel.context("local").session == ""
+
+    app.show_session("sess-b")
+    context = app._kernel.context("local")
+    assert context.session == "sess-b"
+    assert context.model == "local/slow"
+    rows = project(TUI_MANIFEST, session, list(session_resources), context)[0].data[
+        "rows"
+    ]
+    assert {row["name"]: row["current"] for row in rows} == {
+        "sess-a": False,
+        "sess-b": True,
+    }
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        status = str(app.query_one("#status").render())
+        assert "local / slow (echo-2)" in status
+        assert "local / fast (echo-1)" not in status
 
 
 async def test_mounted_tui_status_bar_shows_the_selected_model_before_the_first_turn(
