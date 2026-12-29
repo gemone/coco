@@ -871,7 +871,9 @@ def _with_aliases(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
 
 #: Result prefixes that carry no information for a turn guard: the shared
 #: refusal and failure wrappers (including the auto-review denied, escalated
-#: and unavailable results), plus the timeout and legacy refusal markers.
+#: and unavailable results), plus the legacy bare timeout and refusal markers.
+#: A real timeout result's trailing ``(timed out after ...)`` note is stripped
+#: by ``parse_exit_header``, so it classifies through the exit header instead.
 _NO_INFO_PREFIXES = (*TOOL_REFUSAL_PREFIXES, "(timed out", "(refused")
 
 #: Whole results that carry no information: no matches or no output at all.
