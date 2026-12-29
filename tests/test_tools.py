@@ -395,6 +395,128 @@ async def test_edit_file_with_ambiguous_matches_raises_naming_the_count(tmp_path
         )
 
 
+async def test_edit_file_edits_lands_every_entry_in_one_result(tmp_path, monkeypatch):
+    """An ``edits`` call applies every entry against the file as read and
+    answers one head line, a diff with every hunk and a single digest footer."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 2\n")
+    out = await builtin.EditFile().run(
+        {
+            "path": "f.py",
+            "edits": [
+                {"old_string": "def a():", "new_string": "def alpha():"},
+                {"old_string": "return 2", "new_string": "return 20"},
+            ],
+        }
+    )
+    final = "def alpha():\n    return 1\n\n\ndef b():\n    return 20\n"
+    assert (tmp_path / "f.py").read_text() == final
+    lines = out.splitlines()
+    assert lines[0] == "edited f.py (2 -> 2 lines)"
+    assert sum(line.startswith("@@") for line in lines) == 2
+    assert sum(line.startswith("(sha256:") for line in lines) == 1
+    assert "-def a():" in lines and "+def alpha():" in lines
+    assert "-    return 2" in lines and "+    return 20" in lines
+    assert lines[-1] == footer(final)
+
+
+async def test_edit_file_edits_is_all_or_nothing_when_a_later_entry_misses(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    source = "alpha\nreturn 1\n"
+    (tmp_path / "f.py").write_text(source)
+    with pytest.raises(ValueError, match=r"edits\[1\].*not found"):
+        await builtin.EditFile().run(
+            {
+                "path": "f.py",
+                "edits": [
+                    {"old_string": "alpha", "new_string": "beta"},
+                    {"old_string": "return 2", "new_string": "return 3"},
+                ],
+            }
+        )
+    assert (tmp_path / "f.py").read_bytes() == source.encode()
+
+
+async def test_edit_file_edits_refuses_overlapping_matches(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = "    return 1\n"
+    (tmp_path / "f.py").write_text(source)
+    with pytest.raises(ValueError, match=r"edits\[1\].*overlaps edits\[0\]"):
+        await builtin.EditFile().run(
+            {
+                "path": "f.py",
+                "edits": [
+                    {"old_string": "return 1\n", "new_string": "return 2\n"},
+                    {"old_string": "    return 1", "new_string": "    return 3"},
+                ],
+            }
+        )
+    assert (tmp_path / "f.py").read_bytes() == source.encode()
+
+
+async def test_edit_file_edits_entry_honors_replace_all(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("x y x\n")
+    out = await builtin.EditFile().run(
+        {
+            "path": "f.txt",
+            "edits": [
+                {"old_string": "x", "new_string": "z", "replace_all": True},
+                {"old_string": "y", "new_string": "w"},
+            ],
+        }
+    )
+    assert (tmp_path / "f.txt").read_text() == "z w z\n"
+    assert out.endswith(footer("z w z\n"))
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (
+            {
+                "old_string": "a",
+                "new_string": "b",
+                "edits": [{"old_string": "a", "new_string": "c"}],
+            },
+            "edit_file takes either edits",
+        ),
+        (
+            {"replace_all": True, "edits": [{"old_string": "a", "new_string": "b"}]},
+            "cannot combine edits with top-level replace_all",
+        ),
+    ],
+)
+async def test_edit_file_edits_conflicts_with_the_single_edit_arguments(
+    tmp_path, monkeypatch, arguments, message
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("a\n")
+    with pytest.raises(ValueError, match=message):
+        await builtin.EditFile().run({"path": "f.txt", **arguments})
+    assert (tmp_path / "f.txt").read_text() == "a\n"
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        [],
+        [{"old_string": "", "new_string": "x"}],
+        ["not an object"],
+        [{"old_string": "a"}],
+        [{"old_string": "a", "new_string": "b", "replace_all": "yes"}],
+    ],
+)
+async def test_edit_file_refuses_malformed_edits_entries(tmp_path, monkeypatch, edits):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("a\n")
+    with pytest.raises(ValueError, match=r"edits|empty"):
+        await builtin.EditFile().run({"path": "f.txt", "edits": edits})
+    assert (tmp_path / "f.txt").read_text() == "a\n"
+
+
 async def test_run_command_reports_the_exit_and_stdout(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "echo coco-tools"})
@@ -1157,15 +1279,14 @@ async def test_teardown_kills_a_running_job_and_clears_the_registry(
     monkeypatch.chdir(tmp_path)
     out = await builtin.RunCommand().run({"command": "sleep 30", "background": True})
     task_id = out.split()[1]
-    with builtin._jobs_lock:
-        job = builtin._jobs[task_id]
+    job = builtin._default_task_service().job(task_id)
+    assert job is not None
     pid = job.proc.pid
 
     await builtin.CodingTools().teardown()
 
     assert job.proc.poll() is not None
-    with builtin._jobs_lock:
-        assert builtin._jobs == {}
+    assert builtin._default_task_service().list() == ()
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
 

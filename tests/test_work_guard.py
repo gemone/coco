@@ -79,6 +79,45 @@ def test_verification_rounds_nudge_after_the_threshold():
     assert "verification" in result.text
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("python3 -c \"open('out1.txt','w').write('data')\"", None),
+        ("sed -i 's/a/b/' pytest.ini", None),
+        ("cat mypy.ini", None),
+        ("git commit -m 'fix pytest config'", None),
+        ("echo 'ruff check passed' > status.txt", None),
+        ("wc -c data.bin", None),
+        ("file logo.svg", None),
+        ("test -f index.html && echo present", None),
+        ("pytest -q", ("nudge", "verify_loop")),
+        ("uv run pytest -q", ("nudge", "verify_loop")),
+        ("env PYTHONPATH=. pytest -q", ("nudge", "verify_loop")),
+        ("sudo pytest -q", ("nudge", "verify_loop")),
+        ("cd packages && pytest -q", ("nudge", "verify_loop")),
+        ("python3 -m pytest -q", ("nudge", "verify_loop")),
+        ("ruff check packages tests", ("nudge", "verify_loop")),
+        ("node --check index.html", ("nudge", "verify_loop")),
+    ],
+)
+def test_verify_loop_reads_the_program_position(command: str, expected: tuple[str, str] | None):
+    """Producing commands named like checks stay out of the streak; genuine
+    checks and their wrappers still trip the verification nudge."""
+    guard = WorkGuard()
+    result = None
+    for count in range(1, 6):
+        result = guard.turn_guard(
+            snapshot(rounds=count, observations=(observation(command=command),))
+        )
+        if count < 4:
+            assert result is None
+    if expected is None:
+        assert result is None
+        return
+    assert result is not None
+    assert (result.action, result.reason) == expected
+
+
 def test_verification_rounds_stop_after_the_nudge():
     guard = WorkGuard()
     verifying = (observation(command="node --check index.html"),)
