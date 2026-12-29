@@ -23,6 +23,7 @@ import os
 import shutil
 import sys
 import threading
+import urllib.parse
 from collections import deque
 from contextlib import suppress
 from collections.abc import Collection, Coroutine, Iterable, Mapping
@@ -66,6 +67,22 @@ _WINDOWS_CHROMES = ("chrome.exe", "msedge.exe")
 def _windows_env(name: str, default: str) -> str:
     """A Windows environment value by its conventional or uppercase name."""
     return os.environ.get(name.upper()) or os.environ.get(name) or default
+
+
+def _checked_url(url: str) -> None:
+    """Refuse anything but an http(s) address with a host: ``file://`` and
+    ``data:`` pages render local documents in the read-only browser, so the
+    tool would read arbitrary local files with no approval or review -- the
+    same restriction ``web_fetch`` carries (issue #214, cf. #84)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError as exc:
+        raise ValueError(f"browser open: invalid URL {url!r}: {exc}") from exc
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        raise ValueError(
+            f"browser open: only http:// and https:// URLs are supported, got {url!r}"
+        )
 
 
 def _windows_paths() -> tuple[str, ...]:
@@ -250,7 +267,7 @@ class BrowserTool:
             },
             "url": {
                 "type": "string",
-                "description": "the address to load, for action=open",
+                "description": "an http(s) address to load, for action=open",
             },
             "expression": {
                 "type": "string",
@@ -286,6 +303,10 @@ class BrowserTool:
             raise ValueError(
                 f"browser: action must be one of {', '.join(_ACTIONS)}; got {action!r}"
             )
+        if action == "open":
+            url = arguments.get("url")
+            if isinstance(url, str) and url:
+                _checked_url(url)
         return await anyio.to_thread.run_sync(self._perform, action, dict(arguments))
 
     def shutdown(self) -> None:

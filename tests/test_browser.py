@@ -1,7 +1,7 @@
 """The browser tool: its plugin surface, and live-Chrome verification.
 
 The surface tests need no browser. The integration tests drive the system
-Chrome through a file:// page -- no network -- and are skipped where no Chrome
+Chrome through a loopback HTTP page -- no network -- and are skipped where no Chrome
 is installed. Every page and profile lives under ``tmp_path``.
 """
 
@@ -11,6 +11,9 @@ import json
 import os
 import shutil
 import sys
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import anyio
@@ -87,6 +90,25 @@ async def close(tool: BrowserTool) -> None:
     await tool.run({"action": "close"})
 
 
+@pytest.fixture
+def serve(tmp_path: Path):
+    """Serve ``tmp_path`` over a loopback HTTP server: ``open`` only takes
+    http(s) URLs, so the live page reaches the browser over HTTP like any
+    real page would."""
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(tmp_path))
+    )
+    # Chrome asks for /favicon.ico over HTTP; a missing one lands as a console
+    # error and would mask the "page raised nothing" assertion.
+    (tmp_path / "favicon.ico").write_bytes(b"")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield lambda name: f"http://127.0.0.1:{server.server_address[1]}/{name}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # --- the plugin surface -------------------------------------------------------
 
 
@@ -144,6 +166,22 @@ async def test_an_unknown_action_is_refused_before_any_browser_starts():
     typo answers immediately instead of launching Chrome."""
     with pytest.raises(ValueError, match="action must be one of"):
         await BrowserTool().run({"action": "explode"})
+
+
+async def test_open_refuses_non_http_urls_before_any_browser_starts():
+    """``file://``, ``data:`` and other local schemes render local documents
+    in the read-only browser, so ``open`` refuses them on the caller's side
+    before a browser launches -- the same restriction ``web_fetch`` carries."""
+    tool = BrowserTool()
+    for url in (
+        "file:///etc/passwd",
+        "data:text/html,<p>data page</p>",
+        "chrome://settings",
+        "/etc/passwd",
+    ):
+        with pytest.raises(ValueError, match="only http"):
+            await tool.run({"action": "open", "url": url})
+    assert tool._loop_thread is None, "no browser may launch for a refused URL"
 
 
 # --- browser discovery --------------------------------------------------------
@@ -272,7 +310,7 @@ def test_windows_searches_exe_names_and_program_files_without_posix_x_ok(
 
 
 @needs_chrome
-async def test_open_eval_and_console_verify_a_rendered_page(tmp_path: Path):
+async def test_open_eval_and_console_verify_a_rendered_page(tmp_path: Path, serve):
     """The page loads with its title and final URL; eval reads the DOM; two
     pixel samples 300 ms apart differ, proving the canvas animates; and the
     page raised nothing on the console."""
@@ -280,7 +318,7 @@ async def test_open_eval_and_console_verify_a_rendered_page(tmp_path: Path):
     page.write_text(CANVAS_PAGE, encoding="utf-8")
     tool = live_tool(tmp_path)
     try:
-        opened = await tool.run({"action": "open", "url": page.as_uri()})
+        opened = await tool.run({"action": "open", "url": serve(page.name)})
         assert "Canvas Verify" in opened
         assert "canvas.html" in opened
 
@@ -302,7 +340,7 @@ async def test_open_eval_and_console_verify_a_rendered_page(tmp_path: Path):
 
 
 @needs_chrome
-async def test_an_uncaught_error_reaches_the_console_action(tmp_path: Path):
+async def test_an_uncaught_error_reaches_the_console_action(tmp_path: Path, serve):
     """A page that throws during load yields a console entry naming the error."""
     page = tmp_path / "boom.html"
     page.write_text(
@@ -311,7 +349,7 @@ async def test_an_uncaught_error_reaches_the_console_action(tmp_path: Path):
     )
     tool = live_tool(tmp_path)
     try:
-        await tool.run({"action": "open", "url": page.as_uri()})
+        await tool.run({"action": "open", "url": serve(page.name)})
         console = await tool.run({"action": "console"})
     finally:
         await close(tool)
@@ -321,14 +359,14 @@ async def test_an_uncaught_error_reaches_the_console_action(tmp_path: Path):
 
 
 @needs_chrome
-async def test_a_dead_browser_is_relaunched_without_an_explicit_close(tmp_path: Path):
+async def test_a_dead_browser_is_relaunched_without_an_explicit_close(tmp_path: Path, serve):
     """A browser process that dies (crash, OOM kill) is relaunched on the
     next action instead of failing every call until an explicit close."""
     page = tmp_path / "blank.html"
     page.write_text("<!doctype html><title>Blank</title>", encoding="utf-8")
     tool = live_tool(tmp_path)
     try:
-        await tool.run({"action": "open", "url": page.as_uri()})
+        await tool.run({"action": "open", "url": serve(page.name)})
         # Kill the browser behind the tool's back, the way a crash would.
         loop, browser = tool._loop_thread, tool._browser
         assert loop is not None and browser is not None
@@ -338,7 +376,7 @@ async def test_a_dead_browser_is_relaunched_without_an_explicit_close(tmp_path: 
             return "(browser: killed)"
 
         loop.run(kill())
-        reopened = await tool.run({"action": "open", "url": page.as_uri()})
+        reopened = await tool.run({"action": "open", "url": serve(page.name)})
         assert "blank.html" in reopened
         title = await tool.run({"action": "eval", "expression": "document.title"})
         assert title == "Blank"
@@ -347,13 +385,13 @@ async def test_a_dead_browser_is_relaunched_without_an_explicit_close(tmp_path: 
 
 
 @needs_chrome
-async def test_close_is_idempotent(tmp_path: Path):
+async def test_close_is_idempotent(tmp_path: Path, serve):
     """The first close releases the browser; a second close is a no-op answer,
     not an error."""
     page = tmp_path / "blank.html"
     page.write_text("<!doctype html><title>Blank</title>", encoding="utf-8")
     tool = live_tool(tmp_path)
-    await tool.run({"action": "open", "url": page.as_uri()})
+    await tool.run({"action": "open", "url": serve(page.name)})
 
     first = await tool.run({"action": "close"})
     second = await tool.run({"action": "close"})
