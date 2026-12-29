@@ -3000,6 +3000,7 @@ class StrictTool(ThingTool):
             "properties": {
                 "path": {"type": "string", "description": "relative path"},
                 "new_string": {"type": "string", "description": "the replacement text"},
+                "background": {"type": "boolean", "description": "run in the background"},
             },
             "required": ["path", "new_string"],
         }
@@ -5695,6 +5696,73 @@ async def test_an_argument_outside_the_schema_refuses_and_names_the_key():
     ]
     assert len(ScriptedModel.tools_seen) == 2, "the loop carried on"
     assert outcome.session.messages[-1].content == "done"
+    assert outcome.failure is None
+
+
+async def test_a_string_typed_boolean_argument_refuses_with_a_readable_error():
+    """The key checks only read property names; a model that JSON-encodes a
+    boolean as a string -- ``"false"`` for a schema-typed boolean -- used to
+    reach the tool as a truthy value and run the opposite of what was asked.
+    The loop checks every supplied argument against its property's declared
+    ``type`` before invoking: the refusal names the argument, the declared
+    type and the JSON type received, the tool never runs, and the
+    started/finished pair still fires."""
+    refusal = "(error: strict_thing background must be a boolean — got string)"
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(
+                    id="t1",
+                    name="strict_thing",
+                    arguments='{"path": "f.txt", "new_string": "x", "background": "false"}',
+                ),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=StrictTools,
+    )
+
+    assert outcome.session.messages[2].content == refusal
+    assert StrictTool.ran_with == [], "the refused call never reached the tool"
+    assert [(e.kind, settled(e.detail)) for e in outcome.events][2:4] == [
+        (
+            EventKind.TOOL_STARTED,
+            {
+                "call": "t1",
+                "tool": "strict_thing",
+                "args": '{"path": "f.txt", "new_string": "x", "background": "false"}',
+            },
+        ),
+        (EventKind.TOOL_FINISHED, {"call": "t1", "tool": "strict_thing", "result": refusal}),
+    ]
+    assert len(ScriptedModel.tools_seen) == 2, "the loop carried on"
+    assert outcome.session.messages[-1].content == "done"
+    assert outcome.failure is None
+
+
+async def test_a_boolean_typed_argument_accepts_only_a_real_boolean():
+    """A properly typed boolean passes the value check unchanged, so the
+    gate never refuses a call whose arguments already match the schema."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(
+                    id="t1",
+                    name="strict_thing",
+                    arguments='{"path": "f.txt", "new_string": "x", "background": false}',
+                ),
+            ),
+        ),
+        Message.agent("done"),
+        tool_plugin=StrictTools,
+    )
+
+    assert StrictTool.ran_with == [
+        {"path": "f.txt", "new_string": "x", "background": False},
+    ]
+    assert outcome.session.messages[2].content == "the content"
     assert outcome.failure is None
 
 

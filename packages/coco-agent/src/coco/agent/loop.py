@@ -786,6 +786,64 @@ def _unknown_argument(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
     return f"(error: {tool.name} does not take {' and '.join(unknown)} — its schema lists the arguments)"
 
 
+def _json_type_name(value: Any) -> str:
+    """The JSON type name of a parsed argument value (``json.loads`` can
+    only produce these seven)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _invalid_argument_type(tool: Tool, arguments: Mapping[str, Any]) -> str | None:
+    """Why the loop refuses a call whose argument value contradicts the type
+    its schema property declares, or ``None`` when every supplied argument
+    matches.
+
+    The key checks only read property *names*: once a key passes, whatever
+    the model put in it reaches the tool as-is, and a truthy string for a
+    schema-typed boolean (``"false"`` for ``run_command.background``) runs
+    the opposite of what was asked. The loop reads each declared ``type``
+    (a string or a list of strings) and checks the parsed JSON value against
+    it before the tool runs; a mismatch is a readable refusal naming the
+    argument, the declared type and the JSON type received, on the same
+    refusal path as the key checks. A property without ``type``, or a schema
+    without ``properties``, checks nothing -- earlier behavior is kept."""
+    properties = tool.parameters.get("properties")
+    if not isinstance(properties, Mapping):
+        return None
+    for name, value in arguments.items():
+        prop = properties.get(name)
+        if not isinstance(prop, Mapping):
+            continue
+        declared = prop.get("type")
+        if isinstance(declared, str):
+            declared = [declared]
+        if not isinstance(declared, (list, tuple)):
+            continue
+        got = _json_type_name(value)
+        # ``number`` accepts integers too; every other declared name matches
+        # its exact JSON type. An unrecognized declared name checks nothing.
+        if any(got == t or (t == "number" and got == "integer") for t in declared):
+            continue
+        return (
+            f"(error: {tool.name} {name} must be a "
+            f"{' or '.join(t for t in declared if isinstance(t, str))} — got {got})"
+        )
+    return None
+
+
 def _with_aliases(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     """``arguments`` with every alias the tool declares mapped onto its
     canonical name, in call order.
@@ -3085,7 +3143,11 @@ class AgentLoop(Plugin, Loop):
         if not isinstance(arguments, dict):
             return "(invalid arguments: the arguments must be a JSON object)"
         arguments = _with_aliases(tool, arguments)
-        refusal = _missing_arguments(tool, arguments) or _unknown_argument(tool, arguments)
+        refusal = (
+            _missing_arguments(tool, arguments)
+            or _unknown_argument(tool, arguments)
+            or _invalid_argument_type(tool, arguments)
+        )
         if refusal is not None:
             return refusal
         policy = self.tool_policy(call.name, tool)
