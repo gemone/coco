@@ -1364,6 +1364,99 @@ async def test_adopt_and_load_preserve_a_usage_boundary(data_home):
     ) == 150 + estimate_message_tokens(loaded.messages[-1])
 
 
+async def test_adopt_lands_a_diverged_branch_as_a_fold(data_home):
+    """``adopt`` only lands a suffix when the target's landed transcript is
+    a prefix of the source: a branch forked from an earlier turn and grown
+    along another path lands as a fold, so the adopted transcript replaces
+    the target's instead of mixing with its stale messages."""
+    stored = await store_for()
+    target = Session(id="cli")
+    stored.begin(target)
+    for text in ("q1", "a1", "q2", "a2"):
+        target.append(Message.human(text) if text.startswith("q") else Message.agent(text))
+        stored.turn_done(target)
+
+    branch = target.fork()
+    branch.messages[:] = [
+        Message.human("q1"),
+        Message.agent("a1"),
+        Message.human("alt q2"),
+        Message.agent("alt a2"),
+        Message.human("alt q3"),
+    ]
+    stored.adopt(branch, target)
+
+    lines = _lines(store_dir(data_home) / f"{target.id}.jsonl")
+    assert lines[-1]["kind"] == "compact", "a diverged branch must not land as a suffix"
+    assert [m.content for m in stored.load(target.id).messages] == [
+        "q1", "a1", "alt q2", "alt a2", "alt q3",
+    ]
+
+
+async def test_adopt_lands_a_same_length_diverged_branch(data_home):
+    """A diverged branch of the same message count as the target's landed
+    history is not an empty delta: it lands as a fold and replaces the
+    target's transcript."""
+    stored = await store_for()
+    target = Session(id="cli")
+    stored.begin(target)
+    target.append(Message.human("q1"))
+    stored.turn_done(target)
+    target.append(Message.agent("a1"))
+    stored.turn_done(target)
+
+    branch = target.fork()
+    branch.messages[:] = [Message.human("q1"), Message.agent("alt a1")]
+    stored.adopt(branch, target)
+
+    assert [m.content for m in stored.load(target.id).messages] == ["q1", "alt a1"]
+
+
+async def test_adopt_lands_a_compacted_branch_that_grew_past_the_target(data_home):
+    """A branch whose history was folded to a summary and then grown past
+    the target's landed count replaces the target's transcript wholesale,
+    summary and all."""
+    stored = await store_for()
+    target = Session(id="cli")
+    stored.begin(target)
+    for text in ("q1", "a1", "q2", "a2"):
+        target.append(Message.human(text) if text.startswith("q") else Message.agent(text))
+        stored.turn_done(target)
+
+    branch = target.fork()
+    branch.apply_fold([Message.human("[conversation summary]\nsum")])
+    branch.append(Message.human("q3"))
+    branch.append(Message.agent("a3"))
+    stored.adopt(branch, target)
+
+    assert [m.content for m in stored.load(target.id).messages] == [
+        "[conversation summary]\nsum", "q3", "a3",
+    ]
+
+
+async def test_adopt_folds_an_unseen_target_from_its_file(data_home):
+    """An adopted target the store has not seen folds its landed prefix
+    from the file: a diverged branch against an in-memory-less target still
+    lands as a fold instead of a suffix against a zero cursor."""
+    stored = await store_for()
+    target = Session(id="cli")
+    stored.begin(target)
+    target.append(Message.human("q1"))
+    stored.turn_done(target)
+    target.append(Message.agent("a1"))
+    stored.turn_done(target)
+
+    reborn = await store_for()
+    fresh = Session(id="cli")  # no in-memory history: the file is the truth
+    branch = Session(
+        id="branch",
+        messages=[Message.human("q1"), Message.agent("alt a1"), Message.human("q2")],
+    )
+    reborn.adopt(branch, fresh)
+
+    assert [m.content for m in reborn.load("cli").messages] == ["q1", "alt a1", "q2"]
+
+
 async def test_a_compact_landing_persists_an_explicit_boundary_smaller_than_its_payload(data_home):
     """A compact landing carries its session boundary explicitly: a boundary
     smaller than the payload survives reload, and replies after it anchor."""
