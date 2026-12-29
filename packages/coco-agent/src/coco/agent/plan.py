@@ -1543,8 +1543,13 @@ class PlanLoop(Plugin):
         ctx.register_hooks(self)
         # The front reports session switches; commands have no Session, so the
         # last event is how they learn which session is active before its
-        # first turn.
-        ctx.subscribe(self._on_session, kinds=("sessions.begun",), name="plan-loop")
+        # first turn. ``sessions.loaded`` covers ``/sessions <id>``, which
+        # loads a stored conversation instead of beginning a new one.
+        ctx.subscribe(
+            self._on_session,
+            kinds=("sessions.begun", "sessions.loaded"),
+            name="plan-loop",
+        )
         self._check_policy(ctx)
 
     def _check_policy(self, ctx: Context) -> None:
