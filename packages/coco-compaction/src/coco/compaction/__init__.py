@@ -214,26 +214,22 @@ class Compaction(Plugin):
             return await self._fold(messages, cut, model, spec)
         if not starts:
             return None
-        # Budget-aware: first try the standard cut; when the summary plus the
-        # kept tail still estimates over the budget, fold the whole
-        # conversation so only the summary remains.
+        # Budget-aware: the cut is settled before the model is called. When
+        # the kept tail alone estimates at or over the budget, no summary can
+        # make the standard cut fit, so fold the whole conversation in one
+        # call; otherwise one call at the standard cut is all the fold pays
+        # for (a second call over a larger input cannot improve the result).
         kept = min(keep, len(starts) - 1)
-        candidates = [starts[-kept] if kept else len(messages)]
-        if kept and candidates[0] > 0:
-            candidates.append(len(messages))
-        folded: list[Message] | None = None
-        for cut in candidates:
-            summary = await self._summarize(messages[:cut], model, spec)
-            if summary is None:
-                return folded
-            folded = [summary, *messages[cut:]]
-            # Content-only: a kept-tail reply still carries the usage of its
-            # pre-fold call, and that stale anchor would read as the old
-            # prompt size and always overshoot the budget. The caller records
-            # the fold boundary on the session the same way.
-            if estimate_prompt_tokens(folded, anchored=False) <= limit:
-                return folded
-        return folded
+        if kept and estimate_prompt_tokens(
+            messages[starts[-kept] :], anchored=False
+        ) < limit:
+            cut = starts[-kept]
+        else:
+            cut = len(messages)
+        summary = await self._summarize(messages[:cut], model, spec)
+        if summary is None:
+            return None
+        return [summary, *messages[cut:]]
 
     async def _fold(
         self,

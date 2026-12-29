@@ -445,23 +445,24 @@ async def test_a_pressure_request_within_budget_declines() -> None:
 
 
 async def test_a_budget_aware_fold_drops_the_tail_until_the_result_fits() -> None:
-    """When summary plus the keep_turns tail still estimates over the budget,
-    the fold folds the kept turns in too: the answer is the summary alone,
-    and its prompt included every turn."""
+    """When the kept tail alone estimates over the budget, no summary can make
+    the standard cut fit, so the fold settles on the whole-conversation cut
+    before the model is called: one summarizing call, and its prompt included
+    every turn."""
     config = AppConfig(
         plugin_config={"Compaction": {"auto": True, "keep_turns": 2, "reserve_tokens": 10}}
     )
     messages = [Message.human("turn " + "x" * 400) for _ in range(4)]
     model = RecordingModel("short summary")
-    # Summary estimate: 4 overhead + 4 prefix (14 chars)/ceil + 13 chars reply
-    # roughly 20 tokens; budget 30 fits the summary but not summary + a 100-token
-    # tail.
+    # Each turn is ~100 tokens; budget 30 cannot fit even one kept turn, so
+    # the cut is decided up front and the fold pays exactly one summarizing
+    # call over the whole conversation.
     out = await _fold(messages, model, config, trigger="pressure", budget=30)
     assert out is not None
     assert len(out) == 1, "the kept tail was folded in too to meet the budget"
     assert out[0].text.endswith("short summary")
     assert messages[0] in model.calls[-1], "all turns were summarized"
-    assert len(model.calls) == 2, "one call for the keep_turns cut, one for the whole fold"
+    assert len(model.calls) == 1, "the cut is settled before the model is called"
 
 
 async def test_a_budget_fold_ignores_stale_usage_on_the_kept_tail() -> None:
