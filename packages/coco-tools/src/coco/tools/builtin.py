@@ -2039,10 +2039,13 @@ async def _kill_tree_async(proc: Any) -> None:
     await _kill_group_async(proc.pid, proc)
 
 
-#: How many background jobs the registry holds; one runaway turn must not fill
+#: How many background jobs may run at once; one runaway turn must not fill
 #: the process table.
 _JOBS_LIMIT = 64
 
+#: How many background job records a registry keeps in total, live and
+#: finished; past this, the oldest finished records are evicted.
+_JOBS_RETAINED = 512
 
 @dataclass
 class _Job:
@@ -2118,6 +2121,17 @@ def _await_job_reaped(job: _Job) -> None:
     deadline = time.monotonic() + _KILL_GRACE
     while _job_running(job) and time.monotonic() < deadline:
         time.sleep(_KILL_POLL)
+
+
+def _prune_finished(jobs: dict[str, _Job], limit: int) -> None:
+    """Evict the oldest finished records from ``jobs`` until it holds at most
+    ``limit`` entries; live jobs are never evicted. ``jobs`` is
+    insertion-ordered, so the oldest finished records come first."""
+    excess = len(jobs) - limit
+    if excess <= 0:
+        return
+    for jid in [jid for jid, job in jobs.items() if not _job_running(job)][:excess]:
+        jobs.pop(jid, None)
 
 
 def _elapsed(job: _Job) -> float:
@@ -2217,10 +2231,8 @@ class _TaskService:
 
     def start_job(self, command: str, cwd: Path, session: str = "") -> _Job:
         with self._lock:
-            finished = [jid for jid, job in self._jobs.items() if not _job_running(job)]
-            for jid in finished:
-                self._jobs.pop(jid, None)
-            if len(self._jobs) + self._spawning >= _JOBS_LIMIT:
+            live = sum(1 for job in self._jobs.values() if _job_running(job))
+            if live + self._spawning >= _JOBS_LIMIT:
                 raise ValueError(
                     f"too many background tasks ({_JOBS_LIMIT}); stop one with the task tool"
                 )
@@ -2258,6 +2270,7 @@ class _TaskService:
         with self._lock:
             self._spawning -= 1
             self._jobs[job_id] = job
+            _prune_finished(self._jobs, _JOBS_RETAINED)
         thread = threading.Thread(target=self._wait, args=(job,), daemon=True)
         job.thread = thread
         self._emit_job(TASK_STARTED, job)
