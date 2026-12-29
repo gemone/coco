@@ -321,6 +321,32 @@ async def test_an_uncaught_error_reaches_the_console_action(tmp_path: Path):
 
 
 @needs_chrome
+async def test_a_dead_browser_is_relaunched_without_an_explicit_close(tmp_path: Path):
+    """A browser process that dies (crash, OOM kill) is relaunched on the
+    next action instead of failing every call until an explicit close."""
+    page = tmp_path / "blank.html"
+    page.write_text("<!doctype html><title>Blank</title>", encoding="utf-8")
+    tool = live_tool(tmp_path)
+    try:
+        await tool.run({"action": "open", "url": page.as_uri()})
+        # Kill the browser behind the tool's back, the way a crash would.
+        loop, browser = tool._loop_thread, tool._browser
+        assert loop is not None and browser is not None
+
+        async def kill() -> str:
+            await browser.close()
+            return "(browser: killed)"
+
+        loop.run(kill())
+        reopened = await tool.run({"action": "open", "url": page.as_uri()})
+        assert "blank.html" in reopened
+        title = await tool.run({"action": "eval", "expression": "document.title"})
+        assert title == "Blank"
+    finally:
+        await close(tool)
+
+
+@needs_chrome
 async def test_close_is_idempotent(tmp_path: Path):
     """The first close releases the browser; a second close is a no-op answer,
     not an error."""
