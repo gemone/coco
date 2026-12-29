@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import time
 import types
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from pathlib import Path
 from typing import Any, ClassVar
 
 from coco.agent import attachments, keymap, state, statusbar
@@ -76,6 +78,9 @@ _FRONT_COMMANDS: tuple[tuple[str, str], ...] = (
 
 #: Characters kept in a registered Textual theme name.
 _THEME_NAME_SAFE = re.compile(r"[^A-Za-z0-9_-]+")
+
+#: Image extensions recognised in the prompt's attachment hint.
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 
 
 class _Block:
@@ -235,6 +240,8 @@ class ChatApp(App[None]):
     .overlay-input:focus { border: none; text-style: bold; }
     .overlay-input.-invalid { color: $error; }
     .overlay-footer { height: auto; }
+    #completion { height: auto; padding: 0 2; }
+    #prompt-hint { height: auto; padding: 0 2; }
     #prompt-row { height: auto; margin: 1 2 0 2; border: round $panel; padding: 0 1; }
     #prompt-row:focus-within { border: round $primary; }
     #prompt-prefix { width: 2; height: 1; color: $accent; }
@@ -325,6 +332,11 @@ class ChatApp(App[None]):
         self._overlay_panel: _OverlayPanel | None = None
         self._mounted = False
         self._transcript_blocks: list[_Block] = []
+        self._export_entries: list[dict[str, Any]] = []
+        self._live_export: dict[str, Any] | None = None
+        self._completion_kind: str | None = None
+        self._completion_items: tuple[tuple[str, str], ...] = ()
+        self._completion_index = 0
         self._live_text = ""
         self._live_block: _Block | None = None
         self._reasoning_entry: dict[str, Any] | None = None
@@ -440,6 +452,8 @@ class ChatApp(App[None]):
             yield Static("", id="surfaces")
             self._overlay_panel = _OverlayPanel(self)
             yield self._overlay_panel
+            yield Static("", id="completion")
+            yield Static("", id="prompt-hint")
             with Horizontal(id="prompt-row"):
                 yield Static(chr(0x276F), id="prompt-prefix")
                 yield _PromptArea(id="prompt-editor")
@@ -457,6 +471,8 @@ class ChatApp(App[None]):
         else:
             self._overlay_focus_dirty = True
             self._sync_overlay_panel()
+        self._refresh_completion()
+        self._refresh_prompt_hints()
         if self._on_ready is not None:
             self._on_ready()
 
@@ -483,6 +499,11 @@ class ChatApp(App[None]):
     @property
     def kernel(self) -> FrontKernel:
         return self._kernel
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id == "prompt-editor":
+            self._refresh_completion()
+            self._refresh_prompt_hints()
 
     def on_resource_event(self, event: ResourceEvent) -> None:
         """Apply one committed delta on the app thread and repaint."""
@@ -552,9 +573,12 @@ class ChatApp(App[None]):
         self._render_overlay()
 
     def action_close_commands(self) -> None:
-        """Escape closes the open command overlay or form."""
+        """Escape closes the open overlay or form, else the completion popup."""
         if self._overlay is not None:
             self.close_surface()
+            return
+        if self._completion_kind is not None:
+            self._clear_completion()
 
     def action_open_detail(self) -> None:
         """ctrl+o toggles the inspector detail surfaces."""
@@ -565,6 +589,7 @@ class ChatApp(App[None]):
             self._detail_target = index
             self._inspector_kind = items[index].kind
         else:
+            self._detail_target = 0
             self._inspector_kind = None
         self.refresh_surfaces()
 
@@ -643,18 +668,13 @@ class ChatApp(App[None]):
         surfaces = self.query_one("#surfaces", Static)
         blocks: list[Any] = []
         keys = self._action_keys
-        shown = ("bar", "toast", "inbox")
         if self._inspector_open:
-            shown = ("bar", "inspector", "toast", "inbox")
-        for surface in shown:
-            for item in self._kernel.views(runtime=self._runtime, surface=surface):
-                if (
-                    surface == "inspector"
-                    and self._inspector_kind is not None
-                    and not _kind_matches(item.kind, self._inspector_kind.rsplit("/", 1)[-1])
-                ):
-                    continue
-                blocks.append(render_view(item.view, keys=keys, theme=self._theme))
+            blocks.append(self._render_inspector_pane())
+        for surface in ("bar", "toast", "inbox"):
+            blocks.extend(
+                render_view(item.view, keys=keys, theme=self._theme)
+                for item in self._kernel.views(runtime=self._runtime, surface=surface)
+            )
         separated: list[Any] = []
         for block in blocks:
             if separated:
@@ -739,6 +759,7 @@ class ChatApp(App[None]):
         if self._overlay is None:
             panel.display = False
             panel.build_list(Text(""))
+            self._refresh_completion()
             if self._overlay_focus_dirty:
                 self._overlay_focus_dirty = False
                 self._focus_prompt()
@@ -1018,10 +1039,11 @@ class ChatApp(App[None]):
         component = self._overlay.view.component if self._overlay is not None else ""
         if action in ("approve", "refuse", "always"):
             return self._approval_pending() and not overlay_open
+        completion = self._completion_active()
         if action in ("command_up", "command_down"):
-            return overlay_open and component == "list"
+            return (overlay_open and component == "list") or completion
         if action == "close_commands":
-            return overlay_open
+            return overlay_open or completion
         if action == "swallow_tab":
             return not (overlay_open and component == "form")
         if action in ("submit_prompt", "prompt_newline", "paste_image"):
@@ -1041,15 +1063,25 @@ class ChatApp(App[None]):
     # -- keymap actions ------------------------------------------------------
 
     def action_command_down(self) -> None:
-        """down: highlight the next overlay row."""
+        """down: highlight the next overlay row or completion item."""
+        if self._completion_active():
+            self._move_completion(1)
+            return
         self._move_overlay_selection(1)
 
     def action_command_up(self) -> None:
-        """up: highlight the previous overlay row."""
+        """up: highlight the previous overlay row or completion item."""
+        if self._completion_active():
+            self._move_completion(-1)
+            return
         self._move_overlay_selection(-1)
 
     def action_swallow_tab(self) -> None:
-        """tab: keep focus where it is; form traversal handles its own tab."""
+        """tab: accept the completion when open, else keep focus where it is."""
+        if self._overlay is not None:
+            return
+        if self._completion_active():
+            self._accept_completion()
 
     def action_detail_up(self) -> None:
         """alt+up: point the inspector at the previous detail item."""
@@ -1065,14 +1097,54 @@ class ChatApp(App[None]):
             for item in self._kernel.views(runtime=self._runtime, surface="inspector")
         )
 
+    def _clamp_inspector(self) -> None:
+        items = self._inspector_items()
+        if not items:
+            self._detail_target = 0
+            self._inspector_kind = None
+            return
+        self._detail_target = max(0, min(self._detail_target, len(items) - 1))
+        self._inspector_kind = items[self._detail_target].kind
+
+    def _render_inspector_pane(self) -> Any:
+        """The inspector's item list with the selected item's detail below."""
+        items = self._inspector_items()
+        if not items:
+            return Text("(no inspector detail)", style=self._theme.tone("muted"))
+        self._clamp_inspector()
+        lines: list[Any] = []
+        for index, item in enumerate(items):
+            view = item.view
+            title = str(view.data.get("title", "") or view.title or view.kind)
+            marker = "> " if index == self._detail_target else "  "
+            style = (
+                self._theme.with_attrs("accent", "bold")
+                if index == self._detail_target
+                else self._theme.tone("muted")
+            )
+            lines.append(
+                Text(f"{marker}{title}  {view.kind.rsplit('/', 1)[-1]}", style=style)
+            )
+        lines.append(Text(""))
+        lines.append(
+            render_view(
+                items[self._detail_target].view,
+                keys=self._action_keys,
+                theme=self._theme,
+            )
+        )
+        return _join(lines)
+
     def _move_inspector(self, step: int) -> None:
         items = self._inspector_items()
         if not items:
             self._detail_target = 0
+            self._inspector_kind = None
             return
-        index = max(0, min(self._detail_target + step, len(items) - 1))
-        self._detail_target = index
-        self._inspector_kind = items[index].kind
+        if not self._inspector_open:
+            self._inspector_open = True
+        self._detail_target = (self._detail_target + step) % len(items)
+        self._inspector_kind = items[self._detail_target].kind
         self.refresh_surfaces()
 
     def action_prompt_newline(self) -> None:
@@ -1082,6 +1154,8 @@ class ChatApp(App[None]):
         editor = self.query_one("#prompt-editor", TextArea)
         if self.focused is editor:
             editor.insert("\n")
+            self._refresh_completion()
+            self._refresh_prompt_hints()
 
     async def action_paste_image(self) -> None:
         """alt+v: attach the clipboard image to the prompt as an @path."""
@@ -1099,36 +1173,70 @@ class ChatApp(App[None]):
         if self._overlay is not None:
             return
         editor = self.query_one("#prompt-editor", TextArea)
-        editor.insert(f"@{path} ", maintain_selection_offset=False)
+        token = f"@{path}"
+        if any(char.isspace() for char in str(path)):
+            token = f'@"{path}"'
+        editor.insert(f"{token} ", maintain_selection_offset=False)
+        self._refresh_completion()
+        self._refresh_prompt_hints()
+        self.show_notice(f"attached {token}")
         self._focus_prompt()
 
     def action_open_usage(self) -> None:
-        """ctrl+u: open the usage records overlay when there are any."""
+        """ctrl+u: open the usage records overlay, or the usage inspector."""
         if self._overlay is not None:
             return
-        self.open_kind_surface("UsageRecord")
+        records = [
+            item
+            for item in self._kernel.views(runtime=self._runtime, surface="overlay")
+            if _kind_matches(item.kind, "UsageRecord")
+        ]
+        rows = (
+            list_rows(records[0].view) if records and records[0].view.component == "list" else ()
+        )
+        if records and rows:
+            self.open_kind_surface("UsageRecord")
+            return
+        if self._select_inspector_kind("SessionUsage"):
+            return
+        if records:
+            self.open_kind_surface("UsageRecord")
+            return
+        self.show_notice("(no usage records)")
+
+    def _select_inspector_kind(self, hint: str) -> bool:
+        """Open the inspector on the first item of the named kind."""
+        items = self._inspector_items()
+        for index, item in enumerate(items):
+            if _kind_matches(item.kind, hint):
+                if self._overlay is not None:
+                    self.close_surface()
+                self._inspector_open = True
+                self._detail_target = index
+                self._inspector_kind = item.kind
+                self.refresh_surfaces()
+                return True
+        return False
+
+    def open_changes_surface(self) -> bool:
+        """Open the change review on the first ``Change`` inspector item."""
+        if self._select_inspector_kind("Change"):
+            return True
+        self.show_notice("(no changes to review)")
+        return False
 
     def action_open_changes(self) -> None:
-        """ctrl+g: open the changes inspector or toggle it off."""
+        """ctrl+g: open the change review, or hide it when already showing."""
         if self._overlay is not None:
             return
-        if self._inspector_kind == "Change" and self._inspector_open:
+        if self._inspector_open and self._inspector_kind is not None and _kind_matches(
+            self._inspector_kind, "Change"
+        ):
             self._inspector_open = False
             self._inspector_kind = None
             self.refresh_surfaces()
             return
-        changes = [
-            item
-            for item in self._kernel.views(runtime=self._runtime, surface="inspector")
-            if _kind_matches(item.kind, "Change")
-        ]
-        if not changes:
-            self.show_notice("(no files changed this turn)")
-            return
-        self._inspector_open = True
-        self._inspector_kind = changes[-1].kind
-        self._detail_target = len(self._inspector_items()) - 1
-        self.refresh_surfaces()
+        self.open_changes_surface()
 
     def submit_action_args(self, args: Mapping[str, str]) -> bool:
         """Submit the open action form, keeping draft values for re-render."""
@@ -1150,16 +1258,25 @@ class ChatApp(App[None]):
 
     # -- conversation events (existing channel) -----------------------------
 
+    def _record(self, role: str, text: str = "", **extra: Any) -> dict[str, Any]:
+        entry: dict[str, Any] = {"role": role, "text": text, **extra}
+        self._export_entries.append(entry)
+        return entry
+
     def show_user(self, text: str, images: Sequence[ImagePart] = ()) -> None:
         suffix = f" [{len(images)} image]" if images else ""
         line = chr(0x276F) + " " + text + suffix
         self._append_text(line, "accent")
+        self._record(
+            "user", text, images=tuple(image.name or "image" for image in images)
+        )
 
     def show_assistant(self, text: str) -> None:
         if not text:
             self._append_block(_Block(Text))
             return
         self._append_block(_Block(lambda text=text: markdown_renderable(text, self._theme)))
+        self._record("assistant", text)
 
     def _live_markdown(self) -> Any:
         return markdown_renderable(self._live_text, self._theme)
@@ -1173,10 +1290,17 @@ class ChatApp(App[None]):
     def show_reasoning(self, text: str) -> None:
         """Append one reasoning fragment to the live (collapsed) block."""
         if self._reasoning_entry is None:
-            self._reasoning_entry = {"text": "", "block": None}
+            self._reasoning_entry = {
+                "text": "",
+                "block": None,
+                "export": self._record("reasoning"),
+            }
             self._reasoning_entries.append(self._reasoning_entry)
         entry = self._reasoning_entry
         entry["text"] = str(entry["text"]) + text
+        export = entry.get("export")
+        if isinstance(export, dict):
+            export["text"] = entry["text"]
         replacement = _Block(
             partial(self._reasoning_renderable, str(entry["text"]))
         )
@@ -1194,6 +1318,9 @@ class ChatApp(App[None]):
         # after it starts a fresh block.
         self._reasoning_entry = None
         self._live_text += text
+        if self._live_export is None:
+            self._live_export = self._record("assistant")
+        self._live_export["text"] = self._live_text
         if self._live_block is None:
             self._live_block = _Block(self._live_markdown)
             self._transcript_blocks.append(self._live_block)
@@ -1221,6 +1348,16 @@ class ChatApp(App[None]):
 
     def finish_assistant(self, reply: str) -> None:
         self._reasoning_entry = None
+        live_export = self._live_export
+        self._live_export = None
+        if live_export is not None:
+            if reply:
+                live_export["text"] = reply
+            elif not str(live_export.get("text", "")).strip():
+                with contextlib.suppress(ValueError):
+                    self._export_entries.remove(live_export)
+            else:
+                live_export["text"] = ""
         if self._live_block is not None:
             if reply:
                 self._live_text = reply
@@ -1236,6 +1373,8 @@ class ChatApp(App[None]):
             self._live_text = ""
             return
         if reply:
+            if live_export is None:
+                self._record("assistant", reply)
             self._append_block(_Block(lambda reply=reply: markdown_renderable(reply, self._theme)))
 
     def restart_assistant(self) -> None:
@@ -1250,6 +1389,10 @@ class ChatApp(App[None]):
         self._reasoning_entry = None
         block, self._live_block = self._live_block, None
         self._live_text = ""
+        if self._live_export is not None:
+            with contextlib.suppress(ValueError):
+                self._export_entries.remove(self._live_export)
+            self._live_export = None
         if block is not None:
             for index in range(len(self._transcript_blocks) - 1, -1, -1):
                 if self._transcript_blocks[index] is block:
@@ -1263,6 +1406,7 @@ class ChatApp(App[None]):
 
     def show_review(self, text: str) -> None:
         self._append_text(text, "warning")
+        self._record("notice", text)
 
     def show_tool(self, detail: Mapping[str, Any]) -> None:
         del detail
@@ -1283,6 +1427,7 @@ class ChatApp(App[None]):
     def show_notice(self, text: str) -> None:
         if self._mounted:
             self._append_text(text, "warning")
+            self._record("notice", text)
         else:
             self._notice = text
 
@@ -1303,26 +1448,332 @@ class ChatApp(App[None]):
             transcript = self.query_one("#transcript", Static)
             self._transcript_blocks = []
             transcript.update(Text(""))
+        self._export_entries = []
+        self._live_export = None
         for message in messages:
             if message.role == "user":
                 self.show_user(message.text)
             elif message.role == "assistant" and message.text:
                 self.show_assistant(message.text)
 
+    # -- transcript export ---------------------------------------------------
+
+    def transcript_markdown(self) -> str:
+        """The recorded transcript as Markdown: user lines quoted, bodies kept."""
+        parts: list[str] = []
+        for entry in self._export_entries:
+            text = str(entry.get("text", ""))
+            if entry.get("role") == "user":
+                part = f"> {text}" if text else ">"
+                images = entry.get("images") or ()
+                if images:
+                    part += "\n\n" + "\n".join(f"- image: {name}" for name in images)
+            else:
+                part = text
+            if part.strip():
+                parts.append(part)
+        return "\n\n".join(parts) + "\n"
+
+    def export_transcript(self, argument: str) -> tuple[Path | None, str]:
+        """``/export [path]``: write the transcript Markdown and report it."""
+        name = argument.strip().strip("\"'") if argument else ""
+        path = (
+            Path(name).expanduser()
+            if name
+            else Path(f"coco-transcript-{time.strftime('%Y%m%d-%H%M%S')}.md")
+        )
+        try:
+            path.write_text(self.transcript_markdown(), encoding="utf-8")
+        except OSError as exc:
+            message = f"(export failed: {exc})"
+            self.show_notice(message)
+            return None, message
+        message = f"exported transcript to {path.resolve()}"
+        self.show_notice(message)
+        return path, message
+
+    # -- completion and prompt hints ----------------------------------------
+
+    def _catalogue(self) -> tuple[tuple[str, str], ...]:
+        """Slash commands: projected ``Command`` resources, then front commands."""
+        entries: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for item in self._kernel.views(runtime=self._runtime, surface="overlay", kind=None):
+            definition = self._kernel.definition(self._runtime, item.kind)
+            if definition is None or definition.kind != "Command":
+                continue
+            for row in item.view.data.get("rows", ()):
+                spec = row.get("spec") or {}
+                name = str(spec.get("name") or row.get("name") or "")
+                summary = str(spec.get("summary") or "")
+                if name and name not in seen:
+                    seen.add(name)
+                    entries.append((name, summary))
+        for name, summary in self.commands:
+            if name not in seen:
+                seen.add(name)
+                entries.append((name, summary))
+        return tuple(entries)
+
+    def _slash_candidates(self, text: str) -> list[tuple[str, str]]:
+        if not text.startswith("/") or any(char.isspace() for char in text):
+            return []
+        prefix = text[1:]
+        return [
+            (name, summary)
+            for name, summary in self._catalogue()
+            if name.startswith(prefix)
+        ]
+
+    def _mention_prefix(self, text: str) -> str | None:
+        if not text or text.lstrip().startswith("/"):
+            return None
+        start = len(text)
+        while start > 0 and not text[start - 1].isspace():
+            start -= 1
+        token = text[start:]
+        if not token.startswith("@"):
+            return None
+        return token[1:]
+
+    def _project_root(self) -> Path:
+        for resource in self._kernel.resources(self._runtime):
+            definition = self._kernel.definition(self._runtime, resource.kind)
+            if definition is None or definition.kind != "Session":
+                continue
+            project = resource.status.get("project")
+            root = ""
+            if isinstance(project, Mapping):
+                root = str(project.get("root", "") or "")
+            if not root:
+                root = str(resource.status.get("cwd", "") or "")
+            if root:
+                return Path(root).expanduser()
+        return Path.cwd()
+
+    def _project_files(self, prefix: str) -> tuple[str, ...]:
+        root = self._project_root()
+        if not root.is_dir():
+            return ()
+        normalized = prefix.replace("\\", "/").lower()
+        show_hidden = normalized.startswith(".")
+        skipped = {".git", "__pycache__", "node_modules", ".venv", ".mypy_cache"}
+        files: list[str] = []
+        for current, dirs, names in os.walk(root):
+            dirs[:] = sorted(
+                name
+                for name in dirs
+                if name not in skipped and (show_hidden or not name.startswith("."))
+            )
+            for name in sorted(names):
+                if not show_hidden and name.startswith("."):
+                    continue
+                path = Path(current) / name
+                try:
+                    relative = path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                files.append(relative)
+                if len(files) >= 4000:
+                    break
+            if len(files) >= 4000:
+                break
+        ranked: list[tuple[int, int, str]] = []
+        for path in files:
+            lowered = path.lower()
+            base = lowered.rsplit("/", 1)[-1]
+            if not normalized or base.startswith(normalized):
+                rank = 0
+            elif lowered.startswith(normalized):
+                rank = 1
+            elif normalized in lowered:
+                rank = 2
+            else:
+                continue
+            ranked.append((rank, len(path), path))
+        ranked.sort(key=lambda item: (item[0], item[1], item[2].lower()))
+        return tuple(item[2] for item in ranked[:12])
+
+    def _mention_candidates(self, prefix: str) -> list[tuple[str, str]]:
+        results: list[tuple[str, str]] = []
+        for path in self._project_files(prefix):
+            kind = "image" if Path(path).suffix.lower() in _IMAGE_SUFFIXES else "file"
+            results.append((path, kind))
+        return results
+
+    def _refresh_completion(self) -> None:
+        """Rebuild the prompt's completion list from the typed draft."""
+        if not self._mounted or self._overlay is not None:
+            self._completion_kind = None
+            self._completion_items = ()
+            self._completion_index = 0
+            self._paint_completion()
+            return
+        editor = self.query_one("#prompt-editor", TextArea)
+        text = editor.text
+        candidates = self._slash_candidates(text)
+        if candidates:
+            kind = "command"
+            items = tuple(candidates)
+        else:
+            prefix = self._mention_prefix(text)
+            if prefix is None:
+                kind = None
+                items = ()
+            else:
+                kind = "mention"
+                items = tuple(self._mention_candidates(prefix))
+        self._completion_kind = kind
+        self._completion_items = items
+        if self._completion_index >= len(items):
+            self._completion_index = 0
+        self._paint_completion()
+
+    def _completion_active(self) -> bool:
+        return (
+            self._overlay is None
+            and self._completion_kind is not None
+            and bool(self._completion_items)
+        )
+
+    def _completion_exact(self) -> bool:
+        """Whether the typed draft already names the selected candidate."""
+        if not self._completion_active() or not self._mounted:
+            return False
+        editor = self.query_one("#prompt-editor", TextArea)
+        value = self._completion_items[self._completion_index][0]
+        prefix = "/" if self._completion_kind == "command" else "@"
+        return editor.text == f"{prefix}{value}"
+
+    def _move_completion(self, step: int) -> None:
+        if not self._completion_items:
+            return
+        index = self._completion_index + step
+        if index < 0:
+            index = len(self._completion_items) - 1
+        elif index >= len(self._completion_items):
+            index = 0
+        self._completion_index = index
+        self._paint_completion()
+
+    def _paint_completion(self) -> None:
+        if not self._mounted:
+            return
+        with contextlib.suppress(Exception):
+            widget = self.query_one("#completion", Static)
+            if not self._completion_items or self._completion_kind is None:
+                widget.update(Text(""))
+                widget.display = False
+                return
+            lines: list[Any] = []
+            for index, (value, description) in enumerate(self._completion_items):
+                marker = "> " if index == self._completion_index else "  "
+                shown = f"/{value}" if self._completion_kind == "command" else f"@{value}"
+                label = f"{marker}{shown}  {description}".rstrip()
+                style = (
+                    self._theme.with_attrs("accent", "bold")
+                    if index == self._completion_index
+                    else self._theme.tone("muted")
+                )
+                lines.append(Text(label, style=style))
+            widget.update(_join(lines))
+            widget.display = True
+
+    def _clear_completion(self) -> None:
+        self._completion_kind = None
+        self._completion_items = ()
+        self._completion_index = 0
+        self._paint_completion()
+
+    def _refresh_prompt_hints(self) -> None:
+        """Show a short hint for each ``@path`` / image path in the draft."""
+        if not self._mounted:
+            return
+        with contextlib.suppress(Exception):
+            widget = self.query_one("#prompt-hint", Static)
+            editor = self.query_one("#prompt-editor", TextArea)
+            hints: list[str] = []
+            for token in attachments.split_tokens(editor.text):
+                raw = attachments.unquote(token)
+                explicit = raw.startswith("@")
+                candidate = attachments.unquote(raw[1:] if explicit else raw)
+                if not candidate:
+                    continue
+                looks_like_path = (
+                    explicit
+                    or "/" in candidate
+                    or "\\" in candidate
+                    or (len(candidate) >= 2 and candidate[1] == ":")
+                )
+                if not looks_like_path:
+                    continue
+                path = Path(candidate).expanduser()
+                suffix = path.suffix.lower()
+                if explicit:
+                    state = "image" if path.is_file() and suffix in _IMAGE_SUFFIXES else "attachment"
+                    hints.append(f"{state}: @{candidate}")
+                elif path.is_file() and suffix in _IMAGE_SUFFIXES:
+                    hints.append(f"image: {candidate}")
+            if hints:
+                widget.update(
+                    Text("  ·  ".join(hints), style=self._theme.tone("muted"))
+                )
+                widget.display = True
+            else:
+                widget.update(Text(""))
+                widget.display = False
+
+    def _accept_completion(self) -> bool:
+        """Fill the selected completion into the prompt editor."""
+        if self._completion_kind is None or not self._completion_items or not self._mounted:
+            return False
+        value = self._completion_items[self._completion_index][0]
+        editor = self.query_one("#prompt-editor", TextArea)
+        if self._completion_kind == "command":
+            editor.text = f"/{value} "
+        else:
+            text = editor.text
+            start = len(text)
+            while start > 0 and not text[start - 1].isspace():
+                start -= 1
+            resolved = str((self._project_root() / value).resolve())
+            token = f"@{resolved}"
+            if any(char.isspace() for char in resolved):
+                token = f'@"{resolved}"'
+            editor.text = text[:start] + token + " "
+        editor.move_cursor(editor.document.end)
+        self._clear_completion()
+        self._refresh_prompt_hints()
+        return True
+
     # -- input and local slash commands -------------------------------------
 
     def action_submit_prompt(self) -> None:
         editor = self.query_one("#prompt-editor", TextArea)
+        if (
+            self._completion_active()
+            and not self._completion_exact()
+            and self._accept_completion()
+        ):
+            return
         text = editor.text.strip()
         if not text:
             return
         editor.text = ""
+        self._clear_completion()
+        self._refresh_prompt_hints()
         if text == "/quit":
             self._quit()
             return
         if text.startswith("/"):
             name, _, arguments = text[1:].partition(" ")
             name, arguments = name.strip(), arguments.strip()
+            if name == "export":
+                self.export_transcript(arguments)
+                return
+            if name == "changes":
+                self.open_changes_surface()
+                return
             if name == "theme":
                 self._theme_command(arguments)
                 return
@@ -1337,8 +1788,13 @@ class ChatApp(App[None]):
                 return
             self._bridge.send(text)
             return
+        try:
+            _, images = attachments.parse(text)
+        except attachments.AttachmentError as exc:
+            self.show_notice(f"({exc})")
+            return
         self._remember(text)
-        self.show_user(text)
+        self.show_user(text, images)
         self._bridge.send(text)
 
     def _theme_command(self, arguments: str) -> None:
@@ -1381,6 +1837,9 @@ class ChatApp(App[None]):
         if self._cursor > 0:
             self._cursor -= 1
             editor.text = ring[self._cursor]
+            editor.move_cursor(editor.document.end)
+            self._refresh_completion()
+            self._refresh_prompt_hints()
 
     def action_history_next(self) -> None:
         if not self._mounted:
@@ -1390,6 +1849,9 @@ class ChatApp(App[None]):
         if self._cursor < len(ring):
             self._cursor += 1
             editor.text = ring[self._cursor] if self._cursor < len(ring) else self._draft
+            editor.move_cursor(editor.document.end)
+            self._refresh_completion()
+            self._refresh_prompt_hints()
 
     def action_cancel_turn(self) -> None:
         now = time.monotonic()
