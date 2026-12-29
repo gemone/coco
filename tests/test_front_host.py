@@ -123,6 +123,27 @@ async def test_front_host_delivers_retry_events():
     assert [event.kind for event in front.seen_events] == [EventKind.RETRY]
 
 
+async def test_front_host_forwards_session_lifecycle_to_the_app():
+    """``sessions.begun``/``sessions.loaded`` reach the front app as
+    ``show_session``, so the kernel's active session follows ``/new``,
+    ``/sessions <id>`` and the picker without the drive naming them."""
+    bus = EventBus()
+    async with assembly(plan_of(Host), bus=bus) as (ctx, asm):
+        await asm.setup_all()
+        front = cast(Host, ctx.try_select(ResourceFront, "ui"))
+        app = App()
+        front._app = app
+        front._ready.set()
+        ctx.emit(Event(kind="sessions.begun", detail={"id": "sess-b"}))
+        ctx.emit(Event(kind="sessions.loaded", detail={"id": "sess-c"}))
+        await bus.drain()
+    # The bus may dispatch the two lifecycle events concurrently, so the
+    # assertion is on the delivered set, not the order.
+    assert all(name == "show_session" for name, _ in app.calls)
+    assert {args[0] for _, args in app.calls} == {"sess-b", "sess-c"}
+    assert len(app.calls) == 2
+
+
 def test_session_list_and_labels(coco_home):
     infos = (
         SessionInfo(id="a1", title="first", updated="2024-01-01 09:00:00", turns=1),
