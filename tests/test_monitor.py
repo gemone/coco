@@ -426,6 +426,42 @@ async def test_the_review_caps_a_configured_max_output_tokens():
     assert "max_output_tokens" not in inner.calls[1]["spec"].params
 
 
+async def test_a_reasoning_configured_review_keeps_its_params():
+    """A reasoning-configured model rejects a chat-only output cap: the
+    supervisor leaves the merged parameters untouched."""
+    inner = ScriptedInner(give_up(), monitor_says("ACCEPT"))
+    plugin, _ = await monitor(inner, {"params": {"reasoning_effort": "high"}})
+
+    await plugin.complete(
+        [Message.human("go")],
+        spec=ModelSpec(id="wire", params={"max_completion_tokens": 8192}),
+        tools=_TOOLS,
+    )
+
+    review_spec = inner.calls[1]["spec"]
+    assert review_spec.params == {
+        "max_completion_tokens": 8192,
+        "reasoning_effort": "high",
+    }
+
+
+async def test_the_review_caps_an_inherited_max_completion_tokens():
+    """The Chat Completions reasoning-era key is capped like max_tokens,
+    without adding a second cap key beside it."""
+    inner = ScriptedInner(give_up(), monitor_says("ACCEPT"))
+    plugin, _ = await monitor(inner, {"max_tokens": 256})
+
+    await plugin.complete(
+        [Message.human("go")],
+        spec=ModelSpec(id="wire", params={"max_completion_tokens": 16384}),
+        tools=_TOOLS,
+    )
+
+    review_spec = inner.calls[1]["spec"]
+    assert review_spec.params["max_completion_tokens"] == 256
+    assert "max_tokens" not in review_spec.params
+
+
 async def test_a_disabled_monitor_is_pure_passthrough():
     original = give_up()
     inner = ScriptedInner(original)

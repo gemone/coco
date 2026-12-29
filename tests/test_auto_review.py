@@ -437,6 +437,41 @@ async def test_the_verdict_call_caps_an_inherited_max_output_tokens():
     assert "max_output_tokens" not in model.specs[0].params
 
 
+async def test_a_reasoning_configured_verdict_call_keeps_its_params():
+    """A reasoning-configured model rejects a chat-only temperature and cap:
+    the judge leaves its parameters as the turn configured them."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    params = {"max_completion_tokens": 8192, "reasoning_effort": "high"}
+
+    await review(model, tool=WriteTool(), spec=ModelSpec(id="wire", params=params))
+
+    assert model.specs[0].params == params
+
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+    thinking = {"max_tokens": 16000, "thinking": {"type": "enabled", "budget_tokens": 4096}}
+
+    await review(model, tool=WriteTool(), spec=ModelSpec(id="wire", params=thinking))
+
+    assert model.specs[0].params == thinking
+
+
+async def test_the_verdict_call_caps_an_inherited_max_completion_tokens():
+    """The Chat Completions reasoning-era key is capped like max_tokens,
+    without adding a second cap key beside it."""
+    model = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    await review(
+        model,
+        tool=WriteTool(),
+        spec=ModelSpec(id="wire", params={"max_completion_tokens": 16384}),
+    )
+
+    spec = model.specs[0]
+    assert spec.params["max_completion_tokens"] == 256
+    assert "max_tokens" not in spec.params
+    assert spec.params["temperature"] == 0
+
+
 async def test_the_judge_inherits_the_turn_model_by_default():
     """With no judge model configured, the verdict call keeps the turn's wire
     model, endpoint, credential and request parameters."""

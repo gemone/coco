@@ -267,14 +267,25 @@ class MonitorModel(FacadePlugin):
         """The monitor's call: another role, another model if configured.
 
         The answer budget caps whichever output-cap key the merged parameters
-        carry (``max_tokens`` or ``max_output_tokens``); with neither, the
-        Chat Completions default is used.
+        carry (``max_tokens``, ``max_completion_tokens`` or
+        ``max_output_tokens``); with none, the Chat Completions default is
+        used. A reasoning-configured call (``reasoning_effort``,
+        ``reasoning`` or ``thinking``) keeps its parameters untouched: a
+        chat-only cap can conflict with it.
         """
         params = {**spec.params, **self._cfg.params}
-        key = "max_output_tokens" if "max_output_tokens" in params else "max_tokens"
-        current = params.get(key)
-        cap = self._cfg.max_tokens
-        params[key] = min(current, cap) if isinstance(current, int) else cap
+        if not any(key in params for key in ("reasoning_effort", "reasoning", "thinking")):
+            key = next(
+                (
+                    key
+                    for key in ("max_output_tokens", "max_completion_tokens", "max_tokens")
+                    if key in params
+                ),
+                "max_tokens",
+            )
+            current = params.get(key)
+            cap = self._cfg.max_tokens
+            params[key] = min(current, cap) if isinstance(current, int) else cap
         return replace(
             spec,
             id=self._cfg.model or spec.id,

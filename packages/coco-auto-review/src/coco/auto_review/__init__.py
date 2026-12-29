@@ -626,20 +626,31 @@ def _review_spec(
     on the same provider costs no second provider configuration. One word
     plus a short reason needs a fraction of the main call's budget, and the
     reasoning-heavy default only adds latency; the verdict reads the same at
-    temperature zero, so the call pins it. The prompt stays the caller's.
+    temperature zero, so the call pins it. A reasoning-configured spec
+    (``reasoning_effort``, ``reasoning`` or ``thinking``) is left alone: it
+    rejects chat-only temperature and output-cap overrides. The prompt stays
+    the caller's.
 
     The budget caps whichever output-cap key the turn spec carries
-    (``max_tokens`` or ``max_output_tokens``); with neither, the Chat
-    Completions default is used. ``cap`` is the budget the call gets -- the
-    default :data:`_REVIEW_MAX_TOKENS`, or the larger retry budget for a
-    verdict the first call truncated.
+    (``max_tokens``, ``max_completion_tokens`` or ``max_output_tokens``);
+    with none, the Chat Completions default is used. ``cap`` is the budget
+    the call gets -- the default :data:`_REVIEW_MAX_TOKENS`, or the larger
+    retry budget for a verdict the first call truncated.
     """
     params = dict(spec.params)
-    key = "max_output_tokens" if "max_output_tokens" in params else "max_tokens"
-    limit = params.get(key)
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit > cap:
-        params[key] = cap
-    params["temperature"] = 0
+    if not any(key in params for key in ("reasoning_effort", "reasoning", "thinking")):
+        key = next(
+            (
+                key
+                for key in ("max_output_tokens", "max_completion_tokens", "max_tokens")
+                if key in params
+            ),
+            "max_tokens",
+        )
+        limit = params.get(key)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit > cap:
+            params[key] = cap
+        params["temperature"] = 0
     return msgspec.structs.replace(
         spec,
         id=cfg.model or spec.id,
