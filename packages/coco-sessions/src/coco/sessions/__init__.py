@@ -992,6 +992,13 @@ class SessionStore(Plugin):
         """
         matches = [i for i in self.list_sessions() if i.id.startswith(id_prefix)]
         if not matches:
+            # A begin-only reservation (the resource 'new' action) carries no
+            # updated stamp, so listings skip it; its exact id still loads as
+            # an empty session instead of leaving the reservation unreachable.
+            if self._is_reservation(id_prefix):
+                session = self._read(id_prefix)
+                self._emit(SESSION_LOADED, session.id)
+                return session
             raise ValueError(f"no session starts with {id_prefix!r}")
         if len(matches) > 1:
             raise ValueError(
@@ -1000,6 +1007,17 @@ class SessionStore(Plugin):
         session = self._read(matches[0].id)
         self._emit(SESSION_LOADED, session.id)
         return session
+
+    def _is_reservation(self, session_id: str) -> bool:
+        """True when the exact id is a begin-line-only file on disk."""
+        try:
+            _segment(session_id)
+            path = self._dir / f"{session_id}.jsonl"
+            if not path.is_file():
+                return False
+            return _fold(path).updated is None
+        except (ValueError, OSError, UnicodeDecodeError, msgspec.ValidationError):
+            return False
 
     def latest(self) -> Session | None:
         """The most recently stored session, rebuilt fresh, or ``None`` when
