@@ -33,7 +33,7 @@ Setup:
          claude-sonnet-4-5:
            id: claude-sonnet-4-5
            params:
-             max_tokens: 1024
+             max_tokens: 8192
      proxy:
        type: anthropic
        url: https://proxy.example.com
@@ -45,7 +45,7 @@ Setup:
 
    `url` defaults to `https://api.anthropic.com`, `timeout` to 120 seconds, and
    an empty `secret` means a keyless endpoint (the SDK receives a placeholder
-   key). `max_tokens` is required by the API: the adapter supplies 1024 when
+   key). `max_tokens` is required by the API: the adapter supplies 8192 when
    `params` does not set it. The parser is strict: an unknown provider key, an
    unknown model-entry key and a model entry without `id` fail when the
    catalogue is read. The adapter refuses request parameters that collide with

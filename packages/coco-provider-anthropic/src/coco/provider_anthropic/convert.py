@@ -184,7 +184,7 @@ def from_messages_response(response: dict[str, Any]) -> Message:
         )
     except (KeyError, TypeError) as exc:
         raise ProviderError(f"anthropic: unexpected response shape: {response!r}") from exc
-    if not text and not calls:
+    if not text and not calls and response.get("stop_reason") != "max_tokens":
         raise ProviderError(f"anthropic: unexpected response shape: {response!r}")
     return msgspec.structs.replace(
         Message.agent(text, tool_calls=calls),
@@ -261,7 +261,10 @@ class MessagesStreamAccumulator:
     JSON, ``{}`` when a no-argument tool streamed none -- and hands them to
     :func:`from_messages_response` with the audit halves the events carried:
     ``message_start`` reports the input tokens, ``message_delta`` the stop
-    reason and the output tokens.
+    reason and the output tokens. A ``tool_use`` whose JSON does not parse is
+    a provider error unless the stop reason is ``max_tokens``: that partial
+    call is dropped so the reply lands with ``finish_reason="length"`` and
+    the loop's truncated-reply guard can recover.
     """
 
     def __init__(self) -> None:
@@ -377,6 +380,11 @@ class MessagesStreamAccumulator:
             try:
                 arguments = json.loads(slot["json"] or "{}")
             except json.JSONDecodeError as exc:
+                if self._stop_reason == "max_tokens":
+                    # Truncated mid-call: drop the partial tool_use so the
+                    # loop sees finish_reason="length" with no structured
+                    # calls and recovers through its truncated_empty guard.
+                    continue
                 raise ProviderError(
                     f"anthropic: tool call {slot['name']!r} carries malformed JSON: {slot['json']!r}"
                 ) from exc

@@ -712,14 +712,14 @@ async def test_responses_refuses_both_output_cap_keys(coco_home, monkeypatch):
 
 async def test_anthropic_complete_defaults_max_tokens(coco_home, monkeypatch):
     """``max_tokens`` is required by the Messages API: the adapter supplies its
-    default when the spec does not."""
+    tool-call-sized default when the spec does not."""
     _, model, captured = await set_up(AnthropicModel, monkeypatch)
 
     await model.complete([Message.human("hi")], spec=ModelSpec(id="claude"), tools=[StubTool()])
 
     assert captured["calls"][-1] == {
         "model": "claude",
-        "max_tokens": 1024,
+        "max_tokens": 8192,
         "messages": [{"role": "user", "content": "hi"}],
         "timeout": 120.0,
         "tools": [{"name": "find", "description": "Find it", "input_schema": {}}],
@@ -1453,6 +1453,61 @@ async def test_anthropic_stream_rejects_malformed_tool_json(coco_home, monkeypat
         await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
 
     assert "find" in str(exc.value)
+    assert captured["streams"][-1].closed
+
+
+async def test_anthropic_stream_max_tokens_mid_tool_json_is_a_length_reply(coco_home, monkeypatch):
+    """A tool_use cut by ``max_tokens`` is a truncated reply, not a malformed
+    JSON error: the partial call is dropped so the loop's length guard can
+    recover."""
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "find", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"q": "partial'},
+        },
+        {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 20}},
+        {"type": "message_stop"},
+    ]
+    _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+
+    reply = await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
+
+    assert reply.finish_reason == "length"
+    assert reply.tool_calls == ()
+    assert reply.text == ""
+    assert captured["streams"][-1].closed
+
+
+async def test_anthropic_stream_end_turn_with_malformed_tool_json_is_an_error(coco_home, monkeypatch):
+    """A completed turn whose tool_use JSON does not parse is still a provider
+    error; only a ``max_tokens`` stop is a truncated reply."""
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "find", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"q": "partial'},
+        },
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+    ]
+    _, model, captured = await set_up(AnthropicModel, monkeypatch, stream_items=events)
+
+    with pytest.raises(ProviderError) as exc:
+        await model.complete([Message.human("hi")], spec=ModelSpec(id="m"), on_delta=_sink)
+
+    assert "find" in str(exc.value)
+    assert "malformed JSON" in str(exc.value)
     assert captured["streams"][-1].closed
 
 
