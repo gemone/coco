@@ -435,6 +435,41 @@ async def test_process_runtime_host_starts_the_daemon(tmp_path, coco_home):
         await host.close()
 
 
+async def test_process_runtime_host_default_runtime_ids_are_unique(tmp_path, coco_home):
+    write_yaml(config_file(), _config().plugin_config)
+    views: list[CapturingView] = []
+
+    def factory(ref: Any, port: Any) -> RuntimeView:
+        view = CapturingView(ref, port)
+        views.append(view)
+        return cast(RuntimeView, view)
+
+    def request() -> AssemblyRequest:
+        return AssemblyRequest(
+            profile="echo",
+            project=ProjectRef(key="project", root=tmp_path, name="project"),
+            config=_config(),
+        )
+
+    host = ProcessRuntimeHost(factory)
+    port_a = await host.create(request())
+    port_b = await host.create(request())
+    try:
+        assert port_a.ref.runtime != port_b.ref.runtime
+        assert len(host._ports) == 2
+        snapshot_a = await port_a.start()
+        snapshot_b = await port_b.start()
+        assert snapshot_a.ref is not None
+        assert snapshot_b.ref is not None
+        assert snapshot_a.ref.runtime == port_a.ref.runtime
+        assert snapshot_b.ref.runtime == port_b.ref.runtime
+        await port_a.close()
+        assert port_b.state == "idle"
+        assert not port_b._closed.is_set()
+    finally:
+        await host.close()
+
+
 async def test_process_runtime_host_dispatches_every_frame(tmp_path, coco_home):
     write_yaml(config_file(), _config().plugin_config)
     views: list[CapturingView] = []

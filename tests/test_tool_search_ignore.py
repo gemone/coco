@@ -412,6 +412,32 @@ async def test_grep_stops_reading_after_the_hit_cap(tmp_path, monkeypatch):
     assert reads == ["a.txt"]
 
 
+async def test_grep_hit_cap_at_a_file_boundary_reports_truncation(
+    tmp_path, monkeypatch
+):
+    """When the cap is filled exactly at the last match of a file, the next
+    file is still probed: a later match means the result is truncated."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_HITS", 1)
+    (tmp_path / "a.txt").write_text("alpha one\n")
+    (tmp_path / "b.txt").write_text("alpha two\n")
+
+    out = await builtin.Grep().run({"pattern": "alpha"})
+    assert out == "a.txt:1: alpha one\n(stopped at 1 hits)"
+
+
+async def test_grep_hit_cap_at_a_file_boundary_without_a_later_match_is_whole(
+    tmp_path, monkeypatch
+):
+    """The boundary probe finds nothing further: the result stays complete."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_HITS", 1)
+    (tmp_path / "a.txt").write_text("alpha one\n")
+    (tmp_path / "b.txt").write_text("beta two\n")
+
+    assert await builtin.Grep().run({"pattern": "alpha"}) == "a.txt:1: alpha one"
+
+
 async def test_grep_single_file_scan_stops_reading_at_the_next_hit(
     tmp_path, monkeypatch
 ):

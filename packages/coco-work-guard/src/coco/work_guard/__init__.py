@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import re
+import shlex
 from typing import Annotated
 
 import msgspec
@@ -22,8 +23,9 @@ import msgspec
 from coco.api.config import Section
 from coco.api.context import Context
 from coco.api.hooks import TurnSnapshot, TurnSpec, TurnVerdict, hookimpl
-from coco.api.plugin import Plugin
 from coco.api.notices import publish_status
+from coco.api.plugin import Plugin
+from coco.api.shells import segments, shell_name
 
 #: One corrective message covers every trigger: the point is to change course,
 #: not to explain which counter crossed its line.
@@ -40,15 +42,169 @@ _VERIFY_NUDGE = (
     "cause instead of running the same checks again."
 )
 
-#: Commands that check work rather than produce it. A round counts as a
-#: verification round only when every call in it is one of these.
-_VERIFY = re.compile(
-    r"\b(?:pytest|ruff|pyright|lint-imports|mypy|tsc|eslint|xmllint|"
-    r"node\s+--check|node\s+-e|python3?\s+-c|"
-    r"grep\s+-[a-z]*c|grep\s+.*?(?:canvas|requestAnimationFrame|</html>)|"
-    r"wc\s+-c|file\s+\S+\.(?:html|svg)|test\s+\S+)\b",
-    re.IGNORECASE,
+#: Programs that check work rather than produce it. A round counts as a
+#: verification round only when every segment runs one of these (or changes
+#: directory) and at least one runs a check.
+_CHECK_PROGRAMS = frozenset(
+    {"pytest", "ruff", "mypy", "pyright", "lint-imports", "eslint", "tsc", "xmllint"}
 )
+_NAVIGATION = frozenset({"cd", "pushd", "popd"})
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?")
+_CHECK_MODULES = frozenset({"pytest", "ruff", "mypy", "pyright"})
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+#: Prefix options that take the following word as their value.
+_ENV_VALUED = frozenset({"-u", "--unset", "-C", "--chdir"})
+_SUDO_VALUED = frozenset(
+    {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-C",
+        "--chdir",
+        "-p",
+        "--prompt",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+        "-U",
+        "--other-user",
+        "-T",
+        "--command-timeout",
+        "-D",
+        "-h",
+        "--host",
+    }
+)
+_UV_RUN_VALUED = frozenset(
+    {
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--extra",
+        "--group",
+        "--python",
+        "-p",
+        "--directory",
+        "--project",
+        "--package",
+        "--env-file",
+        "--index",
+        "--default-index",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
+        "-f",
+        "--index-strategy",
+        "--keyring-provider",
+        "--resolution",
+        "--prerelease",
+        "--exclude-newer",
+        "--backend",
+        "--link-mode",
+        "--config-file",
+    }
+)
+
+
+def _program(word: str) -> str:
+    """The executable a word names: basename, ``.exe`` dropped, casefolded."""
+    return word.replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+
+
+def _skip_options(
+    words: list[str], index: int, valued: frozenset[str], *, assignments: bool = False
+) -> int:
+    """The index of the first word after leading options, ``--``, and (with
+    ``assignments``) ``NAME=value`` assignments; a valued option takes the
+    next word with it."""
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return index + 1
+        if assignments and _ASSIGNMENT.match(word):
+            index += 1
+            continue
+        if not word.startswith("-") or word == "-":
+            return index
+        index += 1
+        if "=" not in word and word in valued and index < len(words):
+            index += 1
+    return index
+
+
+def _command_words(words: list[str]) -> list[str]:
+    """``words`` from the wrapped command word on, with leading assignments
+    and ``env``, ``sudo`` and ``uv run`` prefixes (and their options) removed."""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if _ASSIGNMENT.match(word):
+            index += 1
+        elif _program(word) == "env":
+            index = _skip_options(words, index + 1, _ENV_VALUED, assignments=True)
+        elif _program(word) == "sudo":
+            index = _skip_options(words, index + 1, _SUDO_VALUED, assignments=True)
+        elif (
+            _program(word) == "uv"
+            and index + 1 < len(words)
+            and words[index + 1] == "run"
+        ):
+            index = _skip_options(words, index + 2, _UV_RUN_VALUED)
+        else:
+            return words[index:]
+    return []
+
+
+def _python_check(words: list[str]) -> bool:
+    """Whether a python invocation's options select a check module via ``-m``."""
+    for index, word in enumerate(words):
+        if word == "-m":
+            return index + 1 < len(words) and words[index + 1] in _CHECK_MODULES
+        if word == "-c" or (
+            word.startswith("-") and not word.startswith("--") and "c" in word[1:]
+        ):
+            return False
+    return False
+
+
+def _words(text: str) -> list[str]:
+    """``text`` split into words; a truncated or unbalanced quote falls back
+    to whitespace words so a long check still reads its program position."""
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _segment_kind(text: str) -> str:
+    """``"check"`` for a segment that runs a checker, ``"navigation"`` for a
+    directory change, and ``"other"`` for everything else."""
+    words = _command_words(_words(text))
+    if not words:
+        return "other"
+    program = _program(words[0])
+    if program in _NAVIGATION:
+        return "navigation"
+    if program in _CHECK_PROGRAMS:
+        return "check"
+    if _PYTHON.fullmatch(program):
+        return "check" if _python_check(words[1:]) else "other"
+    if program == "node":
+        return "check" if "--check" in words[1:] else "other"
+    return "other"
+
+
+def _verifies(command: str) -> bool:
+    """Whether a command line is verification only: every segment runs a
+    checker or changes directory, and at least one runs a checker."""
+    kinds = [
+        _segment_kind(segment.text)
+        for segment in segments(command, shell=shell_name())
+    ]
+    return "check" in kinds and all(kind in ("check", "navigation") for kind in kinds)
 
 
 class WorkGuardConfig(Section, frozen=True):
@@ -60,8 +216,8 @@ class WorkGuardConfig(Section, frozen=True):
     the largest repeat count of one ``(tool, args)`` pair (each at least 1;
     defaults 3 and 5). ``verify_nudge`` and ``verify_stop`` bound consecutive
     rounds whose every call is a verification command -- tests, linters, type
-    checks, parse/check greps and the like (each at least 1; defaults 4 and
-    8): checking once is work, checking round after round is a loop.
+    checks and the like (each at least 1; defaults 4 and 8): checking once is
+    work, checking round after round is a loop.
     ``soft_round_ratio`` is the fraction of the turn's
     ``max_rounds`` that triggers a nudge (greater than 0 and at most 1;
     default 0.8). ``wall_nudge_seconds`` and ``wall_stop_seconds`` bound the
@@ -155,7 +311,7 @@ class WorkGuard(Plugin):
         if snapshot.rounds <= 1:
             self._verify_streak = 0
         verifying = bool(snapshot.observations) and all(
-            observation.tool == "run_command" and _VERIFY.search(observation.command)
+            observation.tool == "run_command" and _verifies(observation.command)
             for observation in snapshot.observations
         )
         self._verify_streak = self._verify_streak + 1 if verifying else 0

@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from coco.agent.capabilities import Loop
@@ -734,6 +734,32 @@ async def test_plan_commands_without_a_plan(tmp_path, monkeypatch):
         table = commands(ctx)
         assert (await table["plan"].run(ctx, "show")) == "(no plan recorded)"
         assert "no plan to execute" in (await table["execute"].run(ctx, ""))
+
+
+async def test_session_less_commands_follow_a_sessions_load_switch(
+    tmp_path, monkeypatch
+):
+    """``/sessions <id>`` loads a stored conversation (``sessions.loaded``,
+    not ``sessions.begun``); the session-less commands must track the loaded
+    session instead of staying pointed at the previous one."""
+    monkeypatch.chdir(tmp_path)
+    plan = plan_yaml(goal="stale")
+    async with plan_assembly(plan_config={"approval": "manual"}) as (ctx, _o, run):
+        await run(text(plan))  # session "t" holds a pending manual plan
+        table = commands(ctx)
+        assert "goal: stale" in (await table["plan"].run(ctx, "show"))
+
+        # The driver runs /sessions sess-b: store.load emits sessions.loaded.
+        ctx.emit(Event(kind="sessions.loaded", detail={"id": "sess-b"}))
+        await cast(Any, ctx)._bus.drain()
+
+        assert (await table["plan"].run(ctx, "show")) == "(no plan recorded)"
+        assert "no plan to execute" in (await table["execute"].run(ctx, ""))
+
+        # The previous session keeps its pending plan untouched.
+        plugin = table["plan"]._plugin
+        state = plugin._states["t"]
+        assert state.phase == "pending" and state.plan is not None
 
 
 async def test_the_plan_turn_has_one_event_pair(tmp_path, monkeypatch):

@@ -45,16 +45,23 @@ while a multiply-linked file keeps its inode and hard links, with owner, group
 and extended attributes copied best-effort. Preserve anything else outside the
 tool when needed. `edit_file` replaces
 one exact occurrence of `old_string` (every occurrence with
-`replace_all=true`, counted in the result). Every write result carries a
-unified diff of what changed (one line of context, capped at 30 lines) and
-the digest line of what landed, so the model can check the write without a
-verification read. Two writes to one file in one round apply one after the
-other under a per-path lock; writes to different files stay concurrent. After
-each write, on failure too, the `WriteSpec.after_write` implementations run
-(`coco.api.hooks`): each may return a note that joins the result, none can
-veto the write, and one that raises is reported as the note while the write
-stands. The toolset declares the spec; a consumer registers its
-implementation.
+`replace_all=true`, counted in the result). Passing `edits`, an array of
+`{old_string, new_string, replace_all?}` entries, edits several regions of one
+file all-or-nothing: every entry is matched against the file as read, each
+`old_string` must be non-empty and match exactly once unless `replace_all` is
+set, matched spans must not overlap, and any failing entry refuses the whole
+call with the entry named and the file bytes unchanged; when every entry
+passes, all replacements land in one write. `edits` and
+`old_string`/`new_string` (or a top-level `replace_all`) are mutually
+exclusive. Every write result carries a unified diff of what changed (one line
+of context, capped at 30 lines) and the digest line of what landed, so the
+model can check the write without a verification read. Two writes to one file
+in one round apply one after the other under a per-path lock; writes to
+different files stay concurrent. After each write, on failure too, the
+`WriteSpec.after_write` implementations run (`coco.api.hooks`): each may return
+a note that joins the result, none can veto the write, and one that raises is
+reported as the note while the write stands. The toolset declares the spec; a
+consumer registers its implementation.
 
 `run_command` consults a command policy before a shell starts. The built-in
 policy splits the line on the shell's separators and judges every segment. A

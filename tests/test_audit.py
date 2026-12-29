@@ -1486,6 +1486,26 @@ def test_an_exit_zero_in_output_is_not_the_status_line():
     assert _failed_exit("exit 1 (in /work)\nstderr:\nfailed") is False
 
 
+TIMED_OUT_NOTE = (
+    "(timed out after 0.2s; partial output above; "
+    "re-run with background=true for longer work)"
+)
+
+
+def test_a_silent_timed_out_command_is_a_failed_exit():
+    """A timeout result's trailing note is envelope text, not output: the
+    silent timeout still reads as a non-zero exit with nothing learned."""
+    result = f"exit -15 (in /work)\n{TIMED_OUT_NOTE}"
+    assert _no_info(result) is False
+    assert _failed_exit(result) is True
+
+
+def test_a_timed_out_command_with_partial_output_stays_progress():
+    result = f"exit -15 (in /work)\nstdout:\npartial lines\n{TIMED_OUT_NOTE}"
+    assert _no_info(result) is False
+    assert _failed_exit(result) is False
+
+
 async def test_tool_rejections_count_as_no_progress():
     """A round of invalid arguments is no progress: the streak grows, the
     same bad call repeated grows it further, and the guard nudges at two.
