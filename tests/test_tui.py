@@ -1055,3 +1055,164 @@ async def test_tui_live_block_discards_finish_gate_rejection(tui_definitions):
         text = plain_text(app.query_one("#transcript", Static).content, width=200)
         assert text.count("an answer with a source") == 1
         assert "an answer" not in text.replace("an answer with a source", "")
+
+
+async def _type(pilot, text: str) -> None:
+    for char in text:
+        await pilot.press("space" if char == " " else char)
+    await pilot.pause()
+
+
+async def test_slash_completion_filters_and_tab_completes(tui_definitions):
+    """Typing ``/mo`` opens the command completion list from the ``Command``
+    catalogue and Tab accepts the selected ``/model`` entry."""
+    command = _def(tui_definitions, "Command")
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge,
+        definitions=tui_definitions,
+        resources=(
+            _resource(
+                command,
+                "model",
+                spec={"name": "model", "summary": "switch the model", "source": "runtime"},
+            ),
+            _resource(
+                command,
+                "compact",
+                spec={"name": "compact", "summary": "fold old turns", "source": "runtime"},
+            ),
+        ),
+        resource_version=1,
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        await _type(pilot, "/mo")
+        completion = plain_text(app.query_one("#completion", Static).content, width=120)
+        assert "/model" in completion
+        assert "/compact" not in completion
+        await pilot.press("tab")
+        await pilot.pause()
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.text == "/model "
+        assert plain_text(app.query_one("#completion", Static).content, width=120).strip() == ""
+        assert not [value for kind, value in bridge._pending if kind == "line"]
+
+
+async def test_multiline_prompt_ctrl_j_newline_then_enter_submits(tui_definitions):
+    """``ctrl+j`` inserts a newline in the prompt without submitting, and
+    Enter sends the whole multi-line text once."""
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge, definitions=tui_definitions
+    )
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        await _type(pilot, "first")
+        await pilot.press("ctrl+j")
+        await _type(pilot, "second")
+        editor = app.query_one("#prompt-editor", TextArea)
+        assert editor.text == "first\nsecond"
+        assert not [value for kind, value in bridge._pending if kind == "line"]
+        await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == ""
+        assert [value for kind, value in bridge._pending if kind == "line"] == [
+            "first\nsecond"
+        ]
+
+
+async def test_export_command_writes_transcript_markdown(tui_definitions, tmp_path):
+    """``/export <path>`` writes the transcript as Markdown and confirms it
+    without forwarding the line to the driver."""
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge, definitions=tui_definitions
+    )
+    target = tmp_path / "exported.md"
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.show_user("hello export")
+        app.show_assistant("**reply**")
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = f"/export {target}"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        transcript = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "exported transcript to" in transcript
+    written = target.read_text(encoding="utf-8")
+    assert "hello export" in written
+    assert "**reply**" in written
+    assert not [value for kind, value in bridge._pending if kind == "line"]
+
+
+async def test_changes_command_and_ctrl_g_open_change_review(tui_definitions):
+    """``/changes`` and ``ctrl+g`` open the change review listing the projected
+    ``Change`` items with the selected diff below; ``alt+down`` selects the
+    next inspector item."""
+    change = _def(tui_definitions, "Change")
+    resources = (
+        _resource(
+            change,
+            "change-1",
+            namespace="s1",
+            spec={
+                "session": "s1",
+                "path": "a.py",
+                "verb": "edited",
+                "added": 1,
+                "removed": 1,
+                "patch": "--- a/a.py\n+++ b/a.py\n-old\n+new",
+                "order": 1,
+            },
+            status={"turn": "1"},
+        ),
+        _resource(
+            change,
+            "change-2",
+            namespace="s1",
+            spec={
+                "session": "s1",
+                "path": "b.py",
+                "verb": "created",
+                "added": 2,
+                "removed": 0,
+                "patch": "--- a/b.py\n+++ b/b.py\n+x\n+y",
+                "order": 2,
+            },
+            status={"turn": "1"},
+        ),
+    )
+    app = ChatApp.configured(keymap.default_bindings())(
+        Bridge(),
+        definitions=tui_definitions,
+        resources=resources,
+        resource_version=2,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        editor = app.query_one("#prompt-editor", TextArea)
+        editor.text = "/changes"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._inspector_open is True
+        assert app._inspector_kind is not None
+        assert app._inspector_kind.rsplit("/", 1)[-1] == "Change"
+        assert app._detail_target == 0
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert "a.py" in surfaces and "+new" in surfaces
+        await pilot.press("alt+down")
+        await pilot.pause()
+        assert app._detail_target == 1
+        surfaces = plain_text(app.query_one("#surfaces", Static).content, width=200)
+        assert "b.py" in surfaces and "+x" in surfaces
+        app.action_open_detail()
+        await pilot.pause()
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert app._inspector_open is True
+        assert app._inspector_kind is not None
+        assert app._inspector_kind.rsplit("/", 1)[-1] == "Change"
+        assert "a.py" in plain_text(app.query_one("#surfaces", Static).content, width=200)
