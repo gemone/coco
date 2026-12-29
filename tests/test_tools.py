@@ -1171,6 +1171,38 @@ async def test_a_cancelled_run_command_timeout_still_kills_its_group(tmp_path, m
 
 
 @pytest.mark.posix_only
+async def test_a_cancelled_running_run_command_kills_its_group(tmp_path, monkeypatch):
+    """Cancelling a still-running foreground command kills its process
+    group: a ``cmd &`` child must not survive until assembly teardown."""
+    import os
+
+    import anyio
+
+    monkeypatch.chdir(tmp_path)
+    pid_file = tmp_path / "child.pid"
+    with anyio.move_on_after(0.5):
+        await builtin.RunCommand().run(
+            {"command": f"sleep 30 & echo $! > {pid_file}; wait", "timeout": 60}
+        )
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not pid_file.exists():
+        await anyio.sleep(0.02)
+    assert pid_file.exists(), "the background child never wrote its pid"
+    child_pid = int(pid_file.read_text())
+    alive = True
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        await anyio.sleep(0.02)
+    assert not alive, "the background child survived a cancelled run_command"
+    assert child_pid not in builtin._live_groups
+
+
+@pytest.mark.posix_only
 async def test_run_command_names_background_survivors_and_teardown_kills_them(
     tmp_path, monkeypatch
 ):

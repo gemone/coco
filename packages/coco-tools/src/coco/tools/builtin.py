@@ -2649,6 +2649,17 @@ class RunCommand:
             with anyio.move_on_after(1.0):
                 await proc.wait()
         finally:
+            if proc.returncode is None:
+                # Aborted while the leader still runs -- cancellation
+                # (Ctrl+C, the turn's cancel watcher, agent.turn.cancel)
+                # or an error before ``wait`` returned. Mirror the timeout
+                # branch: kill the whole tree and forget the group, so a
+                # ``cmd &`` child does not outlive the turn until assembly
+                # teardown. The shield lets the SIGTERM grace and SIGKILL
+                # escalation complete despite the pending cancellation.
+                with anyio.CancelScope(shield=True):
+                    await _kill_tree_async(proc)
+                _forget_group(proc.pid)
             with contextlib.suppress(Exception):
                 await proc.aclose()
         out_text = bytes(out.buffer).decode("utf-8", errors="replace")
