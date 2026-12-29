@@ -538,6 +538,9 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
                         nested.append((end - 1, close, closed))
                     end = close
                     continue
+                if char == '"' and here == "`":
+                    end = _backtick_end(command, end - 1)
+                    continue
                 if here == char:
                     break
             if char in quotes:

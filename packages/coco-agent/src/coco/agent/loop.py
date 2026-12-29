@@ -58,6 +58,7 @@ from coco.api.sessions import Sessions
 from coco.api.shells import (
     SEPARATORS,
     TOKEN_BREAKS,
+    _backtick_end,
     family,
     invoked_views,
     shell_name,
@@ -455,6 +456,11 @@ def _bash_subcommands(command: str, separators: tuple[str, ...]) -> list[str]:
                     continue
                 if char == '"' and command.startswith("$(", index):
                     end = substitution_end(command, index)
+                    current.append(command[index:end])
+                    index = end
+                    continue
+                if char == '"' and command[index] == "`":
+                    end = _backtick_end(command, index)
                     current.append(command[index:end])
                     index = end
                     continue
