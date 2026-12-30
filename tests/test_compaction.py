@@ -6,12 +6,20 @@ the implementation is part of what is checked. The wall clock is stamped into
 the summary; the tests assert presence and type, not the value.
 """
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 from coco.api.config import AppConfig
-from coco.api.errors import RATE_LIMITED, ConfigError, ProviderError
-from coco.api.models import Event, EventKind, ImagePart, Message, Provenance, ToolCall
+from coco.api.errors import CONTEXT_OVERFLOW, RATE_LIMITED, ConfigError, ProviderError
+from coco.api.models import (
+    Event,
+    EventKind,
+    ImagePart,
+    Message,
+    Provenance,
+    ToolCall,
+    estimate_prompt_tokens,
+)
 from coco.api.plugin import Plugin
 from coco.api.provider import Delta, DeltaKind, ModelSpec
 from coco.compaction import Compaction
@@ -607,3 +615,78 @@ async def test_repeated_fold_feeds_the_earlier_summary_back_in() -> None:
     assert prompt[-1].text == compaction_module._INSTRUCTION
     assert out[0].text.endswith("second summary")
     assert out[1:] == again[-1:], "keep_turns counts real user turns only"
+
+
+async def test_an_overflow_fold_summarizes_within_the_real_provider_limit() -> None:
+    """A provider refusing prompts over a fixed limit while the declared window
+    is optimistic: the overflow fold chunks its summarizing prompts to fit
+    under the refusal evidence, the fold lands on the session, and the retried
+    call fits too."""
+    from coco.agent.capabilities import Loop
+    from coco.agent.loop import AgentLoop
+    from coco.api.models import Session
+
+    limit = 1600
+
+    class LimitedModel(RecordingModel):
+        async def complete(
+            self,
+            messages: list[Message],
+            *,
+            spec: ModelSpec,
+            tools: Any = None,
+            on_delta: Any = None,
+        ) -> Message:
+            self.calls.append(list(messages))
+            if estimate_prompt_tokens(messages, anchored=False) > limit:
+                raise ProviderError(
+                    "openai: maximum context length exceeded",
+                    status=400,
+                    reason=CONTEXT_OVERFLOW,
+                )
+            return Message.agent(self.reply)
+
+    session = Session(id="t")
+    session.messages.extend(
+        [
+            Message.human("old " + "x" * 3600),
+            Message.agent("old answer " + "x" * 1600),
+            Message.human("recent " + "x" * 3600),
+            Message.agent("recent answer " + "x" * 1600),
+            Message.human("hi"),
+        ]
+    )
+    config = AppConfig(
+        plugin_config={"Compaction": {"auto": True, "reserve_tokens": 1000, "keep_turns": 1}}
+    )
+    model = LimitedModel("summary body")
+    Audit.seen = []
+    bus = EventBus()
+    async with assembly(
+        plan_of(AgentLoop, Compaction, Audit, config=config), config=config, bus=bus
+    ) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(Loop)
+        await cast(Any, loop).run_turn(
+            ctx,
+            session,
+            model=model,
+            spec=ModelSpec(id="m"),
+            # Deliberately optimistic: the provider refuses at 1600 tokens.
+            context_window=10_000,
+        )
+        await bus.drain()
+
+    main_calls = [call for call in model.calls if call[-1].text != compaction_module._INSTRUCTION]
+    summarizing = [call for call in model.calls if call[-1].text == compaction_module._INSTRUCTION]
+    assert estimate_prompt_tokens(main_calls[0], anchored=False) > limit, "the first call was refused"
+    assert len(summarizing) >= 2, "the oversized prefix was summarized in chunks"
+    assert all(estimate_prompt_tokens(call, anchored=False) <= limit for call in summarizing)
+    assert len(main_calls) == 2, "one refused call and one fitting retry"
+    assert estimate_prompt_tokens(main_calls[-1], anchored=False) <= limit
+    assert main_calls[-1][0].text.startswith("[conversation summary]\n")
+    assert session.messages[0].text.startswith("[conversation summary]\n")
+    assert session.messages[1] == Message.human("hi")
+    notices = [e for e in Audit.seen if e.kind is EventKind.NOTICE]
+    assert any((e.detail or {}).get("trigger") == "overflow" for e in notices)
+    assert [e for e in Audit.seen if e.kind is EventKind.ERROR] == []
