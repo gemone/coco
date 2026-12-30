@@ -663,6 +663,34 @@ async def test_tui_accumulates_streamed_reasoning_in_one_folded_block(
         assert text.count("Hello world") == 1
 
 
+async def test_tui_finish_assistant_replaces_the_live_block_by_identity(
+    tui_definitions,
+):
+    """A notice or inline row landing between the last delta and the finish
+    event must not be overwritten by the reply, and the stale partial live
+    block must not stay behind in the transcript."""
+    app = ChatApp(Bridge(), definitions=tui_definitions)
+    async with app.run_test() as pilot:
+        app.show_delta("partial answer ")
+        app.show_notice("a notice that lands mid-stream")
+        app.finish_assistant("full final answer")
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "full final answer" in text
+        assert "a notice that lands mid-stream" in text
+        assert "partial answer" not in text
+
+    empty = ChatApp(Bridge(), definitions=tui_definitions)
+    async with empty.run_test() as pilot:
+        empty.show_delta("partial ")
+        empty.show_notice("notice two")
+        empty.finish_assistant("")
+        await pilot.pause()
+        text = plain_text(empty.query_one("#transcript", Static).content, width=200)
+        assert "notice two" in text
+        assert "partial" not in text
+
+
 async def test_overlay_keyboard_path_navigates_filters_activates_and_closes(tui_definitions):
     """An open overlay takes focus, walks rows, filters on typed text,
     activates the selected row and returns focus on escape."""
