@@ -878,6 +878,22 @@ async def test_grep_reports_hits_in_the_file_line_text_format(tmp_path, monkeypa
     assert out == "notes.txt:1: alpha one\nnotes.txt:3: alpha three"
 
 
+async def test_file_lines_split_on_lf_only_so_form_feeds_do_not_shift_numbers(
+    tmp_path, monkeypatch
+):
+    """A form feed is text, not a line break: ``read_file``'s offset and
+    ``grep``'s line numbers must agree with ``sed -n``/``awk`` (LF-only),
+    not ``str.splitlines()``, which breaks on ``\x0c`` too (Ref #218)."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "t.py").write_bytes(b"a\n\x0c\nb\n")
+
+    # The middle of the two split halves used to answer with ''.
+    assert await builtin.ReadFile().run({"path": "t.py", "offset": 3, "limit": 1}) == "b"
+
+    out = await builtin.Grep().run({"pattern": "^b$"})
+    assert out == "t.py:3: b"
+
+
 async def test_grep_stops_at_the_hit_cap(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(builtin, "_HITS", 2)
