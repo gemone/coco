@@ -1256,8 +1256,10 @@ def _settle(error: BaseException | None, notes: list[str]) -> None:
 #: How many resolved paths one ``ReadFile`` remembers, each with its
 #: raw-byte digest, decoded line count and raw byte count.
 #: A repeat read of an unchanged file answers with a one-line digest instead
-#: of the whole text -- the model already has it -- and ``force=true``
-#: restores the full read after a compaction dropped it from context.
+#: of the whole text -- the model already has it. A fold replaces the ledger
+#: and drops that text from context, so entries carry the session's
+#: ``fold_count`` at seed time: after a fold the first re-read answers with
+#: the full text again (``force=true`` still forces a read at any time).
 _READS_REMEMBERED = 512
 
 
@@ -1272,10 +1274,11 @@ class ReadFile:
     shape ``tail -n`` is served as.
     """
 
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(self, root: Path | None = None, session: Session | None = None) -> None:
         self.name = "read_file"
         self._root = root
-        self._reads: dict[str, tuple[str, int, int]] = {}
+        self._session = session
+        self._reads: dict[str, tuple[str, int, int, int]] = {}
         self._reads_lock = threading.Lock()
         self.description = (
             "Read one text file under the working tree, or use the same call "
@@ -1404,10 +1407,14 @@ class ReadFile:
         an entry -- and the cache is keyed on the raw-byte digest, so a change
         that decodes to the same text (an added BOM, say) still counts as a
         fresh read. Remembers this read either way: the next identical read
-        short-circuits.
+        short-circuits. An entry seeded before a fold (``Session.fold_count``
+        moved) no longer short-circuits: the fold dropped the earlier text
+        from the ledger, so the first read after it answers with the full
+        text.
         """
         digest = _digest(raw)
-        entry = (digest, _lines(text), len(raw))
+        folds = self._session.fold_count if self._session is not None else 0
+        entry = (digest, _lines(text), len(raw), folds)
         key = str(path.resolve())
         with self._reads_lock:
             previous = self._reads.get(key)
@@ -1415,6 +1422,8 @@ class ReadFile:
             while len(self._reads) > _READS_REMEMBERED:
                 self._reads.pop(next(iter(self._reads)))
         if previous is None or previous[0] != digest:
+            return None
+        if previous[3] != folds:
             return None
         lines, size = previous[1], previous[2]
         return (
@@ -3334,7 +3343,7 @@ class CodingTools(ToolPlugin):
         cached = self._tools_by_session.get(key)
         if cached is not None:
             return cached
-        read = ReadFile(root=root)
+        read = ReadFile(root=root, session=session)
         glob = Glob(root=root)
         fetch = WebFetchTool()
         built: tuple[Tool, ...] = (

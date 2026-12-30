@@ -294,6 +294,11 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
     #: session store persists the value on every landing line and restores it
     #: on load.
     usage_anchor_from: int = 0
+    #: How many times :meth:`apply_fold` has replaced the ledger. A plugin
+    #: holding derived per-session context (read_file's repeat-read memory,
+    #: say) compares it against the count it seeded with: a change means the
+    #: context the cache assumed is no longer in the ledger.
+    fold_count: int = 0
 
     def append(self, message: Message) -> None:
         """Append. Returns nothing: every call site already holds the message."""
@@ -309,6 +314,7 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
         """
         self.messages[:] = folded
         self.usage_anchor_from = len(self.messages)
+        self.fold_count += 1
 
     def fork(self) -> Session:
         """An in-memory clone: a new session owning a copy of this history.
@@ -328,6 +334,7 @@ class Session(msgspec.Struct, forbid_unknown_fields=True):
             cwd=self.cwd,
             model=self.model,
             usage_anchor_from=self.usage_anchor_from,
+            fold_count=self.fold_count,
         )
 
 
