@@ -5,6 +5,7 @@ import difflib
 import json
 import os
 import re
+import shlex
 import time
 import uuid
 from collections import Counter
@@ -61,6 +62,7 @@ from coco.api.shells import (
     _backtick_end,
     family,
     invoked_views,
+    segments,
     shell_name,
     substitution_end,
     work_dir,
@@ -954,6 +956,171 @@ def _failed_exit(text: str) -> bool:
     return exit_code is not None and exit_code != 0 and not output
 
 
+#: Programs that check work rather than produce it. A round counts as a
+#: verification round only when every segment runs one of these (or changes
+#: directory) and at least one runs a check.
+_CHECK_PROGRAMS = frozenset(
+    {"pytest", "ruff", "mypy", "pyright", "lint-imports", "eslint", "tsc", "xmllint"}
+)
+_NAVIGATION = frozenset({"cd", "pushd", "popd"})
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?")
+_CHECK_MODULES = frozenset({"pytest", "ruff", "mypy", "pyright"})
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+#: Prefix options that take the following word as their value.
+_ENV_VALUED = frozenset({"-u", "--unset", "-C", "--chdir"})
+_SUDO_VALUED = frozenset(
+    {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-C",
+        "--chdir",
+        "-p",
+        "--prompt",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+        "-U",
+        "--other-user",
+        "-T",
+        "--command-timeout",
+        "-D",
+        "-h",
+        "--host",
+    }
+)
+_UV_RUN_VALUED = frozenset(
+    {
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--extra",
+        "--group",
+        "--python",
+        "-p",
+        "--directory",
+        "--project",
+        "--package",
+        "--env-file",
+        "--index",
+        "--default-index",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
+        "-f",
+        "--index-strategy",
+        "--keyring-provider",
+        "--resolution",
+        "--prerelease",
+        "--exclude-newer",
+        "--backend",
+        "--link-mode",
+        "--config-file",
+    }
+)
+
+
+def _program(word: str) -> str:
+    """The executable a word names: basename, ``.exe`` dropped, casefolded."""
+    return word.replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+
+
+def _skip_options(
+    words: list[str], index: int, valued: frozenset[str], *, assignments: bool = False
+) -> int:
+    """The index of the first word after leading options, ``--``, and (with
+    ``assignments``) ``NAME=value`` assignments; a valued option takes the
+    next word with it."""
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return index + 1
+        if assignments and _ASSIGNMENT.match(word):
+            index += 1
+            continue
+        if not word.startswith("-") or word == "-":
+            return index
+        index += 1
+        if "=" not in word and word in valued and index < len(words):
+            index += 1
+    return index
+
+
+def _command_words(words: list[str]) -> list[str]:
+    """``words`` from the wrapped command word on, with leading assignments
+    and ``env``, ``sudo`` and ``uv run`` prefixes (and their options) removed."""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if _ASSIGNMENT.match(word):
+            index += 1
+        elif _program(word) == "env":
+            index = _skip_options(words, index + 1, _ENV_VALUED, assignments=True)
+        elif _program(word) == "sudo":
+            index = _skip_options(words, index + 1, _SUDO_VALUED, assignments=True)
+        elif (
+            _program(word) == "uv"
+            and index + 1 < len(words)
+            and words[index + 1] == "run"
+        ):
+            index = _skip_options(words, index + 2, _UV_RUN_VALUED)
+        else:
+            return words[index:]
+    return []
+
+
+def _python_check(words: list[str]) -> bool:
+    """Whether a python invocation's options select a check module via ``-m``."""
+    for index, word in enumerate(words):
+        if word == "-m":
+            return index + 1 < len(words) and words[index + 1] in _CHECK_MODULES
+        if word == "-c" or (
+            word.startswith("-") and not word.startswith("--") and "c" in word[1:]
+        ):
+            return False
+    return False
+
+
+def _words(text: str) -> list[str]:
+    """``text`` split into words; a truncated or unbalanced quote falls back
+    to whitespace words so a long check still reads its program position."""
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _segment_kind(text: str) -> str:
+    """``"check"`` for a segment that runs a checker, ``"navigation"`` for a
+    directory change, and ``"other"`` for everything else."""
+    words = _command_words(_words(text))
+    if not words:
+        return "other"
+    program = _program(words[0])
+    if program in _NAVIGATION:
+        return "navigation"
+    if program in _CHECK_PROGRAMS:
+        return "check"
+    if _PYTHON.fullmatch(program):
+        return "check" if _python_check(words[1:]) else "other"
+    if program == "node":
+        return "check" if "--check" in words[1:] else "other"
+    return "other"
+
+
+def _verifies(command: str) -> bool:
+    """Whether a command line is verification only: every segment runs a
+    checker or changes directory, and at least one runs a checker."""
+    kinds = [
+        _segment_kind(segment.text)
+        for segment in segments(command, shell=shell_name())
+    ]
+    return "check" in kinds and all(kind in ("check", "navigation") for kind in kinds)
+
+
 #: A final reply is judged by its shape, not its wording: one short line with
 #: no markdown. Anything longer is asked for again once.
 _FINAL_ANSWER_MAX_CHARS = 200
@@ -1707,6 +1874,7 @@ class AgentLoop(Plugin, Loop):
             unchanged_seen: dict[tuple[str, str], int] = {}
             result_digests: set[str] = set()
             streak = 0
+            verify_streak = 0
             guard_caller = getattr(ctx.hook, "turn_guard", None)
             guard_active = bool(
                 getattr(guard_caller, "get_hookimpls", lambda: ())()
@@ -2099,6 +2267,11 @@ class AgentLoop(Plugin, Loop):
                             # instead of growing. Every other round that
                             # made no progress grows it, refusals included.
                             streak += 1
+                    verifying = bool(batch_observations) and all(
+                        o.tool == "run_command" and _verifies(o.command)
+                        for o in batch_observations
+                    )
+                    verify_streak = verify_streak + 1 if verifying else 0
                     snapshot = TurnSnapshot(
                         rounds=rounds,
                         model_calls=model_calls,
@@ -2110,6 +2283,7 @@ class AgentLoop(Plugin, Loop):
                         max_repeat=max(seen.values(), default=0),
                         background_running=background_running,
                         observations=tuple(batch_observations),
+                        verification_streak=verify_streak,
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
                         cache_read_input_tokens=cache_read_tokens,

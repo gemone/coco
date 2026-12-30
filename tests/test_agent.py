@@ -26,7 +26,7 @@ from coco.agent.bridge import Bridge
 from coco.agent.capabilities import ApprovalSeat, DriverChannel, Loop, Toolset
 from coco.agent.cli import register
 from coco.agent.commands import BuiltinCommands
-from coco.agent.loop import AgentLoop, CommandRule, _approval_preview, _turn_trace
+from coco.agent.loop import AgentLoop, CommandRule, _approval_preview, _turn_trace, _verifies
 from coco.agent.provider import EchoModel
 from coco.agent.state import read_selection, write_selection
 from coco.agent.chatui import LineUI
@@ -977,6 +977,70 @@ def test_the_loop_observes_a_call_command_for_the_guard():
 
     read = ToolCall(id="c2", name="read_file", arguments='{"path": "index.html"}')
     assert loop._observe([(read, "hello")], {}, set(), {})[0].command == ""
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("pytest -q", True),
+        ("uv run pytest -q", True),
+        ("env PYTHONPATH=. pytest -q", True),
+        ("sudo pytest -q", True),
+        ("cd packages && pytest -q", True),
+        ("python3 -m pytest -q", True),
+        ("ruff check packages tests", True),
+        ("node --check index.html", True),
+        ("python3 -c \"open('out1.txt','w').write('data')\"", False),
+        ("sed -i 's/a/b/' pytest.ini", False),
+        ("cat mypy.ini", False),
+        ("git commit -m 'fix pytest config'", False),
+        ("echo 'ruff check passed' > status.txt", False),
+        ("wc -c data.bin", False),
+        ("file logo.svg", False),
+        ("test -f index.html && echo present", False),
+    ],
+)
+def test_verifies_reads_the_program_position(command: str, expected: bool):
+    """Producing commands named like checks stay out of the verification
+    streak; genuine checks and their wrappers still count."""
+    assert _verifies(command) is expected
+
+
+async def test_the_snapshot_tracks_the_verification_streak_per_turn():
+    """Consecutive check-only rounds advance the snapshot's verification
+    streak, and a producing round breaks it."""
+
+    def run(n: int, command: str) -> Message:
+        return Message.agent(
+            "",
+            tool_calls=(
+                ToolCall(
+                    id=f"t{n}",
+                    name="run_command",
+                    arguments=json.dumps({"command": command}),
+                ),
+            ),
+        )
+
+    outcome = await scripted_turn(
+        run(1, "pytest -q"),
+        run(2, "ruff check ."),
+        run(3, "python -m pytest"),
+        run(4, "cat notes.txt"),
+        run(5, "pytest -q"),
+        Message.agent("done"),
+        guard=RecordingGuard,
+        tool_plugin=CommandTools,
+    )
+
+    assert outcome.failure is None
+    assert [snap.verification_streak for snap in RecordingGuard.snapshots] == [
+        1,
+        2,
+        3,
+        0,
+        1,
+    ]
 
 
 async def test_the_effort_command_passes_a_provider_defined_level_through(coco_home):

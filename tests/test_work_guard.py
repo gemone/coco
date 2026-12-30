@@ -30,6 +30,7 @@ def snapshot(**overrides: Any) -> TurnSnapshot:
         "max_repeat": 1,
         "background_running": 0,
         "observations": (),
+        "verification_streak": 0,
     }
     values.update(overrides)
     return TurnSnapshot(**values)
@@ -69,66 +70,49 @@ def test_verification_rounds_nudge_after_the_threshold():
     """Consecutive rounds that do nothing but check work trip the verify rule,
     which the ordinary repeat rule cannot see (the commands differ)."""
     guard = WorkGuard()
-    verifying = (observation(command="pytest -q"),)
-    for rounds in range(1, 4):
-        assert guard.turn_guard(snapshot(rounds=rounds, observations=verifying)) is None
-    result = guard.turn_guard(snapshot(rounds=4, observations=verifying))
+    for count in range(1, 4):
+        assert guard.turn_guard(
+            snapshot(rounds=count, verification_streak=count)
+        ) is None
+    result = guard.turn_guard(snapshot(rounds=4, verification_streak=4))
 
     assert result is not None
     assert (result.action, result.reason) == ("nudge", "verify_loop")
     assert "verification" in result.text
 
 
-@pytest.mark.parametrize(
-    ("command", "expected"),
-    [
-        ("python3 -c \"open('out1.txt','w').write('data')\"", None),
-        ("sed -i 's/a/b/' pytest.ini", None),
-        ("cat mypy.ini", None),
-        ("git commit -m 'fix pytest config'", None),
-        ("echo 'ruff check passed' > status.txt", None),
-        ("wc -c data.bin", None),
-        ("file logo.svg", None),
-        ("test -f index.html && echo present", None),
-        ("pytest -q", ("nudge", "verify_loop")),
-        ("uv run pytest -q", ("nudge", "verify_loop")),
-        ("env PYTHONPATH=. pytest -q", ("nudge", "verify_loop")),
-        ("sudo pytest -q", ("nudge", "verify_loop")),
-        ("cd packages && pytest -q", ("nudge", "verify_loop")),
-        ("python3 -m pytest -q", ("nudge", "verify_loop")),
-        ("ruff check packages tests", ("nudge", "verify_loop")),
-        ("node --check index.html", ("nudge", "verify_loop")),
-    ],
-)
-def test_verify_loop_reads_the_program_position(command: str, expected: tuple[str, str] | None):
-    """Producing commands named like checks stay out of the streak; genuine
-    checks and their wrappers still trip the verification nudge."""
+def test_a_second_turns_round_one_does_not_reset_an_inflight_streak():
+    """The streak rides each turn's snapshot, so an interleaved turn's round 1
+    leaves an in-flight turn's earned nudge intact on the shared guard."""
     guard = WorkGuard()
-    result = None
-    for count in range(1, 6):
-        result = guard.turn_guard(
-            snapshot(rounds=count, observations=(observation(command=command),))
-        )
-        if count < 4:
-            assert result is None
-    if expected is None:
-        assert result is None
-        return
+    verifying = (observation(command="pytest -q"),)
+    for rounds in (1, 2, 3):
+        assert guard.turn_guard(
+            snapshot(
+                rounds=rounds,
+                verification_streak=rounds,
+                observations=verifying,
+            )
+        ) is None
+    assert guard.turn_guard(
+        snapshot(rounds=1, verification_streak=1, observations=verifying)
+    ) is None
+    result = guard.turn_guard(
+        snapshot(rounds=4, verification_streak=4, observations=verifying)
+    )
+
     assert result is not None
-    assert (result.action, result.reason) == expected
+    assert (result.action, result.reason) == ("nudge", "verify_loop")
 
 
 def test_verification_rounds_stop_after_the_nudge():
     guard = WorkGuard()
-    verifying = (observation(command="node --check index.html"),)
-    for rounds in range(1, 8):
-        guard.turn_guard(snapshot(rounds=rounds, observations=verifying))
     result = guard.turn_guard(
         snapshot(
             rounds=12,
             nudged=True,
             elapsed_seconds=300.0,
-            observations=verifying,
+            verification_streak=8,
         )
     )
 
@@ -136,17 +120,12 @@ def test_verification_rounds_stop_after_the_nudge():
     assert (result.action, result.reason) == ("stop", "verify_loop_stop")
 
 
-def test_a_producing_round_resets_the_verification_streak():
-    """A round that produces work breaks the streak, so a later check starts
-    counting from one again."""
-    guard = WorkGuard()
-    verifying = (observation(command="pytest -q"),)
-    for rounds in range(1, 4):
-        guard.turn_guard(snapshot(rounds=rounds, observations=verifying))
-    producing = (observation(tool="write_file", command=""),)
+def test_the_verification_stop_waits_for_the_floor():
+    result = verdict(
+        snapshot(nudged=True, rounds=5, elapsed_seconds=100.0, verification_streak=8)
+    )
 
-    assert guard.turn_guard(snapshot(rounds=4, observations=producing)) is None
-    assert guard.turn_guard(snapshot(rounds=5, observations=verifying)) is None
+    assert result is None
 
 
 def test_a_healthy_turn_gets_no_verdict():
