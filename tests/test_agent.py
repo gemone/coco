@@ -3836,6 +3836,35 @@ async def test_a_registered_message_keeps_the_store_delta_cursor_valid(
     ]
 
 
+async def test_a_malformed_tool_call_lands_in_the_ledger_with_empty_arguments():
+    """A reply whose tool-call arguments are not a JSON object is refused as
+    invalid arguments, but the assistant message must stay replayable: the
+    call lands with empty arguments so the provider converters accept the
+    next turn's replay of the ledger."""
+    outcome = await scripted_turn(
+        Message.agent(
+            "", tool_calls=(ToolCall(id="t1", name="read_thing", arguments="not json"),)
+        ),
+        Message.agent("done"),
+    )
+
+    messages = outcome.session.messages
+    assert [message.role for message in messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    [call] = messages[1].tool_calls
+    assert call.arguments == "{}", "the malformed arguments must not land verbatim"
+    assert messages[2].text.startswith("(invalid arguments")
+    assert messages[3].text == "done"
+    assert outcome.failure is None
+    # The next model call replays the sanitized ledger.
+    replayed = ScriptedModel.messages_seen[1][1].tool_calls[0]
+    assert replayed.arguments == "{}"
+
+
 async def test_a_tool_round_appends_the_results_and_finishes_with_the_reply():
     """One tool round: the result lands as a tool message, the next model call
     sees the aggregated toolset, and the events name the round in order."""
