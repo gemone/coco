@@ -35,6 +35,7 @@ import msgspec
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
+from coco.api.errors import CONTEXT_OVERFLOW, ProviderError
 from coco.api.hooks import (
     TRIGGER_MANUAL,
     TRIGGER_OVERFLOW,
@@ -65,6 +66,15 @@ _INSTRUCTION = (
 #: worth waiting out: two doubling waits, starting at two seconds.
 _FOLD_RETRIES = 2
 _FOLD_BASE_SECONDS = 2.0
+
+#: On an overflow the refused prompt's estimate is the only evidence of the
+#: provider's real limit: the summarizing prompt starts at a quarter of it so
+#: the first chunk fits even when a declared window is optimistic.
+_OVERFLOW_PROMPT_DIVISOR = 4
+
+#: Context-overflow shrinks of the summarizing ceiling before giving up: a
+#: provider limit below the first guess halves the ceiling and retries.
+_FOLD_SHRINK_ATTEMPTS = 3
 
 
 class CompactionConfig(Section, frozen=True):
@@ -195,6 +205,7 @@ class Compaction(Plugin):
         limit = budget if trigger != TRIGGER_MANUAL else None
         if trigger == TRIGGER_PRESSURE and limit is not None and estimate_prompt_tokens(messages) <= limit:
             return None
+        ceiling = self._summarize_ceiling(messages, trigger, limit)
         keep = self._cfg.keep_turns
         starts = [
             i
@@ -211,7 +222,7 @@ class Compaction(Plugin):
             else:
                 # keep_turns 0 means fold everything: every user turn is old.
                 cut = starts[-keep] if keep else len(messages)
-            return await self._fold(messages, cut, model, spec)
+            return await self._fold(messages, cut, model, spec, ceiling)
         if not starts:
             return None
         # Budget-aware: the cut is settled before the model is called. When
@@ -226,10 +237,33 @@ class Compaction(Plugin):
             cut = starts[-kept]
         else:
             cut = len(messages)
-        summary = await self._summarize(messages[:cut], model, spec)
+        summary = await self._summarize(messages[:cut], model, spec, ceiling)
         if summary is None:
             return None
         return [summary, *messages[cut:]]
+
+    def _summarize_ceiling(
+        self,
+        messages: list[Message],
+        trigger: str,
+        budget: int | None,
+    ) -> int | None:
+        """The estimated prompt ceiling for the summarizing call(s).
+
+        A budget (pressure, or overflow with a declared window) bounds the
+        summarizing prompt as the folded list must fit it. On overflow the
+        refused prompt proves the provider's real limit is below its estimate,
+        so the ceiling is also capped at a fraction of it: a declared window
+        may be optimistic and cannot be trusted over the refusal. Manual has no
+        ceiling, keeping its historical single call over the prefix.
+        """
+        if trigger == TRIGGER_MANUAL:
+            return None
+        if trigger != TRIGGER_OVERFLOW:
+            return budget
+        refused = estimate_prompt_tokens(messages, anchored=False)
+        evidence = refused // _OVERFLOW_PROMPT_DIVISOR
+        return evidence if budget is None else min(budget, evidence)
 
     async def _fold(
         self,
@@ -237,14 +271,88 @@ class Compaction(Plugin):
         cut: int,
         model: Model,
         spec: ModelSpec,
+        ceiling: int | None,
     ) -> list[Message] | None:
         """The standard fold: summarize everything before ``cut``."""
-        summary = await self._summarize(messages[:cut], model, spec)
+        summary = await self._summarize(messages[:cut], model, spec, ceiling)
         if summary is None:
             return None
         return [summary, *messages[cut:]]
 
     async def _summarize(
+        self,
+        old: list[Message],
+        model: Model,
+        spec: ModelSpec,
+        ceiling: int | None,
+    ) -> Message | None:
+        """Summarize ``old`` into one summary message within ``ceiling``.
+
+        Without a ceiling, when the prompt fits it, or when the ceiling cannot
+        hold even the instruction, one call over ``old`` runs. A larger prefix
+        is packed into chunks whose prompt fits the ceiling and summarized into
+        partial summaries folded together (map-reduce), so no summarizing
+        prompt exceeds the ceiling while the content survives. A provider
+        ``context_overflow`` on a chunk halves the ceiling and retries the
+        chunked fold, bounded.
+        """
+        instruction = Message(
+            role="user", content=_INSTRUCTION, provenance=Provenance.AGENT
+        )
+        instruction_tokens = estimate_prompt_tokens([instruction], anchored=False)
+        if (
+            ceiling is None
+            or ceiling < instruction_tokens
+            or estimate_prompt_tokens([*old, instruction], anchored=False) <= ceiling
+        ):
+            return await self._summarize_call(old, model, spec)
+        cap = ceiling
+        attempts = _FOLD_SHRINK_ATTEMPTS
+        while True:
+            chunks = _chunk_messages(old, cap, instruction)
+            if len(chunks) == 1:
+                return await self._summarize_call(old, model, spec)
+            try:
+                return await self._summarize_chunks(chunks, model, spec, cap, instruction)
+            except ProviderError as exc:
+                if exc.reason != CONTEXT_OVERFLOW or attempts <= 0:
+                    raise
+                attempts -= 1
+                cap //= 2
+                if cap < instruction_tokens:
+                    raise
+
+    async def _summarize_chunks(
+        self,
+        chunks: list[list[Message]],
+        model: Model,
+        spec: ModelSpec,
+        ceiling: int,
+        instruction: Message,
+    ) -> Message | None:
+        """Map-reduce the chunk prompts into one summary message."""
+        partials: list[Message] = []
+        for chunk in chunks:
+            partial = await self._summarize_call(chunk, model, spec)
+            if partial is None:
+                return None
+            partials.append(partial)
+        while len(partials) > 1:
+            groups = _chunk_messages(partials, ceiling, instruction)
+            if len(groups) >= len(partials):
+                # Partial summaries alone exceed the ceiling: merge pairwise
+                # so the fold still converges to one summary.
+                groups = [partials[i : i + 2] for i in range(0, len(partials), 2)]
+            folded: list[Message] = []
+            for group in groups:
+                partial = await self._summarize_call(group, model, spec)
+                if partial is None:
+                    return None
+                folded.append(partial)
+            partials = folded
+        return partials[0]
+
+    async def _summarize_call(
         self,
         old: list[Message],
         model: Model,
@@ -311,3 +419,24 @@ class Compaction(Plugin):
             reasoning=sink.reasoning or None,
             timestamp=time.time(),
         )
+
+
+def _chunk_messages(
+    messages: list[Message], ceiling: int, instruction: Message
+) -> list[list[Message]]:
+    """Pack consecutive messages into chunks whose prompt estimates fit
+    ``ceiling``; a single message over the ceiling forms its own chunk."""
+    chunks: list[list[Message]] = []
+    current: list[Message] = []
+    for message in messages:
+        candidate = [*current, message]
+        if current and (
+            estimate_prompt_tokens([*candidate, instruction], anchored=False) > ceiling
+        ):
+            chunks.append(current)
+            current = [message]
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
