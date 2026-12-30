@@ -213,9 +213,11 @@ class _LoopThread:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
-    def run(self, coroutine: Coroutine[Any, Any, str]) -> str:
-        """Run one coroutine on the private loop and hand back its result."""
-        return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
+    def run(self, coroutine: Coroutine[Any, Any, str], timeout: float | None = None) -> str:
+        """Run one coroutine on the private loop and hand back its result, at
+        most ``timeout`` seconds when set: a wedged call raises instead of
+        blocking the worker forever."""
+        return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(timeout)
 
     def stop(self) -> None:
         """Stop the loop and join the thread; the loop is closed when it exits."""
@@ -333,7 +335,11 @@ class BrowserTool:
             return "(browser: not running)"
         self._loop_thread = None
         try:
-            result = loop.run(self._shutdown())
+            # Bounded like every action: a wedged Chromium must not hang the
+            # close action or teardown. On timeout the shutdown coroutine is
+            # abandoned on the daemon loop thread and the close is reported
+            # as done.
+            result = loop.run(self._shutdown(), timeout=self._cfg.timeout_seconds)
         except Exception:
             result = "(browser: closed)"
         loop.stop()
