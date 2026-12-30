@@ -418,8 +418,17 @@ def _blank_arithmetic(command: str, start: int, end: int, quotes: str, shell: st
     visible the way the unquoted ``$(...)`` branch reads its body: the
     ``$(`` and ``)`` delimiters stay, the body is blanked by its own quote
     rules, and a backtick span keeps its backticks around its blanked body.
-    ``end`` is the span end ``_arithmetic_end`` found."""
+    ``end`` is the span end ``_arithmetic_end`` found. A bare ``((...))``
+    command keeps its delimiters, so the split line carries it as a segment
+    of its own instead of losing the command; a ``$((...))`` expansion is
+    part of its word and stays blanked whole."""
     chars = [" "] * (end - start)
+    if start == 0 or command[start - 1] != "$":
+        chars[0] = "("
+        chars[1] = "("
+        if command[end - 2 : end] == "))":
+            chars[end - start - 2] = ")"
+            chars[end - start - 1] = ")"
     index, stop = start + 2, end
     while index < stop:
         char = command[index]
@@ -480,7 +489,10 @@ def blanked(command: str, quotes: str = "'\"", shell: str = "bash") -> str:
     rest of the quoted span is text. An arithmetic expansion's body
     is read the same way: a ``$(...)`` or backtick command substitution
     inside ``$((...))`` or ``((...))`` stays visible as ``$(`` ... ``)`` or
-    a backtick span around its blanked body, since bash runs it. An unquoted
+    a backtick span around its blanked body, since bash runs it. A bare
+    ``((...))`` command keeps its delimiters, so it stays visible as its own
+    segment; a ``$((...))`` expansion stays blanked whole as part of its word.
+    An unquoted
     ``#`` at a word start (line start, after whitespace, or after a
     token-breaking character such as ``;``, ``|`` or ``&``) begins a comment
     to the end of its line; ``echo a#b`` keeps its ``#`` as text.
