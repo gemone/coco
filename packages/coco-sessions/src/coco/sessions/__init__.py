@@ -357,6 +357,7 @@ def _raw(
     message: Message,
     assets_dir: Path,
     reasoning_path: Path,
+    sidecar: list[tuple[Path, dict[str, Any]]],
     *,
     seq: int,
     index: int,
@@ -368,11 +369,13 @@ def _raw(
     before the line.
 
     The model's thinking is split out: its full text appends to
-    ``reasoning_path`` as one ``{seq, ts, call, text}`` line, and the message
-    keeps only ``reasoning_chars`` -- a sidecar marker the fold strips, never a
-    field of the API contract. ``call`` is the message's first tool-call id,
-    or its index within the landed line when it made no calls. The sidecar
-    lands before the turn line that references it, like the image assets."""
+    ``reasoning_path`` as one ``{seq, ts, call, text}`` line collected into
+    ``sidecar`` for the caller, and the message keeps only ``reasoning_chars``
+    -- a sidecar marker the fold strips, never a field of the API contract.
+    ``call`` is the message's first tool-call id, or its index within the
+    landed line when it made no calls. The caller writes the collected lines
+    only after the transcript line lands, so a retried landing never
+    duplicates thinking."""
     raw: dict[str, Any] = {
         "role": message.role,
         "provenance": message.provenance.value,
@@ -387,9 +390,11 @@ def _raw(
         raw["tool_call_id"] = message.tool_call_id
     if message.reasoning is not None:
         call = message.tool_calls[0].id if message.tool_calls else str(index)
-        _append(
-            reasoning_path,
-            {"seq": seq, "ts": message.timestamp, "call": call, "text": message.reasoning},
+        sidecar.append(
+            (
+                reasoning_path,
+                {"seq": seq, "ts": message.timestamp, "call": call, "text": message.reasoning},
+            )
         )
         raw["reasoning_chars"] = len(message.reasoning)
     if message.finish_reason is not None:
@@ -789,6 +794,7 @@ class SessionStore(Plugin):
             raise ValueError(f"session {session.id!r} escapes the assets directory")
         landed = session.messages if folded else session.messages[live.messages :]
         anchor = max(0, min(session.usage_anchor_from, len(session.messages)))
+        sidecar: list[tuple[Path, dict[str, Any]]] = []
         line = {
             "seq": live.lines,
             "kind": "compact" if folded else "turn",
@@ -798,7 +804,7 @@ class SessionStore(Plugin):
             "model": session.model,
             "usage_anchor_from": anchor,
             "messages": [
-                _raw(message, assets_dir, reasoning_path, seq=live.lines, index=index)
+                _raw(message, assets_dir, reasoning_path, sidecar, seq=live.lines, index=index)
                 for index, message in enumerate(landed)
             ],
         }
@@ -811,6 +817,13 @@ class SessionStore(Plugin):
         _append(path, line)
         live.messages = len(session.messages)
         live.lines += 1
+        # The transcript line is the commit point: the thinking sidecar lines
+        # land only after it, so a retried landing never duplicates them. A
+        # sidecar write that fails here leaves thinking missing -- which the
+        # sidecar's landing-log role tolerates -- and the cursor has already
+        # moved, so the turn never re-lands.
+        for sidecar_path, entry in sidecar:
+            _append(sidecar_path, entry)
         self._prune(exclude=session.id)
         if diverged:
             # The transcript diverged from the live session: an incremental
