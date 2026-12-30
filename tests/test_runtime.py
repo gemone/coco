@@ -645,6 +645,58 @@ async def test_a_blocking_teardown_still_hits_the_shutdown_budget(monkeypatch):
         assert any("exceeded its budget" in p for p in problems), problems
 
 
+async def test_switch_plan_teardown_hits_the_shutdown_budget(monkeypatch):
+    """Removed plugins take the same teardown path as rollback, so a wedged
+    teardown cannot hang the switch. The shield sits outside the budget: with
+    the nesting the other way round, this test hangs instead of failing.
+    """
+
+    class Stuck(Plugin):
+        async def teardown(self):
+            await anyio.sleep(3600)
+
+    class Other(Plugin):
+        pass
+
+    first = plan_of(Stuck)
+    second = plan_of(Other)
+    async with assembly(first) as (_, asm):
+        await asm.setup_all()
+        with monkeypatch.context() as m:
+            m.setattr(assembly_module, "SHUTDOWN_GRACE", 0.05)
+            with anyio.fail_after(5):
+                problems = await asm.switch_plan(second, AppConfig())
+
+        assert any("exceeded its budget" in p for p in problems), problems
+
+
+async def test_switch_plan_setup_failure_rollback_hits_the_shutdown_budget(monkeypatch):
+    """A failed added-plugin setup rolls back behind a shield; the shield must
+    not also stop our own deadline. A wedged teardown inside that scope has to
+    surface as a budget problem, not hang forever.
+    """
+
+    class Hang(Plugin):
+        async def teardown(self):
+            await anyio.sleep(3600)
+
+    class Boom(Plugin):
+        async def setup(self, ctx):
+            raise RuntimeError("nope")
+
+    first = plan_of()
+    second = plan_of(Hang, Boom)
+    async with assembly(first) as (_, asm):
+        await asm.setup_all()
+        with monkeypatch.context() as m:
+            m.setattr(assembly_module, "SHUTDOWN_GRACE", 0.05)
+            with anyio.fail_after(5):
+                with pytest.raises(PluginSetupError) as exc:
+                    await asm.switch_plan(second, AppConfig())
+
+        assert "exceeded its budget" in str(exc.value)
+
+
 async def test_rollback_problems_are_reported_not_discarded():
     """A failed setup whose cleanup also fails is a different situation from a
     clean failure, and the report has to say so."""

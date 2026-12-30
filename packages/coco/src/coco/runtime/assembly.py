@@ -10,6 +10,9 @@ The split is worth keeping because the two are separable questions. Core answers
 does it get undone".
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import anyio
 from coco.api.config import AppConfig
 from coco.api.errors import CocoError, PluginSetupError
@@ -35,6 +38,21 @@ class Assembler:
             problems.append(f"{key}: teardown failed: {exc!r}")
         problems.extend(await self._ctx.dispose(key))
         return problems
+
+    @contextmanager
+    def _bounded_cleanup(self, problems: list[str], *, what: str) -> Iterator[None]:
+        """Run cleanup behind a shield and within ``SHUTDOWN_GRACE``.
+
+        The nesting order matters. A shielded scope refuses *all* cancellation
+        from outside it, including the deadline of an enclosing ``move_on_after``
+        -- so the shield sits outside the budget, never inside it. Every teardown
+        entry point goes through this one path, which is what bounds them all.
+        """
+        with anyio.CancelScope(shield=True):
+            with anyio.move_on_after(SHUTDOWN_GRACE) as guard:
+                yield
+            if guard.cancelled_caught:
+                problems.append(f"{what} exceeded its budget; cleanup may be incomplete")
 
     async def setup_all(self) -> None:
         """Set up plugins one at a time, in resolved order.
@@ -66,22 +84,15 @@ class Assembler:
     async def rollback(self) -> list[str]:
         """Undo every setup, newest first, behind a shield and within the budget.
 
-        The nesting order matters. A shielded scope refuses *all* cancellation
-        from outside it, including the deadline of an enclosing ``move_on_after``
-        -- so the shield sits outside the budget, never inside it. Every entry
-        point goes through this one path, which is what bounds them all: a
-        failed startup rolls back while its caller may already be cancelling,
+        A failed startup rolls back while its caller may already be cancelling,
         and a plugin whose teardown blocks forever cannot hang either.
         """
         if not self._loaded:
             return []
         problems: list[str] = []
-        with anyio.CancelScope(shield=True):
-            with anyio.move_on_after(SHUTDOWN_GRACE) as guard:
-                for key, plugin in reversed(self._loaded):
-                    problems.extend(await self._teardown_plugin(key, plugin))
-            if guard.cancelled_caught:
-                problems.append("rollback exceeded its budget; cleanup may be incomplete")
+        with self._bounded_cleanup(problems, what="rollback"):
+            for key, plugin in reversed(self._loaded):
+                problems.extend(await self._teardown_plugin(key, plugin))
         self._loaded.clear()
         return problems
 
@@ -92,11 +103,13 @@ class Assembler:
         is torn down until they exist. Plugins kept across both profiles (same
         key and class, unchanged effective section) retain their instance,
         registrations, tasks and state; removed plugins are torn down newest
-        first; added plugins are set up in the new resolved order. A failure
-        while setting up an added plugin rolls the added plugins back and
-        restores the previous profile's removed plugins before raising
+        first, behind a shield and within the shutdown budget; added plugins
+        are set up in the new resolved order. A failure while setting up an
+        added plugin rolls the added plugins back and restores the previous
+        profile's removed plugins before raising, under the same budget.
 
-        Returns teardown/cleanup problems from plugins that were removed.
+        Returns teardown/cleanup problems from plugins that were removed,
+        including a budget problem if teardown did not finish in time.
         Planning failures are raised by the caller before any mutation here.
         """
         old_plan = self._plan
@@ -121,9 +134,11 @@ class Assembler:
         added = [entry for entry in plan.order if entry.key not in kept]
         problems: list[str] = []
 
-        for entry in removed:
-            plugin = loaded.pop(entry.key)
-            problems.extend(await self._teardown_plugin(entry.key, plugin))
+        if removed:
+            to_teardown = [(entry.key, loaded.pop(entry.key)) for entry in removed]
+            with self._bounded_cleanup(problems, what="teardown"):
+                for key, plugin in to_teardown:
+                    problems.extend(await self._teardown_plugin(key, plugin))
 
         self._ctx.apply_plan(plan, config)
         added_loaded: list[tuple[str, Plugin]] = []
@@ -135,8 +150,8 @@ class Assembler:
                 with self._ctx.installing(entry.key):
                     await plugin.setup(self._ctx)
             except BaseException as exc:
-                with anyio.CancelScope(shield=True):
-                    cleanup = await self._ctx.dispose(entry.key)
+                with self._bounded_cleanup(cleanup, what="rollback"):
+                    cleanup.extend(await self._ctx.dispose(entry.key))
                     cleanup.extend(await self._rollback_entries(added_loaded))
                     restore = await self._restore_plan(old_plan, old_config, loaded, kept)
                 if not isinstance(exc, Exception):
