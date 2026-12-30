@@ -3857,7 +3857,7 @@ async def test_a_malformed_tool_call_lands_in_the_ledger_with_empty_arguments():
     ]
     [call] = messages[1].tool_calls
     assert call.arguments == "{}", "the malformed arguments must not land verbatim"
-    assert messages[2].content.startswith("(invalid arguments")
+    assert messages[2].text.startswith("(invalid arguments")
     assert messages[3].text == "done"
     assert outcome.failure is None
     # The next model call replays the sanitized ledger.
