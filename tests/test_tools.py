@@ -2439,6 +2439,30 @@ async def test_read_file_search_reports_no_hits_and_a_bad_pattern(tmp_path, monk
         await builtin.ReadFile().run({"path": "notes.txt", "pattern": "("})
 
 
+async def test_read_file_refuses_an_oversized_file_before_reading_it(
+    tmp_path, monkeypatch
+):
+    """The output caps apply only after the whole file is read, so an
+    oversized file would push several times its size through memory for a
+    capped answer; the read is refused up front, with guidance instead."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_FILE_BYTES", 8)
+    (tmp_path / "huge.txt").write_text("0123456789\n")
+    for arguments in ({"path": "huge.txt"}, {"path": "huge.txt", "pattern": "0"}):
+        with pytest.raises(ValueError, match="over the 8-byte limit"):
+            await builtin.ReadFile().run(dict(arguments))
+
+
+async def test_read_file_search_stops_at_the_hit_cap(tmp_path, monkeypatch):
+    """The pattern search keeps at most _HITS matches; one extra match only
+    sets the stopped note, and no further lines are collected."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_HITS", 2)
+    (tmp_path / "many.txt").write_text("a\na\na\na\n")
+    out = await builtin.ReadFile().run({"path": "many.txt", "pattern": "a"})
+    assert out == "many.txt:1: a\nmany.txt:2: a\n(stopped at 2 hits)"
+
+
 async def test_read_file_lists_a_directory_with_a_glob(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "src").mkdir()
