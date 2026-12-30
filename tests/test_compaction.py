@@ -134,6 +134,7 @@ async def _fold(
     *,
     trigger: str = "manual",
     budget: int | None = None,
+    anchor_from: int = 0,
 ) -> Any:
     """One hook call through the relay inside a live assembly.
 
@@ -155,6 +156,7 @@ async def _fold(
                 spec=ModelSpec(id="m"),
                 trigger=trigger,
                 budget=budget,
+                anchor_from=anchor_from,
             ):
                 folded = await answer
                 if folded is not None:
@@ -488,6 +490,45 @@ async def test_a_pressure_request_within_budget_declines() -> None:
     out = await _fold(messages, model, _AUTO, trigger="pressure", budget=10_000)
     assert out is None
     assert model.calls == []
+
+
+async def test_a_pressure_fold_reads_the_sessions_usage_anchor_from() -> None:
+    """A post-fold session carries kept-tail usage from before the fold, so
+    the loop's anchored estimate crosses the budget while the unanchored one
+    does not. The pressure gate must use the session's boundary and fold
+    instead of declining."""
+    import msgspec.structs
+
+    config = AppConfig(
+        plugin_config={"Compaction": {"auto": True, "keep_turns": 2, "reserve_tokens": 10}}
+    )
+    messages = [
+        Message.human("old " + "x" * 400),
+        msgspec.structs.replace(
+            Message.agent("reply"), usage={"input_tokens": 100, "output_tokens": 5}
+        ),
+        Message.human("middle " + "x" * 400),
+        msgspec.structs.replace(
+            Message.agent("kept answer"), usage={"input_tokens": 120, "output_tokens": 5}
+        ),
+        Message.human("recent question"),
+        Message.agent("post-fold reply without usage"),
+    ]
+    from coco.api.models import estimate_prompt_tokens
+
+    assert estimate_prompt_tokens(messages) <= 200 < estimate_prompt_tokens(
+        messages, anchor_from=5
+    )
+    model = RecordingModel("short summary")
+
+    out = await _fold(
+        messages, model, config, trigger="pressure", budget=200, anchor_from=5
+    )
+
+    assert out is not None, "the pressure gate folded instead of declining"
+    assert out[0].text.endswith("short summary")
+    assert out[1:] == messages[2:]
+    assert len(model.calls) == 1
 
 
 async def test_a_budget_aware_fold_drops_the_tail_until_the_result_fits() -> None:

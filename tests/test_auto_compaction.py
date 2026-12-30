@@ -33,13 +33,13 @@ pytestmark = pytest.mark.anyio
 class FoldingStrategy(Plugin):
     """A trigger-aware ``session_context`` double.
 
-    Records every call's ``(trigger, budget, messages)``; answers the scripted
-    fold (``None`` declines, an exception raises). ``reserve`` is what
-    ``session_reserve`` publishes; ``None`` declines the reserve hook.
+    Records every call's ``(trigger, budget, anchor_from, messages)``; answers
+    the scripted fold (``None`` declines, an exception raises). ``reserve`` is
+    what ``session_reserve`` publishes; ``None`` declines the reserve hook.
     """
 
     provides = ()
-    calls: ClassVar[list[tuple[str, int | None, list[Message]]]] = []
+    calls: ClassVar[list[tuple[str, int | None, int, list[Message]]]] = []
     reserve: ClassVar[int | None] = None
     fold: ClassVar[list[Message] | None] = None
     failure: ClassVar[Exception | None] = None
@@ -60,8 +60,9 @@ class FoldingStrategy(Plugin):
         spec: ModelSpec,
         trigger: str,
         budget: int | None,
+        anchor_from: int,
     ) -> list[Message] | None:
-        type(self).calls.append((trigger, budget, list(messages)))
+        type(self).calls.append((trigger, budget, anchor_from, list(messages)))
         if type(self).failure is not None:
             raise type(self).failure  # type: ignore[misc]
         return type(self).fold
@@ -121,8 +122,8 @@ async def test_above_pressure_threshold_folds_before_the_call() -> None:
     )
 
     assert outcome.failure is None
-    [trigger, budget, offered] = FoldingStrategy.calls[0]
-    assert (trigger, budget) == (TRIGGER_PRESSURE, 50)
+    [trigger, budget, anchor_from, offered] = FoldingStrategy.calls[0]
+    assert (trigger, budget, anchor_from) == (TRIGGER_PRESSURE, 50, 0)
     assert offered[0].text == "x" * 1000
     assert ScriptedModel.messages_seen[0] == est, (
         "the call runs on the folded ledger the hook returned"
@@ -137,6 +138,26 @@ async def test_above_pressure_threshold_folds_before_the_call() -> None:
     assert notice.detail["trigger"] == TRIGGER_PRESSURE
     assert notice.detail["reason"] == "auto_compact"
     assert "context compacted automatically" in notice.detail["text"]
+
+
+async def test_the_pressure_fold_forwards_the_sessions_usage_anchor_from() -> None:
+    """The loop hands the session's ``usage_anchor_from`` boundary to the
+    ``session_context`` hook so its pressure gate estimates the way the loop
+    did."""
+    _reset(FoldingStrategy, reserve=50, fold=_folded())
+
+    outcome = await scripted_turn(
+        Message.agent("done"),
+        session_messages=[Message.human("x" * 1000)],
+        context_window=100,
+        usage_anchor_from=5,
+        extra_plugins={"folding": FoldingStrategy},
+    )
+
+    assert outcome.failure is None
+    [call] = FoldingStrategy.calls
+    assert call[0] == TRIGGER_PRESSURE
+    assert call[2] == 5, "the hook received the session's usage_anchor_from"
 
 
 async def test_a_declined_pressure_fold_leaves_the_call_alone() -> None:
@@ -189,7 +210,7 @@ async def test_overflow_folds_once_and_retries_the_call() -> None:
     )
 
     assert outcome.failure is None
-    [trigger, budget, _offered] = FoldingStrategy.calls[0]
+    [trigger, budget, _anchor_from, _offered] = FoldingStrategy.calls[0]
     assert trigger == TRIGGER_OVERFLOW
     assert budget == 100, "the retry folds against the window when no reserve is declared"
     assert len(ScriptedModel.messages_seen) == 2, "one refused call, one retry"
@@ -346,6 +367,7 @@ async def test_the_old_three_arg_implementation_still_works() -> None:
                 spec=ModelSpec(id="m"),
                 trigger=TRIGGER_MANUAL,
                 budget=None,
+                anchor_from=0,
             )
         )
         assert await answers[0] is None
@@ -361,12 +383,12 @@ async def test_the_relay_delivers_trigger_and_budget_alongside_a_legacy_implemen
 
     from coco.api.hooks import PLUGGY_PROJECT
 
-    seen: list[tuple[str, tuple[str, int | None]]] = []
+    seen: list[tuple[str, tuple[str, int | None, int] | tuple[str, None]]] = []
 
     class Aware:
         @hookimpl
-        async def session_context(self, messages, model, spec, trigger, budget):
-            seen.append(("aware", (trigger, budget)))
+        async def session_context(self, messages, model, spec, trigger, budget, anchor_from):
+            seen.append(("aware", (trigger, budget, anchor_from)))
 
     class Legacy:
         @hookimpl
@@ -385,12 +407,13 @@ async def test_the_relay_delivers_trigger_and_budget_alongside_a_legacy_implemen
             spec=ModelSpec(id="m"),
             trigger=TRIGGER_PRESSURE,
             budget=1234,
+            anchor_from=3,
         )
     )
     results = [await answer for answer in answers]
 
     assert results == [None, None]
-    assert seen == [("aware", (TRIGGER_PRESSURE, 1234)), ("legacy", ("", None))]
+    assert seen == [("aware", (TRIGGER_PRESSURE, 1234, 3)), ("legacy", ("", None))]
 
 
 async def test_the_shipped_strategy_folds_automatically_when_auto_is_on() -> None:

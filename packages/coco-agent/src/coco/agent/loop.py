@@ -2497,6 +2497,7 @@ class AgentLoop(Plugin, Loop):
                 spec=spec,
                 trigger=trigger,
                 budget=budget,
+                anchor_from=session.usage_anchor_from,
             )
         )
         folded: list[Message] | None = None

@@ -1240,6 +1240,7 @@ async def test_turn_names_survive_a_compaction_fold(homes):
             spec=ModelSpec(id="fake-model"),
             trigger="manual",
             budget=None,
+            anchor_from=session.usage_anchor_from,
         ):
             folded = await answer
             if folded is not None:
