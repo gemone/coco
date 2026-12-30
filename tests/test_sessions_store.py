@@ -1126,6 +1126,41 @@ async def test_a_failed_append_leaves_its_turn_for_the_next_landing(data_home, m
     assert [m.content for m in loaded.messages] == ["first", "lost", "after"]
 
 
+async def test_a_retried_landing_does_not_duplicate_reasoning_sidecar_lines(data_home, monkeypatch):
+    """A failed landing whose retry succeeds must not duplicate the thinking
+    sidecar: the transcript line is the commit point, and the sidecar lines
+    land only after it."""
+    store = await store_for()
+
+    session = Session(id="cli")
+    store.begin(session)
+    session.append(Message.human("hello"))
+    session.append(replace(Message.agent("reply"), reasoning="thinking"))
+    path = store_dir(data_home) / f"{session.id}.jsonl"
+
+    real = sessions_module._append
+    failed = {"once": False}
+
+    def fail_once(path: Path, line: dict[str, Any]) -> None:
+        if not failed["once"] and path.name == f"{session.id}.jsonl":
+            failed["once"] = True
+            raise OSError("disk full")
+        real(path, line)
+
+    monkeypatch.setattr(sessions_module, "_append", fail_once)
+
+    session.append(Message.human("lost"))
+    with pytest.raises(OSError):
+        store.turn_done(session)
+    assert not (store_dir(data_home) / f"{session.id}.reasoning.jsonl").exists()
+
+    session.append(Message.human("after"))
+    store.turn_done(session)
+    entries = store.reasoning(session.id)
+    assert [e["text"] for e in entries] == ["thinking"]
+    assert [e["seq"] for e in entries] == [1]
+
+
 async def test_a_stamped_message_round_trips_through_load(data_home):
     """The drive's clock rides along: a stamped message lands as ``ts`` in the
     line and comes back with its ``timestamp``; an unstamped one comes back
