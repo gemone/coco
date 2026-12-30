@@ -1025,13 +1025,27 @@ def _input_glob(pattern: str) -> str:
     return pattern.replace("\\", "/") if _WINDOWS else pattern
 
 
+def _split_lf(text: str) -> list[str]:
+    """The file's lines, split on LF only -- ``str.splitlines()`` also breaks
+    on form feeds, VT and the Unicode separators, so the model would get
+    numbers ``sed``/``awk``/``head`` disagree with. The text is the decoder's
+    LF view (CR already folded into LF), so LF is the one line break. The
+    trailing-newline rule of ``splitlines()`` holds: a trailing newline closes
+    the last line instead of opening an empty one.
+    """
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def _lines(text: str) -> int:
     """How many lines ``text`` occupies: the rail counts this the same way.
 
     Empty content is no lines, not one; a trailing newline closes the last line
     rather than opening an empty one; a carriage return is not a line break.
     """
-    return len(text.splitlines())
+    return len(_split_lf(text))
 
 
 def _digest(raw: bytes) -> str:
@@ -1120,8 +1134,8 @@ def _unified(before: str, after: str, shown: str) -> str:
     Empty when the text did not change."""
     lines = list(
         difflib.unified_diff(
-            before.splitlines(),
-            after.splitlines(),
+            _split_lf(before),
+            _split_lf(after),
             fromfile=f"a/{shown}",
             tofile=f"b/{shown}",
             lineterm="",
@@ -1364,7 +1378,7 @@ class ReadFile:
             )
             if repeat is not None:
                 return repeat
-        lines = self._slice(text.splitlines(), arguments)
+        lines = self._slice(_split_lf(text), arguments)
         clipped = len(lines) > _READ_LINES
         if clipped:
             lines = lines[:_READ_LINES]
@@ -1449,7 +1463,7 @@ class ReadFile:
         text = decode(path.read_bytes(), shown=shown).text
         hits: list[str] = []
         stopped = False
-        for no, line in enumerate(text.splitlines(), 1):
+        for no, line in enumerate(_split_lf(text), 1):
             if expr.search(line):
                 if len(hits) >= _HITS:
                     stopped = True
@@ -1597,8 +1611,8 @@ def _edit_miss(text: str, old: str, path: Path) -> str:
     matches after stripping each line, or the closest line when it does not,
     so the next attempt can copy the file verbatim.
     """
-    lines = text.splitlines()
-    wanted = [line.strip() for line in old.splitlines()]
+    lines = _split_lf(text)
+    wanted = [line.strip() for line in _split_lf(old)]
     trimmed = [line.strip() for line in lines]
     window = len(wanted)
     if wanted and window:
@@ -3079,7 +3093,7 @@ class Grep:
                 return [], "unreadable", False
             except DecodeError:
                 return [], "undecodable", False
-            lines = decoded.text.splitlines()
+            lines = _split_lf(decoded.text)
             matched: list[str] = []
             for index, line in enumerate(lines, 1):
                 if pattern.search(line):
