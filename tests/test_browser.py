@@ -7,11 +7,13 @@ is installed. Every page and profile lives under ``tmp_path``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import sys
 import threading
+import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -398,3 +400,25 @@ async def test_close_is_idempotent(tmp_path: Path, serve):
 
     assert "closed" in first
     assert "not running" in second
+
+
+def test_close_is_bounded_when_the_shutdown_wedges(monkeypatch: pytest.MonkeyPatch):
+    """A wedged shutdown must not hang close or teardown: the close returns
+    within its deadline instead of blocking the tool lock forever."""
+    tool = BrowserTool(BrowserConfig(timeout_seconds=0.5))
+    tool._loop_thread = browser_mod._LoopThread()
+
+    async def wedged() -> str:
+        await asyncio.sleep(30)
+        return "(browser: closed)"
+
+    monkeypatch.setattr(tool, "_shutdown", wedged)
+    tool._loop_thread = browser_mod._LoopThread()
+    started = time.monotonic()
+    assert tool._perform("close", {}) == "(browser: closed)"
+    assert tool._loop_thread is None
+    # Teardown rides the same bounded path.
+    tool._loop_thread = browser_mod._LoopThread()
+    tool.shutdown()
+    assert tool._loop_thread is None
+    assert time.monotonic() - started < 10
