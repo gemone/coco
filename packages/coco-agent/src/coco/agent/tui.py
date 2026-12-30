@@ -1547,13 +1547,19 @@ class ChatApp(App[None]):
         if self._live_block is not None:
             if reply:
                 self._live_text = reply
-                self._live_block = _Block(
-                    lambda reply=reply: markdown_renderable(reply, self._theme)
+                previous, self._live_block = (
+                    self._live_block,
+                    _Block(lambda reply=reply: markdown_renderable(reply, self._theme)),
                 )
-                self._transcript_blocks[-1] = self._live_block
-                self._repaint_transcript()
+                # A notice or inline row can land between the last delta and
+                # the finish event, so the live block may no longer be the
+                # last entry; replace it by identity like the other sites.
+                self._replace_block(previous, self._live_block)
             else:
-                self._transcript_blocks.pop()
+                for index in range(len(self._transcript_blocks) - 1, -1, -1):
+                    if self._transcript_blocks[index] is self._live_block:
+                        del self._transcript_blocks[index]
+                        break
                 self._repaint_transcript()
             self._live_block = None
             self._live_text = ""
