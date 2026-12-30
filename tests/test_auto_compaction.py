@@ -22,10 +22,10 @@ from coco.api.hooks import (
 )
 from coco.api.models import Event, EventKind, Message
 from coco.api.plugin import Plugin
-from coco.api.provider import ModelSpec
+from coco.api.provider import Delta, DeltaKind, ModelSpec
 from coco.sessions import SessionStore
 from msgspec.structs import replace
-from test_agent import ScriptedModel, TurnOutcome, scripted_turn
+from test_agent import ScriptedModel, Streamed, TurnOutcome, scripted_turn
 
 pytestmark = pytest.mark.anyio
 
@@ -221,6 +221,64 @@ async def test_overflow_folds_once_and_retries_the_call() -> None:
     assert notice.detail["trigger"] == TRIGGER_OVERFLOW
     assert notice.detail["reason"] == "overflow_compact"
     assert not _errors(outcome)
+
+
+async def test_overflow_retry_resets_the_sink_so_refused_thinking_does_not_leak() -> None:
+    """A streaming attempt refused for context overflow must not ride its
+    thinking into the committed reply: the overflow retry re-arms the caller's
+    sink and marks the attempt boundary with a RETRY, so the reply that lands
+    carries only the retry's reasoning and the live block resets between the
+    refused attempt's partial text and the retry's answer."""
+    _reset(FoldingStrategy, reserve=None, fold=_folded())
+    refused = ProviderError("openai: too long", status=400, reason=CONTEXT_OVERFLOW)
+    first = Streamed(
+        refused,
+        (
+            Delta(kind=DeltaKind.REASONING, text="OLD-THINK"),
+            Delta(kind=DeltaKind.TEXT, text="PARTIAL"),
+        ),
+    )
+    retry = Streamed(
+        Message.agent("done"),
+        (
+            Delta(kind=DeltaKind.REASONING, text="NEW-THINK"),
+            Delta(kind=DeltaKind.TEXT, text="done"),
+        ),
+    )
+
+    outcome = await scripted_turn(
+        first,
+        retry,
+        context_window=100,
+        extra_plugins={"folding": FoldingStrategy},
+    )
+
+    assert outcome.failure is None
+    assert outcome.session.messages[-1].text == "done"
+    assert outcome.session.messages[-1].reasoning == "NEW-THINK", (
+        "the refused attempt's thinking must not ride into the committed reply"
+    )
+    events = outcome.events
+    deltas = [
+        (e.detail or {}).get("text")
+        for e in events
+        if e.kind is EventKind.ASSISTANT_DELTA
+    ]
+    assert deltas == ["PARTIAL", "done"], "the live body keeps both attempts' text"
+    partial_at = next(
+        i for i, e in enumerate(events)
+        if e.kind is EventKind.ASSISTANT_DELTA and (e.detail or {}).get("text") == "PARTIAL"
+    )
+    done_at = next(
+        i for i, e in enumerate(events)
+        if e.kind is EventKind.ASSISTANT_DELTA and (e.detail or {}).get("text") == "done"
+    )
+    boundaries = [
+        e.detail for e in events[partial_at:done_at] if e.kind is EventKind.RETRY
+    ]
+    assert boundaries == [{"reason": "context_overflow", "attempt": "1"}], (
+        "the retry marks its attempt boundary between the two body emissions"
+    )
 
 
 async def test_a_declined_overflow_fold_surfaces_the_original_error() -> None:

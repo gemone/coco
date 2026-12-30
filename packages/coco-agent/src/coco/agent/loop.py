@@ -2442,6 +2442,19 @@ class AgentLoop(Plugin, Loop):
         )
         if folded is None:
             raise original
+        # The refused attempt's stream state must not ride into the retry's
+        # committed reply: mark the attempt boundary with a RETRY and re-arm
+        # the caller's sink, so ``reasoning`` holds only the retry's thinking
+        # and the live block resets -- the same boundary every other retry in
+        # the loop emits before starting over.
+        ctx.emit(
+            Event(
+                kind=EventKind.RETRY,
+                detail={"reason": "context_overflow", "attempt": "1"},
+            )
+        )
+        if on_timeout_retry is not None:
+            on_timeout_retry()
         retry_messages = [*session.messages, *scaffold]
         try:
             return await self._attempt(
