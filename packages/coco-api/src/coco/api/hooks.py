@@ -456,7 +456,9 @@ class TurnSnapshot:
     is work, and polling it with the same call is how that work is watched);
     ``background_running`` -- live background tasks across every tool plugin;
     ``observations`` -- the latest round's executed and refused calls, in
-    execution order; ``input_tokens`` and ``output_tokens`` -- the token
+    execution order; ``verification_streak`` -- the number of consecutive
+    rounds whose every call was a verification command (doubles as 0 when no
+    round qualified); ``input_tokens`` and ``output_tokens`` -- the token
     accounting every model call up to this snapshot reported, summed,
     including discarded attempts. ``input_tokens`` counts the full prompt size
     (uncached input plus cache reads and writes); ``cache_read_input_tokens``
@@ -476,6 +478,7 @@ class TurnSnapshot:
     max_repeat: int
     background_running: int
     observations: tuple[ToolObservation, ...]
+    verification_streak: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_input_tokens: int = 0

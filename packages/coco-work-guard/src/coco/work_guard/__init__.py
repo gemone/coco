@@ -14,8 +14,6 @@ and two turns never see each other's history.
 from __future__ import annotations
 
 import math
-import re
-import shlex
 from typing import Annotated
 
 import msgspec
@@ -25,7 +23,6 @@ from coco.api.context import Context
 from coco.api.hooks import TurnSnapshot, TurnSpec, TurnVerdict, hookimpl
 from coco.api.notices import publish_status
 from coco.api.plugin import Plugin
-from coco.api.shells import segments, shell_name
 
 #: One corrective message covers every trigger: the point is to change course,
 #: not to explain which counter crossed its line.
@@ -41,170 +38,6 @@ _VERIFY_NUDGE = (
     "checks pass, stop verifying and report the result; if they fail, fix the "
     "cause instead of running the same checks again."
 )
-
-#: Programs that check work rather than produce it. A round counts as a
-#: verification round only when every segment runs one of these (or changes
-#: directory) and at least one runs a check.
-_CHECK_PROGRAMS = frozenset(
-    {"pytest", "ruff", "mypy", "pyright", "lint-imports", "eslint", "tsc", "xmllint"}
-)
-_NAVIGATION = frozenset({"cd", "pushd", "popd"})
-_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?")
-_CHECK_MODULES = frozenset({"pytest", "ruff", "mypy", "pyright"})
-_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-
-#: Prefix options that take the following word as their value.
-_ENV_VALUED = frozenset({"-u", "--unset", "-C", "--chdir"})
-_SUDO_VALUED = frozenset(
-    {
-        "-u",
-        "--user",
-        "-g",
-        "--group",
-        "-C",
-        "--chdir",
-        "-p",
-        "--prompt",
-        "-r",
-        "--role",
-        "-t",
-        "--type",
-        "-U",
-        "--other-user",
-        "-T",
-        "--command-timeout",
-        "-D",
-        "-h",
-        "--host",
-    }
-)
-_UV_RUN_VALUED = frozenset(
-    {
-        "--with",
-        "--with-editable",
-        "--with-requirements",
-        "--extra",
-        "--group",
-        "--python",
-        "-p",
-        "--directory",
-        "--project",
-        "--package",
-        "--env-file",
-        "--index",
-        "--default-index",
-        "--index-url",
-        "--extra-index-url",
-        "--find-links",
-        "-f",
-        "--index-strategy",
-        "--keyring-provider",
-        "--resolution",
-        "--prerelease",
-        "--exclude-newer",
-        "--backend",
-        "--link-mode",
-        "--config-file",
-    }
-)
-
-
-def _program(word: str) -> str:
-    """The executable a word names: basename, ``.exe`` dropped, casefolded."""
-    return word.replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
-
-
-def _skip_options(
-    words: list[str], index: int, valued: frozenset[str], *, assignments: bool = False
-) -> int:
-    """The index of the first word after leading options, ``--``, and (with
-    ``assignments``) ``NAME=value`` assignments; a valued option takes the
-    next word with it."""
-    while index < len(words):
-        word = words[index]
-        if word == "--":
-            return index + 1
-        if assignments and _ASSIGNMENT.match(word):
-            index += 1
-            continue
-        if not word.startswith("-") or word == "-":
-            return index
-        index += 1
-        if "=" not in word and word in valued and index < len(words):
-            index += 1
-    return index
-
-
-def _command_words(words: list[str]) -> list[str]:
-    """``words`` from the wrapped command word on, with leading assignments
-    and ``env``, ``sudo`` and ``uv run`` prefixes (and their options) removed."""
-    index = 0
-    while index < len(words):
-        word = words[index]
-        if _ASSIGNMENT.match(word):
-            index += 1
-        elif _program(word) == "env":
-            index = _skip_options(words, index + 1, _ENV_VALUED, assignments=True)
-        elif _program(word) == "sudo":
-            index = _skip_options(words, index + 1, _SUDO_VALUED, assignments=True)
-        elif (
-            _program(word) == "uv"
-            and index + 1 < len(words)
-            and words[index + 1] == "run"
-        ):
-            index = _skip_options(words, index + 2, _UV_RUN_VALUED)
-        else:
-            return words[index:]
-    return []
-
-
-def _python_check(words: list[str]) -> bool:
-    """Whether a python invocation's options select a check module via ``-m``."""
-    for index, word in enumerate(words):
-        if word == "-m":
-            return index + 1 < len(words) and words[index + 1] in _CHECK_MODULES
-        if word == "-c" or (
-            word.startswith("-") and not word.startswith("--") and "c" in word[1:]
-        ):
-            return False
-    return False
-
-
-def _words(text: str) -> list[str]:
-    """``text`` split into words; a truncated or unbalanced quote falls back
-    to whitespace words so a long check still reads its program position."""
-    try:
-        return shlex.split(text)
-    except ValueError:
-        return text.split()
-
-
-def _segment_kind(text: str) -> str:
-    """``"check"`` for a segment that runs a checker, ``"navigation"`` for a
-    directory change, and ``"other"`` for everything else."""
-    words = _command_words(_words(text))
-    if not words:
-        return "other"
-    program = _program(words[0])
-    if program in _NAVIGATION:
-        return "navigation"
-    if program in _CHECK_PROGRAMS:
-        return "check"
-    if _PYTHON.fullmatch(program):
-        return "check" if _python_check(words[1:]) else "other"
-    if program == "node":
-        return "check" if "--check" in words[1:] else "other"
-    return "other"
-
-
-def _verifies(command: str) -> bool:
-    """Whether a command line is verification only: every segment runs a
-    checker or changes directory, and at least one runs a checker."""
-    kinds = [
-        _segment_kind(segment.text)
-        for segment in segments(command, shell=shell_name())
-    ]
-    return "check" in kinds and all(kind in ("check", "navigation") for kind in kinds)
 
 
 class WorkGuardConfig(Section, frozen=True):
@@ -272,8 +105,6 @@ class WorkGuard(Plugin):
 
     def __init__(self) -> None:
         self._cfg = WorkGuardConfig()
-        #: Consecutive rounds that were nothing but verification commands.
-        self._verify_streak = 0
 
     async def setup(self, ctx: Context) -> None:
         """Register the extension point and this implementation, then read the
@@ -296,25 +127,9 @@ class WorkGuard(Plugin):
         """
         if not self._cfg.enabled:
             return None
-        self._track_verification(snapshot)
         if snapshot.nudged:
             return self._after_nudge(snapshot)
         return self._before_nudge(snapshot)
-
-    def _track_verification(self, snapshot: TurnSnapshot) -> None:
-        """Advance the consecutive verification-round streak.
-
-        A round counts when it has observations and every one is a
-        ``run_command`` whose command reads as a check. A new turn's first
-        round resets the streak, and a producing round breaks it.
-        """
-        if snapshot.rounds <= 1:
-            self._verify_streak = 0
-        verifying = bool(snapshot.observations) and all(
-            observation.tool == "run_command" and _verifies(observation.command)
-            for observation in snapshot.observations
-        )
-        self._verify_streak = self._verify_streak + 1 if verifying else 0
 
     def _before_nudge(self, snapshot: TurnSnapshot) -> TurnVerdict | None:
         """Nudge on the first stall signal; ``None`` while the turn is healthy."""
@@ -322,7 +137,7 @@ class WorkGuard(Plugin):
             return TurnVerdict("nudge", "no_progress", _NUDGE_TEXT)
         if snapshot.max_repeat >= self._cfg.repeat_nudge:
             return TurnVerdict("nudge", "repeat", _NUDGE_TEXT)
-        if self._verify_streak >= self._cfg.verify_nudge:
+        if snapshot.verification_streak >= self._cfg.verify_nudge:
             return TurnVerdict("nudge", "verify_loop", _VERIFY_NUDGE)
         if self._cfg.wall_nudge_seconds > 0 and (
             snapshot.elapsed_seconds >= self._cfg.wall_nudge_seconds
@@ -351,7 +166,7 @@ class WorkGuard(Plugin):
             return TurnVerdict("stop", "no_progress_stop")
         if snapshot.max_repeat >= self._cfg.repeat_stop:
             return TurnVerdict("stop", "repeat_stop")
-        if floor and self._verify_streak >= self._cfg.verify_stop:
+        if floor and snapshot.verification_streak >= self._cfg.verify_stop:
             return TurnVerdict("stop", "verify_loop_stop")
         if (
             self._cfg.wall_stop_seconds > 0
