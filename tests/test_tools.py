@@ -3102,6 +3102,31 @@ async def test_a_repeat_read_of_an_unchanged_file_returns_a_digest(tmp_path, mon
     assert "force=true" in repeat
 
 
+async def test_a_repeat_read_after_a_fold_returns_the_text_again(
+    tmp_path, monkeypatch
+):
+    """A fold replaces the ledger and drops the earlier read from context,
+    so the repeat-read memory must not short-circuit it: the first re-read
+    after the fold returns the text, the read after that answers with the
+    digest again."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "f.txt").write_text("alpha\nbeta\n")
+    session = Session(id="s")
+    tool = builtin.ReadFile(session=session)
+
+    first = await tool.run({"path": "f.txt"})
+    assert first == f"alpha\nbeta\n{footer('alpha\nbeta\n')}"
+
+    session.apply_fold([])  # a fold that dropped the read result
+
+    after = await tool.run({"path": "f.txt"})
+    assert after == first, "a post-fold re-read returns the text, not the stub"
+    repeat = await tool.run({"path": "f.txt"})
+    assert repeat.startswith(
+        "(unchanged since your earlier read of f.txt: 2 lines, 11 bytes, sha256:"
+    )
+
+
 async def test_a_repeat_read_reports_the_same_digest(tmp_path, monkeypatch):
     """An unchanged file's repeat read answers with the digest line, and its
     value is the one the full read printed -- the token stays stable, so a
