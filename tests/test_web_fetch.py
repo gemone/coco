@@ -8,6 +8,7 @@ import http.client
 import io
 import sys
 import threading
+import time
 import urllib.request
 
 import pytest
@@ -33,6 +34,35 @@ ARTICLE = """<!doctype html>
 def tool() -> WebFetchTool:
     """The tool with an injected in-memory fetcher."""
     return WebFetchTool(fetch=lambda url: ARTICLE)
+
+
+def _serve(monkeypatch, body: bytes, reader=None):
+    """Point ``_HTTP_OPENER.open`` at an in-memory response of ``body``.
+
+    ``reader(stream, amt)`` overrides each ``read`` when the test needs a
+    trickle or a counter; the returned map records how many bytes left the
+    stream so a cap can prove the rest was not consumed.
+    """
+    stream = io.BytesIO(body)
+    seen = {"bytes_read": 0, "reads": 0, "stream": stream}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self, amt=None):
+            seen["reads"] += 1
+            chunk = reader(stream, amt) if reader else stream.read(amt)
+            seen["bytes_read"] += len(chunk)
+            return chunk
+
+    monkeypatch.setattr(
+        web_module._HTTP_OPENER, "open", lambda request, timeout=None: Response()
+    )
+    return seen
 
 
 async def test_the_page_lands_as_markdown():
@@ -283,14 +313,17 @@ async def test_the_fetch_presents_a_browser_reader(monkeypatch):
     seen = {}
 
     class Response:
+        def __init__(self):
+            self._buf = io.BytesIO(b"ok")
+
         def __enter__(self):
             return self
 
         def __exit__(self, *_exc):
             return False
 
-        def read(self):
-            return b"ok"
+        def read(self, amt=None):
+            return self._buf.read(amt)
 
     def open(request, timeout=None):
         seen["headers"] = request.headers
@@ -302,6 +335,69 @@ async def test_the_fetch_presents_a_browser_reader(monkeypatch):
     headers = seen["headers"]
     assert "Mozilla/5.0" in headers["User-agent"]
     assert headers["Accept-language"] == "en-US,en;q=0.9"
+
+
+async def test_a_response_over_the_cap_is_truncated_and_the_rest_is_not_read(monkeypatch):
+    """A body larger than the cap is not buffered whole: reading stops at
+    the cap, the rest of the stream is left unread, and the text names the
+    truncation so a caller can tell a short page from a clipped one."""
+    monkeypatch.setattr(web_module, "_MAX_RESPONSE_BYTES", 8)
+    body = b"hello world and more"
+    seen = _serve(monkeypatch, body)
+
+    out = web_module._http_get("https://example.com/big")
+
+    assert seen["bytes_read"] == 8, "the rest of the stream must not be read"
+    assert body[seen["bytes_read"] :] == b"rld and more"
+    assert out.startswith("hello wo")
+    assert f"(truncated at {web_module._MAX_RESPONSE_BYTES} bytes)" in out
+    assert "and more" not in out
+
+
+async def test_a_response_under_the_cap_comes_back_unchanged(monkeypatch):
+    """JSON and other short bodies -- the shape ``web_search`` parses --
+    come back verbatim: the cap must not append a notice or clip a byte."""
+    payload = '{"web":{"results":[{"title":"A","url":"https://a.example/"}]}}'
+    _serve(monkeypatch, payload.encode("utf-8"))
+
+    assert web_module._http_get("https://example.com/search") == payload
+
+
+async def test_a_trickling_stream_stops_at_the_deadline(monkeypatch):
+    """A server that never idles still cannot hold the GET open: a small
+    patched deadline ends the read instead of looping until the body cap."""
+    monkeypatch.setattr(web_module, "_HTTP_TOTAL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(web_module, "_MAX_RESPONSE_BYTES", 1_000_000)
+
+    reads = {"n": 0}
+
+    def trickle(stream, amt):
+        reads["n"] += 1
+        assert reads["n"] < 20, "the deadline should have stopped the loop"
+        time.sleep(0.02)
+        n = 8 if amt is None else min(amt, 8)
+        return stream.read(n)
+
+    _serve(monkeypatch, b"x" * 10_000, reader=trickle)
+
+    with pytest.raises(ValueError, match="timed out"):
+        web_module._http_get("https://example.com/slow")
+
+
+async def test_a_utf8_character_split_at_the_cap_decodes_safely(monkeypatch):
+    """Cutting inside a multi-byte UTF-8 sequence must not raise: the
+    incomplete bytes decode with replacement and the truncation notice
+    still follows."""
+    monkeypatch.setattr(web_module, "_MAX_RESPONSE_BYTES", 3)
+    # "ab" + EURO SIGN (e2 82 ac) + "cd" -- cap 3 splits the euro.
+    _serve(monkeypatch, b"ab\xe2\x82\xaccd")
+
+    out = web_module._http_get("https://example.com/utf8")
+
+    assert isinstance(out, str)
+    assert out.startswith("ab")
+    assert "€" not in out
+    assert f"(truncated at {web_module._MAX_RESPONSE_BYTES} bytes)" in out
 
 
 async def test_a_lite_challenge_falls_back_to_bing():

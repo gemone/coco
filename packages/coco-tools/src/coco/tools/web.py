@@ -17,6 +17,7 @@ import html
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +36,14 @@ from coco.tools.views import ToolDisplaySpec, WebViews
 #: How much raw HTML the no-content fallback keeps: enough to see the shell's
 #: shape, never enough to bury the model.
 _FALLBACK_CHARS = 2000
+#: Bound on a single GET body: enough for extraction, never enough to grow
+#: without limit on a large or infinite stream.
+_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+#: Wall-clock bound on reading that body: a trickle that never idles still
+#: has to finish.
+_HTTP_TOTAL_TIMEOUT_S = 30.0
+#: Read size so the deadline is checked often enough without a syscall per byte.
+_READ_CHUNK = 64 * 1024
 #: A browser UA and language get the page a reader would see: the tool UA met
 #: DuckDuckGo's bot challenge and localized result pages.
 _USER_AGENT = (
@@ -88,8 +97,28 @@ class _HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
 _HTTP_OPENER = urllib.request.build_opener(_HttpOnlyRedirects)
 
 
+def _read_capped(response: Any, url: str) -> str:
+    """``response``'s body as text, stopped at the byte cap or the wall-clock
+    deadline. A body over the cap keeps the prefix and names the truncation;
+    a trickle that never finishes names the URL and the deadline."""
+    deadline = time.monotonic() + _HTTP_TOTAL_TIMEOUT_S
+    buf = bytearray()
+    while len(buf) < _MAX_RESPONSE_BYTES:
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{url}: timed out after {_HTTP_TOTAL_TIMEOUT_S:g}s")
+        chunk = response.read(min(_READ_CHUNK, _MAX_RESPONSE_BYTES - len(buf)))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    text = bytes(buf).decode("utf-8", errors="replace")
+    if len(buf) >= _MAX_RESPONSE_BYTES:
+        text += f"\n\n(truncated at {_MAX_RESPONSE_BYTES} bytes)"
+    return text
+
+
 def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
-    """The page body as text; connection and HTTP failures name the URL."""
+    """The page body as text, capped in size and wall-clock time;
+    connection and HTTP failures name the URL."""
     checked = _checked_url(url)
     request = urllib.request.Request(
         checked,
@@ -101,8 +130,8 @@ def _http_get(url: str, headers: Mapping[str, str] | None = None) -> str:
         },
     )
     try:
-        with _HTTP_OPENER.open(request, timeout=30) as response:
-            return response.read().decode("utf-8", errors="replace")
+        with _HTTP_OPENER.open(request, timeout=_HTTP_TOTAL_TIMEOUT_S) as response:
+            return _read_capped(response, url)
     except urllib.error.HTTPError as exc:
         raise ValueError(f"{url}: HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
