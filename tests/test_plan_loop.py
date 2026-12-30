@@ -967,7 +967,9 @@ async def test_the_work_log_measures_the_plan_deliverable_without_a_write_call(
         ThingTool.result = "the content"
 
     assert outcome.session.messages[-1].text == "done"
-    assert {"path": "art.txt"} in ThingTool.ran_with, "the harness measured it"
+    assert {"path": str(tmp_path / "art.txt")} in ThingTool.ran_with, (
+        "the harness measured it"
+    )
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
     assert worklog["artifacts"] == 1
     assert worklog["checks"] == 0
@@ -975,6 +977,39 @@ async def test_the_work_log_measures_the_plan_deliverable_without_a_write_call(
     review_prompt = ScriptedModel.messages_seen[-1][-1].text
     assert "art.txt" in review_prompt
     assert "13 bytes" in review_prompt
+
+
+async def test_the_work_log_measures_artifacts_in_the_session_directory(
+    tmp_path, monkeypatch
+):
+    """A relative artifact path is measured against the session's working
+    tree, not the process cwd: a same-named file in the launcher tree cannot
+    fake a pass for an over-limit deliverable."""
+    project = tmp_path / "project"
+    launcher = tmp_path / "launcher"
+    project.mkdir()
+    launcher.mkdir()
+    (project / "out.txt").write_bytes(b"x" * 500)
+    (launcher / "out.txt").write_bytes(b"xyz")
+    monkeypatch.chdir(launcher)
+    plan = plan_yaml(
+        acceptance=[{"id": "A1", "artifact": "out.txt", "max_bytes": 10}]
+    )
+    async with plan_assembly() as (_ctx, outcome, run):
+        outcome.session.cwd = str(project)
+        await run(text(plan), text("done"), text(report_json(plan)))
+
+    assert {"path": str(project / "out.txt")} in ThingTool.ran_with
+    worklog = detail(outcome.own("plan-loop.worklog")[-1])
+    # the over-limit artifact fails, and its acceptance artifact check fails too
+    assert worklog["failed"] == 2
+    assert reviews(outcome)[-1]["verdict"] == "gaps"
+    # the review prompt carries the measurement taken in the session tree
+    assert any(
+        "500 bytes" in message.text
+        for messages in ScriptedModel.messages_seen
+        for message in messages
+    )
 
 
 async def test_the_work_log_measures_a_written_path(tmp_path, monkeypatch):
@@ -1011,7 +1046,7 @@ async def test_the_work_log_measures_a_written_path(tmp_path, monkeypatch):
         ThingTool.result = "the content"
 
     assert outcome.session.messages[-1].text == "done"
-    assert {"path": "out.txt"} in ThingTool.ran_with
+    assert {"path": str(tmp_path / "out.txt")} in ThingTool.ran_with
     worklog = detail(outcome.own("plan-loop.worklog")[-1])
     assert worklog["artifacts"] == 1
     assert worklog["failed"] == 0
@@ -2255,7 +2290,9 @@ async def test_the_reviewer_sees_the_files_the_turn_wrote(tmp_path, monkeypatch)
         ThingTool.result = "the content"
 
     assert outcome.session.messages[-1].text == "done"
-    assert {"path": "out.txt"} in ThingTool.ran_with, "the evidence read ran"
+    assert {"path": str(tmp_path / "out.txt")} in ThingTool.ran_with, (
+        "the evidence read ran"
+    )
     review_prompt = ScriptedModel.messages_seen[-1][-1].text
     assert "Files the turn wrote (checked now):" in review_prompt
     assert "out.txt" in review_prompt

@@ -1018,6 +1018,14 @@ def _stat_path(path: str) -> tuple[bool | None, int | None]:
     return True, info.st_size
 
 
+def _anchored(path: str, base: Path) -> str:
+    """One artifact path resolved against the session's working tree, so a
+    relative path is measured where the checks run, never on the process
+    cwd; an absolute path is returned as it is."""
+    target = Path(path)
+    return str(target if target.is_absolute() else base / target)
+
+
 def _check_exit(raw: str) -> tuple[int | None, str]:
     """A command result's header exit code and the output left without it.
 
@@ -1931,7 +1939,7 @@ class PlanLoop(Plugin):
         return tuple(found[:8])
 
     async def _measure(
-        self, path: str, reader: Tool | None
+        self, path: str, reader: Tool | None, base: Path
     ) -> tuple[bool | None, int | None, str]:
         """Measure one path: ``(exists, size, head)``; ``None`` when unmeasured.
 
@@ -1946,11 +1954,12 @@ class PlanLoop(Plugin):
         a file is missing merely because it had no way to look.
         """
         chars = self._cfg.review_tool_chars
-        exists, size = await anyio.to_thread.run_sync(_stat_path, path)
+        resolved = _anchored(path, base)
+        exists, size = await anyio.to_thread.run_sync(_stat_path, resolved)
         head = ""
         if reader is not None and exists is not False:
             try:
-                raw = str(await reader.run(_reader_arguments(reader, path)))
+                raw = str(await reader.run(_reader_arguments(reader, resolved)))
             except Exception:
                 pass
             else:
@@ -2179,10 +2188,11 @@ class PlanLoop(Plugin):
         paths = paths[:12]
         reader = self._reader(tools)
         command_tool = self._command_tool(tools)
+        base = self._command_base(session)
         artifacts: list[_Artifact] = []
         measured: dict[str, _Artifact] = {}
         for path in paths:
-            exists, size, head = await self._measure(path, reader)
+            exists, size, head = await self._measure(path, reader, base)
             artifact = _Artifact(
                 path=path,
                 operation="write" if path in written_set else "plan",
@@ -2233,11 +2243,13 @@ class PlanLoop(Plugin):
                 "the tools)"
             )
         reader = self._reader(tools)
+        base = self._command_base(session)
         lines: list[str] = []
         for path in paths:
+            resolved = _anchored(path, base)
             if reader is not None:
                 try:
-                    raw = str(await reader.run(_reader_arguments(reader, path)))
+                    raw = str(await reader.run(_reader_arguments(reader, resolved)))
                 except Exception as exc:
                     detail = f"(unreadable: {exc})"
                 else:
@@ -2246,7 +2258,7 @@ class PlanLoop(Plugin):
                         f"{_review_clip(raw, self._cfg.review_tool_chars)}"
                     )
             else:
-                exists, size = await anyio.to_thread.run_sync(_stat_path, path)
+                exists, size = await anyio.to_thread.run_sync(_stat_path, resolved)
                 if exists is None:
                     detail = "(unreadable)"
                 elif not exists:
