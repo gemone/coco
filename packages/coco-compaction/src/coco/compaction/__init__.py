@@ -284,6 +284,10 @@ class Compaction(Plugin):
                 on_delta=sink.feed,
                 retries=_FOLD_RETRIES,
                 base_seconds=_FOLD_BASE_SECONDS,
+                # A rate-limited attempt's streamed reasoning must not ride
+                # into the retry's committed summary: reset before every
+                # attempt so the sink holds only the answering call's thinking.
+                on_attempt=sink.reset,
                 on_wait=announce,
             )
         except BaseException:

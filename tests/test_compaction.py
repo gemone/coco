@@ -80,6 +80,35 @@ class RateLimitedOnce(RecordingModel):
         )
 
 
+class RateLimitedAfterStreaming(RecordingModel):
+    """Streams fragments, then fails its first call with a 429; the retry
+    streams its own fragments and answers like ``RecordingModel``."""
+
+    def __init__(self, reply: str = "the work so far") -> None:
+        super().__init__(reply)
+        self._remaining = 1
+
+    async def complete(
+        self,
+        messages: list[Message],
+        *,
+        spec: ModelSpec,
+        tools: Any = None,
+        on_delta: Any = None,
+    ) -> Message:
+        self.calls.append(list(messages))
+        if self._remaining:
+            self._remaining -= 1
+            if on_delta is not None:
+                on_delta(Delta(kind=DeltaKind.REASONING, text="FAILED-ATTEMPT-THINKING"))
+                on_delta(Delta(kind=DeltaKind.TEXT, text="FAILED-ATTEMPT-BODY"))
+            raise ProviderError("busy", status=429, reason=RATE_LIMITED)
+        if on_delta is not None:
+            on_delta(Delta(kind=DeltaKind.REASONING, text="GOOD-THINKING"))
+            on_delta(Delta(kind=DeltaKind.TEXT, text="the work so far"))
+        return Message.agent(self.reply)
+
+
 class Audit(Plugin):
     """A subscriber that records every event the fold emits."""
 
@@ -277,6 +306,23 @@ async def test_a_rate_limited_fold_waits_and_retries(monkeypatch) -> None:
     assert [e.detail for e in retries] == [
         {"reason": "rate_limited", "attempt": "1"}
     ]
+
+
+async def test_a_rate_limited_retry_does_not_carry_the_failed_attempt_into_the_summary(
+    monkeypatch,
+) -> None:
+    """A 429 retry gets a clean coalescer: the failed attempt's streamed
+    thinking never rides into the committed summary's ``reasoning``, which
+    holds only the answering call's."""
+    monkeypatch.setattr(compaction_module, "_FOLD_BASE_SECONDS", 0.0)
+    model = RateLimitedAfterStreaming()
+
+    out = await _fold(_turns(3), model)
+
+    assert out is not None
+    assert out[0].text.endswith("the work so far")
+    assert len(model.calls) == 2, "one failed attempt, one retry"
+    assert out[0].reasoning == "GOOD-THINKING"
 
 
 async def test_keep_turns_one_folds_a_two_turn_chat() -> None:
