@@ -1286,9 +1286,10 @@ class ReadFile:
             "read (offset or limit), a pattern search and a listing carry none, "
             "so read the whole file before an overwrite. Output is clipped past "
             "2000 lines or 256 KB; a pattern search returns at most 200 "
-            "matches, a listing at most 200 entries. A repeat read of an "
-            "unchanged file returns only its digest line: pass force=true for "
-            "the text again."
+            "matches, a listing at most 200 entries. A file over 1 MB is "
+            "refused — read it with a shell command (head, tail, sed -n). A "
+            "repeat read of an unchanged file returns only its digest line: "
+            "pass force=true for the text again."
         )
         self.parameters: Mapping[str, Any] = {
             "type": "object",
@@ -1350,6 +1351,16 @@ class ReadFile:
             # would otherwise reach read_text and answer the raw
             # ``[Errno 21] Is a directory``.
             raise ValueError(f"{shown} is a directory — read_file reads files; glob lists directories")
+        size = path.stat().st_size
+        if size > _FILE_BYTES:
+            # The output caps (_READ_LINES / _READ_BYTES / _HITS) are applied
+            # only after the whole file is read; an oversized file would push
+            # several times its size through memory for a capped answer.
+            raise ValueError(
+                f"{shown} is {size} bytes — over the {_FILE_BYTES}-byte limit "
+                "read_file applies; read it with a shell command "
+                "(head, tail, sed -n)"
+            )
         if "pattern" in arguments:
             return await anyio.to_thread.run_sync(
                 self._search, path, shown, arguments["pattern"]
@@ -1450,14 +1461,14 @@ class ReadFile:
         except re.error as exc:
             raise ValueError(f"invalid pattern: {exc}") from exc
         text = decode(path.read_bytes(), shown=shown).text
-        hits = [
-            f"{shown}:{no}: {line}"
-            for no, line in enumerate(_split_lf(text), 1)
-            if expr.search(line)
-        ]
-        stopped = len(hits) > _HITS
-        if stopped:
-            hits = hits[:_HITS]
+        hits: list[str] = []
+        stopped = False
+        for no, line in enumerate(_split_lf(text), 1):
+            if expr.search(line):
+                if len(hits) >= _HITS:
+                    stopped = True
+                    break
+                hits.append(f"{shown}:{no}: {line}")
         if not hits:
             return "(no matches)"
         if stopped:
