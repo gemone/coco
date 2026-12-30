@@ -133,6 +133,7 @@ class Compaction(Plugin):
         spec: ModelSpec,
         trigger: str,
         budget: int | None,
+        anchor_from: int,
     ) -> list[Message] | None:
         """Fold old turns into one summary, budget-aware for automatic folds.
 
@@ -150,9 +151,10 @@ class Compaction(Plugin):
         and, when the summary plus that tail still estimates over the budget,
         folds the whole conversation so only the summary remains. A
         ``pressure`` call whose conversation already estimates within the
-        budget declines; an ``overflow`` call always folds (the estimate was
-        wrong or the provider's limit is lower than declared), still honoring
-        a budget when one is given. Without a budget an ``overflow`` call
+        budget declines, using the session's ``usage_anchor_from`` boundary so
+        pre-fold usage does not anchor the estimate; an ``overflow`` call
+        always folds (the estimate was wrong or the provider's limit is lower
+        than declared), still honoring a budget when one is given. Without a budget an ``overflow`` call
         folds the whole conversation when it holds at most ``keep_turns``
         turns; the other triggers apply the standard ``keep_turns`` fold.
 
@@ -179,7 +181,9 @@ class Compaction(Plugin):
             return None
         token = tracing.push(tracing.Trace("compact", "agent.compaction"))
         try:
-            return await self._apply(messages, model, spec, trigger, budget)
+            return await self._apply(
+                messages, model, spec, trigger, budget, anchor_from
+            )
         finally:
             tracing.pop(token)
 
@@ -190,10 +194,15 @@ class Compaction(Plugin):
         spec: ModelSpec,
         trigger: str,
         budget: int | None,
+        anchor_from: int,
     ) -> list[Message] | None:
         # Manual keeps its historical behavior: keep_turns only, no budget.
         limit = budget if trigger != TRIGGER_MANUAL else None
-        if trigger == TRIGGER_PRESSURE and limit is not None and estimate_prompt_tokens(messages) <= limit:
+        if (
+            trigger == TRIGGER_PRESSURE
+            and limit is not None
+            and estimate_prompt_tokens(messages, anchor_from=anchor_from) <= limit
+        ):
             return None
         keep = self._cfg.keep_turns
         starts = [

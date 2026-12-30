@@ -2493,6 +2493,7 @@ async def test_the_drive_awaits_the_answers_until_one_folds():
         spec=ModelSpec(id="m"),
         trigger="manual",
         budget=None,
+        anchor_from=0,
     ):
         folded = await answer
         if folded is not None:
@@ -3306,6 +3307,7 @@ async def scripted_turn(
     context_window: int | None = None,
     extra_plugins: Mapping[str, type[Plugin]] | None = None,
     session_messages: Sequence[Message] = (),
+    usage_anchor_from: int = 0,
 ) -> TurnOutcome:
     """Assemble the loop and the tool stubs -- plus the gate when ``gate``;
     ``tool_plugin`` swaps the stub toolset for a custom one, ``review`` joins
@@ -3376,6 +3378,7 @@ async def scripted_turn(
     plan = solve(list(found), found, app, "p")
     outcome = TurnOutcome(Session(id="t", cwd=session_cwd), events, None)
     outcome.session.messages.extend(session_messages)
+    outcome.session.usage_anchor_from = usage_anchor_from
     outcome.session.append(Message.human("hi"))
     outcome.session.messages.extend(history_seed)
     bus = bus if bus is not None else EventBus()

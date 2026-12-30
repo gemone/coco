@@ -856,6 +856,7 @@ async def _drive(
                         spec=choice.spec,
                         trigger=TRIGGER_MANUAL,
                         budget=None,
+                        anchor_from=session.usage_anchor_from,
                     )
                 )
                 async with anyio.create_task_group() as tg:

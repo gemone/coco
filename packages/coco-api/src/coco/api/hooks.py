@@ -113,14 +113,19 @@ class SessionSpec:
     window minus the reserve -- for :data:`TRIGGER_PRESSURE` and
     :data:`TRIGGER_OVERFLOW` when the model declares a window, and ``None``
     when no budget applies (a manual fold, or an overflow fold for a model
-    without a declared window). An implementation that ignores ``trigger``
-    folds the same way for every caller; one that honors it may decline every
-    trigger except the one it is configured for. Both parameters are declared
-    without defaults, like ``review_finish``'s ``closing``: pluggy drops a
-    defaulted hookspec parameter, so a caller's value never reaches an
-    implementation that declares one with a default. Implementations that
-    declare only ``messages``, ``model`` and ``spec`` keep working: pluggy
-    hands each implementation only the parameters it declares.
+    without a declared window). ``anchor_from`` is the session's
+    ``usage_anchor_from`` boundary: messages before it carry usage from before
+    the last fold and must not anchor
+    :func:`coco.api.models.estimate_prompt_tokens`, so a pressure check matches
+    the loop's own estimate. An implementation that
+    ignores ``trigger`` folds the same way for every caller; one that honors it
+    may decline every trigger except the one it is configured for. All three
+    parameters are declared without defaults, like ``review_finish``'s
+    ``closing``: pluggy drops a defaulted hookspec parameter, so a caller's
+    value never reaches an implementation that declares one with a default.
+    Implementations that declare only ``messages``, ``model`` and ``spec``
+    keep working: pluggy hands each implementation only the parameters it
+    declares.
     """
 
     @hookspec
@@ -131,6 +136,7 @@ class SessionSpec:
         spec: ModelSpec,
         trigger: str,  # no default: pluggy drops a defaulted hookspec param
         budget: int | None,
+        anchor_from: int,  # no default: pluggy drops a defaulted hookspec param
     ) -> list[Message] | None:
         ...
 
