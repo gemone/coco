@@ -943,6 +943,27 @@ def _neutral(text: str) -> bool:
     return text.startswith(_NEUTRAL_PREFIXES)
 
 
+def _replayable(reply: Message) -> Message:
+    """A reply safe to replay: every tool call carries JSON-object arguments.
+
+    ``_resolve`` refuses a call whose arguments are not a JSON object, but the
+    assistant message itself would otherwise land in the ledger verbatim and
+    the provider converters reject the malformed text on the next model call.
+    Such a call lands with empty arguments instead: the tool_use/tool_result
+    pairing stays intact and the ledger stays replayable.
+    """
+    calls = []
+    for call in reply.tool_calls:
+        try:
+            ok = isinstance(json.loads(call.arguments), dict)
+        except ValueError:
+            ok = False
+        calls.append(call if ok else msgspec.structs.replace(call, arguments="{}"))
+    if calls == list(reply.tool_calls):
+        return reply
+    return msgspec.structs.replace(reply, tool_calls=tuple(calls))
+
+
 def _failed_exit(text: str) -> bool:
     """Whether the already-stripped ``result`` is a command run that exited
     non-zero with no output beyond its exit header.
@@ -2169,7 +2190,7 @@ class AgentLoop(Plugin, Loop):
                 reply = msgspec.structs.replace(
                     reply, reasoning=sink.reasoning or None, timestamp=time.time()
                 )
-                session.append(reply)
+                session.append(_replayable(reply))
                 ctx.emit(
                     Event(
                         kind=EventKind.ASSISTANT_FINISHED,
@@ -2910,7 +2931,7 @@ class AgentLoop(Plugin, Loop):
             )
             ctx.emit(Event(kind=EventKind.ROLLBACK, detail={"reason": reason}))
             return marker
-        session.append(reply)
+        session.append(_replayable(reply))
         return reply.text
 
     def _register_history(self, ctx: Context, session: Session, spec: ModelSpec) -> None:
