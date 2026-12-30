@@ -484,9 +484,21 @@ def test_an_arithmetic_expansion_keeps_its_command_substitution_visible() -> Non
     command = "echo $(( $(touch x) + 1 ))"
     assert segments(command) == (Segment("echo $   $(touch x)", piped=False),)
     assert shell_syntax(command) == "echo $   $(touch x)       "
-    assert segments("(( $(touch x) + 1 ))") == (Segment("$(touch x)"),)
+    assert segments("(( $(touch x) + 1 ))") == (Segment("(( $(touch x)     ))"),)
     assert segments("echo $(( `touch x` + 1 ))") == (Segment("echo $   `touch x`"),)
     assert [s.text for s in segments("echo $((1 && 2)) && echo done")] == ["echo $", "echo done"]
+
+
+def test_a_bare_arithmetic_command_stays_a_segment() -> None:
+    """A bare ``((...))`` command keeps its delimiters in the blanked view,
+    so the split line carries it as a segment of its own instead of the line
+    losing the command; a ``$((...))`` expansion stays blanked whole."""
+    assert blanked("(( 1 + 2 ))") == "((       ))"
+    assert blanked("x=$((1 + 2))") == "x=$         "
+    assert [s.text for s in segments("cat x && (( 1 + 2 ))")] == [
+        "cat x",
+        "((       ))",
+    ]
 
 
 def test_a_quote_inside_a_substitution_does_not_swallow_the_chain() -> None:

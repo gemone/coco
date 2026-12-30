@@ -1453,6 +1453,23 @@ def test_the_command_policy_stays_out_of_shifts_and_quoted_text(command):
 @pytest.mark.parametrize(
     "command",
     [
+        "cat x && (( 1 + 2 ))",
+        "(( 1 + 2 )) && cat x",
+        "(( 1 + 2 )) | cat x",
+        "cat x | (( 1 + 2 ))",
+        "cat x && (( $(rm -f marker) + 1 ))",
+    ],
+)
+def test_the_command_policy_leaves_an_arithmetic_command_to_the_shell(command):
+    """A ``((...))`` arithmetic command the split line must not lose: serving
+    the surviving read would answer for a line bash runs differently, so the
+    policy declines and the shell runs the line as written."""
+    assert builtin._command_policy(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "cat a.txt | python3 -c 'print(1)'",
         "grep -r x .",
         "ls -la",
