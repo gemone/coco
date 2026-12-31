@@ -40,6 +40,7 @@ from msgspec.structs import replace
 from coco.api import tracing
 from coco.api.config import Section
 from coco.api.context import Context
+from coco.api.errors import ConfigError
 from coco.api.models import Event, EventKind, Message, Provenance
 from coco.api.notices import publish_notice, publish_status
 from coco.api.provider import (
@@ -263,6 +264,10 @@ class MonitorModel(FacadePlugin):
         await super().setup(ctx)
         self._ctx = ctx
         self._cfg = ctx.config(MonitorConfig)
+        if self._cfg.inner == "monitor":
+            # A self-referencing inner is a configuration error, not a
+            # recursion discovered mid-turn (the meter refuses it too).
+            raise ConfigError("monitor: inner must name a different adapter")
         await _publish_status(ctx, self._cfg.enabled)
 
     def _inner(self) -> Model:
