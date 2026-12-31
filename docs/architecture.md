@@ -80,6 +80,7 @@ flowchart TD
 - `coco.api` 不 import `coco.core` / `coco.runtime` / `coco.cli` / `coco.agent`；
 - `coco.core` 不 import `coco.runtime` / `coco.cli` / `coco.agent`；
 - `coco.runtime` 不 import `coco.cli` / `coco.agent`；
+- `coco.core` / `coco.runtime` / `coco.cli` 不 import 任何插件包；
 - 各插件发行版只 import `coco.api`，彼此互不 import（`plugins-are-independent`）。
 
 `coco.api` 是独立发行版 `coco-api`，`coco` 依赖它、反向不成立。全部发行版共用顶层目录 `coco/`，按 PEP 420 隐式命名空间包组织——谁都不提供 `coco/__init__.py`，各自贡献自己的子树。
