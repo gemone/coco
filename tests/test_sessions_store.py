@@ -9,7 +9,9 @@ otherwise matter and compare ids only for equality.
 import base64
 import hashlib
 import json
+import os
 import re
+import stat
 import time
 import uuid
 from collections.abc import Mapping
@@ -1888,3 +1890,31 @@ async def test_a_session_id_must_be_one_path_segment(data_home):
     with pytest.raises(ValueError, match="single path segment"):
         store.turn_done(session)
     assert not (data_home.parent / "escape.jsonl").exists()
+
+
+@pytest.mark.posix_only
+async def test_the_store_files_and_directory_are_private(data_home):
+    """Sessions carry conversation content: under the usual umask the store
+    directory lands 0700 and the transcript and reasoning sidecar land 0600;
+    a pre-existing wider transcript is tightened on the next append."""
+    previous = os.umask(0o022)
+    try:
+        store = await store_for()
+        session = Session(id="cli")
+        store.begin(session)
+        session.append(Message.human("hello"))
+        session.append(replace(Message.agent("reply"), reasoning="thinking"))
+        store.turn_done(session)
+
+        store_root = store_dir(data_home)
+        transcript = store_root / f"{session.id}.jsonl"
+        sidecar = store_root / f"{session.id}.reasoning.jsonl"
+        assert stat.S_IMODE(store_root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(transcript.stat().st_mode) == 0o600
+        assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+
+        transcript.chmod(0o644)
+        store.rename(session.id, "renamed")
+        assert stat.S_IMODE(transcript.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous)
