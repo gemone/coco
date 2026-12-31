@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from types import MappingProxyType
 from typing import Any
 
@@ -1222,6 +1224,28 @@ async def test_export_command_writes_transcript_markdown(tui_definitions, tmp_pa
     assert "hello export" in written
     assert "**reply**" in written
     assert not [value for kind, value in bridge._pending if kind == "line"]
+
+
+@pytest.mark.posix_only
+def test_export_transcript_creates_a_private_file(tmp_path):
+    """Transcripts carry operator messages: the file is created 0600 despite the
+    umask, and a pre-existing group/world-readable file is tightened."""
+    umask = os.umask(0o022)
+    try:
+        app = ChatApp(Bridge())
+        app.show_user("secret question")
+        app.show_assistant("secret answer")
+        path = tmp_path / "exported.md"
+        written, _message = app.export_transcript(str(path))
+        assert written == path
+        assert path.read_text(encoding="utf-8")
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+        path.chmod(0o644)
+        app.export_transcript(str(path))
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        os.umask(umask)
 
 
 async def test_changes_command_and_ctrl_g_open_change_review(tui_definitions):
