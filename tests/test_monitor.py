@@ -652,6 +652,17 @@ def test_a_value_the_spec_refuses_is_a_configuration_error(section: dict, field:
     assert field in str(exc.value)
 
 
+async def test_inner_naming_the_monitor_itself_is_refused_at_setup():
+    """A section whose ``inner`` names the monitor facade itself is refused
+    at setup with a configuration error, instead of ``complete()`` recursing
+    into the same adapter until the process raises ``RecursionError``."""
+    plugin = MonitorModel()
+    ctx = FakeCtx({"inner": "monitor"}, plugin)
+    with pytest.raises(ConfigError) as exc:
+        await plugin.setup(cast("Context", ctx))
+    assert "monitor: inner must name a different adapter" in str(exc.value)
+
+
 def test_the_defaults_are_the_structs_defaults():
     """An absent section is the struct's defaults: the same values the
     wrapper used to seed by hand."""
