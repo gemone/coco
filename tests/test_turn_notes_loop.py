@@ -3,9 +3,10 @@
 The contract tests (``test_turn_notes``) pin the relay; these pin what the
 loop does with it. A note rides the call after the calls it matched -- the
 turn's first call when it matches the spec alone -- as one call-time-only
-human message, leads a guard's nudge staged for the same call, and never
-reaches the ledger. The notes contributors here are invented by the tests;
-the shipped contributors have their own tests.
+user-role message with agent provenance (never labelled the operator's own
+words), leads a guard's nudge staged for the same call, and never reaches the
+ledger. The notes contributors here are invented by the tests; the shipped
+contributors have their own tests.
 """
 
 from typing import ClassVar
@@ -75,8 +76,8 @@ class ReadTriggered(RecordingNotes):
 async def test_a_note_fires_on_the_turn_s_first_call_with_no_round_behind_it():
     """A contributor with guidance for the spec alone answers the very first
     call -- the calls it sees are empty, the spec is the one the call runs
-    with -- and the text rides that call as a human message after the user's;
-    the ledger keeps no trace of it."""
+    with -- and the text rides that call as a user-role agent-provenance
+    message after the user's; the ledger keeps no trace of it."""
 
     class SpecTriggered(RecordingNotes):
         notes: ClassVar[list[str | None]] = ["Read the style guide first."]
@@ -88,7 +89,7 @@ async def test_a_note_fires_on_the_turn_s_first_call_with_no_round_behind_it():
     assert len(SpecTriggered.seen) == 1, "one model call, one consultation"
     assert SpecTriggered.seen[0][1] == (), "the first call has no round behind it"
     assert SpecTriggered.seen[0][0] is ScriptedModel.specs_seen[0], "the spec the call runs with"
-    assert ScriptedModel.messages_seen[0][-1] == Message.human("Read the style guide first.")
+    assert ScriptedModel.messages_seen[0][-1] == Message.context("Read the style guide first.")
     assert roles(outcome) == ["user", "assistant"], "the note never lands in the ledger"
     assert "Read the style guide first." not in texts(outcome)
 
@@ -111,14 +112,14 @@ async def test_a_note_matched_on_the_round_s_calls_rides_the_next_call_only():
     ], "the previous round's call with the result the model read"
     assert Notes.seen[1][0] is ScriptedModel.specs_seen[1], "the spec the call runs with"
     assert ScriptedModel.messages_seen[0][-1] == Message.human("hi"), "the first call carries no note"
-    assert ScriptedModel.messages_seen[1][-1] == Message.human(NOTE), "the note rides the next call"
+    assert ScriptedModel.messages_seen[1][-1] == Message.context(NOTE), "the note rides the next call"
     assert roles(outcome) == ["user", "assistant", "tool", "assistant"], "the note never lands in the ledger"
     assert NOTE not in texts(outcome)
 
 
 async def test_a_note_leads_a_guard_nudge_staged_for_the_same_call():
     """A round whose guard nudges and whose read triggered a note: the next
-    call carries both as one human message, the guidance first and the
+    call carries both as one user-role message, the guidance first and the
     guard's line after a blank line; the guard's CORRECTION line stays its
     own, and the ledger keeps neither."""
 
@@ -131,7 +132,7 @@ async def test_a_note_leads_a_guard_nudge_staged_for_the_same_call():
     outcome = await scripted_turn(call(1), Message.agent("done"), guard=Nudging, system_plugins=[Notes])
 
     assert outcome.failure is None
-    assert ScriptedModel.messages_seen[1][-1] == Message.human(f"{NOTE}\n\nchange course")
+    assert ScriptedModel.messages_seen[1][-1] == Message.context(f"{NOTE}\n\nchange course")
     assert roles(outcome) == ["user", "assistant", "tool", "assistant"], "neither line lands in the ledger"
     assert NOTE not in texts(outcome) and "change course" not in texts(outcome)
     corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]

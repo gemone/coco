@@ -6247,7 +6247,7 @@ async def test_a_reply_over_the_cap_runs_the_first_calls_and_drops_the_rest():
     assert [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION] == [
         {"text": note, "reason": "reply_tool_calls"}
     ]
-    assert ScriptedModel.messages_seen[1][-1] == Message.human(note), "the note rides the next call"
+    assert ScriptedModel.messages_seen[1][-1] == Message.context(note), "the note rides the next call"
     assert outcome.session.messages[-2].role == "tool", "and never lands in the ledger"
 
 
@@ -6397,7 +6397,7 @@ async def test_a_repeat_still_takes_a_slot_under_the_cap():
 
 async def test_a_capped_reply_and_a_guard_nudge_ride_the_next_call_as_one_message():
     """Both corrections in one round -- the cap's line and the guard's --
-    reach the next model call as one human message, the cap's line first;
+    reach the next model call as one user-role message, the cap's line first;
     each keeps its own CORRECTION line."""
 
     class Nudging(RecordingGuard):
@@ -6416,7 +6416,7 @@ async def test_a_capped_reply_and_a_guard_nudge_ride_the_next_call_as_one_messag
         "Your reply was truncated at 2 tool calls; the calls beyond them did not run. "
         "Re-plan the remaining work."
     )
-    assert ScriptedModel.messages_seen[1][-1] == Message.human(f"{cap_line}\nchange course")
+    assert ScriptedModel.messages_seen[1][-1] == Message.context(f"{cap_line}\nchange course")
     assert [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION] == [
         {"text": cap_line, "reason": "reply_tool_calls"},
         {"text": "change course", "reason": "work_guard_nudge"},

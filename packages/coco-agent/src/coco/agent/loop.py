@@ -2032,13 +2032,14 @@ class AgentLoop(Plugin, Loop):
                     # One-shot guidance rides the nudge seam: the notes hooks
                     # read the previous round's calls before the outgoing list
                     # is built, and their text leads any nudge already staged
-                    # -- one human message, this call only.
+                    # -- one user-role call-time message (agent provenance, not
+                    # the operator's own words), this call only.
                     notes = self._consult_notes(ctx, session, spec, calls=last_round)
                     if notes:
                         pending_nudge = f"{notes}\n\n{pending_nudge}" if pending_nudge else notes
                     # A nudge staged by the guard rides the next main call only:
                     # it is call-time state, never appended to the ledger.
-                    nudge = Message.human(pending_nudge) if pending_nudge else None
+                    nudge = Message.context(pending_nudge) if pending_nudge else None
                     outgoing = [*session.messages, nudge] if nudge is not None else list(session.messages)
                     reply = await self._complete(
                         ctx,
@@ -2082,7 +2083,7 @@ class AgentLoop(Plugin, Loop):
                             "degenerate_reply": _DEGENERATE_NUDGE,
                         }[reason]
                         base = session.fork()
-                        correction = Message.human(nudge)
+                        correction = Message.context(nudge)
                         ctx.emit(
                             Event(
                                 kind=EventKind.CORRECTION,
@@ -2199,7 +2200,7 @@ class AgentLoop(Plugin, Loop):
                             )
                         base = session.fork()
                         retry_sink = DeltaCoalescer(ctx)
-                        retry_prompt = Message.human(_FINAL_ANSWER_NUDGE)
+                        retry_prompt = Message.context(_FINAL_ANSWER_NUDGE)
                         retry_reply = await self._complete(
                             ctx,
                             model,
@@ -3021,7 +3022,7 @@ class AgentLoop(Plugin, Loop):
         """
         marker = _WORK_GUARD_STOP if reason == "work_guard_stop" else _ROUND_LIMIT
         prompt = _STRICT_CAPILOGUE_PROMPT if self._strict_final_answer else _CAPILOGUE_PROMPT
-        correction = Message.human(prompt)
+        correction = Message.context(prompt)
         ctx.emit(
             Event(
                 kind=EventKind.CORRECTION,
@@ -3113,7 +3114,7 @@ class AgentLoop(Plugin, Loop):
             )
             retry_sink = DeltaCoalescer(ctx)
             try:
-                retry_nudge = Message.human(_FINAL_ANSWER_NUDGE)
+                retry_nudge = Message.context(_FINAL_ANSWER_NUDGE)
                 retry = await self._complete(
                     ctx,
                     model,
@@ -3349,8 +3350,8 @@ class AgentLoop(Plugin, Loop):
         means nothing rides. A relay nobody declared is absent, so an assembly
         with no notes contributor stages no note. The caller stages the result
         on the nudge seam -- guidance first, then a nudge already waiting --
-        as one human message the next call alone sees; it never reaches the
-        ledger.
+        as one user-role call-time message (agent provenance) the next call
+        alone sees; it never reaches the ledger.
         """
         caller = getattr(ctx.hook, "turn_notes", None)
         if caller is None:

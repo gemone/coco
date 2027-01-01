@@ -582,9 +582,11 @@ class TurnNotesSpec:
     -- or ``None`` to decline: nothing to say to this call, not an error.
     Every non-``None`` text lands: the loop joins them with a blank line, in
     the order pluggy delivers them, and stages the result as one
-    call-time-only human message on that call's message list. The note never
-    reaches the ledger or the session store -- it guides one call and is
-    gone, which keeps a long turn's history free of spent guidance.
+    call-time-only user-role message on that call's message list (agent
+    provenance: text a plugin contributes is never mislabelled as the
+    operator's own). The note never reaches the ledger or the session store --
+    it guides one call and is gone, which keeps a long turn's history free of
+    spent guidance.
 
     The hook is synchronous and pure memory: an implementation matches its
     triggers against the calls in hand and against state it keeps itself,

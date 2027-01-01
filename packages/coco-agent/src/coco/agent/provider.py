@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 
-from coco.api.models import Message
+from coco.api.models import Message, Provenance
 from coco.api.provider import Delta, DeltaKind, DeltaSink, FacadePlugin, Model, ModelSpec
 from coco.api.tools import Tool
 
@@ -16,7 +16,9 @@ class EchoModel(FacadePlugin, Model):
 
     Zero dependencies, so the whole loop closes without any external service.
     Real providers arrive as their own packages implementing ``Model`` under
-    their own interface names; the spec is ignored here.
+    their own interface names; the spec is ignored here. The line echoed is
+    the last operator message (human provenance), so a call-time note staged
+    as user-role agent text never replaces the operator's own words.
     """
 
     provides = ((Model, ECHO_IMPL),)
@@ -29,7 +31,14 @@ class EchoModel(FacadePlugin, Model):
         tools: Sequence[Tool] | None = None,
         on_delta: DeltaSink | None = None,
     ) -> Message:
-        last = next((m for m in reversed(messages) if m.role == "user"), None)
+        last = next(
+            (
+                m
+                for m in reversed(messages)
+                if m.role == "user" and m.provenance is Provenance.HUMAN
+            ),
+            None,
+        )
         text = f"echo: {last.text}" if last is not None else "echo: (nothing to echo)"
         if on_delta is not None:
             on_delta(Delta(kind=DeltaKind.TEXT, text=text))

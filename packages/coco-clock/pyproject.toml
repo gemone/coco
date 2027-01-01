@@ -1,11 +1,11 @@
-# The clock plugin: the current local time as a system-context fragment.
+# The clock plugin: the current local time as a call-time turn note.
 # Depends on the contract alone, like every plugin distribution; reading the
 # machine clock is its strategy, not the contract.
 
 [project]
 name = "coco-clock"
 version = "0.1.0"
-description = "The coco clock plugin: the current local time, contributed to every turn's system prompt."
+description = "The coco clock plugin: the current local time, delivered as a call-time note."
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [

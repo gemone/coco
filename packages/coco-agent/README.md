@@ -290,12 +290,14 @@ the core never imports.
   directory upward, the operator's own under the config home, and the
   instruction directories' `*.md` -- re-read every turn so an edit lands on
   the next one; a `*.md` whose frontmatter trigger matches a round is injected
-  as a one-shot human message through the `turn_notes` extension point
-  (`coco.api.hooks.TurnNotesSpec`). The `coco-clock`
-  distribution (plugin `clock`) contributes one more fragment each turn: the
-  current local time as ISO 8601 with its weekday, read when the turn begins.
-  The prompt is per-call state, never a session message, so nothing about it is
-  persisted.
+  as a one-shot user-role message through the `turn_notes` extension point
+  (`coco.api.hooks.TurnNotesSpec`). The `coco-clock` distribution (plugin
+  `clock`) delivers the current local time through the same `turn_notes`
+  extension point: the reading as ISO 8601 with its weekday rides a call as a
+  call-time-only user-role message, and only when it differs from the last one
+  delivered to the session, so the system prompt stays byte-identical across
+  turns. The prompt is per-call state, never a session message, so nothing
+  about it is persisted.
 - Automatic compaction lives in the loop. Before every model call (the first
   call of a turn and between tool rounds) the loop estimates the prompt in
   tokens (`coco.api.models.estimate_prompt_tokens`, anchored on reported

@@ -89,8 +89,8 @@ packages/
                 for the old turns, the last few kept verbatim
   coco-context/             plugin: the base system-context fragment (basic
                 instructions plus configured appended text)
-  coco-clock/               plugin: contributes the current local time to every
-                turn's system prompt
+  coco-clock/               plugin: delivers the current local time as a
+                call-time note through `turn_notes`
   coco-code-agent/          plugin: the coding persona fragment and the `code`
                 profile that ships it
   coco-auto-review/         plugin: a model judge reviewing tool calls before the
