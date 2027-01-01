@@ -18,7 +18,14 @@ from coco.agent.capabilities import Loop, Toolset
 from coco.api import BackgroundTasks, ReviewGuard, Sessions
 from coco.agent.loop import AgentLoop
 from coco.api.config import AppConfig
-from coco.api.errors import CONTEXT_OVERFLOW, RATE_LIMITED, SERVER, ProviderError
+from coco.api.errors import (
+    AUTH,
+    BILLING,
+    CONTEXT_OVERFLOW,
+    RATE_LIMITED,
+    SERVER,
+    ProviderError,
+)
 from coco.api.models import ImagePart, Message, ToolCall
 from coco.api.plugin import Plugin
 from coco.api.provider import (
@@ -30,6 +37,7 @@ from coco.api.provider import (
     FailureTier,
     Model,
     ModelSpec,
+    status_reason,
 )
 from coco.core.config import load
 from coco.core.context import RealContext
@@ -1062,6 +1070,20 @@ async def test_an_ordinary_bad_request_is_not_a_context_overflow(plugin_cls, coc
         await model.complete([Message.human("hi")], spec=ModelSpec(id="m"))
 
     assert exc.value.reason is None
+
+
+def test_the_shared_status_ladder_maps_http_statuses_to_reasons():
+    """The ladder every adapter starts from: rate limit, billing, auth, server;
+    anything else leaves classification to the adapter."""
+    assert status_reason(429) == RATE_LIMITED
+    assert status_reason(402) == BILLING
+    assert status_reason(401) == AUTH
+    assert status_reason(403) == AUTH
+    assert status_reason(500) == SERVER
+    assert status_reason(503) == SERVER
+    assert status_reason(400) is None
+    assert status_reason(404) is None
+    assert status_reason(None) is None
 
 
 async def test_a_responses_stream_overflow_event_is_classified(coco_home, monkeypatch):

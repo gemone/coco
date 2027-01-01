@@ -10,16 +10,18 @@ configuration lookup, so a model configured after the assembly started is
 callable without a restart.
 """
 
+import contextlib
+import importlib.metadata
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Never, Protocol
 
 import anyio
 import msgspec
 
 from coco.api.context import Context
-from coco.api.errors import RATE_LIMITED, SERVER, ProviderError
+from coco.api.errors import AUTH, BILLING, RATE_LIMITED, SERVER, ProviderError
 from coco.api.models import Event, EventKind, Message
 from coco.api.plugin import Plugin
 from coco.api.tools import Tool
@@ -416,6 +418,85 @@ async def complete_with_policy(
                 on_wait(waits)
             delay = min(base_seconds * 2 ** (waits - 1), RATE_LIMIT_CAP_SECONDS)
             await anyio.sleep(delay)
+
+
+#: The credential placeholder for a keyless endpoint: the SDK requires a key,
+#: but a local endpoint speaks no auth.
+NO_CREDENTIAL = "not-needed"
+
+
+def _version() -> str:
+    """The coco distribution's version, for the user agent; ``"0"`` if missing."""
+    try:
+        return importlib.metadata.version("coco")
+    except importlib.metadata.PackageNotFoundError:
+        return "0"
+
+
+#: The user agent the adapters send unless a spec's headers override it.
+USER_AGENT = f"coco/{_version()}"
+
+
+def status_of(exc: Exception) -> int | None:
+    """The HTTP status the SDK carried, when it carried one."""
+    code = getattr(exc, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def status_reason(status: int | None) -> str | None:
+    """The normalized failure category an HTTP status names, if any."""
+    if status == 429:
+        return RATE_LIMITED
+    if status == 402:
+        return BILLING
+    if status in (401, 403):
+        return AUTH
+    if status is not None and status >= 500:
+        return SERVER
+    return None
+
+
+def raise_provider_error(
+    label: str,
+    exc: Exception,
+    *,
+    reason_of: Callable[[int | None, Exception], str | None],
+) -> Never:
+    """Wrap one SDK failure with its status and normalized reason, the SDK
+    exception chained.
+
+    ``reason_of`` is the adapter's own classifier: it starts from the shared
+    :func:`status_reason` ladder and adds the adapter's per-wire checks.
+    """
+    status = status_of(exc)
+    raise ProviderError(
+        f"{label}: {exc}", status=status, reason=reason_of(status, exc)
+    ) from exc
+
+
+async def close_stream(stream: Any) -> None:
+    """Close a response stream, shielded from the cancellation it may face."""
+    with anyio.CancelScope(shield=True):
+        with contextlib.suppress(Exception):
+            await stream.close()
+
+
+async def iterate_stream(
+    stream: Any,
+    label: str,
+    *,
+    reason_of: Callable[[int | None, Exception], str | None],
+) -> AsyncIterator[Any]:
+    """Iterate a response stream, naming the adapter in iteration failures.
+
+    ``Cancelled`` is a :class:`BaseException`, not an :class:`Exception`, so a
+    cancelled turn passes through instead of turning into a provider error.
+    """
+    try:
+        async for item in stream:
+            yield item
+    except Exception as exc:
+        raise_provider_error(label, exc, reason_of=reason_of)
 
 
 class FacadePlugin(Plugin):

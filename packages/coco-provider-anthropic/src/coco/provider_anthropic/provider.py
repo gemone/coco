@@ -10,29 +10,26 @@ network.
 """
 
 import contextlib
-import importlib.metadata
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from typing import Any, Never
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
-import anyio
 lazy import anthropic
 from coco.api.context import Context
-from coco.api.errors import (
-    AUTH,
-    BILLING,
-    CONTEXT_OVERFLOW,
-    RATE_LIMITED,
-    SERVER,
-    ProviderError,
-)
+from coco.api.errors import CONTEXT_OVERFLOW, RATE_LIMITED, ProviderError
 from coco.api.models import Message
 from coco.api.provider import (
     CACHE_RESERVED_PARAMS,
+    NO_CREDENTIAL,
+    USER_AGENT,
     DeltaSink,
     FacadePlugin,
     FailureInjector,
     Model,
     ModelSpec,
+    close_stream,
+    iterate_stream,
+    raise_provider_error,
+    status_reason,
 )
 from coco.api.tools import Tool
 
@@ -64,38 +61,11 @@ _RESERVED_PARAMS = frozenset(
     }
 )
 
-#: The SDK requires a key, but a local endpoint speaks no auth.
-_NO_CREDENTIAL = "not-needed"
-
-
-def _version() -> str:
-    """The coco distribution's version, for the user agent; ``"0"`` if missing."""
-    try:
-        return importlib.metadata.version("coco")
-    except importlib.metadata.PackageNotFoundError:
-        return "0"
-
-
-_USER_AGENT = f"coco/{_version()}"
-
-
-def _status_of(exc: Exception) -> int | None:
-    """The HTTP status the SDK carried, when it carried one."""
-    code = getattr(exc, "status_code", None)
-    return code if isinstance(code, int) else None
-
-
 def _reason_of(status: int | None, exc: Exception) -> str | None:
     """The normalized failure category. Status first; a gateway that spells a
     signal in the message without a status still yields one."""
-    if status == 429:
-        return RATE_LIMITED
-    if status == 402:
-        return BILLING
-    if status in (401, 403):
-        return AUTH
-    if status is not None and status >= 500:
-        return SERVER
+    if reason := status_reason(status):
+        return reason
     code, message = _error_fields(exc)
     text = f"{message} {exc!s}".lower()
     if code.lower() in _OVERFLOW_CODES or any(marker in text for marker in _OVERFLOW_MARKERS):
@@ -148,33 +118,6 @@ def _error_fields(exc: Exception) -> tuple[str, str]:
     return str(code), ""
 
 
-def _raise(label: str, exc: Exception) -> Never:
-    """Wrap one SDK failure with its status and normalized reason, the SDK
-    exception chained."""
-    status = _status_of(exc)
-    raise ProviderError(f"{label}: {exc}", status=status, reason=_reason_of(status, exc)) from exc
-
-
-async def _close(stream: Any) -> None:
-    """Close a response stream, shielded from the cancellation it may face."""
-    with anyio.CancelScope(shield=True):
-        with contextlib.suppress(Exception):
-            await stream.close()
-
-
-async def _chunks(stream: Any, label: str) -> AsyncIterator[Any]:
-    """Iterate a response stream, naming the adapter in iteration failures.
-
-    ``Cancelled`` is a :class:`BaseException`, not an :class:`Exception`, so a
-    cancelled turn passes through instead of turning into a provider error.
-    """
-    try:
-        async for item in stream:
-            yield item
-    except Exception as exc:
-        _raise(label, exc)
-
-
 class AnthropicModel(FacadePlugin, Model):
     """Provides ``Model`` as ``"anthropic"``: the Messages API.
 
@@ -217,7 +160,7 @@ class AnthropicModel(FacadePlugin, Model):
     def _key(self, spec: ModelSpec) -> str:
         """The credential the spec names; a keyless endpoint gets a placeholder."""
         if not spec.secret:
-            return _NO_CREDENTIAL
+            return NO_CREDENTIAL
         assert self._secret is not None
         key = self._secret(spec.secret)
         if key is None:
@@ -244,7 +187,7 @@ class AnthropicModel(FacadePlugin, Model):
             client = anthropic.AsyncAnthropic(
                 base_url=cache_key[0],
                 api_key=key,
-                default_headers={"User-Agent": _USER_AGENT, **spec.headers},
+                default_headers={"User-Agent": USER_AGENT, **spec.headers},
             )
             self._clients[cache_key] = client
         return client
@@ -288,12 +231,12 @@ class AnthropicModel(FacadePlugin, Model):
             try:
                 response = await client.messages.create(**kwargs)
             except Exception as exc:
-                _raise(self._label, exc)
+                raise_provider_error(self._label, exc, reason_of=_reason_of)
             return from_messages_response(response.model_dump())
         try:
             stream = await client.messages.create(**kwargs, stream=True)
         except Exception as exc:
-            _raise(self._label, exc)
+            raise_provider_error(self._label, exc, reason_of=_reason_of)
         return await self._consume(stream, MessagesStreamAccumulator(), on_delta)
 
     async def _consume(self, stream: Any, accumulator: Any, on_delta: DeltaSink) -> Message:
@@ -305,9 +248,9 @@ class AnthropicModel(FacadePlugin, Model):
         become ``ProviderError``.
         """
         try:
-            async for event in _chunks(stream, self._label):
+            async for event in iterate_stream(stream, self._label, reason_of=_reason_of):
                 for delta in accumulator.feed(event.model_dump()):
                     on_delta(delta)
         finally:
-            await _close(stream)
+            await close_stream(stream)
         return accumulator.message()
