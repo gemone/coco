@@ -64,8 +64,9 @@ packages/
                 module a plugin may import
   coco/         core, runtime, the CLI, the bundled default profile
   coco-agent/   plugin: agent loop, shared front kernel, chat front (TUI / line mode), chat command
-  coco-tools/   plugin: read_file / write_file / edit_file / run_command /
-                task / glob / grep, plus the web tools (web_fetch / web_search)
+  coco-tools/   plugin: read_file / read_document / write_file / edit_file /
+                run_command / task / glob / grep / shell_help, plus the web
+                tools (web_fetch / web_search)
   coco-provider-openai/     plugin: Chat Completions + Responses adapters
   coco-provider-anthropic/  plugin: Messages adapter
   coco-instruction/         plugin: the guidance files (AGENTS.md / CLAUDE.md, the

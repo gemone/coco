@@ -936,6 +936,7 @@ async def test_the_agent_profile_aggregates_its_tools_through_the_hook(coco_home
         "edit_file",
         "glob",
         "grep",
+        "read_document",
         "read_file",
         "run_command",
         "shell_help",

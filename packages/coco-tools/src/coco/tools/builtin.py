@@ -66,6 +66,7 @@ from coco.api.shells import (
     work_dir,
     working_root,
 )
+from coco.tools.document import ReadDocument
 from coco.tools.ignore import walk_files
 from coco.tools.resources import TaskController
 from coco.tools.shell_help import ShellHelp
@@ -3180,6 +3181,9 @@ class Grep:
 #: only the lines whose tool is in the effective toolset.
 _TOOL_GUIDANCE: Mapping[str, str] = {
     "read_file": "Use read_file to inspect files instead of cat/head/tail in run_command.",
+    "read_document": (
+        "Use read_document to read a PDF's text layer; read_file refuses binary documents."
+    ),
     "glob": "Use glob to find files and list directories instead of ls/find in run_command.",
     "grep": "Use grep to search file contents instead of grep/rg in run_command.",
     "write_file": (
@@ -3348,6 +3352,7 @@ class CodingTools(ToolPlugin):
         fetch = WebFetchTool()
         built: tuple[Tool, ...] = (
             read,
+            ReadDocument(root=root),
             WriteFile(notify=self._after_write, root=root),
             EditFile(notify=self._after_write, root=root),
             RunCommand(

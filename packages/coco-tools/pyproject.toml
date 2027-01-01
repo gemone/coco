@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+doc = ["pypdf>=5"]
 render = ["playwright>=1.49"]
 
 [project.entry-points."coco.plugins"]
