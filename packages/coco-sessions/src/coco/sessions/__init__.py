@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -542,17 +543,45 @@ def _fold(path: Path, *, resolve_assets: bool = False) -> _Fold:
     )
 
 
+def _private_dir(path: Path) -> None:
+    """Create the store directory and tighten it best-effort to 0700.
+
+    ``mkdir``'s mode is masked by the umask and applies only to a newly created
+    leaf, so the chmod is what guarantees the store is not listable by other
+    local users -- the core's grant and a pre-existing directory arrive wider."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        if stat.S_IMODE(path.stat().st_mode) & 0o077:
+            path.chmod(0o700)
+
+
+def _open_private(path: Path, flags: int) -> int:
+    """Open ``path`` at mode 0600 and tighten a pre-existing wider file
+    best-effort, without failing the open. Callers always close the fd."""
+    fd = os.open(path, flags, 0o600)
+    if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+        with contextlib.suppress(OSError):
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:
+                path.chmod(0o600)
+    return fd
+
+
 def _append(path: Path, line: dict[str, Any]) -> None:
     """One line, one write, appended. The directory appears on demand; a torn
     tail from a crashed append is newline-terminated first, so the fresh line
-    never concatenates onto a torn one."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    never concatenates onto a torn one. Sessions carry conversation content, so
+    the file is private: created 0600 regardless of the umask, and an existing
+    wider file is tightened best-effort."""
+    _private_dir(path.parent)
     torn = b""
     if path.exists() and path.stat().st_size > 0:
         with path.open("rb") as fh:
             fh.seek(-1, os.SEEK_END)
             torn = b"\n" if fh.read(1) != b"\n" else b""
-    with path.open("ab") as fh:
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    with os.fdopen(_open_private(path, flags), "ab") as fh:
         fh.write(torn + json.dumps(line, ensure_ascii=False).encode() + b"\n")
 
 
@@ -669,10 +698,11 @@ class SessionStore(Plugin):
             self._notify_resources()
             return
         session.id = self._new_id()
-        # The begin line is written exclusively ("xb"): two processes racing
-        # one id cannot both create the file, so the loop regenerates a fresh
-        # id instead of silently sharing the name.
-        self._dir.mkdir(parents=True, exist_ok=True)
+        # The begin line is created exclusively (O_CREAT | O_EXCL): two
+        # processes racing one id cannot both create the file, so the loop
+        # regenerates a fresh id instead of silently sharing the name. The
+        # file is private (0600) regardless of the umask.
+        _private_dir(self._dir)
         while True:
             path = self._dir / f"{session.id}.jsonl"
             line = {
@@ -684,12 +714,14 @@ class SessionStore(Plugin):
                 "cwd": session.cwd,
                 "model": session.model,
             }
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
             try:
-                with path.open("xb") as fh:
-                    fh.write(json.dumps(line, ensure_ascii=False).encode() + b"\n")
+                fd = os.open(path, flags, 0o600)
             except FileExistsError:
                 session.id = self._new_id()
                 continue
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(json.dumps(line, ensure_ascii=False).encode() + b"\n")
             break
         self._live_map[session.id] = _Live(messages=0, lines=1)
         self._anchors[session.id] = self._signature(path)
