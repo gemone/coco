@@ -186,9 +186,11 @@ the core never imports.
   `agent.command.invoke`, `agent.turn.cancel`) are translated by the shared
   front into the driver's existing input/cancel channel, so the drive stays
   mode-agnostic. Approvals are `Approval` resources: pending ones project a
-  `bar` view in the TUI manifest whose `approve`/`refuse`/`always` actions
-  (`y`/`n`/`a` by default) become intents; line mode provides a refusing
-  internal approval seat.
+  `bar` view in the TUI manifest whose `approve`/`deny`/`always` actions
+  (`y`/`n`/`a` by default) become intents; `N` opens the `deny` action's
+  form so the refusal carries an optional `note`, which the loop appends to
+  the `(denied by operator)` tool result as `(denied by operator: <note>)`.
+  Line mode provides a refusing internal approval seat.
 - Selection is explicit. `coco agent` and `coco chat` inject every installed `Model` adapter
   the profile does not already list, so one session can switch across
   configured providers without restarting the assembly. With nothing

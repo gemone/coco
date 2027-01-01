@@ -1456,6 +1456,82 @@ async def test_approval_resource_waits_for_action_and_records_decision(homes):
         assert not unknown.ok and "unknown action" in unknown.error
 
 
+async def test_approval_deny_action_passes_its_note_to_the_loop(homes):
+    """A ``deny`` with a ``note`` argument reaches the loop's tool result; a
+    bare ``deny`` keeps the fixed ``(denied by operator)`` text."""
+    plan, app = await _agent_assembly(("tools-stub", WriteThings))
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        loop = ctx.select(__import__("coco.agent.capabilities", fromlist=["Loop"]).Loop)
+        session = Session(id="s4")
+        session.append(Message.human("write"))
+        await ctx.set_resource_session(session.id)
+        calls = (
+            ToolCall(id="n1", name="write_file", arguments='{"path": "c.py"}'),
+            ToolCall(id="n2", name="write_file", arguments='{"path": "d.py"}'),
+        )
+        model = ScriptedModel(
+            [
+                _assistant_with_usage("", 4, 1, calls),
+                _assistant_with_usage("done", 8, 2),
+            ]
+        )
+
+        async def drive_turn() -> None:
+            await loop.run_turn(
+                ctx, session, model=model, spec=ModelSpec(id="fake-model")
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive_turn)
+            decided: set[str] = set()
+            while len(decided) < 2:
+                items = ctx.resources.list("agent-loop/Approval", session.id)[0]
+                pending = [
+                    item
+                    for item in items
+                    if item.status["decision"] == "pending"
+                    and item.metadata.name not in decided
+                ]
+                if not pending:
+                    await anyio.sleep(0.01)
+                    continue
+                item = pending[0]
+                decided.add(item.metadata.name)
+                args = (
+                    {"note": "use the read_file tool"}
+                    if item.spec["call"] == "n1"
+                    else {}
+                )
+                reply = await ctx.apply_resource_intent(
+                    ResourceIntent(
+                        op="action",
+                        kind="agent-loop/Approval",
+                        namespace=session.id,
+                        name=item.metadata.name,
+                        action="deny",
+                        args=args,
+                    )
+                )
+                assert reply.ok
+            await wait_until(
+                lambda: any(
+                    item.status["state"] == "done"
+                    for item in ctx.resources.list("agent-loop/Turn", session.id)[0]
+                )
+            )
+        await bus.drain()
+
+    results = {
+        message.tool_call_id: message.content
+        for message in session.messages
+        if message.role == "tool"
+    }
+    assert results["n1"] == "(denied by operator: use the read_file tool)"
+    assert results["n2"] == "(denied by operator)"
+
+
 async def test_turn_cancel_marks_a_running_resource_stopped(homes):
     plan, app = await _agent_assembly()
     bus = EventBus()

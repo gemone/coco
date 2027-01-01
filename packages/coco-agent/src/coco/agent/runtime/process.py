@@ -201,12 +201,15 @@ class ProcessRuntimePort:
     def cancel(self) -> None:
         self._host._send_frame("cancel", runtime=self._ref.runtime)
 
-    async def answer(self, request_id: str, decision: ApprovalDecision) -> None:
+    async def answer(
+        self, request_id: str, decision: ApprovalDecision, note: str = ""
+    ) -> None:
         self._host._send_frame(
             "answer",
             runtime=self._ref.runtime,
             request_id=request_id,
             decision=decision,
+            note=note,
         )
 
     async def stop_task(self, task_id: str) -> None:

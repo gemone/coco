@@ -114,12 +114,14 @@ class LocalRuntimePort:
     def cancel(self) -> None:
         self._bridge.cancel()
 
-    async def answer(self, request_id: str, decision: ApprovalDecision) -> None:
+    async def answer(
+        self, request_id: str, decision: ApprovalDecision, note: str = ""
+    ) -> None:
         del request_id  # one pending approval per runtime today
         if decision == "always":
             self._bridge.always()
         else:
-            self._bridge.answer(decision == "allow")
+            self._bridge.answer(decision == "allow", note if decision == "deny" else "")
 
     async def stop_task(self, task_id: str) -> None:
         plugin = self._plugin

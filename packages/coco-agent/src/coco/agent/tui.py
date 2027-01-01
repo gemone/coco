@@ -1169,7 +1169,7 @@ class ChatApp(App[None]):
         """The approval action an editor key would trigger, or None."""
         if self._overlay is not None or not self._approval_pending():
             return None
-        for action in ("approve", "refuse", "always"):
+        for action in ("approve", "refuse", "refuse_note", "always"):
             if self._action_keys.get(action) == key:
                 return action
         return None
@@ -1178,7 +1178,7 @@ class ChatApp(App[None]):
         """Gate key actions that only apply while their surface owns the floor."""
         overlay_open = self._overlay is not None
         component = self._overlay.view.component if self._overlay is not None else ""
-        if action in ("approve", "refuse", "always"):
+        if action in ("approve", "refuse", "refuse_note", "always"):
             return self._approval_pending() and not overlay_open
         completion = self._completion_active()
         if action in ("command_up", "command_down"):
@@ -2156,6 +2156,19 @@ class ChatApp(App[None]):
 
     def action_refuse(self) -> None:
         self._submit_bar_key("refuse")
+
+    def action_refuse_note(self) -> None:
+        """The note-taking refusal: open the deny form for the pending bar."""
+        for item in self._kernel.views(runtime=self._runtime, surface="bar"):
+            for action in item.data.get("actions", ()):
+                if isinstance(action, Mapping) and action.get("key") == "refuse":
+                    self.open_action_form(
+                        kind=item.kind,
+                        action=str(action.get("name", "")),
+                        namespace=item.namespace,
+                        name=item.name,
+                    )
+                    return
 
     def action_always(self) -> None:
         self._submit_bar_key("always")

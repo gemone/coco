@@ -43,6 +43,7 @@ from coco.api.errors import (
     DiscoveryError,
     ProviderError,
 )
+from coco.api.front import ApprovalReply
 from coco.api.hooks import (
     PLUGGY_PROJECT,
     CommandRuleSpec,
@@ -3139,20 +3140,24 @@ class CommandTools(ToolPlugin):
 
 
 class StubSeat(FacadePlugin, ApprovalSeat):
-    """Provides ``ApprovalSeat``: records every ask; ``answer`` decides, and
-    ``raises`` lets a test interrupt the turn mid-approval."""
+    """Provides ``ApprovalSeat``: records every ask; ``answer`` decides,
+    ``note`` rides a denial, and ``raises`` lets a test interrupt the turn
+    mid-approval."""
 
     provides = ((ApprovalSeat, "stub"),)
 
     answer: ClassVar[bool] = True
+    note: ClassVar[str] = ""
     raises: ClassVar[bool] = False
     asked: ClassVar[list[tuple[str, str]]] = []
 
-    async def ask(self, tool: str, preview: str) -> bool:
+    async def ask(self, tool: str, preview: str) -> ApprovalReply:
         StubSeat.asked.append((tool, preview))
         if StubSeat.raises:
             raise ProviderError("the UI died mid-approval")
-        return StubSeat.answer
+        if not StubSeat.answer:
+            return ApprovalReply("deny", StubSeat.note)
+        return ApprovalReply("allow")
 
 
 class HandoffATool(ThingTool):
@@ -3292,6 +3297,7 @@ async def scripted_turn(
     plugin_config: Mapping[str, Any] | None = None,
     gate: bool = False,
     gate_answer: bool = True,
+    gate_note: str = "",
     gate_raises: bool = False,
     tool_raises: type[BaseException] | None = None,
     tool_plugin: type[ToolPlugin] = ThingTools,
@@ -3335,6 +3341,7 @@ async def scripted_turn(
     ThingTool.raises = tool_raises
     StubSeat.asked = []
     StubSeat.answer = gate_answer
+    StubSeat.note = gate_note
     StubSeat.raises = gate_raises
     events: list[Event] = []
 
@@ -4446,6 +4453,34 @@ async def test_an_ask_policy_reports_a_refusal_from_the_gate():
         {"call": "t1", "text": "approval required: read_thing"},
         {"call": "t1", "text": "(denied by operator)"},
     ], "the gate path leaves a consultation line and a denial line"
+
+
+async def test_an_ask_policy_refusal_with_a_note_reaches_the_model():
+    """The operator's note on a denial rides the tool result the model reads
+    next, inside the same ``(denied`` refusal wrapper."""
+    outcome = await scripted_turn(
+        Message.agent("", tool_calls=(ToolCall(id="t1", name="read_thing", arguments='{"x": 1}'),)),
+        Message.agent("done"),
+        loop_config={"permissions": {"read_thing": "ask"}},
+        gate=True,
+        gate_answer=False,
+        gate_note="use the read_file tool",
+    )
+
+    assert StubSeat.asked == [("read_thing", "read_thing · x=1")]
+    assert ThingTool.ran_with == []
+    assert outcome.session.messages[2].content == (
+        "(denied by operator: use the read_file tool)"
+    )
+    assert ScriptedModel.messages_seen[1][-1].content == (
+        "(denied by operator: use the read_file tool)"
+    )
+    assert outcome.session.messages[-1].content == "done"
+    reviews = [e for e in outcome.events if e.kind is EventKind.REVIEW]
+    assert [e.detail for e in reviews] == [
+        {"call": "t1", "text": "approval required: read_thing"},
+        {"call": "t1", "text": "(denied by operator: use the read_file tool)"},
+    ]
 
 
 async def test_a_builtin_allow_rule_runs_the_command_without_review_or_gate(monkeypatch: pytest.MonkeyPatch):

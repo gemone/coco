@@ -34,6 +34,7 @@ from coco.agent.front import (
 from coco.api import PromptHistory
 from coco.api.context import Context
 from coco.api.errors import CocoError, ResourceCursorExpired
+from coco.api.front import ApprovalReply
 from coco.api.models import Event, EventKind
 from coco.api.resources import ResourceEvent
 
@@ -245,10 +246,10 @@ class ChatUI(FrontHost):
         with contextlib.suppress(RuntimeError):  # the app is leaving; drop it
             self._app.call_from_thread(method, *args)
 
-    async def ask(self, tool: str, preview: str) -> bool:
+    async def ask(self, tool: str, preview: str) -> ApprovalReply:
         """Line mode has no approval surface: an ask-policy call refuses."""
         del tool, preview
-        return False
+        return ApprovalReply("deny")
 
     async def _on_event(self, event: Event) -> None:
         """Deliver the turn's flow to whichever front is attached: streamed

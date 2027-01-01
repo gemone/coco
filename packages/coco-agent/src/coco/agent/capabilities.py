@@ -16,6 +16,7 @@ headless assemblies; interactive resource fronts decide approvals through the
 from typing import Protocol
 
 from coco.api.context import Context
+from coco.api.front import ApprovalReply
 from coco.api.models import Session
 from coco.api.provider import Model, ModelSpec
 from coco.api.tools import Tool
@@ -106,7 +107,8 @@ class ApprovalSeat(Protocol):
 
     Interactive resource fronts answer through the ``Approval`` resource's
     status and actions; a non-resource front (or a test double) provides this
-    seat instead.
+    seat instead. The reply carries the decision and, on a denial, the
+    operator's optional note.
     """
 
-    async def ask(self, tool: str, preview: str) -> bool: ...
+    async def ask(self, tool: str, preview: str) -> ApprovalReply: ...

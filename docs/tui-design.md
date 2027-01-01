@@ -74,7 +74,7 @@ Status: 已实现
 - **动作表单**：有输入 schema 的动作先打开 `FrontKernel.action_form` 生成的通用表单；无输入则直接提交动作。取消回合在存在活动 `Turn` 资源时提交 `Turn.cancel` 动作，否则回退到输入通道取消。
 - **回执处理**：`show_intent_reply` 收到 `IntentReply`；失败时把错误留在表单并重渲染，保留草稿；成功时清理表单，领域结果（如 `CommandResult`）的文本由 TUI 呈现为记录或通知行。
 - **名单与翻页**：浮层 `list` 的搜索文本、选中行与过滤由 TUI 本地状态保存；`open_kind_surface` 按 kind 提示打开首个 `overlay` 视图。
-- **审批**：`Approval` 资源在 `status.decision = pending` 时由清单投影出 `bar` 视图独占决定与动作提示，不再投影 inbox 卡片；`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 查找挂起 bar 视图里同 `key` 的动作并提交意图。
+- **审批**：`Approval` 资源在 `status.decision = pending` 时由清单投影出 `bar` 视图独占决定与动作提示，不再投影 inbox 卡片；`y` / `n` / `a` 经键位动作 `approve` / `refuse` / `always` 查找挂起 bar 视图里同 `key` 的动作并提交意图。`deny` 动作声明可选的 `note` 输入，`N`（键位动作 `refuse_note`）打开该动作的表单，提交 `deny` 时带上输入的 `note`；`n` 仍直接提交不带参数的 `deny`。循环把非空 `note` 写进工具结果 `(denied by operator: <note>)`，空 `note` 保持 `(denied by operator)`。
 
 ## 对话块与流式输出
 
@@ -122,6 +122,7 @@ Status: 已实现
 | `ctrl+t` | 展开或收起思考块正文（键位动作 `toggle_detail`） |
 | `escape` | 关闭当前 overlay 列表或表单（键位动作 `close_commands`） |
 | `y` / `n` / `a` | 审批栏挂起时提交 `allow` / `deny` / `always` 动作 |
+| `N` | 审批栏挂起时打开 `deny` 动作的表单，填写备注后提交带 `note` 的 `deny`（键位动作 `refuse_note`） |
 | `ctrl+p` / `ctrl+n` | 输入历史上一条 / 下一条 |
 | 键位动作 `quit` | 默认不绑键；可在 `keymap.yaml` 绑定 |
 

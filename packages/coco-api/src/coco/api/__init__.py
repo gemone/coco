@@ -85,6 +85,7 @@ from coco.api.hooks import (
 from coco.api.front import (
     APPROVAL_RESOLVED_EVENT,
     ApprovalDecision,
+    ApprovalReply,
     ApprovalRequest,
     DefinitionFrame,
     FrontEvent,
@@ -178,6 +179,7 @@ __all__ = [
     "ActionSpec",
     "AppConfig",
     "ApprovalDecision",
+    "ApprovalReply",
     "ApprovalRequest",
     "AssemblyRequest",
     "BackgroundTasks",

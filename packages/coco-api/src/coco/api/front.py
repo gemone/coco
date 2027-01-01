@@ -44,6 +44,18 @@ APPROVAL_RESOLVED_EVENT = "runtime.approval_resolved"
 
 
 @dataclass(frozen=True, slots=True)
+class ApprovalReply:
+    """One resolved approval: the decision and the operator's optional note.
+
+    The note is free text the operator attaches to a denial, empty when none
+    was given. Decisions other than ``deny`` carry no note.
+    """
+
+    decision: ApprovalDecision
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeRef:
     """Identity of one live runtime."""
 
@@ -167,7 +179,9 @@ class RuntimePort(Protocol):
 
     def cancel(self) -> None: ...
 
-    async def answer(self, request_id: str, decision: ApprovalDecision) -> None: ...
+    async def answer(
+        self, request_id: str, decision: ApprovalDecision, note: str = ""
+    ) -> None: ...
 
     async def stop_task(self, task_id: str) -> None: ...
 
@@ -248,7 +262,7 @@ class FrontPort(Protocol):
 
     def event(self, update: FrontEvent) -> None: ...
 
-    async def ask(self, request: ApprovalRequest) -> ApprovalDecision: ...
+    async def ask(self, request: ApprovalRequest) -> ApprovalReply: ...
 
     def report(self, runtime: RuntimeId, text: str) -> None: ...
 
