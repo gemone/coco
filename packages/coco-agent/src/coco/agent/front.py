@@ -71,17 +71,6 @@ def session_list(infos: Sequence[Any]) -> str:
     )
 
 
-def _view_arguments(args: str) -> dict[str, Any]:
-    """The call's arguments as the view hook receives them."""
-    import json
-
-    try:
-        parsed = json.loads(args)
-    except ValueError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 @dataclass(frozen=True, slots=True)
 class Front:
     """What the front knows before the app starts.
@@ -98,18 +87,13 @@ class Front:
     context_window: int | None = None
 
 
-def event_actions(
-    event: Event,
-    resolve_view: Callable[[Mapping[str, str]], Any] | None = None,
-) -> list[tuple[str, tuple[Any, ...]]]:
+def event_actions(event: Event) -> list[tuple[str, tuple[Any, ...]]]:
     """The view calls one drive event turns into, in order.
 
     Conversation events keep their existing channel; tool rows are driven by
     projected ``ToolCall`` resources, so the tool events only notify the
-    transcript rail. ``resolve_view`` is accepted for compatibility and is no
-    longer consulted.
+    transcript rail.
     """
-    del resolve_view
     detail = event.detail or {}
     tool_line = event.kind in (EventKind.TOOL_STARTED, EventKind.TOOL_FINISHED)
     if event.kind is EventKind.TURN_STARTED:

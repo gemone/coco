@@ -125,8 +125,9 @@ the core never imports.
 - `FrontHost` (`coco.agent.front`) is the shared front kernel: startup snapshot,
   command catalogue, event-to-view dispatch, resource intent server and
   `Bridge` handoff. It provides the `ResourceFront` marker on behalf of
-  whichever front is attached; `coco.agent.uiconfig` loads the shared
-  `status.yaml` and `keymap.yaml` root/`fronts.<id>` overrides.
+  whichever front is attached; `coco.agent.keymap` reads the keymap (defaults
+  plus `keymap.yaml` root/`fronts.<id>` overrides), and `coco.agent.statusbar`
+  reads the shared `status.yaml` layout.
 - `ChatUI` is the resource front: on a tty it runs a Textual app on its own
   thread. `ChatApp.compose` lays out a `VerticalScroll` transcript (`Static`
   blocks), the `#surfaces` static area for the TUI manifest's `bar` / `toast` /
