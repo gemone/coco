@@ -7,7 +7,6 @@ from collections.abc import Mapping
 import pytest
 from rich.text import Text
 
-from coco.agent import present
 from coco.agent.front_kernel import action_hint
 from coco.agent.presentation import ProjectedView
 from coco.agent.tui_render import (
@@ -69,32 +68,6 @@ def test_action_hint_uses_keymap_chord_and_avoids_double_hint():
     assert action_hint(action, {"approve": "y"}) == "allow (y)"
     assert action_hint(action, {}) == "allow"
     assert action_hint({"label": "allow (y)", "key": "approve"}, {"approve": "y"}) == "allow (y)"
-
-
-def test_ui_metadata_action_label_still_accepts_generic_actions():
-    assert present.action_label({"label": "allow", "key": "approve"}, {"approve": "y"}) == "allow (y)"
-    assert present.action_label({"label": "go"}, {"approve": "y"}) == "go"
-
-
-def test_file_change_ignores_auto_review_refusal_wrappers():
-    for result in (
-        "(auto-review denied: too dangerous)",
-        "(auto-review escalated: write_file needs approval and no UI is attached)",
-        "(auto-review unavailable: boom)",
-        "(denied: write_file)",
-    ):
-        detail = {"tool": "write_file", "args": '{"path": "f.txt"}', "result": f"{result}\n+hello"}
-        assert present.file_change(detail) is None
-    assert (
-        present.file_change(
-            {
-                "tool": "write_file",
-                "args": '{"path": "f.txt"}',
-                "result": "created f.txt (1 lines, 5 bytes)\n+hello",
-            }
-        )
-        is not None
-    )
 
 
 def test_list_rows_filter_locally_and_mark_current():

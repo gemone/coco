@@ -152,9 +152,10 @@ packages/
       presentation.py       # UI 侧清单模型、共享视图/动作表与本地投影辅助（绑定、格式、条件）
       tui_presentation.py   # TUI 呈现清单：共享表加 TUI 专属视图（ToolCall inspector）
       front_kernel.py       # UI 侧资源内核 FrontKernel：按 runtime 保存定义/list-watch，用所持清单本地投影、跨 runtime 聚合、动作表单与意图构造
-      present.py            # 共享纯函数：封闭格式值渲染、字符数/耗时格式化、文件改动解析、动作标签与快捷键提示
+      present.py            # 共享纯函数：封闭格式值渲染（format_value）
       tui_render.py         # TUI 通用呈现渲染器：surface/component → Rich/Textual、封闭格式与正文格式渲染
-      uiconfig.py           # 共享 UI 配置：status.yaml、keymap.yaml 根级与 fronts 覆盖
+      keymap.py             # 终端前端键位表：默认绑定与 keymap.yaml 根级、fronts.<id> 覆盖的读取
+      statusbar.py          # 状态栏段布局：默认值与 status.yaml 的读取
       runtime/              # 本地/进程运行时宿主、RuntimeFrontHost、daemon 与 stdio wire 协议（字段级定义、资源快照/事件、意图与领域结果编解码）
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
@@ -318,7 +319,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 | 全局 | `<config>/config.yaml` |
 | 项目 | `.coco/config.yaml`（相对工作树，随仓库走） |
 
-`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`keymap.yaml`、`status.yaml` 与 `profiles/*.yaml`，随 `COCO_CONFIG_HOME` 搬迁；`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖，`COCO_CONFIG_HOME` 显式设置时与之同目录）。`keymap.yaml` 与 `status.yaml` 是前端共享 UI 配置（经 `coco.agent.uiconfig` 读取，不属于插件配置节）；其余 `config.yaml` 及插件节遵守下方声明式配置规则。
+`<config>` 由 `core/paths.py` 解析：Unix 走 XDG 规范（尊重 `XDG_CONFIG_HOME`），macOS 与 Windows 走各自的平台目录。用户侧目录可由 `COCO_CONFIG_HOME` 覆盖，测试与容器据此搬迁而不碰 `$HOME`；项目配置不受影响，它始终相对工作树。`<config>` 下另有 `credentials.yaml`、`keymap.yaml`、`status.yaml` 与 `profiles/*.yaml`，随 `COCO_CONFIG_HOME` 搬迁；`state.yaml` 在状态目录（Unix 为 `~/.local/state/coco/`，`COCO_STATE_HOME` 可覆盖，`COCO_CONFIG_HOME` 显式设置时与之同目录）。`keymap.yaml` 与 `status.yaml` 是前端共享 UI 配置（经 `coco.agent.keymap` 与 `coco.agent.statusbar` 读取，不属于插件配置节）；其余 `config.yaml` 及插件节遵守下方声明式配置规则。
 
 核心的节各自对应一个 `msgspec.Struct`，合并后一次性 `msgspec.convert`：错误带字段路径，一次报完；声明过的插件节在求解末步过各自的声明，见「声明式配置」。结构一律 `frozen=True`，配置因此天然是只读快照。
 

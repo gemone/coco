@@ -1,10 +1,8 @@
-"""Shared UI configuration: keymap overrides, status layout and status views."""
+"""Shared UI configuration: keymap overrides."""
 
 from __future__ import annotations
 
-from coco.agent import keymap, uiconfig
-from coco.agent.front_kernel import KernelView
-from coco.agent.presentation import ProjectedView
+from coco.agent import keymap
 from coco.core.paths import keymap_file
 from coco.core.yaml import write_yaml
 
@@ -50,30 +48,3 @@ def test_keymap_fronts_gui_entries_are_ignored(coco_home):
     bindings, problems = keymap.read(front="tui")
     assert problems == ()
     assert ("y", "approve") in pairs(bindings)
-
-
-def _status_view(label: str, value: str, *, order: int = 0) -> KernelView:
-    view = ProjectedView(
-        kind="p/Kind",
-        view=label,
-        surface="status",
-        component="status",
-        namespace="",
-        name=label,
-        title=label,
-        data={
-            "label": label,
-            "value": value,
-            "tone": "neutral",
-            "slot": "segment",
-            "order": order,
-        },
-    )
-    return KernelView(runtime="r1", view=view)
-
-
-def test_status_layout_wrapper_matches_shared_loader(coco_home):
-    write_yaml(coco_home / "status.yaml", {"left": ["model"], "right": ["ctx"]})
-    left, right, problems = uiconfig.status_layout()
-    assert problems == ()
-    assert left == ("model",) and right == ("ctx",)
