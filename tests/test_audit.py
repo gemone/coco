@@ -24,6 +24,8 @@ from coco.agent.loop import (
     _EMPTY_REPLY_MARKER,
     _FINAL_ANSWER_NUDGE,
     _GUARD_NUDGE,
+    _LENGTH_CONTINUE_PROMPT,
+    _LENGTH_LIMIT_MARKER,
     _STRICT_CAPILOGUE_PROMPT,
     _TOOL_RESULT_CHARS,
     _TRUNCATED_NUDGE,
@@ -518,6 +520,59 @@ async def test_a_committed_round_re_arms_the_truncated_retry():
     ]
     finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
     assert finishes and finishes[-1].detail == {"reply": "the answer"}
+
+
+async def test_a_length_cut_reply_is_continued_to_one_assistant_message():
+    """A tool-less reply cut at the output limit is continued inside the
+    turn: the partial text rides the next call as the assistant turn with a
+    call-time-only continuation prompt, the continuation's text is joined
+    onto it, and the joined text lands as the turn's one assistant message.
+    A chain that never stops closes on the length-limit marker once the
+    budget is spent."""
+    partial = "Here is the plan:\n1. step one\n2. step"
+    cut = replace(Message.agent(partial), finish_reason="length")
+    joined = f"{partial} two\n3. step three"
+    outcome = await scripted_turn(cut, Message.agent(" two\n3. step three"))
+
+    assert outcome.failure is None
+    assert len(ScriptedModel.tools_seen) == 2, "one continuation call"
+    assert [m.content for m in outcome.session.messages] == ["hi", joined], (
+        "the joined text lands as one assistant message"
+    )
+    continuation = ScriptedModel.messages_seen[1]
+    assert [m.text for m in continuation] == ["hi", partial, _LENGTH_CONTINUE_PROMPT], (
+        "the partial is the assistant turn; the prompt is call-time only"
+    )
+    corrections = [e.detail for e in outcome.events if e.kind is EventKind.CORRECTION]
+    assert corrections == [
+        {"text": _LENGTH_CONTINUE_PROMPT, "reason": "length_continuation"}
+    ]
+    retries = [e.detail for e in outcome.events if e.kind is EventKind.RETRY]
+    assert retries == [{"reason": "length_continuation", "attempt": "1"}]
+    finishes = [e for e in outcome.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": joined}
+
+    spent = await scripted_turn(
+        replace(Message.agent("part one "), finish_reason="length"),
+        replace(Message.agent("part two "), finish_reason="length"),
+        replace(Message.agent("part three"), finish_reason="length"),
+    )
+
+    assert spent.failure is None
+    assert len(ScriptedModel.tools_seen) == 3, "two continuations, then the marker"
+    marked = f"part one part two part three\n\n{_LENGTH_LIMIT_MARKER}"
+    committed = spent.session.messages[-1]
+    assert committed.role == "assistant" and committed.content == marked, (
+        "the prefix is never silent"
+    )
+    assert committed.finish_reason == "length"
+    finishes = [e for e in spent.events if e.kind is EventKind.TURN_FINISHED]
+    assert finishes and finishes[-1].detail == {"reply": marked, "truncated": True}
+    retries = [e.detail for e in spent.events if e.kind is EventKind.RETRY]
+    assert retries == [
+        {"reason": "length_continuation", "attempt": "1"},
+        {"reason": "length_continuation", "attempt": "2"},
+    ]
 
 
 async def test_a_rate_limited_call_waits_it_out():
