@@ -1021,6 +1021,47 @@ async def test_tui_restart_assistant_removes_the_discarded_live_block(tui_defini
         assert "<tool_call>" not in text
 
 
+async def test_tui_restart_assistant_removes_the_discarded_reasoning(tui_definitions):
+    """A retry drops the discarded attempt's reasoning blocks and export
+    entries too, while a committed reply keeps its reasoning."""
+    app = ChatApp(Bridge(), definitions=tui_definitions)
+    async with app.run_test() as pilot:
+        app.show_reasoning("committed thinking")
+        app.show_delta("kept answer")
+        app.finish_assistant("kept answer")
+
+        app.show_reasoning("refused thinking")
+        app.show_delta("refused body ")
+        app.show_reasoning("refused again")
+        app.restart_assistant()
+
+        app.show_reasoning("reasoning only")
+        app.restart_assistant()
+        await pilot.pause()
+
+        reasoning = [
+            entry["text"]
+            for entry in app._export_entries
+            if entry["role"] == "reasoning"
+        ]
+        assert reasoning == ["committed thinking"]
+        assert app._reasoning_entries[-1]["text"] == "committed thinking"
+        app.action_toggle_detail()
+        await pilot.pause()
+        text = plain_text(app.query_one("#transcript", Static).content, width=200)
+        assert "committed thinking" in text
+        assert "refused" not in text
+        assert "reasoning only" not in text
+
+        app.show_reasoning("retry thinking")
+        app.show_delta("retry answer")
+        app.finish_assistant("retry answer")
+        assert [entry["text"] for entry in app._export_entries if entry["role"] == "reasoning"] == [
+            "committed thinking",
+            "retry thinking",
+        ]
+
+
 def _dispatch(app: ChatApp, event: Event) -> None:
     """Deliver one loop event through the shared mapping, as ChatUI does."""
     for name, args in event_actions(event):

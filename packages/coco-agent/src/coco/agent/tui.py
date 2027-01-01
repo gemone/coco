@@ -344,6 +344,9 @@ class ChatApp(App[None]):
         self._live_block: _Block | None = None
         self._reasoning_entry: dict[str, Any] | None = None
         self._reasoning_entries: list[dict[str, Any]] = []
+        # Reasoning entries opened by the current, not yet committed, reply;
+        # a restart drops them along with the live block.
+        self._attempt_reasoning: list[dict[str, Any]] = []
         self._reasoning_expanded = False
         self._inline_views: dict[str, KernelView] = {}
         self._inline_blocks: dict[str, _Block] = {}
@@ -1482,6 +1485,7 @@ class ChatApp(App[None]):
                 "export": self._record("reasoning"),
             }
             self._reasoning_entries.append(self._reasoning_entry)
+            self._attempt_reasoning.append(self._reasoning_entry)
         entry = self._reasoning_entry
         entry["text"] = str(entry["text"]) + text
         export = entry.get("export")
@@ -1534,6 +1538,7 @@ class ChatApp(App[None]):
 
     def finish_assistant(self, reply: str) -> None:
         self._reasoning_entry = None
+        self._attempt_reasoning = []
         live_export = self._live_export
         self._live_export = None
         if live_export is not None:
@@ -1579,6 +1584,22 @@ class ChatApp(App[None]):
         resetting it is the safe boundary.
         """
         self._reasoning_entry = None
+        removed = False
+        for entry in self._attempt_reasoning:
+            block = entry.get("block")
+            if block is not None:
+                for index in range(len(self._transcript_blocks) - 1, -1, -1):
+                    if self._transcript_blocks[index] is block:
+                        del self._transcript_blocks[index]
+                        removed = True
+                        break
+            export = entry.get("export")
+            if isinstance(export, dict):
+                with contextlib.suppress(ValueError):
+                    self._export_entries.remove(export)
+            with contextlib.suppress(ValueError):
+                self._reasoning_entries.remove(entry)
+        self._attempt_reasoning = []
         block, self._live_block = self._live_block, None
         self._live_text = ""
         if self._live_export is not None:
@@ -1589,8 +1610,10 @@ class ChatApp(App[None]):
             for index in range(len(self._transcript_blocks) - 1, -1, -1):
                 if self._transcript_blocks[index] is block:
                     del self._transcript_blocks[index]
-                    self._repaint_transcript()
+                    removed = True
                     break
+        if removed:
+            self._repaint_transcript()
 
     def show_usage(self, detail: Mapping[str, object]) -> None:
         """Usage is displayed from projected resources; event detail is ignored."""
