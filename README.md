@@ -49,7 +49,7 @@ down whatever the plugins registered.
 |:---|:---|
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
-| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning`, `coco-meter` |
+| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning`, `coco-meter`, `coco-sessions`, `coco-history`, `coco-compaction`, `coco-context`, `coco-clock`, `coco-code-agent`, `coco-auto-review`, `coco-work-guard`, `coco-trace`, `coco-monitor` |
 | cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
@@ -81,6 +81,26 @@ packages/
                 and registers the memory into the conversation
   coco-meter/               plugin: a Model facade that counts Message.usage
                 and a read-only meter tool reporting the running tally
+  coco-sessions/            plugin: the session store — every conversation lands on
+                disk as one JSONL turn log, folded back on load
+  coco-history/             plugin: each session's input ring (PromptHistory), keyed
+                on the session lifecycle
+  coco-compaction/          plugin: compaction — a model-written summary stands in
+                for the old turns, the last few kept verbatim
+  coco-context/             plugin: the base system-context fragment (basic
+                instructions plus configured appended text)
+  coco-clock/               plugin: contributes the current local time to every
+                turn's system prompt
+  coco-code-agent/          plugin: the coding persona fragment and the `code`
+                profile that ships it
+  coco-auto-review/         plugin: a model judge reviewing tool calls before the
+                gate
+  coco-work-guard/          plugin: a nudge or a stop when a turn repeats itself or
+                overruns its budget
+  coco-trace/               plugin: records every bus event as one JSONL trace line,
+                kept apart from the session ledger
+  coco-monitor/             plugin: a supervising Model adapter that reviews a
+                give-up reply and hands back a direction
 ```
 
 Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace
