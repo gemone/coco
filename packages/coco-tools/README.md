@@ -1,8 +1,8 @@
 # coco-tools
 
-The built-in coco coding tools: eight tools over the working tree --
-`read_file`, `write_file`, `edit_file`, `run_command`, `task`, `glob`, `grep`,
-`shell_help`.
+The built-in coco coding tools: nine tools over the working tree --
+`read_file`, `read_document`, `write_file`, `edit_file`, `run_command`, `task`,
+`glob`, `grep`, `shell_help`.
 The file tools are the way to read and change files; `run_command` runs
 programs and pipelines. Their schemas describe every parameter, because the
 wire schema is the only account of a parameter the model gets.
@@ -251,6 +251,24 @@ A Brave Search API key switches to the reliable backend, found by precedence:
 environment variable (a legacy lever); the keyless path is best-effort:
 DuckDuckGo Lite first, then Bing's organic results when DuckDuckGo challenges
 the address, and when both refuse the error says what to configure.
+
+## Documents
+
+`read_document(path)` -- a read-only read of a binary document's text layer.
+`read_file` refuses a binary file, so this tool takes PDFs through `pypdf` and
+returns the extracted text, head-clipped at 30000 characters with the shared
+`…(clipped)` marker, followed by a trailing `(N pages, M chars extracted)`
+note. `path` resolves against the working tree like `read_file`; a path that
+resolves outside the tree is refused. A PDF with no text layer (a scanned or
+image-only document) is an error stating that no extractable text was found,
+not an empty success, and any extraction failure is a tool error naming the
+file. A non-PDF file is refused naming the supported formats (PDF only in this
+first cut). The optional `doc` extra adds `pypdf`; without it the error names
+the extra:
+
+```
+uv sync --all-packages --extra doc   # or: uv add 'coco-tools[doc]'
+```
 
 ## JavaScript rendering
 

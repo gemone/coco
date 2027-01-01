@@ -44,6 +44,7 @@ coco-work-guard = { workspace = true }
 dev = [
     "import-linter>=2.15",
     "pyright>=1.1.414",
+    "pypdf>=5",
     "pytest>=9.1.1",
     "ruff>=0.17.0",
     "types-pyyaml>=6.0.12.20261103",
