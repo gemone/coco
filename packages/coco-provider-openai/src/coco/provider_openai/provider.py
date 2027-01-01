@@ -10,28 +10,26 @@ tests pin it without a client or a network.
 """
 
 import contextlib
-import importlib.metadata
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from typing import Any, Never
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
-import anyio
 lazy import openai
 from coco.api.context import Context
-from coco.api.errors import (
-    AUTH,
-    BILLING,
-    RATE_LIMITED,
-    SERVER,
-    ProviderError,
-)
+from coco.api.errors import RATE_LIMITED, ProviderError
 from coco.api.models import Message
 from coco.api.provider import (
     CACHE_RESERVED_PARAMS,
+    NO_CREDENTIAL,
+    USER_AGENT,
     DeltaSink,
     FacadePlugin,
     FailureInjector,
     Model,
     ModelSpec,
+    close_stream,
+    iterate_stream,
+    raise_provider_error,
+    status_reason,
 )
 from coco.api.tools import Tool
 
@@ -71,38 +69,11 @@ _RESERVED_PARAMS = frozenset(
     }
 )
 
-#: The SDK requires a key, but a local endpoint speaks no auth.
-_NO_CREDENTIAL = "not-needed"
-
-
-def _version() -> str:
-    """The coco distribution's version, for the user agent; ``"0"`` if missing."""
-    try:
-        return importlib.metadata.version("coco")
-    except importlib.metadata.PackageNotFoundError:
-        return "0"
-
-
-_USER_AGENT = f"coco/{_version()}"
-
-
-def _status_of(exc: Exception) -> int | None:
-    """The HTTP status the SDK carried, when it carried one."""
-    code = getattr(exc, "status_code", None)
-    return code if isinstance(code, int) else None
-
-
 def _reason_of(status: int | None, exc: Exception) -> str | None:
     """The normalized failure category. Status first; a gateway that spells a
     signal in the message without a status still yields one."""
-    if status == 429:
-        return RATE_LIMITED
-    if status == 402:
-        return BILLING
-    if status in (401, 403):
-        return AUTH
-    if status is not None and status >= 500:
-        return SERVER
+    if reason := status_reason(status):
+        return reason
     body = getattr(exc, "body", None)
     code, message = error_fields(body if isinstance(body, Mapping) else None)
     if not code:
@@ -114,33 +85,6 @@ def _reason_of(status: int | None, exc: Exception) -> str | None:
     if "quota" in text or "rate limit" in text or "rate_limit" in text:
         return RATE_LIMITED
     return None
-
-
-def _raise(label: str, exc: Exception) -> Never:
-    """Wrap one SDK failure with its status and normalized reason, the SDK
-    exception chained."""
-    status = _status_of(exc)
-    raise ProviderError(f"{label}: {exc}", status=status, reason=_reason_of(status, exc)) from exc
-
-
-async def _close(stream: Any) -> None:
-    """Close a response stream, shielded from the cancellation it may face."""
-    with anyio.CancelScope(shield=True):
-        with contextlib.suppress(Exception):
-            await stream.close()
-
-
-async def _chunks(stream: Any, label: str) -> AsyncIterator[Any]:
-    """Iterate a response stream, naming the adapter in iteration failures.
-
-    ``Cancelled`` is a :class:`BaseException`, not an :class:`Exception`, so a
-    cancelled turn passes through instead of turning into a provider error.
-    """
-    try:
-        async for item in stream:
-            yield item
-    except Exception as exc:
-        _raise(label, exc)
 
 
 class _SharedModel(FacadePlugin):
@@ -183,7 +127,7 @@ class _SharedModel(FacadePlugin):
     def _key(self, spec: ModelSpec) -> str:
         """The credential the spec names; a keyless endpoint gets a placeholder."""
         if not spec.secret:
-            return _NO_CREDENTIAL
+            return NO_CREDENTIAL
         assert self._secret is not None
         key = self._secret(spec.secret)
         if key is None:
@@ -210,7 +154,7 @@ class _SharedModel(FacadePlugin):
             client = openai.AsyncOpenAI(
                 base_url=cache_key[0],
                 api_key=key,
-                default_headers={"User-Agent": _USER_AGENT, **spec.headers},
+                default_headers={"User-Agent": USER_AGENT, **spec.headers},
             )
             self._clients[cache_key] = client
         return client
@@ -224,11 +168,11 @@ class _SharedModel(FacadePlugin):
         become ``ProviderError``.
         """
         try:
-            async for item in _chunks(stream, self._label):
+            async for item in iterate_stream(stream, self._label, reason_of=_reason_of):
                 for delta in accumulator.feed(item.model_dump()):
                     on_delta(delta)
         finally:
-            await _close(stream)
+            await close_stream(stream)
         return accumulator.message()
 
     def _request(self, spec: ModelSpec) -> dict[str, Any]:
@@ -286,7 +230,7 @@ class OpenAIModel(_SharedModel):
             try:
                 response = await client.chat.completions.create(**kwargs)
             except Exception as exc:
-                _raise(self._label, exc)
+                raise_provider_error(self._label, exc, reason_of=_reason_of)
             return from_chat_completion(response.model_dump())
         try:
             # ``include_usage`` is the audit's request: the streamed call's
@@ -295,7 +239,7 @@ class OpenAIModel(_SharedModel):
                 **kwargs, stream=True, stream_options={"include_usage": True}
             )
         except Exception as exc:
-            _raise(self._label, exc)
+            raise_provider_error(self._label, exc, reason_of=_reason_of)
         return await self._consume(stream, ChatStreamAccumulator(), on_delta)
 
 
@@ -345,10 +289,10 @@ class OpenAIResponsesModel(_SharedModel):
             try:
                 response = await client.responses.create(**kwargs)
             except Exception as exc:
-                _raise(self._label, exc)
+                raise_provider_error(self._label, exc, reason_of=_reason_of)
             return from_responses_response(response.model_dump())
         try:
             stream = await client.responses.create(**kwargs, stream=True)
         except Exception as exc:
-            _raise(self._label, exc)
+            raise_provider_error(self._label, exc, reason_of=_reason_of)
         return await self._consume(stream, ResponsesStreamAccumulator(), on_delta)
