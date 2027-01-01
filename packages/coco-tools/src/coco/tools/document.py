@@ -26,12 +26,21 @@ _FORMATS: Mapping[str, str] = {".pdf": "PDF"}
 
 
 def _extract(path: Path, shown: str) -> tuple[str, int]:
-    """The document's text and page count, or a tool error naming the file.
+    """The document's text and the pages seen, or a tool error naming the
+    file.
 
     ``pypdf`` is imported here so plugin discovery does not pay its import
     cost; a missing package is an error naming the ``doc`` extra, mirroring
     ``web_fetch``'s render-extra error.
+
+    Extraction stops once the running text passes the output cap: only the
+    clipped head is ever returned, so materializing the rest of a large
+    document's text layer would spend memory and time for nothing and could
+    stall or OOM the turn. The page count the note reports is the pages seen
+    so far, not the document's total.
     """
+    from coco.tools.builtin import _OUTPUT_LIMIT
+
     try:
         from pypdf import PdfReader
     except ImportError as exc:
@@ -41,18 +50,25 @@ def _extract(path: Path, shown: str) -> tuple[str, int]:
         ) from exc
     try:
         reader = PdfReader(path)
-        pages = [page.extract_text() or "" for page in reader.pages]
+        chunks: list[str] = []
+        total = 0
+        for page in reader.pages:
+            chunk = page.extract_text() or ""
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _OUTPUT_LIMIT:
+                break
     except Exception as exc:
         raise ValueError(
             f"read_document: cannot extract text from {shown}: {exc}"
         ) from exc
-    text = "\n".join(pages)
+    text = "\n".join(chunks)
     if not text.strip():
         raise ValueError(
             f"read_document: no extractable text found in {shown} -- the PDF "
             "carries no text layer (a scanned or image-only document)"
         )
-    return text, len(reader.pages)
+    return text, len(chunks)
 
 
 def _render(path: Path, shown: str) -> str:
