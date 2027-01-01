@@ -193,7 +193,8 @@ external profile files and runtime id).  The core resolves profile-driven
 assemblies and host-supplied sources through the same validation and lifecycle.
 
 `coco.api.front` defines the versioned, serializable boundary between UIs and
-runtimes: `RuntimeRef`, `FrontEvent`, `ApprovalRequest`, `FrontSnapshot`
+runtimes: `RuntimeRef`, `FrontEvent`, `ApprovalRequest`, `ApprovalReply`
+(a decision plus an optional denial note), `FrontSnapshot`
 (identity, tasks, context window and field-level `definitions`),
 `RuntimePort`, `RuntimeHost`, `FrontPort`, and protocol frames
 `DefinitionFrame`, `ResourceSnapshotFrame`, `ResourceEventFrame`,

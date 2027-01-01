@@ -789,6 +789,66 @@ async def test_approval_keys_answer_a_pending_bar_but_type_into_the_prompt(tui_d
         assert not [value for kind, value in quiet_bridge._pending if kind == "resource"]
 
 
+async def test_approval_refusal_with_note_opens_a_form_while_n_submits_bare_deny(
+    tui_definitions,
+):
+    """``n`` submits ``deny`` with no arguments; ``N`` opens the deny form and
+    submits it with the typed note."""
+    approval = _def(tui_definitions, "Approval")
+    pending_bar = _resource(
+        approval,
+        "a1",
+        namespace="s1",
+        spec={
+            "session": "s1",
+            "call": "c1",
+            "tool": "write_file",
+            "preview": "write a.py",
+            "facts": {"cwd": "/w", "read_only": False},
+            "question": "write a.py?",
+        },
+        status={"decision": "pending"},
+    )
+    bridge = Bridge()
+    app = ChatApp.configured(keymap.default_bindings())(
+        bridge,
+        definitions=tui_definitions,
+        resources=(pending_bar,),
+        resource_version=1,
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("n")
+        await pilot.pause()
+        pending = [value for kind, value in bridge._pending if kind == "resource"]
+        assert pending and (pending[-1].action, pending[-1].args) == ("deny", {})
+        assert app._overlay is None
+
+    note_bridge = Bridge()
+    noted = ChatApp.configured(keymap.default_bindings())(
+        note_bridge,
+        definitions=tui_definitions,
+        resources=(pending_bar,),
+        resource_version=1,
+    )
+    async with noted.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("N")
+        await pilot.pause()
+        assert noted._overlay is not None
+        assert noted._overlay.view.component == "form"
+        assert noted._form_action == "deny"
+        assert noted._form_target == ("s1", "a1")
+        await _type(pilot, "use the read_file tool")
+        await pilot.press("enter")
+        await pilot.pause()
+        pending = [value for kind, value in note_bridge._pending if kind == "resource"]
+        assert pending and (pending[-1].action, pending[-1].args) == (
+            "deny",
+            {"note": "use the read_file tool"},
+        )
+
+
 async def test_pending_approval_renders_one_surface_with_one_preview_and_hints(
     tui_definitions,
 ):

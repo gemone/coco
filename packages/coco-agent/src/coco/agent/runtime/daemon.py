@@ -185,7 +185,13 @@ async def _main() -> None:
         elif kind == "cancel":
             port.cancel()
         elif kind == "answer":
-            track(port.answer(str(frame.get("request_id", "")), frame.get("decision", "deny")))
+            track(
+                port.answer(
+                    str(frame.get("request_id", "")),
+                    frame.get("decision", "deny"),
+                    str(frame.get("note", "") or ""),
+                )
+            )
         elif kind == "stop_task":
             track(port.stop_task(str(frame.get("task_id", ""))))
         elif kind == "resource_intent":

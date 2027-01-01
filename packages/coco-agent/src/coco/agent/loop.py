@@ -256,6 +256,20 @@ def _clip(text: str, limit: int = _CLIP) -> str:
     return text[:limit] + "…(clipped)"
 
 
+def _denied_by_operator(note: str = "") -> str:
+    """The operator's denial result text: the fixed refusal, with the note.
+
+    A note that is blank after trimming yields the bare ``(denied by
+    operator)``; any other note rides inside the parentheses, clipped like
+    the other tool-result text. Both forms keep the ``(denied`` prefix so
+    the refusal classification is unchanged.
+    """
+    text = note.strip()
+    if not text:
+        return "(denied by operator)"
+    return f"(denied by operator: {_ledger_result(text, _RESULT_CLIP)})"
+
+
 #: The ledger cap for one tool result, in characters: the model re-derives
 #: almost nothing useful from a 260k-character HTML dump, while the context
 #: cost compounds every later round. ``tool_result_chars: 0`` disables it.
@@ -3451,19 +3465,23 @@ class AgentLoop(Plugin, Loop):
             if seat is not None or pending is not None:
                 self._report_review(ctx, call, f"approval required: {call.name}")
                 if seat is not None:
-                    decision = "allowed" if await seat.ask(call.name, question) else "denied"
+                    reply = await seat.ask(call.name, question)
+                    decision = "allowed" if reply.decision in ("allow", "always") else "denied"
+                    note = reply.note if reply.decision == "deny" else ""
                 else:
                     assert pending is not None and projection is not None
                     projection.turn_state(session.id, state="waiting_approval")
                     await pending.event.wait()
                     projection.turn_state(session.id, state="thinking")
                     decision = pending.decision
+                    note = pending.note if decision == "denied" else ""
                 if decision in ("allowed", "always"):
                     if decision == "always":
                         self._always.add(scope)
                     return _Plan(call=call, tool=tool, arguments=arguments)
-                self._report_review(ctx, call, "(denied by operator)")
-                return "(denied by operator)"
+                denial = _denied_by_operator(note)
+                self._report_review(ctx, call, denial)
+                return denial
             denial = f"(denied: {call.name} needs approval and no UI is attached)"
             self._report_review(ctx, call, denial)
             return denial
@@ -3694,7 +3712,9 @@ class AgentLoop(Plugin, Loop):
                     f"approval required: {verdict.reason or 'reviewer wants a human confirm'}",
                 )
             if seat is not None:
-                allowed = await seat.ask(tool.name, question)
+                reply = await seat.ask(tool.name, question)
+                allowed = reply.decision in ("allow", "always")
+                note = reply.note if reply.decision == "deny" else ""
             else:
                 assert pending is not None and projection is not None
                 projection.turn_state(session.id, state="waiting_approval")
@@ -3703,9 +3723,11 @@ class AgentLoop(Plugin, Loop):
                 if pending.decision == "always":
                     self._always.add(scope)
                 allowed = pending.decision in ("allowed", "always")
+                note = pending.note if pending.decision == "denied" else ""
             if not allowed:
-                self._report_review(ctx, call, "(denied by operator)")
-                return "(denied by operator)"
+                denial = _denied_by_operator(note)
+                self._report_review(ctx, call, denial)
+                return denial
             # The approval surface was consulted here; the caller must not ask again.
             return True
         # A pass is the approval: the call runs without the operator prompt.

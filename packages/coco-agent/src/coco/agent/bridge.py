@@ -24,6 +24,7 @@ from typing import Any, Literal
 import anyio
 lazy import trio
 
+from coco.api.front import ApprovalReply
 from coco.api.resources import IntentReply, ResourceIntent
 
 #: A dead or silent UI resolves an approval this many seconds after the ask.
@@ -72,9 +73,9 @@ class Bridge:
         """Queue one input line for the drive."""
         self._push("line", line)
 
-    def answer(self, ok: bool) -> None:
-        """Resolve a pending approval question."""
-        self._push("answer", ok)
+    def answer(self, ok: bool, note: str = "") -> None:
+        """Resolve a pending approval question; ``note`` rides a denial."""
+        self._push("answer", (ok, note))
 
     def always(self) -> None:
         """Approve the pending ask and allow the same tool for the rest of the run."""
@@ -206,13 +207,14 @@ class Bridge:
                     return value
         return None
 
-    async def ask(self, question: str) -> bool:
+    async def ask(self, question: str) -> ApprovalReply:
         """One approval: post the question, await the TUI's answer.
 
-        Close or a silent UI resolves ``False`` after ``ASK_TIMEOUT`` -- a dead
+        Close or a silent UI resolves a denial after ``ASK_TIMEOUT`` -- a dead
         front must not park the loop's approval phase forever. An ``always``
-        answer resolves ``True`` and leaves the flag ``take_always`` reads, so
-        the caller that asked can remember the tool.
+        answer resolves ``allow`` with the ``always`` flag left for
+        ``take_always``, so the caller that asked can remember the tool. A
+        denial carries the operator's optional note.
         """
         self._drop("answer")  # a stale answer from a timed-out ask approves nothing
         self._drop("always")
@@ -220,7 +222,7 @@ class Bridge:
             try:
                 self.ask_ui(question)
             except Exception:  # the app is gone; refuse rather than hang
-                return False
+                return ApprovalReply("deny")
         with anyio.move_on_after(ASK_TIMEOUT):
             await self._wait_until(
                 lambda: self.closed() or self._peek("answer") or self._peek("always")
@@ -228,6 +230,12 @@ class Bridge:
             if self._peek("always"):
                 self._pop("always")
                 self._always_owed = True
-                return True
-            return bool(self._pop("answer"))
-        return False
+                return ApprovalReply("allow")
+            answer = self._pop("answer")
+            if answer is None:
+                return ApprovalReply("deny")
+            ok, note = answer
+            if ok:
+                return ApprovalReply("allow")
+            return ApprovalReply("deny", str(note or ""))
+        return ApprovalReply("deny")

@@ -34,7 +34,9 @@ change.
 An `ask` verdict escalates to a human: the loop asks the operator through
 the gate, carrying the reviewer's reason -- and because review is the first
 step, this is the call's only prompt. The operator's yes runs the call;
-their no lands as `(denied by operator)`. With no UI attached the escalation
+their no lands as `(denied by operator)` -- with the operator's optional note
+appended as `(denied by operator: <note>)` when one was given. With no UI
+attached the escalation
 refuses the call -- an escalation that cannot reach a human must not
 silently pass.
 

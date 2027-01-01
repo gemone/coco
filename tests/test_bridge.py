@@ -10,7 +10,7 @@ from coco.agent.bridge import Bridge, ResourceCall
 from coco.agent.capabilities import ApprovalSeat, ResourceFront
 from coco.agent.chatui import ChatUI, LineUI
 from coco.api.config import AppConfig
-from coco.api.front import FrontEvent
+from coco.api.front import ApprovalReply, FrontEvent
 from coco.api.models import Event, EventKind
 from coco.api.resources import IntentReply, ResourceIntent
 from coco.core.bus import EventBus
@@ -127,10 +127,26 @@ async def test_ask_waits_for_an_answer_and_takes_always():
 
     async with anyio.create_task_group() as tg:
         tg.start_soon(answerer)
-        assert await bridge.ask("write a.py?") is True
+        assert await bridge.ask("write a.py?") == ApprovalReply("allow")
         tg.cancel_scope.cancel()
     assert bridge.take_always() is True
     assert asked == ["write a.py?"]
+
+
+async def test_ask_carries_the_note_of_a_denial():
+    bridge = Bridge()
+    await bridge.start()
+
+    async def answerer() -> None:
+        await anyio.sleep(0.01)
+        bridge.answer(False, "use the read_file tool")
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(answerer)
+        assert await bridge.ask("write a.py?") == ApprovalReply(
+            "deny", "use the read_file tool"
+        )
+        tg.cancel_scope.cancel()
 
 
 async def test_line_ui_provides_resource_front_and_an_internal_approval_seat():
@@ -145,7 +161,7 @@ async def test_line_ui_provides_resource_front_and_an_internal_approval_seat():
         assert LineUI.interactive is False
         seat = ctx.select(ApprovalSeat)
         assert isinstance(seat, LineUI)
-        assert await seat.ask("write_file", "preview") is False
+        assert await seat.ask("write_file", "preview") == ApprovalReply("deny")
         # The plugin is still the injected front under its plan key.
         assert plan.order and plan.order[0].key == "agent-ui"
 

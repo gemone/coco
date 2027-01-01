@@ -129,6 +129,8 @@ class _PendingApproval:
     tool: str
     event: anyio.Event = field(default_factory=anyio.Event)
     decision: str = "pending"
+    #: The operator's optional note on a denial; empty otherwise.
+    note: str = ""
 
 
 def _empty_turn_status(session: str, model: str) -> dict[str, Any]:
@@ -816,12 +818,13 @@ class AgentProjection:
         return None
 
     def decide_approval(
-        self, namespace: str, name: str, decision: str
+        self, namespace: str, name: str, decision: str, note: str = ""
     ) -> _PendingApproval | None:
         self._approval_decision[(namespace, name)] = decision
         pending = self._approvals.get((namespace, name))
         if pending is not None and pending.decision == "pending":
             pending.decision = decision
+            pending.note = note
             pending.event.set()
         return pending
 
@@ -968,12 +971,14 @@ class ApprovalController(_BaseController):
         args: Mapping[str, Any],
         api: ReconcileApi,
     ) -> ActionResult | None:
-        del args
         decision = _APPROVAL_DECISIONS.get(action)
         if decision is None:
             raise ActionRejected(f"unknown action {action!r} for an Approval")
         if resource is None:
             raise ActionRejected(f"{action} needs an Approval target")
+        note = args.get("note") if decision == "denied" else ""
+        if not isinstance(note, str):
+            note = ""
         namespace = resource.metadata.namespace
         name = resource.metadata.name
         current = self._projection.approval_decision(namespace, name)
@@ -981,7 +986,7 @@ class ApprovalController(_BaseController):
             current = str(resource.status.get("decision", "pending"))
         if current != "pending":
             raise ActionRejected(f"approval is already {current}")
-        self._projection.decide_approval(namespace, name, decision)
+        self._projection.decide_approval(namespace, name, decision, note)
         try:
             await api.status({"decision": decision})
         except ResourceConflict as exc:

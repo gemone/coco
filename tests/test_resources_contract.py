@@ -303,7 +303,7 @@ class _BarePort(RuntimePort):
     def cancel(self) -> None:
         raise NotImplementedError
 
-    async def answer(self, request_id: str, decision: str) -> None:
+    async def answer(self, request_id: str, decision: str, note: str = "") -> None:
         raise NotImplementedError
 
     async def stop_task(self, task_id: str) -> None:

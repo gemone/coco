@@ -19,5 +19,7 @@ status:
     default: pending
 actions:
   allow: {}
-  deny: {}
+  deny:
+    input:
+      note: {type: text, default: ""}
   always: {}

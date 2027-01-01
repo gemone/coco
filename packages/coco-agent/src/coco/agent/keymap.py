@@ -54,6 +54,7 @@ DEFAULTS: tuple[Action, ...] = (
     Action("cancel_turn", ("ctrl+c",), "cancel", priority=True, show=True),
     Action("approve", ("y",), "allow", priority=True, show=False),
     Action("refuse", ("n",), "deny", priority=True, show=False),
+    Action("refuse_note", ("N",), "deny with note", priority=True, show=False),
     Action("always", ("a",), "always allow", priority=True, show=False),
     Action("quit", (), "quit", priority=True, show=True),
     Action("history_prev", ("ctrl+p",), "prev", priority=True, show=True),
