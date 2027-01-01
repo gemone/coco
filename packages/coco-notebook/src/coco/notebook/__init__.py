@@ -31,6 +31,15 @@ from coco.api.tools import Tool, ToolPlugin
 #: The edit actions the tool accepts, in the order the error names them.
 _ACTIONS = ("replace_source", "insert", "delete")
 
+#: Both notebook tools refuse files over this many bytes before reading them
+#: (the same limit ``read_file`` applies); a notebook with saved outputs can
+#: run to hundreds of megabytes, and materializing one would stall the turn.
+_NOTEBOOK_BYTES = 1024 * 1024
+
+#: ``notebook_read`` without ``cell`` head-clips the rendered notebook at this
+#: many characters, so a source-heavy notebook cannot flood the context.
+_RENDER_LIMIT = 256 * 1024
+
 #: The guidance lines the plugin adds while the notebook tools are present.
 _GUIDANCE = (
     "For .ipynb files use notebook_read and notebook_edit instead of "
@@ -73,7 +82,20 @@ def _notebook_path(value: Any, root: Path, tool: str) -> tuple[Path, str]:
 
 def _load(path: Path, shown: str) -> dict[str, Any]:
     """The notebook parsed as a JSON object, or a refusal naming the file when
-    it does not parse or is not shaped like a notebook."""
+    it is over the size limit, does not parse, or is not shaped like a
+    notebook."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        raise ValueError(f"{shown}: no such notebook file") from None
+    except OSError as exc:
+        raise ValueError(f"{shown}: cannot read notebook: {exc}") from exc
+    if size > _NOTEBOOK_BYTES:
+        raise ValueError(
+            f"{shown} is {size} bytes — over the {_NOTEBOOK_BYTES}-byte limit "
+            "the notebook tools apply; read it with a shell command "
+            "(head, tail, sed -n)"
+        )
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -185,7 +207,8 @@ class NotebookRead:
         "Read a Jupyter notebook (.ipynb) as cells instead of raw JSON. With "
         "no cell, renders every cell as '# [n] <type>' followed by its source "
         "and a one-line output summary; with cell, returns that cell's source "
-        "only. Use this for .ipynb files instead of read_file."
+        "only. Files over 1 MB are refused; the full render is clipped past "
+        "262144 characters. Use this for .ipynb files instead of read_file."
     )
     parameters: Mapping[str, Any] = {
         "type": "object",
@@ -213,7 +236,15 @@ class NotebookRead:
         data = _load(path, shown)
         cells = data["cells"]
         if cell is None:
-            return "\n\n".join(_render_cell(index, item) for index, item in enumerate(cells))
+            text = "\n\n".join(
+                _render_cell(index, item) for index, item in enumerate(cells)
+            )
+            if len(text) > _RENDER_LIMIT:
+                return (
+                    text[:_RENDER_LIMIT]
+                    + f"\n… (clipped at the {_RENDER_LIMIT}-character render limit)"
+                )
+            return text
         index = _cell_index(cell, len(cells), "notebook_read")
         return _source_text(cells[index])
 
