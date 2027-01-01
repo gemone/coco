@@ -1,0 +1,26 @@
+# The notebook plugin: structured cell-level access to Jupyter notebooks.
+# Depends on the contract alone, like every plugin distribution.
+
+[project]
+name = "coco-notebook"
+version = "0.1.0"
+description = "The coco notebook plugin: read and edit Jupyter notebooks cell by cell."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "coco-api",
+]
+
+[project.entry-points."coco.plugins"]
+notebook = "coco.notebook:Notebook"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true
