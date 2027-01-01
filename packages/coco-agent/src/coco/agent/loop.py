@@ -142,6 +142,19 @@ _TRUNCATED_NUDGE = (
     "the final answer in one short line."
 )
 
+#: The length-continuation prompt: a tool-less reply cut at the output limit
+#: is the prefix of the answer, not the answer. The partial text rides the
+#: next call as the assistant turn and this call-time-only prompt follows it,
+#: asking for the rest -- never landed in the ledger.
+_LENGTH_CONTINUE_PROMPT = (
+    "Your reply was cut off at the output limit. Continue from exactly where "
+    "the output stopped; do not repeat text already written or start over."
+)
+
+#: The close marker an exhausted continuation chain appends to its joined
+#: partial text, so the turn never closes on a silent prefix.
+_LENGTH_LIMIT_MARKER = "(length limit reached)"
+
 #: The empty-reply nudge: a reply with no body and no tool call leaves the
 #: turn with nothing to show or run, whatever its finish reason -- a clean
 #: ``stop`` can arrive empty too. A corrective call asks for a tool call or
@@ -1209,8 +1222,12 @@ def _guard_detail(verdict: TurnVerdict, snapshot: TurnSnapshot) -> Mapping[str, 
 
 def _finished_detail(reply: Message, spec: ModelSpec) -> dict[str, Any]:
     """One committed call's finish detail: the reply, the model it ran on,
-    plus its token accounting when the provider reported any."""
+    plus its token accounting when the provider reported any. A reply still
+    marked ``length`` (an exhausted continuation chain, or a continuation the
+    configuration disabled) carries ``truncated`` so consumers can tell."""
     detail: dict[str, Any] = {"reply": reply.text, "model": spec.id}
+    if reply.finish_reason == "length":
+        detail["truncated"] = True
     if reply.usage:
         detail["input_tokens"] = usage_prompt_tokens(reply.usage)
         detail["output_tokens"] = int(reply.usage.get("output_tokens", 0))
@@ -1242,6 +1259,16 @@ def _turn_trace(session: Session, turn: int) -> tracing.Trace:
     whose label repeats after compaction -- never reuses the trace id."""
     return tracing.Trace(
         f"{session.id}:turn-{turn}:{uuid.uuid4().hex}", "agent.loop"
+    )
+
+
+def _length_cut(reply: Message) -> bool:
+    """Whether a tool-less reply was cut at the output limit after writing a
+    body: the prefix of an answer, not an answer."""
+    return (
+        not reply.tool_calls
+        and bool(reply.text.strip())
+        and reply.finish_reason == "length"
     )
 
 
@@ -1434,8 +1461,17 @@ class LoopConfig(Section, frozen=True):
     spend on an unusable tool-less reply -- no body, a ``length`` truncation
     with nothing to show, a leaked tool-call template, or degenerate
     repetition; every committed round re-arms the budget, and ``0`` closes on
-    the marker at the first such reply. ``finish_retries`` (default 1, at
-    least 0) bounds the corrective calls the final-answer gate
+    the marker at the first such reply. ``length_continuations`` (default 2,
+    at least 0) bounds the continuation calls one attempt pair may spend on a
+    tool-less reply cut at the output limit (``finish_reason="length"``) with
+    a non-empty body: the partial text is kept, the next call carries it as
+    the assistant turn and a call-time-only continuation prompt, and the
+    continuation's text is joined onto it until a reply ends on another finish
+    reason, comes back unusable, or the budget is spent -- then the joined
+    text lands with an explicit length-limit marker and the truncated state
+    kept. Every committed round re-arms the budget, and ``0`` disables
+    continuation. ``finish_retries`` (default 1, at least 0) bounds the
+    corrective calls the final-answer gate
     (``FinishSpec.review_finish``) may spend on rejected tool-less replies:
     a rejection never lands, and the model is asked again with the gate's
     text; every committed round re-arms the budget, and ``0`` disables the
@@ -1484,6 +1520,7 @@ class LoopConfig(Section, frozen=True):
     builtin_rules: bool = True
     strict_final_answer: bool = False
     reply_retries: Annotated[int, msgspec.Meta(ge=0)] = 2
+    length_continuations: Annotated[int, msgspec.Meta(ge=0)] = 2
     finish_retries: Annotated[int, msgspec.Meta(ge=0)] = 1
     tool_result_chars: Annotated[int, msgspec.Meta(ge=0)] = _TOOL_RESULT_CHARS
     rate_limit_retries: Annotated[int, msgspec.Meta(ge=0)] = _RATE_LIMIT_RETRIES
@@ -1580,6 +1617,7 @@ class AgentLoop(Plugin, Loop):
         self._builtin_rules = True
         self._strict_final_answer = False
         self._reply_retries = 2
+        self._length_continuations = 2
         self._finish_retries = 1
         self._tool_result_chars = _TOOL_RESULT_CHARS
         self._rate_limit_retries = _RATE_LIMIT_RETRIES
@@ -1621,6 +1659,7 @@ class AgentLoop(Plugin, Loop):
         self._builtin_rules = cfg.builtin_rules
         self._strict_final_answer = cfg.strict_final_answer
         self._reply_retries = cfg.reply_retries
+        self._length_continuations = cfg.length_continuations
         self._finish_retries = cfg.finish_retries
         self._tool_result_chars = cfg.tool_result_chars
         self._rate_limit_retries = cfg.rate_limit_retries
@@ -2086,6 +2125,29 @@ class AgentLoop(Plugin, Loop):
                         # unusable: nothing is committed, and the close names
                         # the drop with the matching marker.
                         final_marker = _REPLY_MARKERS[reason]
+                    if (
+                        not final_marker
+                        and self._length_continuations > 0
+                        and _length_cut(reply)
+                    ):
+                        # A tool-less reply cut at the output limit is only
+                        # the prefix of the answer: continue it within the
+                        # per-pair budget, with the partial text riding the
+                        # continuation calls only -- never the ledger until
+                        # the chain lands its joined message.
+                        reply, sink = await self._continue_length(
+                            ctx,
+                            session,
+                            model,
+                            spec,
+                            partial=reply,
+                            base=session.messages,
+                            tools=tools,
+                            on_call=count_model_call,
+                            on_reply=add_usage,
+                            context_window=window,
+                        )
+                        await flush_usage()
                 except BaseException:
                     # Best-effort: events the bus refuses must never replace
                     # the exception being unwound.
@@ -2105,6 +2167,7 @@ class AgentLoop(Plugin, Loop):
                     not reply.tool_calls
                     and self._strict_final_answer
                     and not final_retry
+                    and reply.finish_reason != "length"
                 ):
                     problem = _final_answer_problem(reply.text)
                     if problem is not None:
@@ -2372,10 +2435,24 @@ class AgentLoop(Plugin, Loop):
                             detail={"text": guard_nudge, "reason": "work_guard_nudge"},
                         )
                     )
-            reply_text = capilogue or final_marker or next(
-                (m.text for m in reversed(session.messages) if m.role == "assistant"), ""
+            last_reply = next(
+                (m for m in reversed(session.messages) if m.role == "assistant"), None
             )
-            ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail={"reply": reply_text}))
+            reply_text = capilogue or final_marker or (
+                last_reply.text if last_reply is not None else ""
+            )
+            turn_detail: dict[str, Any] = {"reply": reply_text}
+            if (
+                last_reply is not None
+                and last_reply.text == reply_text
+                and not last_reply.tool_calls
+                and last_reply.finish_reason == "length"
+            ):
+                # The committed reply still ends on ``length`` (an exhausted
+                # continuation chain, or continuation disabled): consumers can
+                # tell the answer was cut.
+                turn_detail["truncated"] = True
+            ctx.emit(Event(kind=EventKind.TURN_FINISHED, detail=turn_detail))
             if projection is not None:
                 projection.turn_end(session.id, "done")
             finished = True
@@ -2779,6 +2856,130 @@ class AgentLoop(Plugin, Loop):
                 )
             )
 
+    def _feed(self, session: Session, target: DeltaCoalescer) -> DeltaSink:
+        """A delta sink feeding ``target`` and marking the turn streaming."""
+        projection = self._projection
+
+        def feed(delta: Delta) -> None:
+            target.feed(delta)
+            if projection is not None:
+                projection.turn_state(session.id, state="streaming")
+
+        return feed
+
+    async def _continue_length(
+        self,
+        ctx: Context,
+        session: Session,
+        model: Model,
+        spec: ModelSpec,
+        *,
+        partial: Message,
+        base: Sequence[Message],
+        tools: Sequence[Tool] | None,
+        on_call: Callable[[], None] | None = None,
+        on_reply: Callable[[Message], None] | None = None,
+        context_window: int = 0,
+    ) -> tuple[Message, DeltaCoalescer]:
+        """Continue a tool-less reply cut at the output limit.
+
+        ``partial`` carries the so-far text; each continuation call sends the
+        accumulated text as the assistant turn followed by the call-time-only
+        ``_LENGTH_CONTINUE_PROMPT``, and the reply's text is appended. The
+        chain ends on a reply that finishes on another reason -- the joined
+        text lands as one message carrying that reply's finish reason -- or on
+        a reply that asks for tools, which lands with the joined text beside
+        its calls. When the ``length_continuations`` budget is spent, or a
+        continuation comes back unusable, the chain closes on the joined text
+        with ``_LENGTH_LIMIT_MARKER`` appended and the ``length`` finish reason
+        kept, never on a silent prefix. Every continuation call emits one
+        ``CORRECTION``/``RETRY`` pair naming ``length_continuation``. The
+        caller guarantees a positive budget; a call that raises flushes its
+        stream and re-raises, and the caller's own failure path emits the
+        empty finish.
+        """
+        joined = partial.text
+        last = partial
+        sink = DeltaCoalescer(ctx)
+        for attempt in range(1, self._length_continuations + 1):
+            ctx.emit(
+                Event(
+                    kind=EventKind.CORRECTION,
+                    detail={
+                        "text": _LENGTH_CONTINUE_PROMPT,
+                        "reason": "length_continuation",
+                    },
+                )
+            )
+            ctx.emit(
+                Event(
+                    kind=EventKind.RETRY,
+                    detail={
+                        "reason": "length_continuation",
+                        "attempt": str(attempt),
+                    },
+                )
+            )
+            if self._projection is not None:
+                self._projection.turn_state(
+                    session.id,
+                    state="retrying",
+                    retry_reason="length_continuation",
+                    retry_attempt=attempt,
+                )
+            scaffold = (
+                Message.agent(joined),
+                Message.human(_LENGTH_CONTINUE_PROMPT),
+            )
+            sink = DeltaCoalescer(ctx)
+            try:
+                reply = await self._complete(
+                    ctx,
+                    model,
+                    [*base, *scaffold],
+                    spec=spec,
+                    tools=tools,
+                    on_delta=self._feed(session, sink),
+                    on_call=on_call,
+                    on_timeout_retry=sink.reset,
+                    session=session,
+                    scaffold=scaffold,
+                    context_window=context_window,
+                )
+                if on_reply is not None:
+                    on_reply(reply)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    sink.flush()
+                raise
+            sink.flush()
+            reason, reply = _classified(reply, sink.reasoning)
+            if reason is not None:
+                # A continuation with nothing usable does not extend the
+                # answer: the marker closes the text written so far.
+                last = reply
+                break
+            joined += reply.text
+            if reply.tool_calls or reply.finish_reason != "length":
+                return (
+                    msgspec.structs.replace(
+                        reply,
+                        content=joined,
+                        reasoning=sink.reasoning or None,
+                    ),
+                    sink,
+                )
+            last = reply
+        return (
+            msgspec.structs.replace(
+                last,
+                content=f"{joined}\n\n{_LENGTH_LIMIT_MARKER}",
+                finish_reason="length",
+                reasoning=sink.reasoning or None,
+            ),
+            sink,
+        )
+
     async def _capilogue(
         self,
         ctx: Context,
@@ -2856,8 +3057,42 @@ class AgentLoop(Plugin, Loop):
         reply = msgspec.structs.replace(
             reply, reasoning=sink.reasoning or None, timestamp=time.time()
         )
+        if (
+            self._length_continuations > 0
+            and _length_cut(reply)
+            and _incomplete(reply, sink.reasoning) is None
+        ):
+            # A close cut at the output limit is only the prefix of the
+            # final answer: continue it on the same transaction, with the
+            # partial text riding the continuation calls only.
+            try:
+                reply, sink = await self._continue_length(
+                    ctx,
+                    session,
+                    model,
+                    spec,
+                    partial=reply,
+                    base=base.messages,
+                    tools=(),
+                    on_call=on_call,
+                    on_reply=on_reply,
+                    context_window=context_window,
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    sink.flush()
+                with contextlib.suppress(Exception):
+                    ctx.emit(
+                        Event(
+                            kind=EventKind.ASSISTANT_FINISHED, detail={"reply": ""}
+                        )
+                    )
+                raise
+            reply = msgspec.structs.replace(reply, timestamp=time.time())
         problem = (
-            _final_answer_problem(reply.text) if self._strict_final_answer else None
+            _final_answer_problem(reply.text)
+            if self._strict_final_answer and reply.finish_reason != "length"
+            else None
         )
         if problem is not None:
             # The closing round still arrived wrapped: one more corrective
