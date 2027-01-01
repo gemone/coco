@@ -386,6 +386,25 @@ async def test_edit_file_without_a_match_raises(tmp_path, monkeypatch):
         )
 
 
+async def test_edit_and_write_file_refuse_an_oversized_file_before_reading(
+    tmp_path, monkeypatch
+):
+    """edit_file and write_file materialize the whole existing file, so they
+    refuse files over _FILE_BYTES up front — the same guard read_file
+    applies — and leave the bytes untouched."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtin, "_FILE_BYTES", 8)
+    (tmp_path / "huge.txt").write_text("0123456789\n")
+    before = (tmp_path / "huge.txt").read_bytes()
+    for tool, arguments in (
+        (builtin.EditFile(), {"path": "huge.txt", "old_string": "0", "new_string": "x"}),
+        (builtin.WriteFile(), {"path": "huge.txt", "content": "x"}),
+    ):
+        with pytest.raises(ValueError, match="over the 8-byte limit"):
+            await tool.run(dict(arguments))
+    assert (tmp_path / "huge.txt").read_bytes() == before
+
+
 async def test_edit_file_with_ambiguous_matches_raises_naming_the_count(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "f.txt").write_text("x x")

@@ -1103,6 +1103,22 @@ def _write_target(path: Path) -> Path:
     return path.resolve() if path.is_symlink() else path
 
 
+def _refuse_oversized(path: Path, shown: str, tool: str) -> None:
+    """Refuse a file over ``_FILE_BYTES`` before any read, the way
+    ``read_file`` does, so the file tools agree on what size is operable.
+    A missing path is not an error here — ``write_file`` creates new files."""
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return
+    if size > _FILE_BYTES:
+        raise ValueError(
+            f"{shown} is {size} bytes — over the {_FILE_BYTES}-byte limit "
+            f"{tool} applies; change it with a shell command "
+            "(sed, awk, python)"
+        )
+
+
 def _require_fresh(raw: bytes, shown: str, raw_expected: Any) -> None:
     """Refuse to overwrite a file holding ``raw`` bytes unless ``raw_expected``
     names their current digest.
@@ -1554,6 +1570,7 @@ class WriteFile:
         root = self._root if self._root is not None else Path.cwd()
         path = root / _input_path(arguments["path"])
         shown = _display(path, root)
+        _refuse_oversized(path, shown, "write_file")
         content = normalize_lf(arguments["content"])
 
         def write() -> tuple[str | None, bytes, list[str]]:
@@ -1842,6 +1859,7 @@ class EditFile:
         root = self._root if self._root is not None else Path.cwd()
         path = root / _input_path(arguments["path"])
         shown = _display(path, root)
+        _refuse_oversized(path, shown, "edit_file")
         entries: list[tuple[str, str, bool]] | None = None
         old = new = ""
         replace_all = False
