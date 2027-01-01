@@ -49,7 +49,7 @@ down whatever the plugins registered.
 |:---|:---|
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
-| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning`, `coco-meter`, `coco-sessions`, `coco-history`, `coco-compaction`, `coco-context`, `coco-clock`, `coco-code-agent`, `coco-auto-review`, `coco-work-guard`, `coco-trace`, `coco-monitor` |
+| plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning`, `coco-meter`, `coco-sessions`, `coco-history`, `coco-compaction`, `coco-context`, `coco-clock`, `coco-code-agent`, `coco-auto-review`, `coco-work-guard`, `coco-trace`, `coco-monitor`, `coco-notebook` |
 | cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
@@ -102,6 +102,8 @@ packages/
                 kept apart from the session ledger
   coco-monitor/             plugin: a supervising Model adapter that reviews a
                 give-up reply and hands back a direction
+  coco-notebook/            plugin: structured read/edit of Jupyter notebooks —
+                notebook_read and notebook_edit over the parsed cell list
 ```
 
 Every distribution shares the `coco/` namespace as a PEP 420 implicit namespace

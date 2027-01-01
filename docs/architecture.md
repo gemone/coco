@@ -191,6 +191,7 @@ packages/
   coco-work-guard/          # 发行版：回合工作守卫（插件 work-guard，实现 TurnSpec.turn_guard：无进展/重复/验证循环/实际耗时/轮数预算）
   coco-monitor/             # 发行版：监控角色（插件 monitor，提供 Model 适配器：包住真实适配器，对「工作未完成」的回复做一次独立审查，回传方向并重试；不改主循环）
   coco-meter/               # 发行版：计量（插件 meter，提供 Model 适配器：包住真实适配器累计 Message.usage，另供只读 meter 工具报告累计 input/output、按模型分开的最近与峰值 input、运行时间与窗口余量）
+  coco-notebook/            # 发行版：Jupyter notebook 读写（插件 notebook，ToolsSpec.tools：notebook_read 渲染各单元格 source 与输出摘要，notebook_edit 以 replace_source / insert / delete 改写单元格，保留 outputs、execution_count、id 与 metadata 并原子写入，拒绝不能解析为 notebook 的文件；ToolGuidanceSpec.tool_guidance：.ipynb 用这两个工具而非 read_file/edit_file）
 ```
 
 真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。
