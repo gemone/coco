@@ -9,7 +9,9 @@
 ; coco-clock, coco-trace, coco-work-guard, coco-code-agent, coco-auto-review,
 ; coco-auto-learning, coco-meter and coco-monitor depend on coco-api alone and on no other
 ; plugin,
-; coco-agent on the application surface it drives, and none of them is reachable from below.
+; coco-agent on the application surface it drives, and none of them is reachable from below:
+; the core stack never imports a plugin package (only coco-agent, the application
+; surface, may import plugins).
 
 [importlinter]
 root_package = coco
@@ -51,6 +53,33 @@ source_modules =
     coco.cli
 forbidden_modules =
     coco.agent
+
+[importlinter:contract:core-stack-does-not-import-plugins]
+name = core, runtime and cli never import a plugin
+type = forbidden
+source_modules =
+    coco.core
+    coco.runtime
+    coco.cli
+forbidden_modules =
+    coco.auto_review
+    coco.auto_learning
+    coco.browser
+    coco.clock
+    coco.code_agent
+    coco.compaction
+    coco.context
+    coco.history
+    coco.instruction
+    coco.meter
+    coco.monitor
+    coco.provider_openai
+    coco.provider_anthropic
+    coco.sessions
+    coco.skill
+    coco.tools
+    coco.trace
+    coco.work_guard
 
 [importlinter:contract:providers-depend-only-on-the-contract]
 name = provider packages and coco-tools depend only on coco-api
