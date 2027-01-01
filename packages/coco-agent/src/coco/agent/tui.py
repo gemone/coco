@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import os
 import re
+import stat
 import time
 import types
 from collections.abc import Callable, Mapping, Sequence
@@ -1694,7 +1695,12 @@ class ChatApp(App[None]):
         return "\n\n".join(parts) + "\n"
 
     def export_transcript(self, argument: str) -> tuple[Path | None, str]:
-        """``/export [path]``: write the transcript Markdown and report it."""
+        """``/export [path]``: write the transcript Markdown and report it.
+
+        The transcript carries operator messages, so the file is created with
+        mode 0600 regardless of the umask, and an existing file with wider bits
+        is tightened best-effort, without failing the write.
+        """
         name = argument.strip().strip("\"'") if argument else ""
         path = (
             Path(name).expanduser()
@@ -1702,7 +1708,22 @@ class ChatApp(App[None]):
             else Path(f"coco-transcript-{time.strftime('%Y%m%d-%H%M%S')}.md")
         )
         try:
-            path.write_text(self.transcript_markdown(), encoding="utf-8")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_TRUNC
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(path, flags, 0o600)
+            if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                with contextlib.suppress(OSError):
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o600)
+                    else:
+                        path.chmod(0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(self.transcript_markdown())
         except OSError as exc:
             message = f"(export failed: {exc})"
             self.show_notice(message)
