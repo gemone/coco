@@ -10,7 +10,7 @@ import anyio
 import coco.sessions as sessions_module
 import msgspec
 import pytest
-from conftest import TEST_PROFILE, assembly, entry
+from conftest import TEST_PROFILE, assembly, entry, set_up
 
 from coco.agent.capabilities import Loop
 from coco.agent.loop import AgentLoop
@@ -1798,6 +1798,113 @@ async def test_task_controller_stop_success_and_unknown_action():
         await controller.on_action(resource, "stop", {}, api)
     with pytest.raises(ActionRejected, match="unknown action"):
         await controller.on_action(resource, "explode", {}, api)
+
+
+async def test_resumed_session_seeds_usage_and_continues_call_numbering(homes):
+    """A stored session's usage-bearing replies seed the projection when the
+    session is activated in a fresh assembly: totals, cache fields, last/peak
+    input, call count and headroom reflect the transcript, and one further turn
+    extends them with ``call-3``."""
+    seeded = Session(id="usage-resume", model="local/cached")
+    seeded.append(Message.human("first"))
+    seeded.append(
+        msgspec.structs.replace(
+            _assistant_with_usage("one", 10, 2),
+            usage={
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 20,
+                "cache_creation_input_tokens": 10,
+            },
+        )
+    )
+    seeded.append(
+        msgspec.structs.replace(
+            _assistant_with_usage("two", 20, 3),
+            usage={
+                "input_tokens": 20,
+                "output_tokens": 3,
+                "cache_read_input_tokens": 30,
+                "cache_creation_input_tokens": 10,
+            },
+        )
+    )
+    store = SessionStore()
+    await set_up(store, "sessions")
+    store.turn_done(seeded)
+
+    plan, app = await _agent_assembly(
+        ("tools-stub", PeekTools), ("sessions", SessionStore)
+    )
+    bus = EventBus()
+    async with assembly(plan, bus=bus, config=app) as (ctx, asm):
+        await asm.setup_all()
+        created = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="create",
+                kind="agent-loop/Model",
+                name="local/cached",
+                spec={
+                    "provider": "local",
+                    "name": "cached",
+                    "wire_id": "wire-cached",
+                    "type": "echo",
+                    "params": {},
+                    "meta": {"context_window": 200},
+                },
+            )
+        )
+        assert created.ok, created.error
+        loop = ctx.select(Loop)
+        resumed = ctx.select(Sessions).load("usage-resume")
+        await ctx.set_resource_session(resumed.id)
+        await cast(Any, loop).seed_usage(resumed)
+        cast(Any, loop).set_usage_context(resumed.id, 200)
+        usage = await wait_until(
+            lambda: (
+                lambda items: items[0]
+                if items and items[0].status["context_window"] == 200
+                else None
+            )(ctx.resources.list("agent-loop/SessionUsage", resumed.id)[0])
+        )
+        assert usage.status["input_tokens"] == 100
+        assert usage.status["output_tokens"] == 5
+        assert usage.status["cache_read_input_tokens"] == 50
+        assert usage.status["cache_creation_input_tokens"] == 20
+        assert usage.status["last_input_tokens"] == 60
+        assert usage.status["peak_input_tokens"] == 60
+        assert usage.status["calls"] == 2
+        assert usage.status["headroom"] == 140
+
+        resumed.append(Message.human("next"))
+        await cast(Any, loop).run_turn(
+            ctx,
+            resumed,
+            model=ScriptedModel([_assistant_with_usage("three", 30, 4)]),
+            spec=ModelSpec(id="wire-cached"),
+            context_window=200,
+        )
+        await bus.drain()
+        usage = await wait_until(
+            lambda: (
+                lambda items: items[0]
+                if items and items[0].status["calls"] == 3
+                else None
+            )(ctx.resources.list("agent-loop/SessionUsage", resumed.id)[0])
+        )
+        assert usage.status["input_tokens"] == 130
+        assert usage.status["output_tokens"] == 9
+        assert usage.status["last_input_tokens"] == 30
+        assert usage.status["peak_input_tokens"] == 60
+        assert usage.status["headroom"] == 140
+        records = await wait_until(
+            lambda: (
+                lambda items: items if len(items) == 1 else None
+            )(ctx.resources.list("agent-loop/UsageRecord", resumed.id)[0])
+        )
+        assert [(record.spec["call"], record.spec["input_tokens"]) for record in records] == [
+            (3, 30)
+        ]
 
 
 async def test_cached_prompt_tokens_count_toward_session_usage_and_headroom(homes):

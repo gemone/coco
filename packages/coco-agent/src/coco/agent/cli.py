@@ -633,7 +633,7 @@ async def _drive(
     if selection is not None:
         session.model = selection
         console.set_model(selection)
-    _set_usage_context(loop, session.id, choice)
+    await _seed_usage(loop, session, choice)
     reminded = _context_reminder(console, choice, session, False)
 
     async def refresh() -> None:
@@ -661,7 +661,7 @@ async def _drive(
                 else:
                     _bind_session_scope(session, ctx)
                     await ctx.set_resource_session(session.id)
-        _set_usage_context(loop, session.id, choice)
+        await _seed_usage(loop, session, choice)
 
     while True:
         line = await console.receive()
@@ -688,7 +688,7 @@ async def _drive(
                 session = _fresh_session(store, console, model=selection or "")
                 _bind_session_scope(session, ctx)
                 await ctx.set_resource_session(session.id)
-                _set_usage_context(loop, session.id, choice)
+                await _seed_usage(loop, session, choice)
                 reminded = False
                 continue
             if name == "model":
@@ -770,7 +770,7 @@ async def _drive(
                     session = _fresh_session(store, console, model=selection or "")
                     _bind_session_scope(session, ctx)
                     await ctx.set_resource_session(session.id)
-                    _set_usage_context(loop, session.id, choice)
+                    await _seed_usage(loop, session, choice)
                     reminded = False
                     continue
                 try:
@@ -802,7 +802,7 @@ async def _drive(
                         console.set_model(selection)
                 if not session.model:
                     session.model = selection or ""
-                _set_usage_context(loop, session.id, choice)
+                await _seed_usage(loop, session, choice)
                 _announce_history(console, session)
                 # A different conversation has a different size: the crossing
                 # state belongs to the transcript it was computed from.
@@ -1029,6 +1029,25 @@ def _choice_context_window(choice: ModelChoice | None) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
         return raw
     return 0
+
+
+async def _seed_usage(
+    loop: Loop | None, session: Session, choice: ModelChoice | None
+) -> None:
+    """Seed the loop's usage projection from the activated session's transcript.
+
+    Run before ``_set_usage_context`` so the seeded peak meets the configured
+    window and the first ``SessionUsage`` snapshot carries true headroom.
+    """
+    if loop is None:
+        return
+    seeder = getattr(loop, "seed_usage", None)
+    if callable(seeder):
+        with contextlib.suppress(Exception):
+            result: Any = seeder(session)
+            if inspect.isawaitable(result):
+                await result
+    _set_usage_context(loop, session.id, choice)
 
 
 def _set_usage_context(

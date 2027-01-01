@@ -1731,6 +1731,18 @@ class AgentLoop(Plugin, Loop):
         directory = Path(cwd) if cwd is not None else base
         return self._command_verdict(command, cwd=directory, root=base)
 
+    async def seed_usage(self, session: Session) -> None:
+        """Seed the session's usage projection from its stored transcript.
+
+        The driver calls this on session activation, before the context
+        window is set, so a resumed session's totals, call numbering and
+        headroom continue from the messages it was loaded with.
+        """
+        projection = self._projection
+        if projection is None:
+            return
+        await projection.seed_usage(session)
+
     def set_usage_context(
         self, session_id: str, context_window: int | None
     ) -> None:

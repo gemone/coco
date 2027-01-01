@@ -24,7 +24,14 @@ import anyio
 from coco.api.context import Context
 from coco.api.errors import ActionRejected, ResourceConflict
 from coco.api.hooks import TOOL_REFUSAL_PREFIXES
-from coco.api.models import Event, Session, ToolCall
+from coco.api.models import (
+    Event,
+    Session,
+    ToolCall,
+    usage_cache_creation_tokens,
+    usage_cache_read_tokens,
+    usage_prompt_tokens,
+)
 from coco.api.resources import ActionResult, ReconcileApi, Resource, ResourceIntent, ResourceRef
 
 #: Bus event kinds the driver observes when a resource action names a turn
@@ -175,6 +182,35 @@ def _usage_headroom(status: Mapping[str, Any]) -> int:
     return window - int(status.get("peak_input_tokens", 0))
 
 
+def _seeded_usage_status(session: Session) -> dict[str, Any] | None:
+    """The usage totals a session's stored transcript carries.
+
+    Sums the usage-bearing assistant messages: full prompt tokens (cache
+    included), output tokens, cache reads and cache writes, with the last and
+    peak prompt sizes and the call count. Returns ``None`` when no message
+    carries usage.
+    """
+    status = _empty_usage_status(session.id)
+    calls = 0
+    for message in session.messages:
+        if message.role != "assistant" or not message.usage:
+            continue
+        prompt = usage_prompt_tokens(message.usage)
+        status["input_tokens"] += prompt
+        status["output_tokens"] += int(message.usage.get("output_tokens", 0))
+        status["cache_read_input_tokens"] += usage_cache_read_tokens(message.usage)
+        status["cache_creation_input_tokens"] += usage_cache_creation_tokens(
+            message.usage
+        )
+        status["last_input_tokens"] = prompt
+        status["peak_input_tokens"] = max(status["peak_input_tokens"], prompt)
+        calls += 1
+    if calls == 0:
+        return None
+    status["calls"] = calls
+    return status
+
+
 class AgentProjection:
     """Live snapshots plus the controllers registered for the agent's kinds."""
 
@@ -203,6 +239,12 @@ class AgentProjection:
         self._usage: dict[str, dict[str, Any]] = {}
         self._usage_created: set[tuple[str, str]] = set()
         self._call_seq: dict[str, int] = {}
+        #: Namespaces whose usage state was seeded from a transcript (once per
+        #: activation; ``reset_session`` clears the mark).
+        self._usage_seeded: set[str] = set()
+        #: Namespaces where this process created a ``UsageRecord`` resource;
+        #: an empty list for one of these means the ephemeral state is stale.
+        self._usage_recorded: set[str] = set()
         self._approvals: dict[tuple[str, str], _PendingApproval] = {}
         self._approval_decision: dict[tuple[str, str], str] = {}
         self._cancel_hooks: dict[str, list[Callable[[], None]]] = {}
@@ -266,6 +308,8 @@ class AgentProjection:
         for key in [key for key in self._usage_created if key[0] == namespace]:
             self._usage_created.discard(key)
         self._call_seq.pop(namespace, None)
+        self._usage_seeded.discard(namespace)
+        self._usage_recorded.discard(namespace)
         self._turn_seq.pop(namespace, None)
 
     def _namespace_stale(self, ctx: Context, namespace: str) -> bool:
@@ -290,7 +334,7 @@ class AgentProjection:
                 is None
             ):
                 return True
-            if self._call_seq.get(namespace):
+            if namespace in self._usage_recorded:
                 records, _ = resources.list(self.kind["UsageRecord"], namespace)
                 if not records:
                     return True
@@ -742,7 +786,7 @@ class AgentProjection:
             "ts": float(ts),
         }
         with contextlib.suppress(Exception):
-            await ctx.apply_resource_intent(
+            reply = await ctx.apply_resource_intent(
                 ResourceIntent(
                     op="create",
                     kind=self.kind["UsageRecord"],
@@ -750,6 +794,49 @@ class AgentProjection:
                     spec=spec,
                 )
             )
+            if reply.ok:
+                self._usage_recorded.add(namespace)
+
+    async def seed_usage(self, session: Session) -> None:
+        """Seed the usage projection from a session's stored transcript.
+
+        Called on session activation: the session's usage-bearing assistant
+        messages supply the totals, last/peak input and call count, and the
+        call sequence continues after them, so a resumed conversation reports
+        its real spend and the next ``UsageRecord`` is ``call-(N+1)``. Runs
+        once per activation -- live state is never overwritten mid-session --
+        and a session with no usage-bearing messages keeps the zero start.
+        The ``SessionUsage`` resource is created when the transcript carries
+        usage so the snapshot is visible before the next model call.
+        """
+        namespace = session.id
+        if self._namespace_stale(self._ctx, namespace):
+            self.reset_session(namespace)
+        if namespace in self._usage_seeded or namespace in self._usage:
+            return
+        self._usage_seeded.add(namespace)
+        status = _seeded_usage_status(session)
+        if status is None:
+            return
+        self._usage[namespace] = status
+        self._call_seq[namespace] = int(status["calls"])
+        usage_key = (namespace, "usage")
+        created = usage_key in self._usage_created
+        if not created:
+            with contextlib.suppress(Exception):
+                reply = await self._ctx.apply_resource_intent(
+                    ResourceIntent(
+                        op="create",
+                        kind=self.kind["SessionUsage"],
+                        name="usage",
+                        spec={},
+                    )
+                )
+                if reply.ok:
+                    self._usage_created.add(usage_key)
+                    created = True
+        if created:
+            _request(self._ctx, self.kind["SessionUsage"], namespace, "usage")
 
     def set_usage_context(self, session_id: str, context_window: int) -> None:
         """Record the selected model's context window for ``headroom`` math.
