@@ -384,6 +384,22 @@ async def test_different_arguments_review_again():
     assert len(model.calls) == 2
 
 
+async def test_a_model_switch_reviews_again_instead_of_reusing_the_old_verdict():
+    """The cache keys on the effective judge model id: after the judge moves
+    (the turn's spec, or ``auto-review.model``), the same (tool, arguments)
+    pair is reviewed by the new judge instead of answered from the previous
+    one's cached verdict."""
+    plugin = AutoReview()
+    first = RecordingModel('{"risk": "low", "decision": "allow"}')
+    second = RecordingModel('{"risk": "low", "decision": "allow"}')
+
+    await review(first, tool=WriteTool(), plugin=plugin, spec=ModelSpec(id="judge-a"))
+    await review(second, tool=WriteTool(), plugin=plugin, spec=ModelSpec(id="judge-b"))
+
+    assert len(first.calls) == 1
+    assert len(second.calls) == 1
+
+
 async def test_the_verdict_call_uses_a_fraction_of_the_generation_budget():
     """The review round-trip wants a word, not the main call's reasoning
     budget: the spec it forwards caps max_tokens, and a caller-set budget
