@@ -42,6 +42,7 @@ RUNTIME_COMMANDS: tuple[tuple[str, str], ...] = (
     ("reload", "reload config and credentials"),
     ("new", "start a fresh session"),
     ("sessions", "list, switch or start saved sessions"),
+    ("fork", "branch the conversation into a new session"),
     ("compact", "fold old turns into a summary"),
     ("quit", "leave the session"),
 )

@@ -30,6 +30,7 @@ SESSION_NEW = "sessions.new"
 SESSION_RENAMED = "sessions.renamed"
 SESSION_DELETED = "sessions.deleted"
 SESSION_COMPACTING = "sessions.compacting"
+SESSION_FORKED = "sessions.forked"
 
 _STATUS_DEFAULTS: dict[str, Any] = {
     "title": "",
@@ -298,6 +299,8 @@ class SessionController:
                     ),
                 ),
             )
+        if action == "fork":
+            return await self._fork(resource, args)
         if action == "delete":
             try:
                 self._store.drop(name)
@@ -330,6 +333,54 @@ class SessionController:
             )
         raise ActionRejected(f"unknown action {action!r} for a Session")
 
+    async def _fork(self, resource: Resource, args: Mapping[str, Any]) -> ActionResult:
+        """Branch the stored session ``resource`` names into a new session.
+
+        The fork is a copy landed by the store (``SessionStore.fork``); the
+        new session gets its own ``Session`` resource and ``sessions.forked``
+        names it. ``until_turn`` cuts at the turn boundary as
+        ``SessionStore.fork`` documents.
+        """
+        name = resource.metadata.name
+        until_turn = args.get("until_turn")
+        try:
+            source = self._store.read(name)
+        except ValueError as exc:
+            raise ActionRejected(str(exc)) from None
+        if self._store.unlanded(name) > 0:
+            raise ActionRejected(
+                f"cannot fork session {name!r}: it has unlanded messages"
+            )
+        try:
+            forked = self._store.fork(source, until_turn=until_turn)
+        except ValueError as exc:
+            raise ActionRejected(str(exc)) from None
+        snapshot = dict(_STATUS_DEFAULTS, project=dict(_STATUS_DEFAULTS["project"]))
+        self._snapshots[forked.id] = snapshot
+        reply = await self._ctx.apply_resource_intent(
+            ResourceIntent(
+                op="create",
+                kind=self._kind,
+                name=forked.id,
+                spec={"title": ""},
+            )
+        )
+        if not reply.ok and reply.error_code != "conflict":
+            self._snapshots.pop(forked.id, None)
+            raise ActionRejected(reply.error)
+        self._request_reconcile(forked.id)
+        self._emit(SESSION_FORKED, {"id": forked.id, "source": name})
+        return ActionResult(
+            result={"session": forked.id, "source": name, "forked": True},
+            resources=(
+                ResourceRef(
+                    kind=resource.kind,
+                    namespace=resource.metadata.namespace,
+                    name=forked.id,
+                ),
+            ),
+        )
+
     async def on_deleted(self, resource: Resource) -> None:
         self._snapshots.pop(resource.metadata.name, None)
         self._reserved.discard(resource.metadata.name)
@@ -354,6 +405,7 @@ class SessionController:
 __all__ = [
     "SESSION_COMPACTING",
     "SESSION_DELETED",
+    "SESSION_FORKED",
     "SESSION_NEW",
     "SESSION_OPEN",
     "SESSION_RENAMED",

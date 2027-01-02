@@ -297,7 +297,7 @@ emit(e)  →  [入口优先级堆]  →  派发
 |:---|:---|:---|:---|
 | `coco-agent`（agent-loop） | `Turn`、`Approval`、`ToolCall`、`Change`、`SessionUsage`、`UsageRecord` | `session` / `ephemeral` | 投影控制器读 loop 内存快照写 status；工具数据提供者经 `ToolDisplay` 填充 `ToolCall.status`（纯文本 body 与 syntax）；账本、转写与流式事件仍由会话存储与总线承载 |
 | `coco-agent`（目录投影） | `Model`、`Provider`、`Profile`、`Command` | `assembly` / `ephemeral` | `CatalogProjection` 从配置层、`state.yaml`、profile 文件与命令目录投影；动作写配置层或发出驱动事件 |
-| `coco-sessions` | `Session` | `assembly` / `ephemeral` | `SessionController` 从会话存储投影并服务 `open` / `new` / `rename` / `delete`；后台压缩更新 `status.compacting` 并发 `sessions.compacting` 事件 |
+| `coco-sessions` | `Session` | `assembly` / `ephemeral` | `SessionController` 从会话存储投影并服务 `open` / `new` / `rename` / `delete` / `fork`（可选输入 `until_turn`）；后台压缩更新 `status.compacting` 并发 `sessions.compacting` 事件，`fork` 发 `sessions.forked` |
 | `coco-tools` | `Task` | `assembly` / `ephemeral` | 后台任务控制器镜像运行状态并提供 `stop` |
 | `coco-skill` | `Skill` | `assembly` / `ephemeral` | `_SkillController` 投影技能目录并提供 `load` / `check` |
 | 核心内置（所有者 `core`） | `Notice`、`StatusItem` | `assembly` / `ephemeral` | `NoticeController` / `StatusItemController`；插件与扩展经资源 API 发布通知与状态条目（仅领域字段） |

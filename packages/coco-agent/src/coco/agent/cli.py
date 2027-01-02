@@ -55,6 +55,22 @@ NEW = typer.Option(False, "--new", help="Start a new session instead of resuming
 #: ``--resume <prefix>``: one saved session by id prefix.
 RESUME = typer.Option(None, "--resume", help="Resume a saved session by id prefix.")
 
+#: ``--fork``: branch the resumed (or latest) session into a new one before
+#: the first turn; the source stays untouched.
+FORK = typer.Option(
+    False,
+    "--fork",
+    help="Branch the resumed (or latest) session into a new session before the first turn.",
+)
+
+#: ``--at-turn <n>``: with ``--fork``, keep only the first n human turns.
+AT_TURN = typer.Option(
+    None,
+    "--at-turn",
+    min=1,
+    help="With --fork: keep only the history before the (n+1)-th human turn (n >= 1).",
+)
+
 #: ``--model <provider>/<model>``: the run's selection, not remembered.
 MODEL = typer.Option(None, "--model", help="provider/model for this run only; not remembered.")
 
@@ -88,6 +104,8 @@ def agent(
     profile: str = PROFILE,
     new: bool = NEW,
     resume: str | None = RESUME,
+    fork: bool = FORK,
+    at_turn: int | None = AT_TURN,
     model: str | None = MODEL,
     theme: str | None = THEME,
 ) -> None:
@@ -98,7 +116,10 @@ def agent(
     variable picks the model for this run only; ``--model`` wins. A fresh
     session starts by default; ``--resume <prefix>`` picks a stored one,
     ``--new`` is the same fresh start stated explicitly, and ``/sessions``
-    lists or switches. ``--theme <name>`` picks the terminal theme for this run
+    lists or switches. ``--fork`` branches the resumed (or latest) session into
+    a new one before the first turn; ``--at-turn <n>`` keeps only the first n
+    human turns (1-based; ``--at-turn 1`` cuts before the second human turn).
+    ``--theme <name>`` picks the terminal theme for this run
     only; without it the remembered theme (default ``system``) applies, and
     ``/theme <name>`` switches and remembers. Off a tty this entry fails and
     points at ``coco chat``.
@@ -111,8 +132,17 @@ def agent(
         problem = _theme_problem(theme)
         if problem is not None:
             _fail(CocoError(problem))
+    _fork_usage_ok(fork=fork, at_turn=at_turn)
     _launch(
-        profile, new=new, resume=resume, model=model, theme=theme, resume_latest=False, ui=AgentUI
+        profile,
+        new=new,
+        resume=resume,
+        model=model,
+        theme=theme,
+        fork=fork,
+        at_turn=at_turn,
+        resume_latest=False,
+        ui=AgentUI,
     )
 
 
@@ -139,6 +169,8 @@ def chat(
     profile: str = PROFILE,
     new: bool = NEW,
     resume: str | None = RESUME,
+    fork: bool = FORK,
+    at_turn: int | None = AT_TURN,
     model: str | None = MODEL,
     ephemeral: bool = EPHEMERAL,
     final_only: bool = FINAL_ONLY,
@@ -160,6 +192,9 @@ def chat(
     """
     if ephemeral and resume is not None:
         _fail(CocoError("--ephemeral cannot be combined with --resume"))
+    if ephemeral and fork:
+        _fail(CocoError("--fork cannot be combined with --ephemeral"))
+    _fork_usage_ok(fork=fork, at_turn=at_turn)
     _launch(
         profile,
         new=new,
@@ -167,8 +202,18 @@ def chat(
         model=model,
         ephemeral=ephemeral,
         final_only=final_only,
+        fork=fork,
+        at_turn=at_turn,
         ui=LineUI,
     )
+
+
+def _fork_usage_ok(*, fork: bool, at_turn: int | None) -> None:
+    """Refuse the flag combinations the session options cannot mean."""
+    if at_turn is not None and not fork:
+        _fail(CocoError("--at-turn requires --fork"))
+    if at_turn is not None and at_turn < 1:
+        _fail(CocoError("--at-turn must be at least 1"))
 
 
 class _ProfileRestart(CocoError):
@@ -212,13 +257,13 @@ def _restart_argv(profile: str, session: str | None) -> list[str]:
     index = 0
     while index < len(arguments):
         argument = arguments[index]
-        if argument in ("-p", "--profile", "--resume"):
+        if argument in ("-p", "--profile", "--resume", "--at-turn"):
             index += 2
             continue
-        if argument.startswith(("--profile=", "-p=", "--resume=")):
+        if argument.startswith(("--profile=", "-p=", "--resume=", "--at-turn=")):
             index += 1
             continue
-        if argument == "--new":
+        if argument in ("--new", "--fork"):
             index += 1
             continue
         if argument == "--ephemeral":
@@ -264,6 +309,8 @@ def _launch(
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
+    fork: bool = False,
+    at_turn: int | None = None,
 ) -> None:
     """Run one session with ``ui`` as the injected front.
 
@@ -284,6 +331,8 @@ def _launch(
                 ephemeral=ephemeral,
                 final_only=final_only,
                 resume_latest=resume_latest,
+                fork=fork,
+                at_turn=at_turn,
             ),
             backend="trio",
         )
@@ -309,6 +358,8 @@ async def _run(
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
+    fork: bool = False,
+    at_turn: int | None = None,
 ) -> None:
     """Run one session against ``profile`` with the injected ``ui`` front.
 
@@ -361,6 +412,8 @@ async def _run(
             ephemeral=ephemeral,
             final_only=final_only,
             resume_latest=resume_latest,
+            fork=fork,
+            at_turn=at_turn,
         ),
         switch_profiles=False,
     )
@@ -435,13 +488,29 @@ def _open_session(
     new: bool,
     resume: str | None,
     resume_latest: bool = True,
+    fork: bool = False,
+    at_turn: int | None = None,
 ) -> Session:
-    """The session the drive starts on, and the store's say in it."""
+    """The session the drive starts on, and the store's say in it.
+
+    ``fork`` branches the picked session before the run uses it: the source
+    stays untouched on disk and the returned session is the fork. Without a
+    session to fork from, or without the sessions plugin, the run fails with a
+    usage error.
+    """
+    if fork and (store is None or new):
+        raise CocoError(
+            "--fork needs the sessions plugin"
+            if store is None
+            else "--fork needs a stored session to fork from"
+        )
     session: Session | None = None
     resumed = False
     if store is not None and not new:
         if resume is None:
-            session = store.latest() if resume_latest else None
+            # ``--fork`` names a stored session to branch even on the terminal
+            # entry, whose default is otherwise a fresh conversation.
+            session = store.latest() if (resume_latest or fork) else None
             resumed = session is not None
         elif resume:
             try:
@@ -452,6 +521,17 @@ def _open_session(
                 resumed = True
         else:
             console.report(session_list(store.list_sessions()))
+    if fork:
+        assert store is not None
+        if session is None:
+            raise CocoError("--fork needs a stored session to fork from")
+        try:
+            forked = store.fork(session, until_turn=at_turn)
+        except ValueError as exc:
+            raise CocoError(str(exc)) from exc
+        _announce_history(console, forked)
+        console.report(f"forked {forked.id} from {session.id}")
+        return forked
     if session is None:
         session = Session(id="cli")
     if store is not None:
@@ -476,6 +556,45 @@ def _fresh_session(
     _announce_history(console, session)
     console.report(f"new session {session.id}" if store is not None else "new session")
     return session
+
+
+async def _activate(
+    session: Session,
+    ctx: RealContext,
+    console: DriverChannel,
+    loop: Loop | None,
+    selection: str | None,
+    choice: ModelChoice | None,
+    fallback: str | None,
+) -> tuple[str | None, ModelChoice | None]:
+    """Switch the drive onto a session: bind its scope, restore its model,
+    seed usage and replay the transcript. Returns the new selection state; an
+    empty session model inherits ``fallback`` (the run's selection)."""
+    _bind_session_scope(session, ctx)
+    await ctx.set_resource_session(session.id)
+    if session.model:
+        try:
+            choice = catalogue.resolve(ctx.plugin_tables(), session.model)
+        except SelectionError:
+            console.report(
+                f"session model {session.model!r} cannot be resolved; run /model <provider>/<model>"
+            )
+            session.model = ""
+        except CatalogueError:
+            # The model may be fine once the catalogue parses again: keep it
+            # selected for /reload, but never run the next turn on the
+            # previous conversation's choice.
+            choice = None
+            selection = session.model
+            console.set_model(selection)
+        else:
+            selection = session.model
+            console.set_model(selection)
+    if not session.model:
+        session.model = fallback or ""
+    await _seed_usage(loop, session, choice)
+    _announce_history(console, session)
+    return selection, choice
 
 
 def _resume_notice(store: Sessions, session: Session) -> str:
@@ -548,6 +667,8 @@ async def _drive(
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
+    fork: bool = False,
+    at_turn: int | None = None,
 ) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
 
@@ -590,7 +711,13 @@ async def _drive(
         console.final_only = True
 
     session = _open_session(
-        store, console, new=new, resume=resume, resume_latest=resume_latest
+        store,
+        console,
+        new=new,
+        resume=resume,
+        resume_latest=resume_latest,
+        fork=fork,
+        at_turn=at_turn,
     )
     _bind_session_scope(session, ctx)
     await ctx.set_resource_session(session.id)
@@ -754,6 +881,30 @@ async def _drive(
                 # window to stack diffs in.
                 console.report("(the change window needs the TUI: use `coco agent`)")
                 continue
+            if name == "fork":
+                if store is None:
+                    console.report("fork needs the sessions plugin")
+                    continue
+                turn: int | None = None
+                if args:
+                    try:
+                        turn = int(args)
+                    except ValueError:
+                        console.report("usage: /fork [turn] (turn is a positive integer)")
+                        continue
+                try:
+                    forked = store.fork(session, until_turn=turn)
+                except ValueError as exc:
+                    console.report(str(exc))
+                    continue
+                source_id = session.id
+                session = forked
+                selection, choice = await _activate(
+                    session, ctx, console, loop, selection, choice, selection
+                )
+                reminded = False
+                console.report(f"forked {session.id} from {source_id}")
+                continue
             if name == "sessions":
                 if store is None:
                     console.report(
@@ -778,32 +929,9 @@ async def _drive(
                 except ValueError as exc:
                     console.report(str(exc))
                     continue
-                _bind_session_scope(session, ctx)
-                await ctx.set_resource_session(session.id)
-                if session.model:
-                    try:
-                        switched = catalogue.resolve(
-                            ctx.plugin_tables(), session.model
-                        )
-                    except SelectionError:
-                        console.report(
-                            f"session model {session.model!r} cannot be resolved; run /model <provider>/<model>"
-                        )
-                        session.model = ""
-                    except CatalogueError:
-                        # The model may be fine once the catalogue parses again:
-                        # keep it selected for /reload, but never run the next
-                        # turn on the previous conversation's choice.
-                        switched = None
-                        selection, choice = session.model, None
-                        console.set_model(selection)
-                    else:
-                        selection, choice = session.model, switched
-                        console.set_model(selection)
-                if not session.model:
-                    session.model = selection or ""
-                await _seed_usage(loop, session, choice)
-                _announce_history(console, session)
+                selection, choice = await _activate(
+                    session, ctx, console, loop, selection, choice, selection
+                )
                 # A different conversation has a different size: the crossing
                 # state belongs to the transcript it was computed from.
                 reminded = False
@@ -955,7 +1083,7 @@ async def _drive(
                 continue
             available = ", ".join(
                 sorted(
-                    {*commands, "model", "new", "quit", "reload", "sessions", "compact"}
+                    {*commands, "model", "new", "quit", "reload", "sessions", "fork", "compact"}
                 )
             )
             console.report(f"unknown command /{name}; commands: {available}")

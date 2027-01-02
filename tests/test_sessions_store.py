@@ -1918,3 +1918,32 @@ async def test_the_store_files_and_directory_are_private(data_home):
         assert stat.S_IMODE(transcript.stat().st_mode) == 0o600
     finally:
         os.umask(previous)
+
+
+async def test_fork_cuts_before_the_next_human_turn_and_leaves_the_source_intact(data_home):
+    """``until_turn`` keeps the first N human turns and their replies: 1 keeps
+    the prefix before the second human turn, the source file is untouched,
+    and out-of-range turns raise."""
+    store = await store_for()
+    session = Session(id="cli", project="proj", cwd="/w/proj", model="p/m")
+    store.begin(session)
+    session.append(Message.human("q1"))
+    session.append(Message.agent("a1"))
+    store.turn_done(session)
+    session.append(Message.human("q2"))
+    session.append(Message.agent("a2"))
+    store.turn_done(session)
+    source_file = (store_dir(data_home) / f"{session.id}.jsonl").read_text()
+
+    forked = store.fork(session, until_turn=1)
+
+    assert [m.content for m in forked.messages] == ["q1", "a1"]
+    assert (forked.project, forked.cwd, forked.model) == ("proj", "/w/proj", "p/m")
+    assert forked.fold_count == 0
+    assert [m.content for m in store.load(forked.id).messages] == ["q1", "a1"]
+    assert (store_dir(data_home) / f"{session.id}.jsonl").read_text() == source_file
+    assert [m.content for m in store.load(session.id).messages] == ["q1", "a1", "q2", "a2"]
+
+    for bad in (0, 3):
+        with pytest.raises(ValueError):
+            store.fork(session, until_turn=bad)

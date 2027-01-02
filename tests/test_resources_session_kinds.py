@@ -123,6 +123,7 @@ def test_catalog_definitions_declare_scope_retention_views_and_actions():
         "new",
         "rename",
         "delete",
+        "fork",
     }
     new = defs["Session"].action("new")
     assert new is not None and new.kind_level
@@ -475,6 +476,44 @@ async def test_session_resources_project_store_and_actions(homes):
         await wait_until(
             lambda: ctx.resources.get(resource.kind, namespace, new_id) is not None
         )
+
+        # fork branches the stored conversation: a new resource, a new stored
+        # session with the copied history, and one sessions.forked event.
+        forked = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=namespace,
+                name=session.id,
+                action="fork",
+                args={"until_turn": 1},
+            )
+        )
+        assert forked.ok, forked.error
+        new_id = forked.result["session"]
+        assert new_id != session.id and forked.result["source"] == session.id
+        await wait_until(
+            lambda: ctx.resources.get(resource.kind, namespace, new_id) is not None
+        )
+        assert [m.content for m in store.load(new_id).messages] == ["first question"]
+        await wait_until(
+            lambda: any(
+                event.kind == "sessions.forked"
+                and event.detail == {"id": new_id, "source": session.id}
+                for event in seen
+            )
+        )
+        bad = await ctx.apply_resource_intent(
+            ResourceIntent(
+                op="action",
+                kind=resource.kind,
+                namespace=namespace,
+                name=session.id,
+                action="fork",
+                args={"until_turn": 5},
+            )
+        )
+        assert not bad.ok and "until_turn" in bad.error
 
         # delete drops the stored session and its resource.
         reply = await ctx.apply_resource_intent(

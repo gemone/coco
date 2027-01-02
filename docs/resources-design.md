@@ -280,7 +280,7 @@ class ResourceApi(Protocol):
 
 | 资源 | 类型与字段 | 动作 | 作用域 / 保留 | 控制器 |
 |:---|:---|:---|:---|:---|
-| `Session` | spec: `title`；status: `title, updated, turns, project{key,root,name}, cwd, model, compacting` | `open`、`new`（kind 级）、`rename`（输入 title）、`delete` | `assembly` / `ephemeral` | `sessions` 插件 + 驱动 |
+| `Session` | spec: `title`；status: `title, updated, turns, project{key,root,name}, cwd, model, compacting` | `open`、`new`（kind 级）、`rename`（输入 title）、`delete`、`fork`（输入 until_turn） | `assembly` / `ephemeral` | `sessions` 插件 + 驱动 |
 | `Turn` | status: `session, state(idle/thinking/streaming/retrying/tool_running/waiting_approval/done/error/stopped), model, started_at, retry{reason,attempt}, rounds, model_calls, tool_calls, error{category,text}, closing` | `cancel` | `session` / `ephemeral` | agent-loop 投影控制器 + 驱动 |
 | `Approval` | spec: `session, call, tool, preview, facts{cwd,read_only}, question`；status: `decision(pending/allowed/denied/always)` | `allow`、`deny`、`always` | `session` / `ephemeral` | agent-loop 投影控制器（loop 创建审批并等待动作） |
 | `ToolCall` | spec: `session, call, tool, args`（`session` / `call` / `tool` 不可变）；status: `phase(running/succeeded/failed/denied/interrupted), headline, meta, detail, body, failed, duration, syntax` | — | `session` / `ephemeral` | agent-loop 投影控制器 + 工具呈现提供者（`ToolDisplay`） |

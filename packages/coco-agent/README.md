@@ -184,7 +184,7 @@ the core never imports.
   validates and routes each intent; the reply reports structured validation
   errors back into the form and domain results (for example `CommandResult`)
   for the UI to present. Resource action events (`sessions.open`,
-  `sessions.new`, `agent.model.selected`, `agent.profile.selected`,
+  `sessions.new`, `sessions.forked`, `agent.model.selected`, `agent.profile.selected`,
   `agent.command.invoke`, `agent.turn.cancel`) are translated by the shared
   front into the driver's existing input/cancel channel, so the drive stays
   mode-agnostic. Approvals are `Approval` resources: pending ones project a
@@ -267,8 +267,15 @@ the core never imports.
   loads, replays the transcript and reports `switched to <id>`; `/new` starts a
   fresh conversation mid-chat -- a new id on the store, the transcript cleared,
   the old one already on disk -- and `/sessions new` reaches the driver through
-  the `Command` resource or the input line to do the same. A resume is
-  announced as `resumed <id> — <title>`. The store reads a
+  the `Command` resource or the input line to do the same. `/fork [turn]`
+  branches the active session into a new stored session (the source stays
+  untouched): `turn` is 1-based and keeps the history before the `(turn + 1)`-th
+  human turn, so `/fork 1` keeps the first human turn and its replies and drops
+  the rest; without a turn the whole history is copied. The drive switches to
+  the fork and reports `forked <new> from <source>`. `--fork` on `coco agent`
+  and `coco chat` does the same before the first turn for the resumed
+  (`--resume <id>`) or latest session; `--at-turn <n>` sets the cut and needs
+  `--fork`. A resume is announced as `resumed <id> — <title>`. The store reads a
   top-level `sessions` section:
 
   ```yaml
@@ -340,7 +347,7 @@ the core never imports.
   into the corresponding driver line, while plugin commands run and return a
   notice); any other slash line is sent through the bridge to the driver. The
   drive dispatches `/model <provider>/<model>`, `/reload`, `/new`,
-  `/sessions ...`, `/compact`, `/profile ...`, `/quit` and every plugin
+  `/sessions ...`, `/fork [turn]`, `/compact`, `/profile ...`, `/quit` and every plugin
   command contributed through the `commands` extension point
   (`coco.api.commands`, base `CommandPlugin`). The bundled `agent-commands`
   plugin supplies `/tools`; a third-party plugin adds commands the same way.
@@ -481,10 +488,12 @@ one `coco.commands` entry point the core CLI discovers at startup registers
 both -- against the same session. `coco chat` reads one turn per line and prints each reply;
 `/model <provider>/<model>` selects a configured model in either entry,
 `/reload` re-reads configuration and credentials, `/tools` (a plugin command)
-lists the toolset the model may call, `/sessions` switches saved sessions, `/compact`
+lists the toolset the model may call, `/sessions` switches saved sessions, `/fork [turn]`
+branches the active session into a new one, `/compact`
 folds the conversation through the `session_context` extension point, `/quit`
 leaves. `--resume <id-prefix>` resumes a saved session, `--new` starts fresh,
-and the terminal entry starts fresh by default. `coco agent` refuses to start
+`--fork` branches the resumed or latest session before the first turn and
+`--at-turn <n>` (with `--fork`) keeps the first n human turns, and the terminal entry starts fresh by default. `coco agent` refuses to start
 off a tty and points at `coco chat`. A message sent before any selection reports that no
 model is selected and runs no turn. The bundled `agent` profile lists the
 tools, loop, session store, compaction, instruction, clock, context,
@@ -504,7 +513,7 @@ skipped.
 `coco chat` is pipe-clean: each stdin line is one turn, only the assistant's
 reply text goes to stdout, and model notices, session reports, tool lines and
 errors go to stderr. The conversation continues by default (latest session,
-`--new`, `--resume <prefix>`); `--ephemeral` keeps it in memory and touches no
+`--new`, `--resume <prefix>`, `--fork` with `--at-turn <n>`); `--ephemeral` keeps it in memory and touches no
 session file, and cannot be combined with `--resume`. `--model
 <provider>/<model>` selects the model for that run only and leaves the
 remembered selection alone. With `--final-only` stdout carries only the

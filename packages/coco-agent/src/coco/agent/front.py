@@ -39,6 +39,7 @@ FrontMode = Literal["auto", "tui", "line"]
 _RESOURCE_ACTION_KINDS = (
     "sessions.open",
     "sessions.new",
+    "sessions.forked",
     "sessions.renamed",
     "sessions.deleted",
     "agent.model.selected",
@@ -247,7 +248,7 @@ class FrontHost(Plugin):
         detail = event.detail or {}
         kind = event.kind
         line = ""
-        if kind in ("sessions.open", "sessions.new"):
+        if kind in ("sessions.open", "sessions.new", "sessions.forked"):
             session_id = str(detail.get("id", ""))
             if session_id:
                 line = f"/sessions {session_id}"
