@@ -99,15 +99,19 @@ async def mcp_command(ctx: RealContext, arguments: str) -> str | None:
     return await commands["mcp"].run(ctx, arguments)
 
 
+POSIX_ONLY = pytest.mark.posix_only
+
+
 def alive(pid: int) -> bool:
-    """Whether a process with ``pid`` exists."""
+    """Whether a process with ``pid`` is still running (a zombie is not).
+
+    Linux-only: reads ``/proc``; the tests that use it are ``posix_only``.
+    """
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+    except OSError:
         return False
-    except PermissionError:
-        return True
-    return True
+    return state != "Z"
 
 
 async def test_stdio_tools_are_listed_prefixed_with_schema_and_read_only():
@@ -133,6 +137,7 @@ def _all_tools(ctx: RealContext) -> dict[str, Any] | None:
     return tools if len(tools) == 3 else None
 
 
+@POSIX_ONLY
 async def test_a_text_call_returns_the_text_and_gaps_are_handled(tmp_path: Path):
     """A text call returns the joined text; an isError result raises so the
     loop records a tool error; an image block becomes a placeholder naming the
@@ -152,8 +157,7 @@ async def test_a_text_call_returns_the_text_and_gaps_are_handled(tmp_path: Path)
         assert "4 bytes" in image
         assert "#47" in image
         assert alive(child), "the stdio child runs during the session"
-    await anyio.sleep(0.2)
-    assert not alive(child), "shutdown terminated the stdio child"
+    await until(lambda: not alive(child))
 
 
 async def test_a_failed_server_is_reported_once_and_other_servers_work():
@@ -325,6 +329,7 @@ async def _both_connected(ctx: RealContext) -> bool:
     return line.count("(connected)") == 2
 
 
+@POSIX_ONLY
 async def test_mcp_reload_restarts_servers_and_replaces_the_child(tmp_path: Path):
     """``/mcp reload`` cancels the running server tasks, starts fresh ones and
     leaves the previous stdio child gone."""
@@ -348,6 +353,7 @@ async def test_mcp_reload_restarts_servers_and_replaces_the_child(tmp_path: Path
         assert await tools_of(ctx)["fs__echo"].run({"text": "again"}) == "again"
 
 
+@POSIX_ONLY
 async def test_a_call_after_the_server_drops_reconnects_once(tmp_path: Path):
     """Killing the stdio child leaves the connection dead; the next call
     reconnects once and succeeds, through a fresh child process."""
