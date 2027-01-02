@@ -1,0 +1,28 @@
+# The MCP plugin: external tool servers over stdio and Streamable HTTP.
+# Depends on the contract (coco-api) and the official mcp SDK -- never on the
+# application or the core.
+
+[project]
+name = "coco-mcp"
+version = "0.1.0"
+description = "The coco MCP client plugin: discover and call tools on external Model Context Protocol servers."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "coco-api",
+    "mcp>=1.27,<2",
+]
+
+[project.entry-points."coco.plugins"]
+mcp = "coco.mcp:Mcp"
+
+[tool.uv.sources]
+coco-api = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "coco"
+namespace = true

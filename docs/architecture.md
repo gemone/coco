@@ -192,6 +192,7 @@ packages/
   coco-monitor/             # 发行版：监控角色（插件 monitor，提供 Model 适配器：包住真实适配器，对「工作未完成」的回复做一次独立审查，回传方向并重试；不改主循环）
   coco-meter/               # 发行版：计量（插件 meter，提供 Model 适配器：包住真实适配器累计 Message.usage，另供只读 meter 工具报告累计 input/output、按模型分开的最近与峰值 input、运行时间与窗口余量）
   coco-notebook/            # 发行版：Jupyter notebook 读写（插件 notebook，ToolsSpec.tools：notebook_read 渲染各单元格 source 与输出摘要，notebook_edit 以 replace_source / insert / delete 改写单元格，保留 outputs、execution_count、id 与 metadata 并原子写入，拒绝不能解析为 notebook 的文件；ToolGuidanceSpec.tool_guidance：.ipynb 用这两个工具而非 read_file/edit_file）
+  coco-mcp/                 # 发行版：MCP 客户端（插件 mcp，官方 mcp SDK；stdio `command` [+ `env`] 与 Streamable HTTP `url` [+ `headers`/`secret`]，`enabled: false` 保留条目不启动；ToolsSpec.tools(session, spec) 按服务器发现的工具生成 `<server>__<tool>`（`prefix: true`）工具，inputSchema 原样、readOnlyHint 决定 read_only，其余默认非只读；ToolsSpec 结果映射：TextContent 拼接、ImageContent 转为提及 mime 与字节数的占位文本（#47）、EmbeddedResource/ResourceLink 转 URI 行、isError 抛错、max_result_chars 截断；启动失败每台服务器报一次 category `mcp` 的 ERROR 并标记不可用，调用掉线重连一次，tools/list_changed 刷新；CommandsSpec.commands：`/mcp` 列出服务器状态、`/mcp reload` 重跑发现；关闭时取消任务并关闭会话与传输、终止 stdio 子进程）
 ```
 
 真实的模型 provider 是各自的发行版：导入层只依赖 `coco-api`，实现 `coco.api.provider.Model` 并以自己的名字注册为插件；包间的相互适配发生在契约层。一个适配器（`type`）服务任意个 provider 实例与模型；选择 id 是 `provider/model`，由 chat 驱动在会话里决定。适配器不读配置、不缓存选择：每次调用拿一份完整解析的 `ModelSpec`。自带的示例 profile 以数据列出应用插件（`agent-loop`、`tools`），因此 provider 发行版在打包层声明对 `coco-agent` 与 `coco-tools` 的依赖。

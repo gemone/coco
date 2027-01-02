@@ -7,7 +7,7 @@
 ; plugin distributions sit beside that stack: providers, coco-tools,
 ; coco-sessions, coco-history, coco-compaction, coco-context, coco-instruction,
 ; coco-clock, coco-trace, coco-work-guard, coco-code-agent, coco-auto-review,
-; coco-auto-learning, coco-meter, coco-monitor and coco-notebook depend on coco-api alone and on no other
+; coco-auto-learning, coco-mcp, coco-meter, coco-monitor and coco-notebook depend on coco-api alone and on no other
 ; plugin,
 ; coco-agent on the application surface it drives, and none of them is reachable from below:
 ; the core stack never imports a plugin package (only coco-agent, the application
@@ -71,6 +71,7 @@ forbidden_modules =
     coco.context
     coco.history
     coco.instruction
+    coco.mcp
     coco.meter
     coco.monitor
     coco.notebook
@@ -95,6 +96,7 @@ source_modules =
     coco.context
     coco.history
     coco.instruction
+    coco.mcp
     coco.meter
     coco.monitor
     coco.notebook
@@ -124,6 +126,7 @@ source_modules =
     coco.context
     coco.history
     coco.instruction
+    coco.mcp
     coco.meter
     coco.monitor
     coco.notebook
@@ -144,6 +147,7 @@ forbidden_modules =
     coco.context
     coco.history
     coco.instruction
+    coco.mcp
     coco.meter
     coco.monitor
     coco.notebook
