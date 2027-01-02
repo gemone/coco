@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +174,39 @@ def _ident(record: Record) -> str:
     return digest(payload, length=16)
 
 
+def _private_dir(path: Path) -> None:
+    """Create the store directory and tighten it best-effort to 0700.
+
+    ``mkdir``'s mode is masked by the umask and applies only to a newly created
+    leaf, so the chmod is what guarantees the store is not listable by other
+    local users -- a pre-existing directory arrives wider.
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        if stat.S_IMODE(path.stat().st_mode) & 0o077:
+            path.chmod(0o700)
+
+
+def _open_private(path: Path, flags: int) -> int:
+    """Open ``path`` at mode 0600 and tighten a pre-existing wider file
+    best-effort, without failing the open. Callers always close the fd."""
+    fd = os.open(path, flags, 0o600)
+    if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+        with contextlib.suppress(OSError):
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:
+                path.chmod(0o600)
+    return fd
+
+
+def _tighten_file(path: Path) -> None:
+    """Tighten ``path`` to 0600 when it is group- or world-accessible."""
+    with contextlib.suppress(OSError):
+        if stat.S_IMODE(path.stat().st_mode) & 0o077:
+            path.chmod(0o600)
+
+
 class Store:
     """The ``.agents/coco`` tree.
 
@@ -234,7 +269,7 @@ class Store:
         untouched: a failure to read is never treated as empty content.
         """
         try:
-            self.root.mkdir(parents=True, exist_ok=True)
+            _private_dir(self.root)
         except OSError:
             return
         ignore = self.root / ".gitignore"
@@ -332,6 +367,8 @@ class Store:
         count = self._count
         if self.max_records and count + len(new) > self.max_records:
             lines = (self._lines() + new)[-self.max_records :]
+            _private_dir(self.records_path.parent)
+            _tighten_file(self.records_path)
             atomic_write_bytes(
                 self.records_path,
                 ("\n".join(json.dumps(line, ensure_ascii=False) for line in lines) + "\n").encode(
@@ -352,15 +389,18 @@ class Store:
     def _append_raw(self, payload: str) -> None:
         """One append-mode write in bytes. A torn tail from a crashed append
         is newline-terminated first, so the fresh line never concatenates onto
-        it even when the tail cuts a multi-byte character."""
-        self.records_path.parent.mkdir(parents=True, exist_ok=True)
+        it even when the tail cuts a multi-byte character. Records carry
+        conversation content, so the file is private: created 0600 regardless
+        of the umask, and an existing wider file is tightened best-effort."""
+        _private_dir(self.records_path.parent)
         torn = b""
         if self.records_path.exists() and self.records_path.stat().st_size:
             with self.records_path.open("rb") as handle:
                 handle.seek(-1, 2)
                 if handle.read(1) != b"\n":
                     torn = b"\n"
-        with self.records_path.open("ab") as handle:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        with os.fdopen(_open_private(self.records_path, flags), "ab") as handle:
             handle.write(torn + payload.encode("utf-8"))
 
     def pending(self, *, max_chars: int) -> list[tuple[int, Record]]:

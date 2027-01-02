@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -245,6 +246,52 @@ def test_a_failed_fold_write_leaves_the_store_state_consistent(tmp_path, monkeyp
     assert [(number, record.text) for number, record in store.pending(max_chars=10_000)] == [
         (seq, "second"),
     ]
+
+
+@pytest.mark.posix_only
+def test_the_store_directory_and_records_are_private(tmp_path):
+    """Learned records carry conversation content: under the usual umask the
+    store directory lands 0700 and records.jsonl lands 0600; a pre-existing
+    wider file and directory are tightened on the next write."""
+    previous = os.umask(0o022)
+    try:
+        root = tmp_path / "fresh"
+        store = Store(root)
+        store.load()
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+
+        store.append([_record("secret")])
+        assert stat.S_IMODE(store.records_path.stat().st_mode) == 0o600
+
+        store.records_path.chmod(0o644)
+        store.root.chmod(0o755)
+        store.append([_record("more", ts=2.0)])
+        assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(store.records_path.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.posix_only
+def test_the_record_cap_rewrite_keeps_records_private(tmp_path):
+    """Crossing max_records rewrites records.jsonl; the rewritten file and the
+    store directory stay 0600/0700, and a pre-existing wider mode is tightened."""
+    previous = os.umask(0o022)
+    try:
+        store = Store(tmp_path, max_records=1)
+        store.load()
+        store.append([_record("first")])
+        assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(store.records_path.stat().st_mode) == 0o600
+
+        store.records_path.chmod(0o644)
+        store.root.chmod(0o755)
+        store.append([_record("second", ts=2.0)])
+        assert [line["text"] for line in store._lines()] == ["second"]
+        assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(store.records_path.stat().st_mode) == 0o600
+    finally:
+        os.umask(previous)
 
 
 # --- memory ---------------------------------------------------------------------
