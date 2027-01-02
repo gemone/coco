@@ -688,6 +688,35 @@ def test_ephemeral_and_resume_are_mutually_exclusive(coco_home):
     assert "cannot be combined" in result.stderr
 
 
+def test_at_turn_without_fork_is_a_usage_error(coco_home):
+    """``--at-turn`` only names a cut for ``--fork``; alone it is refused."""
+    import typer
+
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat", "--at-turn", "1"], input="hi\n")
+
+    assert result.exit_code == 2
+    assert "--at-turn requires --fork" in result.stderr
+
+
+def test_fork_without_a_stored_session_is_a_usage_error(coco_home, monkeypatch):
+    """``--fork`` with nothing stored to fork from fails with a usage error."""
+    import typer
+    from coco.core.paths import config_file
+
+    monkeypatch.setenv("COCO_DATA_HOME", str(coco_home / "data"))
+    write_yaml(config_file(), model_config(("local", "fast", "echo", "wire-fast")).plugin_config)
+    chat_app = typer.Typer()
+    register(chat_app)
+
+    result = runner.invoke(chat_app, ["chat", "--fork"], input="hi\n")
+
+    assert result.exit_code == 2
+    assert "--fork needs a stored session to fork from" in result.stderr
+
+
 def test_chat_resumes_the_latest_session_across_invocations(coco_home, monkeypatch):
     """Continuity across processes is the store's: the second invocation
     resumes the latest and the transcript carries both turns."""
@@ -961,7 +990,7 @@ def test_chat_unknown_command_names_the_available_commands(coco_home, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert (
-        "unknown command /nope; commands: compact, config, effort, model, new, quit, "
+        "unknown command /nope; commands: compact, config, effort, fork, model, new, quit, "
         "reload, sessions, skill, skills, tools" in result.output
     )
 
@@ -1178,7 +1207,7 @@ async def test_a_plugin_command_runs_and_its_return_value_is_reported(coco_home)
 
     assert RecordingChannel.reports == [
         "hello there",
-        "unknown command /nope; commands: compact, greet, model, new, quit, reload, sessions",
+        "unknown command /nope; commands: compact, fork, greet, model, new, quit, reload, sessions",
     ]
 
 
@@ -1354,6 +1383,8 @@ async def run_drive(
     new: bool = False,
     resume: str | None = None,
     resume_latest: bool = True,
+    fork: bool = False,
+    at_turn: int | None = None,
     store: bool = False,
     loop_plugin: type[Plugin] = RecordingLoop,
     extra: Mapping[str, Discovered] | None = None,
@@ -1405,7 +1436,14 @@ async def run_drive(
 
     async with assembly(plan, config=config) as (ctx, asm):
         await asm.setup_all()
-        await agent_cli._drive(ctx, new=new, resume=resume, resume_latest=resume_latest)
+        await agent_cli._drive(
+            ctx,
+            new=new,
+            resume=resume,
+            resume_latest=resume_latest,
+            fork=fork,
+            at_turn=at_turn,
+        )
 
 
 class TerminalChannel(RecordingChannel):
@@ -2116,6 +2154,66 @@ async def test_a_sessions_switch_rebinds_the_session(coco_home, monkeypatch, tmp
     assert [m.content for m in switched] == ["one opener", "two opener", "three opener"]
     [(_session, count, wire)] = RecordingLoop.turns
     assert (count, wire) == (4, "wire-fast"), "the switch carried the loaded history"
+
+
+async def test_fork_command_switches_to_the_new_session_and_lands_there(
+    coco_home, monkeypatch, tmp_path
+):
+    """``/fork`` branches the active session, switches the drive to the new
+    id and reports it; the source stays on disk unchanged and the next turn
+    lands only in the fork."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    await seed_session(tmp_path, "seed01", "first opener", "second opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    sessions_dir = tmp_path / "sessions" / "sessions"
+    source_before = (sessions_dir / "seed01.jsonl").read_text()
+
+    await run_drive(["/fork", "hi"], config=config, monkeypatch=monkeypatch, store=True)
+
+    assert (sessions_dir / "seed01.jsonl").read_text() == source_before, "source untouched"
+    fork_report = next(r for r in RecordingChannel.reports if r.startswith("forked "))
+    fork_id = fork_report.split()[1]
+    assert fork_report == f"forked {fork_id} from seed01"
+    assert [m.content for m in RecordingChannel.history[-1]] == ["first opener", "second opener"]
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 3, "2 copied + the new question"
+    assert (sessions_dir / f"{fork_id}.jsonl").read_text().count('"hi"') == 1
+    assert (sessions_dir / "seed01.jsonl").read_text() == source_before
+
+
+async def test_the_fork_flag_with_at_turn_opens_the_prefix_before_the_next_human_turn(
+    coco_home, monkeypatch, tmp_path
+):
+    """``--fork --at-turn 1`` on a resumed session opens a new session holding
+    only the first human turn; the turn lands in the fork, the source is
+    untouched."""
+    monkeypatch.setenv("COCO_DATA_HOME", str(tmp_path))
+    await seed_session(tmp_path, "seed01", "first opener", "second opener")
+    remember(coco_home, "local/fast")
+    config = model_config(("local", "fast", "echo", "wire-fast"))
+    sessions_dir = tmp_path / "sessions" / "sessions"
+    source_before = (sessions_dir / "seed01.jsonl").read_text()
+
+    await run_drive(
+        ["hi"],
+        config=config,
+        monkeypatch=monkeypatch,
+        store=True,
+        resume="seed01",
+        fork=True,
+        at_turn=1,
+    )
+
+    [(_session, count, _wire)] = RecordingLoop.turns
+    assert count == 2, "first opener + the new question"
+    assert [m.content for m in RecordingLoop.messages[0]] == ["first opener", "hi"]
+    assert (sessions_dir / "seed01.jsonl").read_text() == source_before
+    fork_report = next(r for r in RecordingChannel.reports if r.startswith("forked "))
+    fork_id = fork_report.split()[1]
+    fork_jsonl = (sessions_dir / f"{fork_id}.jsonl").read_text()
+    assert '"first opener"' in fork_jsonl and '"second opener"' not in fork_jsonl
+    assert '"hi"' in fork_jsonl
 
 
 async def test_each_conversation_keeps_its_own_model_across_switches(

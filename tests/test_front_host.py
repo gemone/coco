@@ -161,6 +161,7 @@ async def test_resource_action_events_become_driver_lines_and_cancels():
     cases = [
         ("sessions.open", {"id": "s1"}, "/sessions s1"),
         ("sessions.new", {"id": "s2"}, "/sessions s2"),
+        ("sessions.forked", {"id": "s3", "source": "s1"}, "/sessions s3"),
         ("agent.model.selected", {"selection": "p/m", "session": "s"}, "/model p/m"),
         ("agent.profile.selected", {"profile": "code"}, "/profile code"),
         ("agent.command.invoke", {"name": "model", "arguments": "p/m"}, "/model p/m"),

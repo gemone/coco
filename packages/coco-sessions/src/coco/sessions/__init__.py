@@ -39,7 +39,7 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
@@ -209,6 +209,34 @@ def _human_turn(message: Message) -> bool:
     memory frame, a compaction summary -- is framework input, not the
     operator's words, so it is neither a turn nor a title."""
     return message.role == "user" and message.provenance is Provenance.HUMAN
+
+
+def _cut(messages: Sequence[Message], until_turn: int | None) -> list[Message]:
+    """The history a fork keeps: everything for ``None``, otherwise the
+    messages before the ``(until_turn + 1)``-th human turn -- the first
+    ``until_turn`` human turns and their replies.
+
+    ``until_turn`` is 1-based and counts human turns by ``_human_turn``, so
+    agent-provenance user messages (a memory frame, a compaction summary) are
+    not turns. It must be at least 1 and no more than the number of human
+    turns in ``messages``.
+    """
+    if until_turn is None:
+        return list(messages)
+    if until_turn < 1:
+        raise ValueError(f"until_turn must be at least 1, got {until_turn}")
+    turns = sum(1 for message in messages if _human_turn(message))
+    if until_turn > turns:
+        raise ValueError(
+            f"until_turn {until_turn} is out of range: the session has {turns} human turn(s)"
+        )
+    seen = 0
+    for index, message in enumerate(messages):
+        if _human_turn(message):
+            seen += 1
+            if seen == until_turn + 1:
+                return list(messages[:index])
+    return list(messages)
 
 
 def _title(messages: list[Message]) -> str:
@@ -649,6 +677,11 @@ class SessionStore(Plugin):
         #: until ``_read`` reloads it, so landings must keep their summaries out
         #: of the cache rather than rebuild them from ``session.messages``.
         self._diverged: set[str] = set()
+        #: The in-memory session each id was last begun, landed, loaded or
+        #: forked with -- the object the drive holds. Compared against the
+        #: live cursor, it tells whether a session has unlanded messages.
+        self._live_sessions: dict[str, Session] = {}
+
 
     async def setup(self, ctx: Context) -> None:
         """Resolve the store's directory and retention from its config section."""
@@ -692,6 +725,7 @@ class SessionStore(Plugin):
         silently sharing the name. The begin line carries no messages, so
         listings and loads skip the file until the first ``turn_done`` fills
         it in."""
+        self._live_sessions[session.id] = session
         if session.id != _PLACEHOLDER:
             _segment(session.id)
             self._emit(SESSION_BEGUN, session.id)
@@ -726,6 +760,7 @@ class SessionStore(Plugin):
         self._live_map[session.id] = _Live(messages=0, lines=1)
         self._anchors[session.id] = self._signature(path)
         self._diverged.discard(session.id)
+        self._live_sessions[session.id] = session
         self._emit(SESSION_BEGUN, session.id)
         self._notify_resources()
 
@@ -849,6 +884,7 @@ class SessionStore(Plugin):
         _append(path, line)
         live.messages = len(session.messages)
         live.lines += 1
+        self._live_sessions[session.id] = session
         # The transcript line is the commit point: the thinking sidecar lines
         # land only after it, so a retried landing never duplicates them. A
         # sidecar write that fails here leaves thinking missing -- which the
@@ -880,7 +916,26 @@ class SessionStore(Plugin):
             )
         self._notify_resources()
 
-    def fork(self, source: Session) -> Session:
+    def unlanded(self, session_id: str) -> int:
+        """How many messages the in-memory session for ``session_id`` holds
+        beyond what is on disk; 0 when the id has no live session or nothing
+        is in flight."""
+        live = self._live_sessions.get(session_id)
+        if live is None:
+            return 0
+        return max(0, len(live.messages) - self._live(session_id).messages)
+
+    def read(self, session_id: str) -> Session:
+        """One stored session by exact id, rebuilt fresh, with no lifecycle
+        side effect: unlike ``load`` it neither emits ``sessions.loaded`` nor
+        takes the session as the live one. An unknown id raises ``ValueError``.
+        """
+        _segment(session_id)
+        if not (self._dir / f"{session_id}.jsonl").is_file():
+            raise ValueError(f"no stored session {session_id!r}")
+        return self._read(session_id)
+
+    def fork(self, source: Session, *, until_turn: int | None = None) -> Session:
         """Branch a conversation: a fresh stored session carrying its history.
 
         The store names the branch -- ``begin`` turns the placeholder into a
@@ -889,17 +944,32 @@ class SessionStore(Plugin):
         reservation. The source is untouched. This is the persisted level;
         the loop's transaction boundaries clone in memory with
         ``Session.fork`` instead, which needs no id and never writes.
+
+        ``until_turn`` keeps only the history before the ``(until_turn + 1)``-th
+        human turn -- the first ``until_turn`` human turns and their replies;
+        ``1`` cuts just before the second human turn, the last turn keeps the
+        whole history. It must be at least 1 and no more than the number of
+        human turns (user messages with human provenance); ``None`` copies the
+        whole history. Out-of-range values raise ``ValueError``.
+
+        The fork copies ``project``, ``cwd`` and ``model``, carries the
+        source's ``usage_anchor_from`` clamped to the kept prefix and starts
+        with a fresh ``fold_count``. Images in the copied history land in the
+        fork's own asset directory, so the fork stays intact after the source
+        is dropped.
         """
+        messages = _cut(source.messages, until_turn)
         forked = Session(
             id=_PLACEHOLDER,
-            messages=list(source.messages),
+            messages=messages,
             project=source.project,
             cwd=source.cwd,
             model=source.model,
-            usage_anchor_from=source.usage_anchor_from,
+            usage_anchor_from=min(source.usage_anchor_from, len(messages)),
         )
         self.begin(forked)
         self.turn_done(forked)
+        self._live_sessions[forked.id] = forked
         return forked
 
     def adopt(self, source: Session, target: Session) -> None:
@@ -955,6 +1025,7 @@ class SessionStore(Plugin):
         with contextlib.suppress(OSError):
             (self._dir / f"{session_id}.reasoning.jsonl").unlink()
         shutil.rmtree(self._dir / "assets" / session_id, ignore_errors=True)
+        self._live_sessions.pop(session_id, None)
         self._live_map.pop(session_id, None)
         self._summaries.pop(session_id, None)
         self._titles.pop(session_id, None)
@@ -1081,6 +1152,7 @@ class SessionStore(Plugin):
             # an empty session instead of leaving the reservation unreachable.
             if self._is_reservation(id_prefix):
                 session = self._read(id_prefix)
+                self._live_sessions[session.id] = session
                 self._emit(SESSION_LOADED, session.id)
                 return session
             raise ValueError(f"no session starts with {id_prefix!r}")
@@ -1089,6 +1161,7 @@ class SessionStore(Plugin):
                 f"{id_prefix!r} matches several sessions: {', '.join(i.id for i in matches)}"
             )
         session = self._read(matches[0].id)
+        self._live_sessions[session.id] = session
         self._emit(SESSION_LOADED, session.id)
         return session
 
@@ -1110,6 +1183,7 @@ class SessionStore(Plugin):
         if not infos:
             return None
         session = self._read(infos[0].id)
+        self._live_sessions[session.id] = session
         self._emit(SESSION_LOADED, session.id)
         return session
 
@@ -1193,3 +1267,4 @@ class SessionStore(Plugin):
             self._anchors.pop(session_id, None)
             self._diverged.discard(session_id)
             self._live_map.pop(session_id, None)
+            self._live_sessions.pop(session_id, None)

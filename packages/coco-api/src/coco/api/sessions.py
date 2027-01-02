@@ -72,7 +72,15 @@ class Sessions(Protocol):
         """
         ...
 
-    def fork(self, source: Session) -> Session: ...
+    def fork(self, source: Session, *, until_turn: int | None = None) -> Session:
+        """Branch ``source`` into a fresh stored session.
+
+        ``until_turn`` keeps only the history before the ``(until_turn + 1)``-th
+        human turn (the first ``until_turn`` turns and their replies, 1-based);
+        ``None`` copies the whole history. Out-of-range values raise
+        ``ValueError``. The source is untouched.
+        """
+        ...
 
     def adopt(self, source: Session, target: Session) -> None: ...
 

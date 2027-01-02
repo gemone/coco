@@ -1076,6 +1076,7 @@ _COMMON_ACTIONS: dict[str, dict[str, ActionPresentation]] = {
         "new": _a("new"),
         "rename": _a("rename"),
         "delete": _a("delete", tone="error"),
+        "fork": _a("fork"),
     },
     "Skill": {"load": _a("load"), "check": _a("check")},
     "Task": {"stop": _a("stop", tone="error", key="stop_task")},

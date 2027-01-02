@@ -23,3 +23,6 @@ actions:
     input:
       title: {type: text, required: true, min_length: 1}
   delete: {}
+  fork:
+    input:
+      until_turn: {type: int, min: 1}
