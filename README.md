@@ -50,7 +50,7 @@ down whatever the plugins registered.
 | core | configuration, discovery, profiles, resolution, context, event bus |
 | runtime | assembly sequence, rollback, shutdown, event-loop host |
 | plugins | none in `coco` itself — a plugin is any distribution registering in `coco.plugins`; the tree's own are `coco-agent`, `coco-tools`, `coco-provider-openai`, `coco-provider-anthropic`, `coco-instruction`, `coco-skill`, `coco-browser`, `coco-auto-learning`, `coco-meter`, `coco-sessions`, `coco-history`, `coco-compaction`, `coco-context`, `coco-clock`, `coco-code-agent`, `coco-auto-review`, `coco-work-guard`, `coco-trace`, `coco-monitor`, `coco-notebook` |
-| cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`) |
+| cli | `ls` / `explain` / `doctor` / `run` / `secret`, plus app commands discovered in `coco.commands` (`coco agent`, `coco chat`, `coco exec`) |
 
 `coco ls`, `explain` and `doctor` answer "what would run" without running any
 plugin's `setup`. Discovery does import plugin modules to read their
@@ -122,6 +122,7 @@ uv run coco run -p default              # assemble, host the bus, shut down
 uv run coco explain -p echo             # the tool loop, wired to the offline echo model
 uv run coco explain work-guard          # a plugin's configuration: fields, defaults, constraints, your values
 uv run coco chat -p echo                # print mode: one turn per stdin line, reply on stdout
+uv run coco exec --json -p echo "hi"    # headless one-shot: NDJSON events on stdout
 ```
 
 The bundled `default` profile lists no plugins. That is the point: it is how the
@@ -158,6 +159,8 @@ PowerShell-specific tests cover that family.
 - [docs/architecture.md](docs/architecture.md) — the core and the packages around
   it, with a flow diagram
 - [docs/tui-design.md](docs/tui-design.md) — the terminal chat front's layout
+- [docs/exec-json.md](docs/exec-json.md) — `coco exec --json`: the NDJSON event
+  stream, result line, exit codes and envelope schema
 - [packages/coco-api/README.md](packages/coco-api/README.md) — what a plugin may
   import
 - [packages/coco-agent/README.md](packages/coco-agent/README.md) — the agent

@@ -10,8 +10,10 @@ plugins the profile names, and shuts down; what happens inside belongs to those
 plugins.
 """
 
-import anyio
+import sys
 from collections.abc import Awaitable, Callable, Mapping
+
+import anyio
 from dataclasses import replace
 from coco.api.assembly import AssemblyRequest
 from coco.api.config import AppConfig
@@ -89,7 +91,9 @@ async def run_session(
     try:
         async with anyio.create_task_group() as tg:
             bus = EventBus(
-                on_error=lambda event, exc: print(f"coco: subscriber failed on {event.kind}: {exc!r}")
+                on_error=lambda event, exc: print(
+                    f"coco: subscriber failed on {event.kind}: {exc!r}", file=sys.stderr
+                )
             )
             ctx = RealContext(plan=plan_, config=resolved, bus=bus, task_group=tg)
             assembler = Assembler(ctx, plan_)
@@ -133,7 +137,7 @@ async def run_session(
                             # the bus is closed so those events can settle.
                             await ctx.shutdown_resources()
                     for problem in problems:
-                        print(f"coco: {problem}")
+                        print(f"coco: {problem}", file=sys.stderr)
             # Backstop, not bookkeeping: rollback already cancels every plugin's
             # task scope and shutdown_resources stops the resource runtime, and
             # nothing else may start tasks here -- this guarantees the group

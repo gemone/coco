@@ -73,7 +73,7 @@ flowchart TD
 | `coco.core` | 机制：配置、发现、Profile 注册表、求解、静态规划、Context、事件总线、资源定义加载与校验、资源存储、迁移执行、资源运行时 | `coco.api` |
 | `coco.runtime` | 生命周期：装配序列、回滚、关闭、事件循环宿主、事件日志宿主 | `coco.core`、`coco.api` |
 | `coco.cli` | 界面：`ls` / `explain` / `doctor` / `run` / `secret set·list`，外加经 `coco.commands` 入口点发现的应用命令 | 全部 |
-| `coco.agent` | 应用层：agent 循环（工具回合）、共享前端消费内核、TUI / 行模式、`coco agent` / `coco chat` 入口 | 全部 |
+| `coco.agent` | 应用层：agent 循环（工具回合）、共享前端消费内核、TUI / 行模式 / exec 一次性模式、`coco agent` / `coco chat` / `coco exec` 入口 | 全部 |
 
 方向单向，`.importlinter` 强制（做过负向验证）：
 
@@ -159,9 +159,9 @@ packages/
       runtime/              # 本地/进程运行时宿主、RuntimeFrontHost、daemon 与 stdio wire 协议（字段级定义、资源快照/事件、意图与领域结果编解码）
       catalogue.py          # provider 配置 → provider/model 选择项与 ModelSpec
       state.py              # state.yaml：记住上次 provider/model 选择
-      chatui.py             # ChatUI / AgentUI / LineUI：ResourceFront 插件、行模式 ApprovalSeat 与驱动通道；tui.py 以 PEP 810 lazy import 延迟到首个 TUI 会话
+      chatui.py             # ChatUI / AgentUI / LineUI / ExecFront：ResourceFront 插件、行模式与 exec 的拒绝式 ApprovalSeat 与驱动通道；ExecFront 把事件写成 stdout NDJSON 信封（见 docs/exec-json.md）；tui.py 以 PEP 810 lazy import 延迟到首个 TUI 会话
       tui.py                # 资源消费 TUI（ChatApp + FrontKernel + 通用 surface 渲染；见 docs/tui-design.md）
-      cli.py                # coco agent / coco chat 入口：恢复选择、/model、/reload、/new、/sessions、/compact、审查徽标、超限提醒；按会话记录与恢复模型选择，切换会话时 set_resource_session
+      cli.py                # coco agent / coco chat / coco exec 入口：恢复选择、/model、/reload、/new、/sessions、/compact、审查徽标、超限提醒、一次性 exec 回合与 exit code（0/1/2/75/130）；按会话记录与恢复模型选择，切换会话时 set_resource_session
       commands.py           # agent-commands：内置命令插件（/tools、/config）与 RUNTIME_COMMANDS 目录
       provider.py           # agent-echo：EchoModel 参考实现（Model 来自 coco.api）
       profiles/agent.yaml   # plugins: [tools, web-fetch, agent-loop, sessions, compaction, instruction, skill, browser, auto-learning, clock, context, auto-review, agent-commands, trace, work-guard, plan-loop]
@@ -399,7 +399,7 @@ Profile 文件用 `plugins` 键列出插件名，其余每个顶层键都是一�
 
 ## chat 驱动
 
-`coco agent`（TUI）与 `coco chat`（print）共用同一驱动，各自加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配，`agent` 注入要求终端的子类、`chat` 注入只走行模式的子类。profile 本身是装配，切换它必须重解插件图：裸 `/profile` 由终端前端按名打开 `Profile` 资源的 overlay 视图，选中行经 `select` 动作成为 `ResourceIntent`；终端 CLI 以 `switch_profiles=False` 运行，控制器没有切换回调，于是发出 `agent.profile.selected` 事件由前端宿主转成 `/profile <name>` 发给驱动，`/profile <name>` 行把 `core.profile` 写回用户配置，进程以该 profile 重启并恢复当前会话（`os.execvp` 失败时回退到 `subprocess.run` 运行重启命令并保留其退出码），命令行里的旧 `--profile` 被替换，其他旗标保留；宿主运行时（进程 daemon）有切换回调，`Profile` 的 `select` 与 `/profile <name>` 都原地切换并更新 `core.profile`，不再重启进程。行模式把 stdout 留给回复正文：`model -> ...`、通知、工具轨迹与审查报告全部写 stderr，因此 `coco chat > out` 只有回答。`chat` 与 `agent` 的 `--model <provider>/<model>` 在装配前解析，仅本次生效、不写 `state.yaml`；同一选择也可由 `COCO_MODEL` 环境变量给出，`--model` 优先——配合三个 home 环境变量，并行的 `agent` / `chat` 进程可以各用各的模型、配置与状态，互不干扰。`chat --ephemeral` 让驱动不选 `Sessions`，会话只存在于进程内，不读也不写存储（与 `--resume` 互斥）。
+`coco agent`（TUI）与 `coco chat`（print）共用同一驱动，各自加载一次配置，会话不重启。装配时把 profile 未列出的已安装 `Model` 适配器全部注入，`/model` 因此能在会话内切到任意已配置模型；`ChatUI` 也以驱动注入的方式加入同一装配，`agent` 注入要求终端的子类、`chat` 注入只走行模式的子类。profile 本身是装配，切换它必须重解插件图：裸 `/profile` 由终端前端按名打开 `Profile` 资源的 overlay 视图，选中行经 `select` 动作成为 `ResourceIntent`；终端 CLI 以 `switch_profiles=False` 运行，控制器没有切换回调，于是发出 `agent.profile.selected` 事件由前端宿主转成 `/profile <name>` 发给驱动，`/profile <name>` 行把 `core.profile` 写回用户配置，进程以该 profile 重启并恢复当前会话（`os.execvp` 失败时回退到 `subprocess.run` 运行重启命令并保留其退出码），命令行里的旧 `--profile` 被替换，其他旗标保留；宿主运行时（进程 daemon）有切换回调，`Profile` 的 `select` 与 `/profile <name>` 都原地切换并更新 `core.profile`，不再重启进程。行模式把 stdout 留给回复正文：`model -> ...`、通知、工具轨迹与审查报告全部写 stderr，因此 `coco chat > out` 只有回答。`chat` 与 `agent` 的 `--model <provider>/<model>` 在装配前解析，仅本次生效、不写 `state.yaml`；同一选择也可由 `COCO_MODEL` 环境变量给出，`--model` 优先——配合三个 home 环境变量，并行的 `agent` / `chat` 进程可以各用各的模型、配置与状态，互不干扰。`chat --ephemeral` 让驱动不选 `Sessions`，会话只存在于进程内，不读也不写存储（与 `--resume` 互斥）。`coco exec --json` 与两者共用同一驱动但只跑一个回合：`ExecFront` 不读 stdin、不派发斜杠命令，提供与行模式相同的拒绝式 `ApprovalSeat`，把对话事件逐条写成 stdout 上的 NDJSON 信封（`v`/`seq`/`ts`/`type`/`kind`/`data`，`data` 即事件 `detail` 原文），在 `TURN_FINISHED` 之后写最后一行 `exec.result`；诊断与工具行只走 stderr，启动提示以 `exec.notice` 对象出现在 stdout。退出码：回合完成 0、配置/选择/装配失败 2、配额/限流 75（`QUOTA_EXIT`，`TURN_FINISHED` 的类别沿用 `rate_limited`）、其他 provider 失败 1、中断 130。契约见 `docs/exec-json.md`。
 
 输入行里的图片附件由聊天前端经 `coco.agent.attachments` 解析：`@path` 显式声明，含路径分隔符的裸 token 在解析为支持的图片文件时附带，文本原样保留；类型按魔数识别（PNG/JPEG/GIF/WebP），单图 5 MiB、每条最多 8 张且合计 20 MiB，斜杠命令不解析。Windows 路径解析接受盘符、UNC、反斜杠与引号；剪贴板取图在 Windows 用 `powershell -STA` 的 WinForms 把图片以 PNG 写到 stdout，POSIX 依次探测 `wl-paste`、`xclip`、`pngpaste`；读取经 reader thread 与 deadline 排空管道（不用 `select` 读 pipe），超过 5 MiB 即终止，所有失败统一为 `AttachmentError`。粘贴文件以内容哈希命名写入：Windows 在 `%LOCALAPPDATA%\coco-paste`（回退系统临时目录，0700 best-effort，隔离依赖 profile ACL），POSIX 在每用户 0700 目录，写图片文件使用 `O_BINARY`。
 

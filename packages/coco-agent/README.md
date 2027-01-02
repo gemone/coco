@@ -478,7 +478,7 @@ the core never imports.
 
 `coco agent` opens the terminal front and `coco chat` runs the print front --
 one `coco.commands` entry point the core CLI discovers at startup registers
-both -- against the same session. `coco chat` reads one turn per line and prints each reply;
+both (and `coco exec`) -- against the same session. `coco chat` reads one turn per line and prints each reply;
 `/model <provider>/<model>` selects a configured model in either entry,
 `/reload` re-reads configuration and credentials, `/tools` (a plugin command)
 lists the toolset the model may call, `/sessions` switches saved sessions, `/compact`
@@ -510,6 +510,19 @@ session file, and cannot be combined with `--resume`. `--model
 remembered selection alone. With `--final-only` stdout carries only the
 authoritative per-turn reply, for machine consumption; stderr keeps status,
 reasoning and tools.
+
+`coco exec --json [OPTIONS] [PROMPT]` is the headless one-shot entry: one
+prompt (the positional argument, or the whole stdin when omitted) -> one turn
+-> exit. `--json` is required; stdout is NDJSON only, one event envelope per
+line flushed as it arrives (`v`, `seq`, `ts`, `type`, `kind`, `data` with the
+event's `detail` unchanged), followed by a final `exec.result` line written
+after `turn.finished`. Diagnostics and tool lines stay on stderr. The flags
+`--profile`, `--model`, `--new`, `--resume`, `--ephemeral`, `--max-events N`
+and `--final-only` mirror `coco chat`; no slash commands are dispatched. There
+is no interactive approval gate: an `ask`-policy tool is refused as in line
+mode. Exit codes: 0 completed, 2 configuration/selection/setup failure, 75
+quota/rate limit, 1 other provider failure, 130 interrupt. The envelope shape,
+per-type payloads, schema and result line are in [docs/exec-json.md](../../docs/exec-json.md).
 
 ## Runtime hosts and workspace
 

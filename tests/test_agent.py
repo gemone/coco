@@ -357,15 +357,15 @@ def test_chat_replies_through_the_whole_stack(coco_home, monkeypatch):
     assert "echo: hi" in result.output
 
 
-def test_register_attaches_agent_and_chat():
-    """The distribution contributes both entries: the terminal front and the
-    print front."""
+def test_register_attaches_agent_chat_and_exec():
+    """The distribution contributes the entries: the terminal front, the print
+    front and the one-shot machine-readable front."""
     import typer
 
     chat_app = typer.Typer()
     register(chat_app)
 
-    assert {command.name for command in chat_app.registered_commands} == {"agent", "chat"}
+    assert {command.name for command in chat_app.registered_commands} == {"agent", "chat", "exec"}
 
 
 def test_agent_refuses_a_non_terminal_and_points_at_chat(coco_home):
