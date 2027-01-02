@@ -99,3 +99,19 @@ async def test_the_plugin_contributes_both_tools_and_guidance():
     assert tools == {"notebook_read", "notebook_edit"}
     assert len(guidance) == 1
     assert "read_file" in guidance[0] and "edit_file" in guidance[0]
+
+
+async def test_notebook_tools_refuse_an_oversized_notebook(tmp_path):
+    big = tmp_path / "big.ipynb"
+    payload = {"cells": [{"cell_type": "code", "source": "x" * (1024 * 1024 + 1)}]}
+    big.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"over the 1048576-byte limit"):
+        await NotebookRead(root=tmp_path).run({"path": "big.ipynb"})
+
+    with pytest.raises(ValueError, match=r"over the 1048576-byte limit"):
+        await NotebookEdit(root=tmp_path).run(
+            {"path": "big.ipynb", "cell": 0, "action": "delete"}
+        )
+
+    assert big.read_text(encoding="utf-8") == json.dumps(payload)
