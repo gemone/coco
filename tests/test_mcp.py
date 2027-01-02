@@ -105,13 +105,22 @@ POSIX_ONLY = pytest.mark.posix_only
 def alive(pid: int) -> bool:
     """Whether a process with ``pid`` is still running (a zombie is not).
 
-    Linux-only: reads ``/proc``; the tests that use it are ``posix_only``.
+    Signal 0 probes existence on POSIX; on Linux a zombie still answers it, so
+    ``/proc`` is consulted there to treat an unreaped exit as dead.
     """
     try:
-        state = Path(f"/proc/{pid}/stat").read_text().split()[2]
-    except OSError:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    return state != "Z"
+    except PermissionError:
+        return True
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        try:
+            return stat.read_text().split()[2] != "Z"
+        except OSError:
+            return False
+    return True
 
 
 async def test_stdio_tools_are_listed_prefixed_with_schema_and_read_only():
