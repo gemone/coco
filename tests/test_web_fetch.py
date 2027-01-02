@@ -160,6 +160,21 @@ async def test_the_rendered_page_converts_like_any_other():
     assert calls == ["https://example.com/js"]
 
 
+async def test_the_rendered_body_is_capped_like_the_http_body(monkeypatch):
+    """page.content() has no size bound of its own: the render path applies
+    the same cap as the HTTP path, so a huge DOM cannot materialize whole
+    before extraction runs."""
+    monkeypatch.setattr(web_module, "_MAX_RESPONSE_BYTES", 8)
+    renderer = lambda url: "HEAD" + "z" * 100
+
+    out = await WebFetchTool(render=renderer).run(
+        {"url": "https://example.com/big", "render": True}
+    )
+
+    assert f"(truncated at {web_module._MAX_RESPONSE_BYTES} bytes)" in out
+    assert "z" * 100 not in out, "the body past the cap must not survive"
+
+
 async def test_plain_text_bodies_pass_through_verbatim():
     """A raw test file or a JSON document is not a conversion job: the body
     comes back whole, beyond the 2000-character fallback head."""

@@ -246,6 +246,18 @@ def _playwright_html(url: str) -> str:
             browser.close()
 
 
+def _capped(text: str) -> str:
+    """The rendered DOM has no bound of its own: cap it the way the HTTP
+    path is capped (a character count, not a byte encode -- the goal is
+    the memory bound, not an exact byte count), or a JS-heavy page
+    materializes hundreds of MB before extraction ever runs."""
+    if len(text) > _MAX_RESPONSE_BYTES:
+        return text[:_MAX_RESPONSE_BYTES] + (
+            f"\n\n(truncated at {_MAX_RESPONSE_BYTES} bytes)"
+        )
+    return text
+
+
 def _fallback(url: str, html: str, rendered: bool) -> str:
     """The no-content answer: what happened and enough raw HTML to see it."""
     note = f"(web_fetch: no main content extracted from {url}"
@@ -304,6 +316,8 @@ class WebFetchTool:
         body = await anyio.to_thread.run_sync(
             self._render if rendered else self._fetch, url
         )
+        if rendered:
+            body = _capped(body)
         if not rendered and not _looks_like_html(body):
             # Plain text -- a raw test file, a JSON document -- is already the
             # readable shape: it passes through whole, the ledger clips it.
