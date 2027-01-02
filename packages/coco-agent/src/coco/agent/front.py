@@ -31,9 +31,9 @@ from coco.api.plugin import Plugin
 from coco.api.resources import IntentReply, Resource, ResourceDefinition, ResourceIntent
 from coco.core.config import load
 
-#: The front contract: the automatic tty probe, the TUI-only entry and the
-#: print entry.
-FrontMode = Literal["auto", "tui", "line"]
+#: The front contract: the automatic tty probe, the TUI-only entry, the print
+#: entry and the one-shot machine-readable entry.
+FrontMode = Literal["auto", "tui", "line", "exec"]
 
 # The bus event kinds a resource controller emits for the driver to enact.
 _RESOURCE_ACTION_KINDS = (
@@ -140,6 +140,21 @@ class FrontHost(Plugin):
     #: The front identifier used by configuration and capabilities.
     front: ClassVar[FrontMode] = "auto"
 
+    #: The conversation event kinds delivered to :meth:`_render`. A front that
+    #: wants a wider vocabulary overrides this.
+    render_kinds: ClassVar[tuple[str, ...]] = (
+        EventKind.TURN_STARTED,
+        EventKind.ASSISTANT_REASONING,
+        EventKind.ASSISTANT_DELTA,
+        EventKind.ASSISTANT_FINISHED,
+        EventKind.TOOL_STARTED,
+        EventKind.TOOL_FINISHED,
+        EventKind.REVIEW,
+        EventKind.RETRY,
+        EventKind.NOTICE,
+        EventKind.TURN_FINISHED,
+    )
+
     def __init__(self) -> None:
         self._wake = anyio.Event()
         self._bridge: Bridge | None = None
@@ -158,18 +173,7 @@ class FrontHost(Plugin):
         await self._start(ctx)
         ctx.subscribe(
             self._render,
-            kinds=(
-                EventKind.TURN_STARTED,
-                EventKind.ASSISTANT_REASONING,
-                EventKind.ASSISTANT_DELTA,
-                EventKind.ASSISTANT_FINISHED,
-                EventKind.TOOL_STARTED,
-                EventKind.TOOL_FINISHED,
-                EventKind.REVIEW,
-                EventKind.RETRY,
-                EventKind.NOTICE,
-                EventKind.TURN_FINISHED,
-            ),
+            kinds=self.render_kinds,
             capacity=1024,
             name="render",
         )

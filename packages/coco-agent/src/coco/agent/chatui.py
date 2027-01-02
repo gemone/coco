@@ -12,13 +12,16 @@ the TUI pay none of textual's import cost.
 from __future__ import annotations
 
 import contextlib
+import json
 import signal
 import sys
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import anyio
 import typer
 lazy from coco.agent import keymap, statusbar
 from coco.agent.bridge import Bridge
@@ -50,6 +53,7 @@ __all__ = [
     "NEEDS_TERMINAL",
     "AgentUI",
     "ChatUI",
+    "ExecFront",
     "Front",
     "FrontMode",
     "LineUI",
@@ -121,7 +125,7 @@ class ChatUI(FrontHost):
         never probes the terminal. The automatic default keeps the historical
         behavior for direct use.
         """
-        if self.front == "line":
+        if self.front in ("line", "exec"):
             return False
         tty = sys.stdin.isatty() and sys.stdout.isatty()
         if self.front == "tui" and not tty:
@@ -335,3 +339,174 @@ class LineUI(ChatUI):
     def __init__(self, *, final_only: bool = False) -> None:
         super().__init__()
         self.final_only = final_only
+
+
+def _utc_now() -> str:
+    """The envelope's write-time wall clock, ISO-8601 UTC with milliseconds."""
+    now = datetime.now(UTC)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+
+
+class ExecFront(ChatUI):
+    """The ``coco exec`` front: one prompt, one turn, NDJSON events on stdout.
+
+    Every conversation event arrives on the kernel's ``render`` subscription
+    and is written as one JSON object on its own line, flushed as it arrives:
+    ``v`` (schema version 1), ``seq`` (the bus sequence), ``ts`` (ISO 8601
+    UTC), ``type`` and ``kind`` (the event kind) and ``data`` (the event's
+    ``detail`` unchanged). With ``final_only`` stdout carries only the turn's
+    authoritative ``turn.finished`` event. ``max_events`` caps the emitted
+    event lines; the final ``exec.result`` is never counted.
+
+    Diagnostics -- reports, tool lines, review and notice text -- go to
+    stderr, so stdout stays parseable JSON. The front never reads stdin,
+    provides the refusing approval seat (an ``ask``-policy tool is refused as
+    in line mode), and does not echo the startup notices as plain text: the
+    drive emits them as ``exec.notice`` envelopes. The drive writes the final
+    ``exec.result`` line after the turn's ``TURN_FINISHED``; both share the
+    front's writer lock, so lines never interleave.
+    """
+
+    front: ClassVar[FrontMode] = "exec"
+    interactive: bool = False
+
+    #: The full conversation-event vocabulary reaches the exec front: its
+    #: stdout stream is the audit view of one turn, so correction, rollback,
+    #: guard, error and history events appear beside the turn flow.
+    render_kinds: ClassVar[tuple[str, ...]] = (
+        EventKind.TURN_STARTED,
+        EventKind.ASSISTANT_REASONING,
+        EventKind.ASSISTANT_DELTA,
+        EventKind.ASSISTANT_FINISHED,
+        EventKind.TOOL_STARTED,
+        EventKind.TOOL_FINISHED,
+        EventKind.REVIEW,
+        EventKind.RETRY,
+        EventKind.CORRECTION,
+        EventKind.ROLLBACK,
+        EventKind.GUARD,
+        EventKind.NOTICE,
+        EventKind.ERROR,
+        EventKind.HISTORY_REGISTERED,
+        EventKind.TURN_FINISHED,
+    )
+
+    def __init__(self, *, max_events: int | None = None, final_only: bool = False) -> None:
+        super().__init__()
+        self.max_events = max_events
+        self.final_only = final_only
+        #: Event envelopes written so far.
+        self.emitted = 0
+        #: The turn's final reply and error category, from ``TURN_FINISHED``.
+        self.reply: str = ""
+        self.error: str | None = None
+        self.error_text: str = ""
+        self.turn_finished = False
+        #: Set once the bus delivered the turn's ``TURN_FINISHED``; the drive
+        #: awaits it so ``exec.result`` is written after that line.
+        self.finished = anyio.Event()
+        self._write_lock = threading.Lock()
+
+    async def _start(self, ctx: Context) -> None:
+        self.interactive = False
+        ctx.provide(ApprovalSeat, "ui", self)
+        front = self._front(ctx)
+        if front.notice is not None:
+            self.emit_notice(f"coco: {front.notice}")
+        elif front.error is not None:
+            self.emit_notice(f"coco: {front.error}")
+
+    def emit_notice(self, text: str) -> None:
+        """One startup or out-of-band notice as an ``exec.notice`` envelope.
+
+        ``--final-only`` holds stdout to the turn's authoritative reply event,
+        so the notice is suppressed there."""
+        if self.final_only:
+            return
+        self._write({"v": 1, "type": "exec.notice", "data": {"text": text}})
+
+    def emit_result(
+        self,
+        *,
+        ok: bool,
+        exit_code: int,
+        session: str,
+        reply: str | None = None,
+        error: dict[str, str] | None = None,
+    ) -> None:
+        """The final ``exec.result`` envelope, written after ``TURN_FINISHED``."""
+        payload: dict[str, Any] = {
+            "v": 1,
+            "type": "exec.result",
+            "ok": ok,
+            "exit_code": exit_code,
+            "session": session,
+        }
+        if ok:
+            payload["reply"] = reply or ""
+        else:
+            payload["error"] = error or {"category": "", "text": ""}
+        with self._write_lock:
+            self._write_locked(payload)
+
+    def _write(self, payload: dict[str, Any]) -> None:
+        with self._write_lock:
+            self._write_locked(payload)
+
+    @staticmethod
+    def _write_locked(payload: dict[str, Any]) -> None:
+        typer.echo(json.dumps(payload, ensure_ascii=False), err=False)
+
+    @staticmethod
+    def _envelope(event: Event) -> dict[str, Any]:
+        kind = str(event.kind)
+        return {
+            "v": 1,
+            "seq": event.seq,
+            "ts": _utc_now(),
+            "type": kind,
+            "kind": kind,
+            "data": dict(event.detail) if event.detail is not None else None,
+        }
+
+    async def _on_event(self, event: Event) -> None:
+        """Write one envelope per conversation event; keep diagnostics on stderr.
+
+        ``TURN_FINISHED`` closes the turn: its reply and error category feed
+        the final ``exec.result``. ``ERROR`` keeps the provider failure text.
+        Tool, review and notice lines echo on stderr as in line mode. With
+        ``final_only`` only ``TURN_FINISHED`` reaches stdout.
+        """
+        detail = event.detail or {}
+        if event.kind is EventKind.TURN_FINISHED:
+            self.reply = str(detail.get("reply", ""))
+            if "error" in detail:
+                self.error = str(detail["error"])
+            self.turn_finished = True
+        elif event.kind is EventKind.ERROR:
+            self.error_text = str(detail.get("text", ""))
+        elif event.kind is EventKind.TOOL_STARTED:
+            typer.echo(f"● {detail.get('tool', '')} {detail.get('args', '')}", err=True)
+        elif event.kind is EventKind.TOOL_FINISHED:
+            typer.echo(f"  └ {detail.get('result', '')}", err=True)
+        elif event.kind in (EventKind.REVIEW, EventKind.NOTICE):
+            typer.echo(str(detail.get("text", "")), err=True)
+
+        suppressed = self.final_only and event.kind is not EventKind.TURN_FINISHED
+        if not suppressed and (self.max_events is None or self.emitted < self.max_events):
+            self.emitted += 1
+            self._write(self._envelope(event))
+        if event.kind is EventKind.TURN_FINISHED:
+            self.finished.set()
+
+    def report(self, text: str) -> None:
+        """A report is a diagnostic: stderr only."""
+        typer.echo(text, err=True)
+
+    def set_model(self, selection: str | None) -> None:
+        if selection is not None:
+            typer.echo(f"model -> {selection}", err=True)
+
+    async def receive(self) -> str | None:
+        """The exec front never reads stdin: the drive sends the one prompt."""
+        return None

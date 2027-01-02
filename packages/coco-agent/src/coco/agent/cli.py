@@ -22,7 +22,7 @@ import typer
 from coco.agent import attachments, catalogue, state
 from coco.agent.capabilities import DriverChannel, Loop, ResourceFront
 from coco.agent.catalogue import CatalogueError, ModelChoice, SelectionError
-from coco.agent.chatui import NEEDS_TERMINAL, AgentUI, ChatUI, LineUI, session_list
+from coco.agent.chatui import NEEDS_TERMINAL, AgentUI, ChatUI, ExecFront, LineUI, session_list
 from coco.agent.front import FrontHost
 from coco.api import ReviewGuard, Sessions
 from coco.api.config import AppConfig
@@ -38,7 +38,7 @@ from coco.api.errors import (
 from coco.api.hooks import TRIGGER_MANUAL
 from coco.api.models import Message, Session, estimate_prompt_tokens
 from coco.api.provider import Model
-from coco.cli import _fail
+from coco.cli import QUOTA_EXIT, _fail
 from coco.core import discovery, registry
 from coco.core.config import load, plugin_tables
 from coco.core.context import RealContext
@@ -77,11 +77,27 @@ FINAL_ONLY = typer.Option(
     help="stdout carries only the authoritative per-turn reply; status and tools stay on stderr.",
 )
 
+#: ``--json``: ``coco exec`` emits NDJSON event envelopes on stdout.
+JSON_OUT = typer.Option(
+    False,
+    "--json",
+    help="emit one JSON event envelope per line on stdout (required by `coco exec`).",
+)
+
+#: ``--max-events``: cap the emitted event envelopes; the final result line is not counted.
+MAX_EVENTS = typer.Option(
+    None,
+    "--max-events",
+    min=1,
+    help="stop emitting event envelopes after N lines; the final exec.result still follows.",
+)
+
 
 def register(app: typer.Typer) -> None:
-    """Attach ``agent`` and ``chat`` to the core CLI (discovered via coco.commands)."""
+    """Attach ``agent``, ``chat`` and ``exec`` to the core CLI (discovered via coco.commands)."""
     app.command(name="agent")(agent)
     app.command(name="chat")(chat)
+    app.command(name="exec")(exec_command)
 
 
 def agent(
@@ -168,6 +184,49 @@ def chat(
         ephemeral=ephemeral,
         final_only=final_only,
         ui=LineUI,
+    )
+
+
+def exec_command(
+    prompt: str | None = typer.Argument(
+        None, help="One-shot prompt; when omitted, the whole stdin is read as one prompt."
+    ),
+    json_output: bool = JSON_OUT,
+    profile: str = PROFILE,
+    new: bool = NEW,
+    resume: str | None = RESUME,
+    model: str | None = MODEL,
+    ephemeral: bool = EPHEMERAL,
+    max_events: int | None = MAX_EVENTS,
+    final_only: bool = FINAL_ONLY,
+) -> None:
+    """Run one prompt as one turn and exit, emitting NDJSON events on stdout.
+
+    One prompt -> one turn -> exit; there is no chat loop and no slash command
+    dispatch. The prompt is the positional argument, or the whole of stdin when
+    the argument is omitted (read once, not line by line). ``--json`` is
+    required: every stdout line is one JSON object -- an event envelope
+    ``{"v": 1, "seq", "ts", "type", "kind", "data"}`` or a startup
+    ``exec.notice`` -- and the last line is ``exec.result``. Diagnostics go to
+    stderr. Exit codes: 0 completed, 2 setup/configuration failure, 75
+    quota/rate limit, 1 other provider failure, 130 interrupt.
+    """
+    if not json_output:
+        _fail(CocoError("exec requires --json (the NDJSON event stream)"))
+    if ephemeral and resume is not None:
+        _fail(CocoError("--ephemeral cannot be combined with --resume"))
+    if prompt is None:
+        prompt = sys.stdin.read()
+    _launch(
+        profile,
+        new=new,
+        resume=resume,
+        model=model,
+        ephemeral=ephemeral,
+        final_only=final_only,
+        prompt=prompt,
+        max_events=max_events,
+        ui=ExecFront,
     )
 
 
@@ -264,6 +323,8 @@ def _launch(
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
+    prompt: str | None = None,
+    max_events: int | None = None,
 ) -> None:
     """Run one session with ``ui`` as the injected front.
 
@@ -284,6 +345,8 @@ def _launch(
                 ephemeral=ephemeral,
                 final_only=final_only,
                 resume_latest=resume_latest,
+                prompt=prompt,
+                max_events=max_events,
             ),
             backend="trio",
         )
@@ -295,7 +358,20 @@ def _launch(
         interrupted, rest = group.split(KeyboardInterrupt)
         if interrupted is not None and rest is None:
             raise SystemExit(130) from None
+        # ``coco exec`` raises ``SystemExit(code)`` from the drive after its
+        # result line; the task group wraps it, so unwrap the leaf here.
+        exited, rest = group.split(SystemExit)
+        if exited is not None and rest is None:
+            raise _system_exit(exited) from None
         raise
+
+
+def _system_exit(group: BaseExceptionGroup) -> SystemExit:
+    """The first ``SystemExit`` leaf of a (possibly nested) exception group."""
+    leaf: BaseException = group
+    while isinstance(leaf, BaseExceptionGroup):
+        leaf = leaf.exceptions[0]
+    return leaf if isinstance(leaf, SystemExit) else SystemExit(1)
 
 
 async def _run(
@@ -309,6 +385,8 @@ async def _run(
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
+    prompt: str | None = None,
+    max_events: int | None = None,
 ) -> None:
     """Run one session against ``profile`` with the injected ``ui`` front.
 
@@ -343,11 +421,16 @@ async def _run(
             raise CocoError(str(exc)) from exc
     plugins = _provider_plugins(config, profile)
     key = f"ui:{ui.__name__}"
+    factory: Callable[[], FrontHost] | None = None
+    if theme is not None:
+        factory = _ui_factory(ui, theme)
+    elif issubclass(ui, ExecFront) and (max_events is not None or final_only):
+        factory = partial(ExecFront, max_events=max_events, final_only=final_only)
     plugins[key] = Discovered(
         key=key,
         cls=ui,
         dist="coco-agent",
-        factory=_ui_factory(ui, theme) if theme is not None else None,
+        factory=factory,
     )
     await run_session(
         config,
@@ -361,6 +444,7 @@ async def _run(
             ephemeral=ephemeral,
             final_only=final_only,
             resume_latest=resume_latest,
+            prompt=prompt,
         ),
         switch_profiles=False,
     )
@@ -548,6 +632,7 @@ async def _drive(
     ephemeral: bool = False,
     final_only: bool = False,
     resume_latest: bool = True,
+    prompt: str | None = None,
 ) -> None:
     """Read a line, dispatch it, run the turn; print nothing the bus renders.
 
@@ -583,7 +668,7 @@ async def _drive(
     )
     loop: Loop | None = initial_loop
     console.set_review(guard is not None and guard.enabled)
-    if final_only and isinstance(console, LineUI):
+    if final_only and isinstance(console, (LineUI, ExecFront)):
         # ``--final-only``: stdout holds the authoritative per-turn reply
         # alone. The assembly constructs the plugin bare, so the drive carries
         # the CLI flag the last step.
@@ -594,6 +679,17 @@ async def _drive(
     )
     _bind_session_scope(session, ctx)
     await ctx.set_resource_session(session.id)
+    if isinstance(console, ExecFront):
+        await _exec_run(
+            console,
+            ctx,
+            loop=loop,
+            store=store,
+            session=session,
+            choice_override=choice_override,
+            prompt=prompt,
+        )
+        return
     selection: str | None = None
     choice: ModelChoice | None = None
     #: Whether the run's selection came from ``--model``. That flag never owns
@@ -1019,6 +1115,128 @@ async def _drive(
                         # dead drive -- the same rule ``_remember`` applies.
                         console.report(f"cannot save the session: {exc}")
         reminded = _context_reminder(console, choice, session, reminded)
+
+
+def _exec_exit(console: ExecFront) -> tuple[int, dict[str, str] | None]:
+    """The one-shot exit code and error object from the turn's outcome.
+
+    A closed turn without an ``error`` is 0. A ``rate_limited`` failure is the
+    quota exit (``QUOTA_EXIT``); any other provider failure is 1; a turn that
+    never closed is the generic provider failure. The error object names the
+    ``TURN_FINISHED`` category and the turn's full ``ERROR`` text."""
+    if console.turn_finished and console.error is None:
+        return 0, None
+    category = console.error or "provider"
+    code = QUOTA_EXIT if category == RATE_LIMITED else 1
+    return code, {"category": category, "text": console.error_text or category}
+
+
+async def _exec_run(
+    console: ExecFront,
+    ctx: RealContext,
+    *,
+    loop: Loop | None,
+    store: Sessions | None,
+    session: Session,
+    choice_override: ModelChoice | None,
+    prompt: str | None,
+) -> None:
+    """One prompt -> one turn -> exit, for the ``coco exec`` front.
+
+    Mirrors the chat drive's startup selection (``--model`` override, the
+    session's own model, then the remembered default), appends the prompt as
+    the only human message, runs one loop turn, and writes the final
+    ``exec.result`` after ``TURN_FINISHED`` reaches the front. A missing loop,
+    selection or provider, or an unreadable attachment, raises ``CocoError``
+    (the CLI's exit 2 path). A provider failure never raises here: its
+    category rides ``exec.result`` and the computed exit code becomes
+    ``SystemExit`` once the line is flushed. Without a session store
+    (``--ephemeral``) the session id is the drive's placeholder."""
+    selection: str | None = None
+    choice: ModelChoice | None = None
+    if choice_override is not None:
+        selection = choice_override.selection
+        choice = choice_override
+    elif session.model:
+        try:
+            choice = catalogue.resolve(ctx.plugin_tables(), session.model)
+        except (SelectionError, CatalogueError):
+            pass
+        else:
+            selection = session.model
+    if selection is None and choice_override is None:
+        remembered = state.read_selection()
+        if remembered is not None:
+            try:
+                choice = catalogue.resolve(ctx.plugin_tables(), remembered)
+            except (SelectionError, CatalogueError):
+                pass
+            else:
+                selection = remembered
+    if selection is not None:
+        session.model = selection
+        console.set_model(selection)
+    await _seed_usage(loop, session, choice)
+
+    if loop is None:
+        raise CocoError("no agent loop in this profile")
+    if choice is None:
+        raise CocoError("no model selected — pass --model <provider>/<model>")
+    try:
+        adapter = ctx.select(Model, choice.type)
+    except CapabilityNotFound as exc:
+        raise CocoError(f"provider type {choice.type!r} is not installed") from exc
+    try:
+        text, images = attachments.parse(prompt or "")
+    except attachments.AttachmentError as exc:
+        raise CocoError(str(exc)) from exc
+    if images:
+        capabilities = choice.meta.get("capabilities")
+        if isinstance(capabilities, list) and "vision" not in capabilities:
+            console.report(
+                f"(model {choice.selection} does not declare vision support; "
+                "sending image anyway)"
+            )
+    session.append(
+        msgspec.structs.replace(Message.human(text, images=images), timestamp=time.time())
+    )
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_watch_cancel, console, tg.cancel_scope)
+            try:
+                await _run_loop_turn(loop, ctx, session, adapter, choice)
+            finally:
+                tg.cancel_scope.cancel()
+    except ProviderError:
+        # The loop already emitted ERROR and TURN_FINISHED with the failure's
+        # category; the outcome is read from the front below.
+        pass
+    except BaseExceptionGroup as group:
+        # The turn's task group wraps the provider failure; a quota refusal
+        # reaches the drive as a nested group whose leaf is the ProviderError.
+        # Anything else -- cancellation on Ctrl-C included -- keeps unwinding.
+        _, rest = group.split(ProviderError)
+        if rest is not None:
+            raise
+    finally:
+        if store is not None:
+            try:
+                store.turn_done(session)
+            except (CocoError, OSError) as exc:
+                console.report(f"cannot save the session: {exc}")
+
+    with anyio.move_on_after(5):
+        await console.finished.wait()
+    exit_code, failure = _exec_exit(console)
+    console.emit_result(
+        ok=exit_code == 0,
+        exit_code=exit_code,
+        session=session.id,
+        reply=console.reply if exit_code == 0 else None,
+        error=failure,
+    )
+    if exit_code != 0:
+        raise SystemExit(exit_code)
 
 
 def _choice_context_window(choice: ModelChoice | None) -> int:
