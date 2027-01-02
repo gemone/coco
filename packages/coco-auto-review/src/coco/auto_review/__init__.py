@@ -132,10 +132,13 @@ _JUDGE_RETRIES = 1
 _JUDGE_BASE_SECONDS = 1.0
 
 
-def _cache_key(name: str, arguments: dict) -> str:
-    """The cache key for one call: the tool's name and its canonical arguments."""
+def _cache_key(name: str, arguments: dict, judge: str) -> str:
+    """The cache key for one call: the tool's name, the effective judge model
+    id, and the canonical arguments. The judge is part of the key because the
+    verdict is model-dependent: a model switch (``auto-review.model`` or the
+    turn's spec) must not be answered from the previous judge's verdict."""
     canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
-    return digest(f"{name}\0{canonical}")
+    return digest(f"{name}\0{judge}\0{canonical}")
 
 
 def _matches(pattern: re.Pattern[str], text: str, caseless: bool) -> bool:
@@ -561,7 +564,7 @@ class AutoReview(Plugin):
                 await self._notice(tool.name, outcome)
                 return outcome
             hint = outcome
-        key = _cache_key(call.name, arguments)
+        key = _cache_key(call.name, arguments, self._cfg.model or spec.id)
         if self._cfg.cache and key in self._cache:
             cached = self._cache[key]
             await self._notice(tool.name, cached)
