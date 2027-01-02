@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
@@ -556,14 +556,14 @@ class Skills(Plugin):
             entries[name] = (skill, parsed)
         return entries
 
-    def _resource_entries(self, root: Path) -> dict[str, tuple[_Skill, _Parsed]]:
-        """Discover valid skills for the resource projection without side effects.
+    def _scan_candidates(self, root: Path) -> Iterator[Path]:
+        """Candidate ``SKILL.md`` paths under ``root``, in discovery order.
 
-        Unlike the turn hooks, this scan neither reports refused files nor
-        populates the stat cache: an invalid file stays a hook-time ``ERROR``
-        report and is left out of the resource catalog.
+        Global roots are scanned first, then the project's, each root's
+        subdirectories in name order. Filters read the directory name; a
+        subdirectory without a ``SKILL.md`` file is skipped, as is a root that
+        cannot be listed.
         """
-        entries: dict[str, tuple[_Skill, _Parsed]] = {}
         for scan_root in self._roots(root):
             try:
                 children = sorted(scan_root.iterdir(), key=lambda item: item.name)
@@ -579,23 +579,34 @@ class Skills(Plugin):
                 path = child / "SKILL.md"
                 if not path.is_file():
                     continue
-                try:
-                    resolved = path.resolve()
-                    info = resolved.stat()
-                    stat = (info.st_mtime_ns, info.st_size)
-                    cached = self._cache.get(path)
-                    if cached is not None and cached.stat == stat:
-                        parsed = cached.parsed
-                    else:
-                        raw = resolved.read_text(encoding="utf-8", errors="replace")
-                        parsed = _parse(path, raw)
-                        if parsed.skill is not None:
-                            self._cache[path] = _Entry(stat=stat, parsed=parsed)
-                except (OSError, _Invalid):
-                    continue
-                if parsed.skill is None:
-                    continue
-                entries[parsed.skill.name] = (parsed.skill, parsed)
+                yield path
+
+    def _resource_entries(self, root: Path) -> dict[str, tuple[_Skill, _Parsed]]:
+        """Discover valid skills for the resource projection without reporting.
+
+        Candidates come from the shared walk; a valid parse is cached in the
+        stat cache, and an unreadable or refused file is skipped without an
+        ``ERROR`` report -- that is left to the turn hooks' discovery.
+        """
+        entries: dict[str, tuple[_Skill, _Parsed]] = {}
+        for path in self._scan_candidates(root):
+            try:
+                resolved = path.resolve()
+                info = resolved.stat()
+                stat = (info.st_mtime_ns, info.st_size)
+                cached = self._cache.get(path)
+                if cached is not None and cached.stat == stat:
+                    parsed = cached.parsed
+                else:
+                    raw = resolved.read_text(encoding="utf-8", errors="replace")
+                    parsed = _parse(path, raw)
+                    if parsed.skill is not None:
+                        self._cache[path] = _Entry(stat=stat, parsed=parsed)
+            except (OSError, _Invalid):
+                continue
+            if parsed.skill is None:
+                continue
+            entries[parsed.skill.name] = (parsed.skill, parsed)
         return entries
 
     def _spec_for(self, skill: _Skill, parsed: _Parsed) -> dict[str, Any]:
@@ -691,24 +702,10 @@ class Skills(Plugin):
         over the operator and a later root over an earlier one.
         """
         found: dict[str, _Skill] = {}
-        for scan_root in self._roots(root):
-            try:
-                entries = sorted(scan_root.iterdir(), key=lambda item: item.name)
-            except OSError:
-                continue
-            for entry in entries:
-                if not entry.is_dir():
-                    continue
-                if self._cfg.include and not _any(entry.name, self._cfg.include):
-                    continue
-                if _any(entry.name, self._cfg.ignore):
-                    continue
-                path = entry / "SKILL.md"
-                if not path.is_file():
-                    continue
-                parsed = self._load(path)
-                if parsed is not None and parsed.skill is not None:
-                    found[parsed.skill.name] = parsed.skill
+        for path in self._scan_candidates(root):
+            parsed = self._load(path)
+            if parsed is not None and parsed.skill is not None:
+                found[parsed.skill.name] = parsed.skill
         return found
 
     def _roots(self, root: Path) -> list[Path]:
